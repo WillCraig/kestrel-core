@@ -1,0 +1,153 @@
+//! Error type for the SSH client transport.
+
+use std::fmt;
+
+/// Errors returned by the client transport.
+///
+/// This type doubles as the `russh::client::Handler` error type, so host-key
+/// rejections detected during the handshake surface to the caller instead of
+/// being flattened into a generic transport error.
+#[derive(Debug)]
+pub enum Error {
+    /// Underlying I/O failure (TCP connect, reading the identity file, …).
+    Io(std::io::Error),
+    /// Failure inside russh itself (protocol, crypto, channel plumbing).
+    Russh(russh::Error),
+    /// The server rejected the public-key authentication attempt.
+    AuthFailed,
+    /// The host key is unknown and was rejected by the verifier.
+    HostKeyRejected {
+        /// SHA-256 fingerprint of the presented host key (base64, no padding).
+        fingerprint: String,
+    },
+    /// The host key differs from the key recorded in known_hosts.
+    ///
+    /// This is never auto-trusted: a changed key may mean a
+    /// man-in-the-middle attack.
+    HostKeyChanged {
+        /// SHA-256 fingerprint of the presented host key.
+        fingerprint: String,
+        /// 1-based line number of the recorded entry in known_hosts.
+        line: usize,
+    },
+    /// Reading or parsing the known_hosts file failed.
+    KnownHosts(russh::keys::Error),
+    /// Parsing an identity (private key) failed.
+    BadKey(russh::keys::Error),
+    /// A connect or handshake exceeded the configured timeout.
+    Timeout,
+    /// The peer closed the channel or connection mid-operation.
+    Closed,
+    /// A frame from the daemon could not be decoded.
+    Protocol(kestrel_remote_proto::DecodeError),
+    /// The daemon answered with an unexpected protocol version.
+    ProtocolMismatch {
+        /// Protocol version the client speaks.
+        expected: u32,
+        /// Protocol version the daemon reported.
+        got: u32,
+    },
+    /// The daemon answered a request with `Response::Error`.
+    RemoteError(String),
+    /// A remote shell command exited non-zero (or produced no exit status).
+    RemoteCommand {
+        /// The command that was executed on the host.
+        command: String,
+        /// Exit status, if the server reported one.
+        status: Option<u32>,
+        /// Captured stderr (lossy UTF-8).
+        stderr: String,
+    },
+    /// The host OS/architecture is not one Kestrel ships a daemon for.
+    UnsupportedHost(String),
+    /// No supplied daemon binary matches the detected host.
+    NoMatchingDaemon {
+        /// Detected host OS (`linux` / `macos`).
+        os: String,
+        /// Detected host architecture (`x86_64` / `aarch64`).
+        arch: String,
+    },
+    /// `$HOME` on the host did not look like an absolute path.
+    InvalidRemoteHome(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "i/o error: {e}"),
+            Error::Russh(e) => write!(f, "ssh error: {e}"),
+            Error::AuthFailed => write!(f, "server rejected public-key authentication"),
+            Error::HostKeyRejected { fingerprint } => {
+                write!(f, "unknown host key rejected (SHA256:{fingerprint})")
+            }
+            Error::HostKeyChanged { fingerprint, line } => write!(
+                f,
+                "host key changed (known_hosts line {line}, SHA256:{fingerprint}); refusing to connect"
+            ),
+            Error::KnownHosts(e) => write!(f, "known_hosts error: {e}"),
+            Error::BadKey(e) => write!(f, "invalid identity key: {e}"),
+            Error::Timeout => write!(f, "connection timed out"),
+            Error::Closed => write!(f, "connection closed by peer"),
+            Error::Protocol(e) => write!(f, "daemon protocol error: {e}"),
+            Error::ProtocolMismatch { expected, got } => write!(
+                f,
+                "daemon protocol mismatch: client speaks {expected}, daemon speaks {got}"
+            ),
+            Error::RemoteError(m) => write!(f, "daemon error: {m}"),
+            Error::RemoteCommand {
+                command,
+                status,
+                stderr,
+            } => write!(
+                f,
+                "remote command `{command}` failed (status {status:?}): {}",
+                stderr.trim()
+            ),
+            Error::UnsupportedHost(what) => write!(f, "unsupported host: {what}"),
+            Error::NoMatchingDaemon { os, arch } => {
+                write!(f, "no kestrel-remote binary for {os}/{arch}")
+            }
+            Error::InvalidRemoteHome(h) => write!(f, "invalid remote $HOME: {h:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            Error::Russh(e) => Some(e),
+            Error::KnownHosts(e) => Some(e),
+            Error::BadKey(e) => Some(e),
+            Error::Protocol(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+impl From<russh::Error> for Error {
+    fn from(e: russh::Error) -> Self {
+        Error::Russh(e)
+    }
+}
+
+impl From<russh::keys::Error> for Error {
+    fn from(e: russh::keys::Error) -> Self {
+        Error::KnownHosts(e)
+    }
+}
+
+impl From<kestrel_remote_proto::DecodeError> for Error {
+    fn from(e: kestrel_remote_proto::DecodeError) -> Self {
+        Error::Protocol(e)
+    }
+}
+
+/// Convenience alias used throughout the client.
+pub type Result<T> = std::result::Result<T, Error>;

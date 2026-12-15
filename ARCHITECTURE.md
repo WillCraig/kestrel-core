@@ -105,7 +105,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
 | `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
 | `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
-| `kestrel-theme` | Theme model and the default "Kestrel Night" (Dracula Colorful-inspired) | — |
+| `kestrel-theme` | Theme model (UI colors + scope→style JSON in `assets/themes/`) and built-ins: "Kestrel Night", its WCAG-AA high-contrast variant, and light "Kestrel Day" | serde |
 | `kestrel-render` | GPU-agnostic display list: rects, glyph runs, carets, quads | text, theme |
 | `kestrel-tasks` | Run/build task definitions and execution (local stub, remote real) | remote-proto |
 | `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | — |
@@ -114,6 +114,69 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
+
+### Project search (`kestrel-search::project`)
+
+The ripgrep-class engine behind project search (issue #20), built on the
+MIT/Unlicense `grep-searcher` / `grep-regex` / `grep-matcher` crates over the
+`ignore` walker (which honours `.gitignore`/`.ignore`, hidden rules, and never
+searches `.git` internals):
+
+- **Streaming by default.** `search_streaming` runs on a background thread and
+  delivers one `SearchMatch` (file, 1-based line, line text, byte ranges) at a
+  time over a bounded channel, so first results render long before a huge tree
+  is fully scanned — the budget is "first result < 200 ms" for a 1 GB remote
+  tree. `search_with_sink` is the sequential, deterministic variant;
+  `collect_matches` is a convenience collector.
+- **Cooperative cancellation.** A cloneable `CancellationToken` (one atomic
+  flag) stops the search at the next file boundary; cancellation is reported
+  in `SearchStats`, never as an error. The bounded channel gives
+  backpressure: the search thread blocks rather than buffering unbounded
+  results in memory.
+- **Options:** literal (fixed-string, the fast path) or regex patterns; smart /
+  sensitive / insensitive case (smart uses the matcher's literal-aware
+  analysis); whole-word; include/exclude globs (`*.rs` matches basenames at any
+  depth, globs with `/` match root-relative paths); a result cap; symlink and
+  hidden/ignore toggles. Binary files are auto-detected and skipped.
+- **Replace preview, no writes.** `preview_replace` /
+  `preview_replace_with_options` compute the per-file, per-line effect of a
+  replacement (literal text, or `$`-template expansion for regex searches)
+  without touching the filesystem. Applying replacements is a separate issue
+  that consumes this model.
+- **Perf:** `search/project_50k_files/*` benches in `crates/bench` (50,000-file
+  generated tree) with entries in `crates/bench/budgets.toml`. Fuzz targets in
+  `fuzz/` cover untrusted contents/patterns and the preview builder.
+
+### Settings contract (`kestrel-settings`)
+
+Settings files are JSONC (comments and trailing commas; `crates/settings/src/jsonc.rs`
+is a span-carrying parser, so every value and key knows its byte range and
+line/column). Layers merge coded defaults < user < project: objects deep-merge,
+scalars and arrays replace, and `null` in a higher layer clears that layer's
+value, revealing the layer below. `languages.<name>` (case-insensitive) carries
+per-language `tab_width`, `formatter` and `lsp` overrides. Each layer is validated
+when loaded — unknown keys, wrong types and out-of-range values error with the
+layer name, dotted key path and source span — and reload is atomic (a bad new
+file leaves the old settings in place, reporting the effective keys that changed).
+`Settings::json_schema()` emits the JSON Schema editors use to complete a
+settings file.
+
+### Text layout contract (`kestrel-text::layout`)
+
+- `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
+  CoreText implements it on iOS; `MonospaceShaper` is the test/bench fallback
+  (extended graphemes via `unicode-segmentation`, column widths via
+  `unicode-width`, tabs to stops). Sizes are sanitized, never panic.
+- `LayoutCache` is a bounded intrusive LRU (default 512 lines) keyed by
+  (content hash, font, size), returning shared `Arc<LaidOutLine>`s, with
+  hit/miss/eviction stats. Hash hits are verified against the stored text
+  and font, so collisions cost a reshape, never wrong glyphs.
+- Coordinates: columns are char indices (matching `kestrel-buffer`), x is
+  points from the line start. `x_for_column` snaps interior-cluster columns
+  to the cluster start; `column_for_x` splits a cluster at its midpoint
+  (ties downstream) and clamps out-of-range input. Lines are shaped without
+  their terminators. Bidi/RTL visual reordering is out of scope for the
+  monospace fallback; clusters are stored in increasing-x order.
 
 ## Threading model
 
@@ -135,10 +198,25 @@ nothing in core depends on UIKit, Metal or Swift.
 - Strings cross as NUL-terminated UTF-8 in, and core-owned `(ptr, len)` slices out, valid until the next
   call on the same handle unless documented.
 - Positions cross the boundary as **UTF-16 offsets** for UIKit text input (UITextInput) and as
-  **char offsets** internally; the buffer keeps both indexes.
+  **char offsets** internally; the buffer keeps both indexes. `kestrel-buffer`'s index module is the
+  single implementation of every conversion between char, byte, UTF-16 and `Point { line, col }`
+  offsets, with `col` counted in UTF-16 code units (LSP-style). All conversions clamp out-of-range
+  input instead of panicking, snap mid-character offsets down to the owning char, and run in O(log n)
+  rope seeks. Line breaks are exactly LF, CRLF and CR (ropey's `cr_lines` feature — never
+  `unicode_lines`, whose extra breaks would diverge from LSP positions).
 - No panics cross the boundary: every exported function catches unwinds and returns an error code.
 - Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
   with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
+- Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
+  packed little-endian layout the shell walks with zero parsing allocations. A 24-byte header
+  (`KDL1` magic, version `u16`, flags, primitive/damage/glyph counts, total length) is followed by
+  the damage rects (`x, y, w, h` as `f32` — empty means full redraw) for partial redraw, then the
+  primitives in paint order, each a 1-byte tag plus payload: rect (20 bytes), glyph run (origin,
+  colour, count, then per glyph `glyph_id u32` + `dx, dy f32` relative to the run origin — ids and
+  positions, never text), and caret (16 bytes). Colours pack `0xRRGGBBAA` in a little-endian `u32`.
+  Payloads are unaligned by design; readers use unaligned loads. A Rust decoder exists for tests
+  and rejects any non-canonical blob. Encoding a 60-line viewport frame budgets < 0.5 ms
+  (`crates/bench/budgets.toml`).
 - Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
   event queue once per frame — no Swift closures called from background Rust threads.
 
@@ -151,15 +229,35 @@ a host running **`kestrel-remote`** (macOS or Linux).
   socket for LAN use later. Auth via SSH keys stored in the iPad Keychain.
 - **Framing:** 4-byte big-endian length + JSON (`kestrel-remote-proto`). A binary encoding (e.g.
   postcard) can replace JSON behind the same framing once the schema settles.
-- **Handshake:** client sends `Ping`; daemon replies `Pong { protocol, version }`. Major-version mismatch
-  aborts with a clear message.
-- **Multiplexing:** every request carries an `id`; streamed responses (`Output`) reference it and end
-  with `Exit` or `Error`. Cancellation via `Cancel { id }`.
+- **Handshake:** client sends `Hello { protocol, version, capabilities }`; daemon replies
+  `Pong { protocol, version, capabilities }` with the negotiated major and the intersection of both
+  capability sets, or a terminal `Error { code: unsupported_protocol }`. Major-version mismatch aborts
+  with a clear message. Negotiation rules (major-only, no silent downgrade, additive fields within a
+  major, capabilities gate features) are documented on the `kestrel-remote-proto` crate.
+- **Multiplexing:** every message carries a request `id`; streamed responses (`Output`, `PtyOutput`,
+  `LspData`, watch/search events) reference the opening request's id and end with exactly one terminal
+  `Exit` or `Error` for that id. Cancellation via `Cancel { id, target }` (acked under its own id; the
+  target stream ends `Error { code: cancelled }`).
 - **Capabilities:** `Exec` (run/build/test), `Pty` (interactive terminal), `Lsp` (spawn and pipe a
-  language server; LSP JSON flows inside frames), `Fs` (read/write/list/watch for remote projects),
-  `Search` (ripgrep-style search executed on the host).
+  language server; LSP JSON flows inside frames), `Fs` (read/write/list/stat/watch for remote projects),
+  `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures
+  and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   restricts `Fs` to configured roots.
+
+### SSH client and daemon bootstrap (`kestrel-remote`, `client` module)
+
+- **No `ssh` subprocess:** the client is pure-Rust russh, so it runs inside the iOS sandbox.
+  Public-key auth (Ed25519/RSA/ECDSA) with keys loaded from the Keychain by the shell.
+- **Host keys:** verified against `known_hosts` before auth. Unknown keys go to a callback
+  (the app's confirmation prompt; trust-on-first-use only if accepted, then learned).
+  A *changed* key is a hard error with the presented fingerprint, never auto-trusted.
+- **Bootstrap:** `uname -sm` picks the matching shipped daemon binary; `kestrel-remote --version`
+  on the host decides whether it is uploaded (streamed to a `.tmp` path, `chmod 755`, atomic
+  `mv` into `~/.kestrel/bin/kestrel-remote`) or reused. The daemon is then started with `--stdio`
+  and the `Hello`/`Pong` protocol negotiation is checked before the framed channel is handed out.
+- **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
+  features multiplex over the one framed `DaemonChannel`.
 
 ## Language support matrix
 
@@ -181,9 +279,32 @@ an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
 Files over a threshold (default 8 MB) open in **large-file mode**: chunked lazy load into the rope,
 highlighting limited to the viewport ± margin, no soft wrap by default, LSP disabled unless asked.
 
+Loading is implemented by `Buffer::load` / `Buffer::load_with_progress` in `kestrel-buffer`
+(`crates/buffer/src/load.rs`): the reader is consumed in 64 KiB chunks and decoded incrementally
+(UTF-8 with/without BOM, UTF-16 LE/BE by BOM or heuristic; invalid bytes become U+FFFD and are
+flagged in `LoadMetadata`, never a panic). The progress callback fires after the first sample
+chunk (2 KiB) and after every chunk with the partially-loaded buffer, so the first viewport can
+paint before the full load completes; peak memory during load is the rope plus one chunk.
+Line endings (LF/CRLF/CR/mixed) are preserved verbatim in the rope and detected into the load
+metadata, so saving reproduces the file's original bytes in its original encoding.
+`LargeFileMode` (threshold + feature policy: soft wrap off, viewport-only highlight, LSP off by
+default above the threshold) classifies the loaded file; benches and budgets for 10 MB / 100 MB
+loads live in `crates/bench`.
+
 ## Testing strategy
 
 - Every crate has unit tests; behaviour-level tests over implementation tests.
 - Property tests (proptest) for rope, selections and undo invariants.
 - cargo-fuzz targets for the rope, LSP framing and remote framing.
 - Criterion benches for anything on the frame path; CI runs a bench smoke (`cargo test --benches`).
+
+## Diff gutter engine (`kestrel-git::diff`)
+
+The gutter diffs the base blob (HEAD/index) against the live buffer. Lines are tokens
+*including* their terminators, so a missing trailing newline is itself a change (git-like).
+The engine first runs a linear exact-match scan with a bounded resync search at mismatches
+(only verified-equal lines are ever treated as equal, so hunks always reconstruct the new
+text exactly); regions it cannot resync within the lookahead go to imara-diff's Histogram
+algorithm. This keeps the per-keystroke path free of whole-file hashing/interning: a
+100k-line file with 100 scattered edits diffs in well under the 5 ms budget, and
+`LineDiffer::rediff` reuses hunks outside the edited line window entirely.
