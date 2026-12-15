@@ -14,6 +14,10 @@
 //! * Python additionally indents after a block-opening `:` (and after
 //!   a `\` continuation at bracket depth 0) and dedents `else` /
 //!   `elif` / `except` / `finally` lines by one unit.
+//! * When the file's own indent style disagrees with the configured
+//!   unit, the file wins (#344): an all-tabs base adds/removes tabs, an
+//!   all-spaces base never gains a tab — suggestions stay homogeneous
+//!   instead of mixing tabs and spaces on one line.
 //!
 //! [`suggest_indent_with_tree`] is the tree-sitter-driven variant: it
 //! finds the innermost fold enclosing the cursor and indents one unit
@@ -197,7 +201,12 @@ pub fn suggest_indent(
         delta -= 1;
     }
 
-    adjust_indent(base, options.unit(), delta)
+    let level = level_for_base(
+        base,
+        options.unit(),
+        &space_level_fallback(source, prev_text, prev_line_start, language),
+    );
+    adjust_indent(base, &level, delta)
 }
 
 /// Tree-sitter-driven newline indent: one unit past the opening line
@@ -238,10 +247,11 @@ pub fn suggest_indent_with_tree(
         .chars()
         .next()
         .is_some_and(|c| BracketKind::from_close(c as u8).is_some());
+    let level = level_for_base(base, options.unit(), default_indent_unit(language));
     if closer_first {
-        adjust_indent(base, options.unit(), 0)
+        adjust_indent(base, &level, 0)
     } else {
-        adjust_indent(base, options.unit(), 1)
+        adjust_indent(base, &level, 1)
     }
 }
 
@@ -302,7 +312,13 @@ pub fn line_indent(
         if is_python_dedent_word(first_word(trimmed_start)) {
             delta -= 1;
         }
-        return adjust_indent(leading_whitespace(prev_text), options.unit(), delta);
+        let base = leading_whitespace(prev_text);
+        let level = level_for_base(
+            base,
+            options.unit(),
+            &space_level_fallback(source, prev_text, prev_start, language),
+        );
+        return adjust_indent(base, &level, delta);
     }
 
     let index = BracketIndex::build_prefix(source.as_bytes(), language, first_byte + 1);
@@ -310,9 +326,10 @@ pub fn line_indent(
     if BracketKind::from_close(first_char as u8).is_some() {
         depth -= 1;
     }
+    let unit = infer_source_level(source, options.unit());
     let mut out = String::new();
     for _ in 0..depth.max(0) {
-        out.push_str(options.unit());
+        out.push_str(&unit);
     }
     out
 }
@@ -385,6 +402,89 @@ fn first_word(text: &str) -> &str {
 
 fn is_python_dedent_word(word: &str) -> bool {
     matches!(word, "else" | "elif" | "except" | "finally")
+}
+
+/// The one-level string to add to / remove from `base`, keeping the
+/// result homogeneous when the file's own style and the configured
+/// unit disagree (issue #344):
+///
+/// * an all-tabs `base` always adds/removes one tab, whatever the
+///   configured unit — a tab-indented file stays tab-indented instead
+///   of gaining a trailing run of spaces;
+/// * an all-spaces `base` with a tab configured unit adds/removes
+///   `space_fallback` (the file's own space level, inferred by the
+///   caller) instead of appending a tab after spaces;
+/// * anything else (empty base, mixed base, agreeing styles) uses the
+///   configured unit unchanged.
+fn level_for_base(base: &str, unit: &str, space_fallback: &str) -> String {
+    if !base.is_empty() && base.bytes().all(|b| b == b'\t') {
+        return "\t".to_owned();
+    }
+    if unit == "\t" && !base.is_empty() && base.bytes().all(|b| b == b' ') {
+        return space_fallback.to_owned();
+    }
+    unit.to_owned()
+}
+
+/// Space level to use for a spaces-indented `prev` line when the
+/// configured unit is tabs: the indent difference between `prev` and
+/// the non-blank line above it when both are space-indented and the
+/// deeper indent extends the shallower one, else the language's
+/// default space unit. Purely local — no whole-source scan.
+fn space_level_fallback(
+    source: &str,
+    prev_text: &str,
+    prev_line_start: usize,
+    language: Language,
+) -> String {
+    let base = leading_whitespace(prev_text);
+    if let Some((above_text, _)) = previous_nonblank_line(source, prev_line_start) {
+        let above = leading_whitespace(above_text);
+        if !base.is_empty()
+            && base.bytes().all(|b| b == b' ')
+            && above.bytes().all(|b| b == b' ')
+            && base.len() > above.len()
+            && base.starts_with(above)
+        {
+            return base[above.len()..].to_owned();
+        }
+    }
+    default_indent_unit(language).to_owned()
+}
+
+/// Level string for `line_indent`'s depth rebuild: the source's own
+/// style wins over a disagreeing configured unit. The first indented
+/// non-blank line picks the style — all-tabs means one tab per level;
+/// all-spaces with a tab unit means the smallest positive space
+/// indent in the source (the shallowest level can't be narrower than
+/// one level, and depth-1 lines exhibit exactly one level). Space
+/// files with a spaces unit keep the configured width untouched.
+fn infer_source_level(source: &str, unit: &str) -> String {
+    let mut min_space: Option<usize> = None;
+    for line in source.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = leading_whitespace(line);
+        if indent.is_empty() {
+            continue;
+        }
+        if indent.bytes().all(|b| b == b'\t') {
+            if min_space.is_none() {
+                return "\t".to_owned();
+            }
+            continue;
+        }
+        if indent.bytes().all(|b| b == b' ') {
+            min_space = Some(min_space.map_or(indent.len(), |m| m.min(indent.len())));
+        }
+    }
+    if unit == "\t" {
+        if let Some(width) = min_space {
+            return " ".repeat(width);
+        }
+    }
+    unit.to_owned()
 }
 
 /// Applies `delta` levels to `base` indentation.
@@ -704,6 +804,70 @@ mod tests {
         assert_eq!(
             suggest_indent("fn main() {", 11, Language::Rust, &two),
             "  "
+        );
+    }
+
+    #[test]
+    fn tab_indented_files_stay_tabs_with_space_options() {
+        // Regression (#344): a tab file with the default (spaces)
+        // Java unit used to produce "\t\t    " — mixed on one line.
+        let src = "\tclass Day01 {\n\t\tint solve() {";
+        assert_eq!(at_end(src, Language::Java), "\t\t\t");
+        // Statement lines keep the tab base (delta 0) either way.
+        let src = "\tclass Day01 {\n\t\tint x = 1;";
+        assert_eq!(at_end(src, Language::Java), "\t\t");
+        // Dedent (closer-first remainder) removes one tab, not spaces.
+        let src = "\tclass Day01 {\n\t\tint solve() {\n\t\t}\n\t}";
+        let at = src.rfind('}').unwrap();
+        assert_eq!(suggest(src, at, Language::Java), "\t");
+        // line_indent rebuilds with tabs for a tab file (the method
+        // line sits at class depth 1).
+        assert_eq!(
+            line_indent(
+                src,
+                src.find("int solve").unwrap(),
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            "\t"
+        );
+        // Python tab file: the colon level is a tab too.
+        assert_eq!(at_end("def f():\n\tif x:", Language::Python), "\t\t");
+    }
+
+    #[test]
+    fn space_indented_files_stay_spaces_with_tab_options() {
+        // Regression (#344): tabs options on a spaces file used to
+        // append "\t" after the spaces ("        \t").
+        let tabs = IndentOptions::tabs();
+        let src = "    class Day01 {\n        int solve() {";
+        assert_eq!(
+            suggest_indent(src, src.len(), Language::Java, &tabs),
+            "            "
+        );
+        // Width inferred from the line pair (4 -> 8 is one level);
+        // with no line above to diff against, the language default
+        // (TypeScript: 2 spaces) is the fallback level.
+        assert_eq!(
+            suggest_indent(
+                "    if (x) {",
+                "    if (x) {".len(),
+                Language::TypeScript,
+                &tabs
+            ),
+            "      "
+        );
+        // Dedent removes the file's level of spaces, not one space.
+        let src = "class Day01 {\n    int solve() {\n    }\n}";
+        let at = src.rfind('}').unwrap();
+        assert_eq!(suggest_indent(src, at, Language::Java, &tabs), "");
+        // line_indent: space file + tabs options reindents in spaces
+        // at the file's own width (smallest positive indent): the
+        // statement sits at method depth 2, so two 4-space levels.
+        let src = "class Day01 {\n    int solve() {\n    int x;\n    }\n}";
+        assert_eq!(
+            line_indent(src, src.find("int x").unwrap(), Language::Java, &tabs),
+            "        "
         );
     }
 
