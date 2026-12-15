@@ -201,6 +201,10 @@ mod tests {
             "syntax/swift/parse_highlight_5k_lines",
             "syntax/c/parse_highlight_5k_lines",
             "syntax/cpp/parse_highlight_5k_lines",
+            // File finder (issue #56) hot paths over 100k paths.
+            "search/finder_query_100k",
+            "search/finder_query_empty_100k",
+            "search/finder_update_100k",
         ] {
             assert!(
                 budgets.contains(bench),
