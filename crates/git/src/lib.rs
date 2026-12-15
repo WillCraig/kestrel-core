@@ -10,12 +10,18 @@
 pub mod diff;
 pub mod repo;
 pub mod status;
+pub mod transport;
 
 pub use diff::{diff_lines, diff_texts, diff_window, EditWindow, Hunk, LineDiffer};
 pub use repo::{AheadBehind, GitError, Repository};
 pub use status::{
     CancelToken, FileIndexStatus, FileStatusEntry, FileWorktreeStatus, StatusOptions, StatusTask,
     UntrackedFiles,
+};
+pub use transport::{
+    Credential, CredentialProvider, CredentialRequest, FetchOutcome, FetchedRefUpdate,
+    ProgressEvent, ProgressSink, PullOutcome, PushOutcome, PushRefOutcome, RemoteOptions,
+    RemoteRef, SshAuthProvider, SshTarget,
 };
 
 /// Gutter marker for a diff hunk.
