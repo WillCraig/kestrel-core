@@ -1,7 +1,8 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use kestrel_bench::sample_text;
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use kestrel_bench::{sample_rust, sample_text};
 use kestrel_buffer::Buffer;
 use kestrel_search::fuzzy_score;
+use kestrel_syntax::{Language, LanguageRegistry, Parser};
 
 fn buffer_benches(c: &mut Criterion) {
     let text = sample_text(100_000);
@@ -29,5 +30,49 @@ fn search_benches(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, buffer_benches, search_benches);
+fn syntax_benches(c: &mut Criterion) {
+    let source = sample_rust(10_000);
+    let registry = LanguageRegistry::builtin();
+    let definition = registry.get(Language::Rust).unwrap();
+    let highlighter = definition.highlighter().unwrap();
+
+    c.bench_function("syntax/parse_10k_lines", |b| {
+        b.iter_batched(
+            || Parser::new(*definition).unwrap(),
+            |mut parser| parser.parse(black_box(source.as_bytes()), None).unwrap(),
+            BatchSize::SmallInput,
+        )
+    });
+
+    c.bench_function("syntax/parse_highlight_10k_lines", |b| {
+        b.iter_batched(
+            || Parser::new(*definition).unwrap(),
+            |mut parser| {
+                let tree = parser.parse(black_box(source.as_bytes()), None).unwrap();
+                highlighter.highlight_all(&tree, source.as_bytes())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    // Viewport-limited highlighting: parse once, highlight ~50 lines.
+    let mut parser = Parser::new(*definition).unwrap();
+    let tree = parser.parse(source.as_bytes(), None).unwrap();
+    let viewport_end = source
+        .match_indices('\n')
+        .nth(49)
+        .map(|(index, _)| index + 1)
+        .unwrap_or(source.len());
+    c.bench_function("syntax/highlight_viewport_50_lines", |b| {
+        b.iter(|| {
+            highlighter.highlight(
+                &tree,
+                black_box(source.as_bytes()),
+                black_box(0..viewport_end),
+            )
+        })
+    });
+}
+
+criterion_group!(benches, buffer_benches, search_benches, syntax_benches);
 criterion_main!(benches);

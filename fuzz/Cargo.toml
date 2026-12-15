@@ -1,0 +1,24 @@
+[package]
+name = "kestrel-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Separate workspace: fuzz targets are built by cargo-fuzz, not by the
+# workspace CI (`cargo test --workspace` must stay fast and dependency-light).
+[workspace]
+
+[dependencies]
+kestrel-syntax = { path = "../crates/syntax" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "syntax_parse_highlight"
+path = "fuzz_targets/syntax_parse_highlight.rs"
+
+[[bin]]
+name = "syntax_incremental"
+path = "fuzz_targets/syntax_incremental.rs"
+
+[profile.release]
+debug = 1

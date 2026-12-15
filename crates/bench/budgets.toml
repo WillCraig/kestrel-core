@@ -1,0 +1,33 @@
+# Absolute perf budgets for the criterion suite (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). The gate compares each bench's measured time on
+# GitHub-hosted runners against `max_ms` and fails the run when exceeded;
+# the per-PR 5% regression gate compares against `main` separately.
+#
+# Budgets are deliberately generous (several times the M-series iPad /
+# maintainer-machine numbers) so hosted-runner noise does not flake CI;
+# tighten them as the bench gate lands and runner baselines firm up.
+# Every hot-path bench must have an entry here.
+
+[[bench]]
+name = "buffer/insert_middle_100k_lines"
+max_ms = 50.0
+
+[[bench]]
+name = "buffer/load_100k_lines"
+max_ms = 1000.0
+
+[[bench]]
+name = "search/fuzzy_10k_paths"
+max_ms = 500.0
+
+[[bench]]
+name = "syntax/parse_10k_lines"
+max_ms = 1000.0
+
+[[bench]]
+name = "syntax/parse_highlight_10k_lines"
+max_ms = 2000.0
+
+[[bench]]
+name = "syntax/highlight_viewport_50_lines"
+max_ms = 100.0
