@@ -1205,6 +1205,36 @@ fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
 }
 
 #[test]
+fn ex_move_copy_yank_through_state() {
+    // Issue #525: :move/:copy/:yank used to be E492.
+    let mut s = shipped("l1\nl2\nl3\nl4");
+    s.feed(":m .+1<CR>");
+    assert_eq!(s.text(), "l2\nl1\nl3\nl4");
+    s.feed("u");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl4", "one undo step");
+
+    let mut s = shipped("l1\nl2\nl3\nl4");
+    s.feed(":1t3<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl1\nl4");
+
+    // :y fills the unnamed register linewise without editing.
+    let mut s = shipped("l1\nl2\nl3");
+    s.feed(":2y<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    s.feed("Gp");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl2");
+
+    // Moving into itself reports E134 and changes nothing.
+    let mut s = shipped("l1\nl2\nl3");
+    let fx = s.feed(":2,3m2<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    assert!(
+        messages(&fx).iter().any(|m| m.starts_with("E134")),
+        "{fx:?}"
+    );
+}
+
+#[test]
 fn gcc_is_noop_in_json_files() {
     // Issue #533: JSON has no comments, so gcc must not insert
     // `//`. The derivation is by file name; an explicit
@@ -1392,6 +1422,88 @@ fn ctrl_w_o_equalize_and_friends() {
     ] {
         assert!(specs.iter().any(|sp| sp.id == id && !sp.stub), "{id}");
     }
+}
+
+#[test]
+fn gq_operator_formats_via_lsp_command() {
+    // Issue #529: `gq` was swallowed whole, and `gqip` typed the
+    // `p` into the buffer as text.
+    let mut s = shipped("one two three");
+    let fx = s.feed("gqip");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.text(), "one two three", "no leaked motion characters");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // Linewise doubling, word motion, and to-end-of-buffer.
+    let mut s = shipped("l1\nl2\nl3");
+    assert_eq!(commands(&s.feed("gqq")), vec!["lsp.format"]);
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    let mut s = shipped("one two three");
+    assert_eq!(commands(&s.feed("gqiw")), vec!["lsp.format"]);
+    let mut s = shipped("one two\nthree four");
+    assert_eq!(commands(&s.feed("gqG")), vec!["lsp.format"]);
+    assert_eq!(s.text(), "one two\nthree four");
+
+    // A count still emits exactly one format command.
+    let mut s = shipped("l1\nl2\nl3");
+    assert_eq!(commands(&s.feed("2gqq")), vec!["lsp.format"]);
+
+    // Visual `gq` formats the selection and returns to Normal.
+    let mut s = shipped("one two three");
+    let fx = s.feed("viwgq");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.mode(), Mode::Normal);
+    assert_eq!(s.text(), "one two three");
+
+    // Escape cancels the pending operator: no format, and the
+    // next key is a plain motion again.
+    let mut s = shipped("one two three");
+    s.feed("gq");
+    s.feed("<Esc>");
+    let fx = s.feed("w");
+    assert!(commands(&fx).is_empty(), "{fx:?}");
+    assert_eq!(s.cursor(), 4);
+    assert_eq!(s.text(), "one two three");
+}
+
+#[test]
+fn sentence_motions_through_state() {
+    // Issue #522: `(` and `)` were silent no-ops (the `is`/`as`
+    // text objects existed, the motions did not).
+    let text = "One two. Three four! Five six? Seven eight";
+    let mut s = shipped(text);
+    s.feed(")");
+    assert_eq!(s.cursor(), 9);
+    s.feed(")");
+    assert_eq!(s.cursor(), 21);
+    s.feed("(");
+    assert_eq!(s.cursor(), 9);
+    assert_eq!(
+        s.jump_positions(),
+        &[0, 9, 21],
+        "sentence motions are jumps"
+    );
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 21, "<C-o> returns along the jump list");
+
+    // Counts.
+    let mut s = shipped(text);
+    s.feed("2)");
+    assert_eq!(s.cursor(), 21);
+
+    // Operators: exclusive in both directions.
+    let mut s = shipped(text);
+    s.feed("d)");
+    assert_eq!(s.text(), "Three four! Five six? Seven eight");
+    let mut s = shipped(text);
+    s.set_cursor(22);
+    s.feed("d(");
+    assert_eq!(s.text(), "One two. Three four! ive six? Seven eight");
+
+    // Visual extension.
+    let mut s = shipped(text);
+    s.feed("v)");
+    assert_eq!(s.visual_selections(), vec![0..10]);
 }
 
 #[test]

@@ -67,6 +67,11 @@ pub enum Operator {
     Lowercase,
     /// `gU` — uppercase.
     Uppercase,
+    /// `gq` — format/reflow. IdeaVim maps it to IDEA's reformat;
+    /// here the engine changes nothing itself and the state layer
+    /// emits the `lsp.format` command (#529). It therefore does
+    /// not count as a text modification (no undo, no dot record).
+    Format,
 }
 
 impl Operator {
@@ -93,6 +98,7 @@ impl Operator {
                 '~' => Some((Operator::ToggleCase, 2)),
                 'u' => Some((Operator::Lowercase, 2)),
                 'U' => Some((Operator::Uppercase, 2)),
+                'q' => Some((Operator::Format, 2)),
                 _ => None,
             },
             c => Operator::from_char(c).map(|op| (op, 1)),
@@ -102,7 +108,7 @@ impl Operator {
     /// Whether this operator modifies the text (for dot-repeat records,
     /// `y` does not count as a change).
     pub fn modifies_text(&self) -> bool {
-        !matches!(self, Operator::Yank)
+        !matches!(self, Operator::Yank | Operator::Format)
     }
 
     /// Whether this operator enters Insert mode after applying.
@@ -1153,6 +1159,24 @@ pub(crate) fn apply_operator_in_place(
                 content: None,
                 enter_insert: false,
                 changed,
+            }
+        }
+        Operator::Format => {
+            // No engine-side change (#529): the state layer emits
+            // `lsp.format` for the shell/IDEA to reformat. The
+            // cursor still parks like the case operators (range
+            // start charwise, first non-blank when linewise).
+            let format_cursor = if range.kind == RangeKind::Linewise {
+                let (first, _) = range.lines_str(text);
+                first_nonblank_char(text, line_range_by_index_char(text, first))
+            } else {
+                range.start
+            };
+            OpApply {
+                cursor: format_cursor,
+                content: None,
+                enter_insert: false,
+                changed: false,
             }
         }
         Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
