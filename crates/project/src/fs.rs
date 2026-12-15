@@ -813,6 +813,25 @@ fn node_at<'a>(root: &'a Node, comps: &[OsString]) -> Option<&'a Node> {
     Some(node)
 }
 
+/// Whether resolving `comps` traverses a regular file as an
+/// intermediate component (issue #791): the OS answers ENOTDIR for
+/// such paths, so FakeFs must distinguish them from genuinely
+/// missing paths (`node_at` returns `None` for both). A missing
+/// component is not traversal — the walk stops at `false`.
+fn traverses_file(root: &Node, comps: &[OsString]) -> bool {
+    let mut node = root;
+    for comp in comps {
+        match &node.kind {
+            NodeKind::Dir(children) => match children.get(comp) {
+                Some(child) => node = child,
+                None => return false,
+            },
+            NodeKind::File(_) => return true,
+        }
+    }
+    false
+}
+
 fn node_at_mut<'a>(root: &'a mut Node, comps: &[OsString]) -> Option<&'a mut Node> {
     let mut node = root;
     for comp in comps {
@@ -946,6 +965,11 @@ impl FakeFs {
                 path,
                 "path is a directory",
             )),
+            None if traverses_file(&inner.root, &comps) => Err(FsError::new(
+                FsErrorKind::NotADirectory,
+                path,
+                "a path component is a file",
+            )),
             None => Err(FsError::new(FsErrorKind::NotFound, path, "path not found")),
         }
     }
@@ -964,6 +988,7 @@ impl FakeFs {
         let name = &name[0];
         let created = {
             let FakeInner { root, tick, .. } = &mut *inner;
+            let parent_traverses = traverses_file(root, parent_comps);
             match node_at_mut(root, parent_comps) {
                 Some(parent) => {
                     let NodeKind::Dir(children) = &mut parent.kind else {
@@ -1022,6 +1047,13 @@ impl FakeFs {
                         }
                     }
                 }
+                None if parent_traverses => {
+                    return Err(FsError::new(
+                        FsErrorKind::NotADirectory,
+                        path,
+                        "a path component is a file",
+                    ));
+                }
                 None => {
                     return Err(FsError::new(
                         FsErrorKind::NotFound,
@@ -1046,9 +1078,15 @@ impl FakeFs {
     fn metadata_inner(&self, path: &Path) -> Result<Metadata, FsError> {
         let comps = rooted_components(path)?;
         let inner = self.lock();
-        node_at(&inner.root, &comps)
-            .map(fake_metadata)
-            .ok_or_else(|| FsError::new(FsErrorKind::NotFound, path, "path not found"))
+        match node_at(&inner.root, &comps) {
+            Some(node) => Ok(fake_metadata(node)),
+            None if traverses_file(&inner.root, &comps) => Err(FsError::new(
+                FsErrorKind::NotADirectory,
+                path,
+                "a path component is a file",
+            )),
+            None => Err(FsError::new(FsErrorKind::NotFound, path, "path not found")),
+        }
     }
 
     fn read_dir_inner(&self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
@@ -1074,6 +1112,11 @@ impl FakeFs {
                 FsErrorKind::NotADirectory,
                 path,
                 "path is not a directory",
+            )),
+            None if traverses_file(&inner.root, &comps) => Err(FsError::new(
+                FsErrorKind::NotADirectory,
+                path,
+                "a path component is a file",
             )),
             None => Err(FsError::new(FsErrorKind::NotFound, path, "path not found")),
         }
@@ -1104,17 +1147,9 @@ impl FakeFs {
             ));
         }
         if from_comps == to_comps {
-            return self
-                .metadata_inner(from)
-                .map(|_| ())
-                .map_err(|_| FsError::new(FsErrorKind::NotFound, from, "path not found"));
-        }
-        if to_comps.len() > from_comps.len() && to_comps[..from_comps.len()] == from_comps[..] {
-            return Err(FsError::new(
-                FsErrorKind::InvalidPath,
-                to,
-                "cannot move a directory into itself",
-            ));
+            // Missing and through-a-file sources keep the metadata
+            // error kind (NotFound vs NotADirectory, issue #791).
+            return self.metadata_inner(from).map(|_| ());
         }
         let mut inner = self.lock();
         // Validate the destination before detaching the source.
@@ -1132,6 +1167,13 @@ impl FakeFs {
                     "destination parent is not a directory",
                 ));
             }
+            None if traverses_file(&inner.root, to_parent) => {
+                return Err(FsError::new(
+                    FsErrorKind::NotADirectory,
+                    to,
+                    "destination parent is not a directory",
+                ));
+            }
             None => {
                 return Err(FsError::new(
                     FsErrorKind::NotFound,
@@ -1142,10 +1184,31 @@ impl FakeFs {
         }
         let moving_is_dir = match node_at(&inner.root, &from_comps) {
             Some(node) => matches!(node.kind, NodeKind::Dir(_)),
+            None if traverses_file(&inner.root, &from_comps) => {
+                return Err(FsError::new(
+                    FsErrorKind::NotADirectory,
+                    from,
+                    "a path component is a file",
+                ));
+            }
             None => {
                 return Err(FsError::new(FsErrorKind::NotFound, from, "path not found"));
             }
         };
+        // A directory moved into itself is EINVAL on the OS; a file
+        // source with a destination under itself already failed the
+        // destination-parent validation above as ENOTDIR (issue
+        // #791), matching LocalFs/os rename error ordering.
+        if moving_is_dir
+            && to_comps.len() > from_comps.len()
+            && to_comps[..from_comps.len()] == from_comps[..]
+        {
+            return Err(FsError::new(
+                FsErrorKind::InvalidPath,
+                to,
+                "cannot move a directory into itself",
+            ));
+        }
         if let Some(existing) = node_at(&inner.root, &to_comps) {
             let existing_is_dir = matches!(existing.kind, NodeKind::Dir(_));
             let existing_empty = match &existing.kind {
@@ -1210,14 +1273,26 @@ impl FakeFs {
         let mut inner = self.lock();
         let (parent_comps, name) = comps.split_at(comps.len() - 1);
         let name = name[0].clone();
+        let traverses = traverses_file(&inner.root, parent_comps);
         let parent = match node_at_mut(&mut inner.root, parent_comps) {
             Some(parent) => parent,
+            None if traverses => {
+                return Err(FsError::new(
+                    FsErrorKind::NotADirectory,
+                    path,
+                    "a path component is a file",
+                ));
+            }
             None => {
                 return Err(FsError::new(FsErrorKind::NotFound, path, "path not found"));
             }
         };
         let NodeKind::Dir(children) = &mut parent.kind else {
-            return Err(FsError::new(FsErrorKind::NotFound, path, "path not found"));
+            return Err(FsError::new(
+                FsErrorKind::NotADirectory,
+                path,
+                "a path component is a file",
+            ));
         };
         match children.get(&name) {
             Some(Node {
@@ -2068,6 +2143,64 @@ mod tests {
                 "create_dir_all on existing file"
             ),
             FsErrorKind::AlreadyExists
+        );
+
+        // Issue #791: a path traversing a regular file as an
+        // intermediate component is NotADirectory on both backends
+        // (the OS answers ENOTDIR) — never NotFound. A genuinely
+        // missing intermediate stays NotFound.
+        assert_eq!(
+            err_kind(
+                block_on(fs.metadata(p("a/file.txt/sub"))),
+                "metadata through file"
+            ),
+            FsErrorKind::NotADirectory
+        );
+        assert_eq!(
+            err_kind(block_on(fs.read(p("a/file.txt/sub"))), "read through file"),
+            FsErrorKind::NotADirectory
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.read_dir(p("a/file.txt/sub"))),
+                "read_dir through file"
+            ),
+            FsErrorKind::NotADirectory
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.remove(p("a/file.txt/sub"))),
+                "remove through file"
+            ),
+            FsErrorKind::NotADirectory
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.rename(p("a/file.txt/sub"), p("a/b/moved"))),
+                "rename source through file"
+            ),
+            FsErrorKind::NotADirectory
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.rename(p("a/file.txt"), p("a/file.txt/sub"))),
+                "rename destination through file"
+            ),
+            FsErrorKind::NotADirectory
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(p("a/file.txt/sub"), b"x")),
+                "write through file"
+            ),
+            FsErrorKind::NotADirectory
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(p("a/nope/sub"))),
+                "read through missing directory"
+            ),
+            FsErrorKind::NotFound
         );
 
         // CRLF bytes survive a save byte-for-byte (no normalisation).
