@@ -1,9 +1,12 @@
 //! LSP client: JSON-RPC framing, request routing and capability handling.
 //!
-//! Two layers:
+//! Three layers:
 //!
 //! * [`transport`] — hardened LSP base-protocol framing over any
 //!   `AsyncRead`/`AsyncWrite` pair, plus a streaming [`transport::FrameDecoder`].
+//! * [`registry`] — which server to launch per language on the remote
+//!   host: command candidates, root detection, `initializationOptions`,
+//!   settings passthrough, and the crash-restart health policy.
 //! * [`client`] — [`LspClient`]: `initialize`/`initialized`/`shutdown`/`exit`
 //!   lifecycle with capability negotiation, request/response correlation
 //!   by id with cancellation and timeouts, server-request and
@@ -20,6 +23,7 @@
 //! ```
 
 pub mod client;
+pub mod registry;
 pub mod transport;
 
 pub use client::{
@@ -29,6 +33,10 @@ pub use client::{
     NullHandler, RequestKey, ServerRequest, DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT, ERROR_INVALID_PARAMS, ERROR_METHOD_NOT_FOUND,
     ERROR_REQUEST_CANCELLED, MAX_PENDING_REQUESTS,
+};
+pub use registry::{
+    find_root, LaunchPlan, RestartDecision, RestartPolicy, ServerAvailability, ServerDefinition,
+    ServerHealth, ServerHealthTracker, ServerRegistry,
 };
 pub use transport::{
     decode_message, encode_bytes, encode_message, request, FrameDecoder, FrameError, LspTransport,

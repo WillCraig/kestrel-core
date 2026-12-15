@@ -227,6 +227,22 @@ impl Settings {
         json_schema()
     }
 
+    /// Clamps the numeric fields a lenient parse can produce (see
+    /// [`parse`]): zero tab widths become [`MIN_TAB_WIDTH`] and a
+    /// non-positive/non-finite font size becomes the default, so the
+    /// settings model never hands out a size layout code must re-check.
+    fn sanitize_numeric_fields(&mut self) {
+        self.tab_width = self.tab_width.max(MIN_TAB_WIDTH);
+        if !self.font_size.is_finite() || self.font_size <= 0.0 {
+            self.font_size = Self::default().font_size;
+        }
+        for language in self.languages.values_mut() {
+            if let Some(tab_width) = language.tab_width {
+                language.tab_width = Some(tab_width.max(MIN_TAB_WIDTH));
+            }
+        }
+    }
+
     /// Normalises language keys to lower case, merging keys that differ
     /// only by case (later entry in iteration order wins per field).
     pub(crate) fn normalize_languages(&mut self) {
@@ -259,9 +275,14 @@ fn merge_language_override(into: &mut LanguageOverride, from: &LanguageOverride)
 ///
 /// Legacy lenient entry point kept for existing callers: the input may
 /// now be JSONC (comments, trailing commas, BOM, per-language sections),
-/// but the error type is still `serde_json::Error` and values are not
-/// range-checked. New code should use [`Settings::from_jsonc`] or
-/// [`SettingsStack`] for precise, span-carrying errors.
+/// but the error type is still `serde_json::Error`. Unlike the strict
+/// layered path (which rejects out-of-range values), this entry point
+/// sanitizes the numeric fields it hands out so they can never be zero
+/// or negative: `tab_width` (top-level and per-language) is clamped to
+/// at least [`MIN_TAB_WIDTH`], and a non-positive or non-finite
+/// `font_size` falls back to the default. New code should use
+/// [`Settings::from_jsonc`] or [`SettingsStack`] for precise,
+/// span-carrying errors.
 pub fn parse(json: &str) -> Result<Settings, serde_json::Error> {
     let parsed = jsonc::parse(json).map_err(|e| {
         serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
@@ -269,6 +290,7 @@ pub fn parse(json: &str) -> Result<Settings, serde_json::Error> {
     let value = parsed.value.to_serde_value();
     let mut settings: Settings = serde_json::from_value(value)?;
     settings.normalize_languages();
+    settings.sanitize_numeric_fields();
     Ok(settings)
 }
 
@@ -430,6 +452,59 @@ mod tests {
     fn legacy_parse_still_rejects_garbage() {
         assert!(parse("{oops").is_err());
         assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn legacy_parse_accepts_line_and_block_comments() {
+        let s = parse("// hi\n{\"vim_mode\": true}").unwrap();
+        assert!(s.vim_mode);
+        let s = parse("{\"vim_mode\": /*x*/ true}").unwrap();
+        assert!(s.vim_mode);
+        let s = parse("/* before */ {\"tab_width\": 2} /* after */").unwrap();
+        assert_eq!(s.tab_width, 2);
+    }
+
+    #[test]
+    fn legacy_parse_comments_do_not_touch_string_literals() {
+        // `//` inside a string is data, not a comment opener.
+        let s = parse(r#"{"formatter": "http://x"}"#).unwrap();
+        assert_eq!(s.formatter.as_deref(), Some("http://x"));
+        // An escaped quote does not end the string, so the `//` after it
+        // is still string content.
+        let s = parse(r#"{"theme": "a\"//b"}"#).unwrap();
+        assert_eq!(s.theme, "a\"//b");
+        // A block-comment opener inside a string is data too.
+        let s = parse(r#"{"theme": "a/*b*/c"}"#).unwrap();
+        assert_eq!(s.theme, "a/*b*/c");
+    }
+
+    #[test]
+    fn legacy_parse_unterminated_block_comment_errors() {
+        assert!(parse("/* never closed {\"tab_width\": 2}").is_err());
+        assert!(parse("{\"tab_width\": 2 /* oops }").is_err());
+    }
+
+    #[test]
+    fn legacy_parse_sanitizes_numeric_fields() {
+        let s = parse(r#"{"tab_width": 0}"#).unwrap();
+        assert_eq!(s.tab_width, MIN_TAB_WIDTH);
+
+        let s = parse(r#"{"languages": {"rust": {"tab_width": 0}}}"#).unwrap();
+        assert_eq!(s.for_language("rust").tab_width, MIN_TAB_WIDTH);
+
+        for font_size in ["0", "-1", "-2.5"] {
+            let s = parse(&format!(r#"{{"font_size": {font_size}}}"#)).unwrap();
+            assert_eq!(
+                s.font_size,
+                Settings::default().font_size,
+                "font_size {font_size}"
+            );
+        }
+
+        // In-range values pass through untouched.
+        let s = parse(r#"{"tab_width": 8, "font_size": 20.0}"#).unwrap();
+        assert_eq!(s.tab_width, 8);
+        assert_eq!(s.font_size, 20.0);
     }
 
     #[test]

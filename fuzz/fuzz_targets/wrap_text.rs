@@ -14,10 +14,23 @@
 use kestrel_text::wrap::{ColumnWidth, WrapConfig, WrapMap};
 use libfuzzer_sys::fuzz_target;
 
+/// Mirrors `wrap.rs`'s documented contract: a trailing line terminator
+/// (`\r\n`, `\n` or `\r`) is stripped before wrapping, so segments
+/// cover only the stripped content. (Lines here are split on '\n', so
+/// only a trailing '\r' from CRLF text can appear — the crash input
+/// that motivated this helper ended a line with '\r'.)
+fn content(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .or_else(|| line.strip_suffix('\r'))
+        .unwrap_or(line)
+}
+
 fn check(map: &WrapMap<ColumnWidth>, lines: &[String]) {
     assert_eq!(map.line_count(), lines.len());
     let mut row = 0usize;
     for (idx, line) in lines.iter().enumerate() {
+        let line = content(line);
         let segs = map.segments_for_line(idx).expect("line in bounds");
         assert!(!segs.is_empty());
         assert_eq!(segs.first().unwrap().byte_range.start, 0);

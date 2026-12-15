@@ -1,0 +1,711 @@
+//! Run configuration for the current file: a shell-free compile+run plan
+//! with Advent of Code puzzle-input resolution.
+//!
+//! [`TaskSpec`](crate::TaskSpec) describes *named project tasks*; this
+//! module answers the narrower, more frequent question an editor asks on
+//! Cmd-R: "run what I'm looking at". The result is a [`RunPlan`] — an
+//! optional compile step plus exactly one run step — where each step is a
+//! single program invocation the remote daemon can execute over
+//! `Exec` without a shell.
+//!
+//! Single-file defaults (no package needed):
+//!
+//! | Language | Compile step | Run step |
+//! |---|---|---|
+//! | Swift | — | `swift <file>` |
+//! | Rust | `rustc -O <file> -o <out>` | `<out>` |
+//! | C++ | `c++ -O2 -std=c++20 <file> -o <out>` | `<out>` |
+//! | C | `cc -O2 -std=c17 <file> -o <out>` | `<out>` |
+//! | Python | — | `python3 -u <file>` |
+//! | TypeScript | — | `bun run <file>` |
+//! | Java | — | `java <file>` |
+//! | Blood | — | *(none — compiler TBD)* |
+//!
+//! TypeScript single-file runs assume `bun` on the host (it runs `.ts`
+//! directly); override the program in settings for Node/tsx hosts.
+//! Project plans exist only where the entry point is conventional
+//! (Gradle `run -Pday=N`, Cargo `run`, SwiftPM `run`); C/C++ project
+//! runs return `None` because the binary name is project-specific.
+//!
+//! Puzzle input: AoC solutions read stdin or a path argument, while the
+//! project layout keeps inputs at `inputs/dayNN.txt` next to the code.
+//! [`input_candidates`] lists every conventional location for a file's
+//! day and [`resolve_input`] picks the first that exists (the caller
+//! injects the existence check so the logic is testable without a
+//! filesystem and works unchanged over a remote `Fs`).
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// Default per-step deadline in milliseconds (2 minutes): long enough
+/// for AoC part 2, short enough that a stuck loop cannot hang the run
+/// pane forever. `0` in a [`RunContext`] disables the deadline.
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// How a resolved puzzle-input file reaches the program.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    /// Feed the file's contents to the child's stdin. The default:
+    /// most AoC solutions read stdin.
+    #[default]
+    Stdin,
+    /// Pass the input path as the final argument.
+    Arg,
+    /// Do not involve the input file (the program/project locates it
+    /// itself, e.g. Gradle AoC code reading `inputs/dayNN.txt`).
+    None,
+}
+
+/// One shell-free command: a compile step or the run step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunConfig {
+    /// Display label, e.g. `"Rust: Run day01.rs"`.
+    pub label: String,
+    /// Program to execute (name or path), as for remote `Exec`.
+    pub program: String,
+    /// Arguments, excluding the program name.
+    pub args: Vec<String>,
+    /// Working directory; `None` means the workspace root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Extra environment variables layered over the inherited ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// File whose contents are fed to stdin before EOF. Only ever set
+    /// on the run step, never on a compile step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_file: Option<PathBuf>,
+    /// Deadline in milliseconds; `None` means no daemon deadline
+    /// (the client can still cancel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// A compile step (when the language needs one) plus the run step.
+///
+/// The runner executes `compile` first and only starts `run` when the
+/// compile step exits 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPlan {
+    /// Build step for compiled languages, `None` for interpreted ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<RunConfig>,
+    /// The program under test.
+    pub run: RunConfig,
+}
+
+/// Everything a run decision needs: where the project is and which file
+/// is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunContext {
+    /// Workspace root (the `$ROOT` substitution and `cwd` fallback).
+    pub root: PathBuf,
+    /// Active editor file.
+    pub file: PathBuf,
+    /// 1-based caret line (`$LINE` substitution), if known.
+    pub line: Option<u32>,
+    /// How puzzle input reaches the program.
+    pub input_mode: InputMode,
+    /// Explicit input file overriding [`input_candidates`].
+    pub input_override: Option<PathBuf>,
+    /// Extra arguments appended to the run step (never the compile step).
+    pub extra_args: Vec<String>,
+    /// Per-step deadline in milliseconds; `0` disables it.
+    pub timeout_ms: u64,
+}
+
+impl RunContext {
+    /// A context anchored at `root`/`file` with stdin input and the
+    /// default deadline.
+    pub fn new(root: impl Into<PathBuf>, file: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            file: file.into(),
+            line: None,
+            input_mode: InputMode::Stdin,
+            input_override: None,
+            extra_args: Vec::new(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }
+    }
+
+    fn timeout(&self) -> Option<u64> {
+        (self.timeout_ms != 0).then_some(self.timeout_ms)
+    }
+
+    fn step(&self, label: String, program: &str, args: Vec<String>) -> RunConfig {
+        RunConfig {
+            label,
+            program: program.to_string(),
+            args,
+            cwd: Some(self.root.clone()),
+            env: BTreeMap::new(),
+            stdin_file: None,
+            timeout_ms: self.timeout(),
+        }
+    }
+}
+
+/// The AoC day a path belongs to, if any.
+///
+/// Looks at the file stem, then the parent directory name: `day01`,
+/// `Day01`, `day1` and a bare `01` all yield `Some(1)`. Anything else —
+/// `solution2024`, `day`, `README` — yields `None`, so unrelated files
+/// never acquire a phantom input.
+pub fn day_number(path: &Path) -> Option<u32> {
+    parse_day_component(path.file_stem()?.to_str()?)
+        .or_else(|| parse_day_component(path.parent()?.file_name()?.to_str()?))
+}
+
+fn parse_day_component(component: &str) -> Option<u32> {
+    let bytes = component.as_bytes();
+    let digits = if bytes.len() >= 3 && bytes[..3].eq_ignore_ascii_case(b"day") {
+        &component[3..]
+    } else {
+        component
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Where a file's puzzle input would live, most conventional first.
+///
+/// For `day01.rs` under root `/w`:
+///
+/// 1. `/w/inputs/day01.txt` (the layout Will's AoC repo uses)
+/// 2. `/w/inputs/day1.txt` (unpadded variant)
+/// 3. `<file dir>/day01.txt`
+/// 4. `<file dir>/input.txt`
+/// 5. `<file dir>/inputs/day01.txt`
+///
+/// Without a day number only the two `input.txt`-style candidates in
+/// the file's own directory apply. The list is deduplicated.
+pub fn input_candidates(root: &Path, file: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+    if let Some(day) = day_number(file) {
+        push(root.join("inputs").join(format!("day{day:02}.txt")));
+        push(root.join("inputs").join(format!("day{day}.txt")));
+        push(file_dir.join(format!("day{day:02}.txt")));
+    }
+    push(file_dir.join("input.txt"));
+    if let Some(day) = day_number(file) {
+        push(file_dir.join("inputs").join(format!("day{day:02}.txt")));
+    }
+    out
+}
+
+/// The first input candidate that `exists`, or `None` when the puzzle
+/// input has not been fetched yet (runs then proceed without stdin —
+/// the program's own error is more useful than a guessed path).
+pub fn resolve_input(root: &Path, file: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    input_candidates(root, file)
+        .into_iter()
+        .find(|candidate| exists(candidate))
+}
+
+/// Deterministic sibling binary path for a compiled single file,
+/// e.g. `day01.cpp` → `day01.cpp.kestrel-run`. Keeping the source
+/// extension in the name stops `day01.cpp` and `day01.rs` in one AoC
+/// folder from clobbering each other's binary.
+pub fn compiled_output_path(file: &Path) -> PathBuf {
+    let mut name = file
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".kestrel-run");
+    file.with_file_name(name)
+}
+
+fn apply_input(ctx: &RunContext, exists: &dyn Fn(&Path) -> bool, run: &mut RunConfig) {
+    let resolved = match &ctx.input_override {
+        Some(path) => Some(path.clone()),
+        None => match ctx.input_mode {
+            InputMode::None => None,
+            InputMode::Stdin | InputMode::Arg => resolve_input(&ctx.root, &ctx.file, exists),
+        },
+    };
+    match (ctx.input_mode, resolved) {
+        (_, None) => {}
+        (InputMode::Stdin, Some(path)) => run.stdin_file = Some(path),
+        (InputMode::Arg, Some(path)) => run.args.push(path.to_string_lossy().into_owned()),
+        (InputMode::None, Some(_)) => {}
+    }
+    if !ctx.extra_args.is_empty() {
+        run.args.extend(ctx.extra_args.iter().cloned());
+    }
+}
+
+/// Source kinds with single-file run defaults.
+///
+/// Deliberately local to this module instead of depending on
+/// `kestrel-syntax::Language`: the crate map keeps `kestrel-tasks` off
+/// the tree-sitter build graph, and run planning only needs the same
+/// extension table. Keep in sync with `Language::from_extension`
+/// (plus `java`, the AoC repo's language — see issue #103).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Swift,
+    Blood,
+    Rust,
+    Cpp,
+    C,
+    Python,
+    TypeScript,
+    Java,
+}
+
+impl SourceKind {
+    fn from_extension(ext: Option<&str>) -> Option<Self> {
+        Some(match ext? {
+            "swift" => SourceKind::Swift,
+            "blood" => SourceKind::Blood,
+            "rs" => SourceKind::Rust,
+            "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" => SourceKind::Cpp,
+            "c" | "h" => SourceKind::C,
+            "py" | "pyi" => SourceKind::Python,
+            "ts" | "tsx" | "mts" | "cts" => SourceKind::TypeScript,
+            "java" => SourceKind::Java,
+            _ => return None,
+        })
+    }
+}
+
+/// Plan for running one source file directly, with no project system.
+///
+/// Returns `None` for Blood (no public compiler yet) and for files in
+/// languages Kestrel does not detect. `exists` decides which puzzle
+/// input (if any) is attached; pass `|_| false` for a bare run.
+///
+/// # Examples
+///
+/// ```
+/// use kestrel_tasks::run_config::{single_file_plan, RunContext};
+/// ///
+/// let ctx = RunContext::new("/w", "/w/day01.py");
+/// let plan = single_file_plan(&ctx, &|_| false).unwrap();
+/// assert_eq!(plan.run.program, "python3");
+/// assert_eq!(plan.run.args, ["-u", "/w/day01.py"]);
+/// assert!(plan.compile.is_none());
+/// ```
+pub fn single_file_plan(ctx: &RunContext, exists: &dyn Fn(&Path) -> bool) -> Option<RunPlan> {
+    let file_arg = ctx.file.to_string_lossy().into_owned();
+    let stem_label = ctx
+        .file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = ctx
+        .file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let (compile, run) = match SourceKind::from_extension(ext.as_deref()) {
+        // JDK 11+ single-file source-code programs: `java Day01.java`.
+        // Multi-file Gradle projects take the project plan instead.
+        Some(SourceKind::Java) => (
+            None,
+            ctx.step(format!("Java: Run {stem_label}"), "java", vec![file_arg]),
+        ),
+        Some(SourceKind::Swift) => (
+            None,
+            ctx.step(format!("Swift: Run {stem_label}"), "swift", vec![file_arg]),
+        ),
+        Some(SourceKind::Rust) => {
+            compiled_plan(ctx, &stem_label, "rustc", vec!["-O".to_string(), file_arg])
+        }
+        Some(SourceKind::Cpp) => compiled_plan(
+            ctx,
+            &stem_label,
+            "c++",
+            vec!["-O2".to_string(), "-std=c++20".to_string(), file_arg],
+        ),
+        Some(SourceKind::C) => compiled_plan(
+            ctx,
+            &stem_label,
+            "cc",
+            vec!["-O2".to_string(), "-std=c17".to_string(), file_arg],
+        ),
+        Some(SourceKind::Python) => (
+            None,
+            ctx.step(
+                format!("Python: Run {stem_label}"),
+                "python3",
+                vec!["-u".to_string(), file_arg],
+            ),
+        ),
+        Some(SourceKind::TypeScript) => (
+            None,
+            ctx.step(
+                format!("TypeScript: Run {stem_label}"),
+                "bun",
+                vec!["run".to_string(), file_arg],
+            ),
+        ),
+        // No public compiler yet; mirrors GrammarStatus::AwaitingUpstream
+        // in kestrel-syntax.
+        Some(SourceKind::Blood) | None => return None,
+    };
+
+    let mut plan = RunPlan { compile, run };
+    apply_input(ctx, exists, &mut plan.run);
+    Some(plan)
+}
+
+fn compiled_plan(
+    ctx: &RunContext,
+    stem_label: &str,
+    compiler: &str,
+    mut args: Vec<String>,
+) -> (Option<RunConfig>, RunConfig) {
+    let out = compiled_output_path(&ctx.file);
+    let out_arg = out.to_string_lossy().into_owned();
+    args.push("-o".to_string());
+    args.push(out_arg.clone());
+    let language = compiler_language_name(compiler);
+    (
+        Some(ctx.step(format!("{language}: Build {stem_label}"), compiler, args)),
+        ctx.step(
+            format!("{language}: Run {stem_label}"),
+            &out_arg,
+            Vec::new(),
+        ),
+    )
+}
+
+fn compiler_language_name(compiler: &str) -> &'static str {
+    match compiler {
+        "rustc" => "Rust",
+        "c++" => "C++",
+        "cc" => "C",
+        _ => "Compiled",
+    }
+}
+
+/// Plan for running the project at `root` (entry point by convention).
+///
+/// Gradle wins for Java files: `./gradlew run -Pday=<N>` with `cwd`
+/// set to the root so the program finds `inputs/dayNN.txt` itself —
+/// no stdin is attached (the project's `Input` helper reads the file).
+/// A marker only produces a plan when it is compatible with `file`
+/// (a Python file in a mixed-language folder never gets a Gradle run).
+pub fn project_plan(
+    root: &Path,
+    file: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<RunPlan> {
+    let ext = file
+        .and_then(|f| f.extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let compatible = |wanted: &str| ext.as_deref().is_none_or(|e| e == wanted);
+
+    if compatible("java")
+        && exists(&root.join("gradlew"))
+        && (exists(&root.join("build.gradle.kts")) || exists(&root.join("build.gradle")))
+    {
+        let day = file.and_then(day_number)?;
+        return Some(RunPlan {
+            compile: None,
+            run: RunConfig {
+                label: format!("Gradle: Run day{day}"),
+                program: "./gradlew".to_string(),
+                args: vec!["run".to_string(), format!("-Pday={day}")],
+                cwd: Some(root.to_path_buf()),
+                env: BTreeMap::new(),
+                stdin_file: None,
+                timeout_ms: Some(DEFAULT_TIMEOUT_MS),
+            },
+        });
+    }
+    if compatible("rs") && exists(&root.join("Cargo.toml")) {
+        return Some(RunPlan {
+            compile: None,
+            run: RunConfig {
+                label: "Rust: Run (cargo)".to_string(),
+                program: "cargo".to_string(),
+                args: vec!["run".to_string()],
+                cwd: Some(root.to_path_buf()),
+                env: BTreeMap::new(),
+                stdin_file: None,
+                timeout_ms: Some(DEFAULT_TIMEOUT_MS),
+            },
+        });
+    }
+    if compatible("swift") && exists(&root.join("Package.swift")) {
+        return Some(RunPlan {
+            compile: None,
+            run: RunConfig {
+                label: "Swift: Run (package)".to_string(),
+                program: "swift".to_string(),
+                args: vec!["run".to_string()],
+                cwd: Some(root.to_path_buf()),
+                env: BTreeMap::new(),
+                stdin_file: None,
+                timeout_ms: Some(DEFAULT_TIMEOUT_MS),
+            },
+        });
+    }
+    None
+}
+
+/// The plan for the editor's current file: the compatible project plan
+/// when one exists (multi-file AoC solutions, Gradle `Input` helper),
+/// otherwise the single-file plan.
+pub fn run_plan(ctx: &RunContext, exists: &dyn Fn(&Path) -> bool) -> Option<RunPlan> {
+    project_plan(&ctx.root, Some(&ctx.file), exists).or_else(|| single_file_plan(ctx, exists))
+}
+
+/// Bridge from a named [`TaskSpec`](crate::TaskSpec): expand
+/// `$FILE`/`$ROOT`/`$LINE` with [`substitute`](crate::substitute) and
+/// attach puzzle input exactly like a built-in plan.
+pub fn from_task_spec(
+    spec: &crate::TaskSpec,
+    ctx: &RunContext,
+    exists: &dyn Fn(&Path) -> bool,
+) -> RunConfig {
+    let line = ctx.line.map_or_else(String::new, |l| l.to_string());
+    let vars = std::collections::HashMap::from([
+        ("FILE", ctx.file.to_string_lossy().into_owned()),
+        ("ROOT", ctx.root.to_string_lossy().into_owned()),
+        ("LINE", line),
+    ]);
+    let refs: std::collections::HashMap<&str, &str> =
+        vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut run = ctx.step(
+        spec.label.clone(),
+        &crate::substitute(&spec.command, &refs),
+        spec.args
+            .iter()
+            .map(|a| crate::substitute(a, &refs))
+            .collect(),
+    );
+    apply_input(ctx, exists, &mut run);
+    run
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet as Set;
+
+    fn exists_in(paths: &[&str]) -> impl Fn(&Path) -> bool {
+        let set: Set<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        move |p: &Path| set.contains(p)
+    }
+
+    #[test]
+    fn day_number_from_stems_and_dirs() {
+        let cases: &[(&str, Option<u32>)] = &[
+            ("day01.rs", Some(1)),
+            ("Day01.java", Some(1)),
+            ("day1.py", Some(1)),
+            ("01.swift", Some(1)),
+            ("src/day12/main.c", Some(12)),
+            ("aoc/day01/Day01.java", Some(1)),
+            ("solution2024.py", None),
+            ("day.rs", None),
+            ("dayx1.rs", None),
+            ("README.md", None),
+            ("input.txt", None),
+        ];
+        for (path, want) in cases {
+            assert_eq!(day_number(Path::new(path)), *want, "{path}");
+        }
+    }
+
+    #[test]
+    fn input_candidates_prefer_root_inputs_padded() {
+        let got = input_candidates(Path::new("/w"), Path::new("/w/src/day01.rs"));
+        assert_eq!(
+            got[0],
+            PathBuf::from("/w/inputs/day01.txt"),
+            "Will's AoC layout first: {got:?}"
+        );
+        assert_eq!(got[1], PathBuf::from("/w/inputs/day1.txt"));
+        assert!(got.contains(&PathBuf::from("/w/src/day01.txt")));
+        assert!(got.contains(&PathBuf::from("/w/src/input.txt")));
+        // No day number: only the generic candidates survive.
+        let generic = input_candidates(Path::new("/w"), Path::new("/w/sol.py"));
+        assert_eq!(generic, vec![PathBuf::from("/w/input.txt")]);
+    }
+
+    #[test]
+    fn resolve_input_picks_first_existing() {
+        let exists = exists_in(&["/w/src/input.txt", "/w/inputs/day01.txt"]);
+        assert_eq!(
+            resolve_input(Path::new("/w"), Path::new("/w/src/day01.rs"), &exists),
+            Some(PathBuf::from("/w/inputs/day01.txt"))
+        );
+        let none = exists_in(&[]);
+        assert_eq!(
+            resolve_input(Path::new("/w"), Path::new("/w/src/day01.rs"), &none),
+            None
+        );
+    }
+
+    #[test]
+    fn compiled_output_keeps_extension_to_avoid_collisions() {
+        assert_eq!(
+            compiled_output_path(Path::new("/w/day01.cpp")),
+            PathBuf::from("/w/day01.cpp.kestrel-run")
+        );
+        assert_ne!(
+            compiled_output_path(Path::new("/w/day01.cpp")),
+            compiled_output_path(Path::new("/w/day01.rs"))
+        );
+    }
+
+    #[test]
+    fn single_file_defaults_per_language() {
+        let never = |_: &Path| false;
+        let cases: &[(&str, Option<&str>, Option<&str>)] = &[
+            // file, compile program, run program
+            ("day01.swift", None, Some("swift")),
+            ("day01.rs", Some("rustc"), None), // run program is the output path
+            ("day01.cpp", Some("c++"), None),
+            ("day01.c", Some("cc"), None),
+            ("day01.py", None, Some("python3")),
+            ("day01.ts", None, Some("bun")),
+            ("Day01.java", None, Some("java")),
+            ("day01.blood", None, None),
+            ("notes.txt", None, None),
+        ];
+        for (file, compile, run) in cases {
+            let ctx = RunContext::new("/w", format!("/w/{file}"));
+            let plan = single_file_plan(&ctx, &never);
+            match (compile, plan) {
+                (None, None) => {}
+                (_, None) => panic!("{file}: expected a plan"),
+                (Some(want), Some(plan)) => {
+                    assert_eq!(
+                        plan.compile.as_ref().map(|c| c.program.as_str()),
+                        Some(*want),
+                        "{file} compile"
+                    );
+                    let want_run = run.unwrap_or("/w/");
+                    assert!(
+                        plan.run.program.contains(want_run) || run.is_none(),
+                        "{file} run program {}",
+                        plan.run.program
+                    );
+                    assert!(plan.compile.unwrap().stdin_file.is_none(), "{file}");
+                }
+                (None, Some(plan)) => {
+                    assert!(plan.compile.is_none(), "{file} must not compile");
+                    assert_eq!(plan.run.program, run.unwrap(), "{file}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn input_modes_attach_to_run_step_only() {
+        let exists = exists_in(&["/w/inputs/day01.txt"]);
+        // Stdin (default)
+        let ctx = RunContext::new("/w", "/w/day01.py");
+        let plan = single_file_plan(&ctx, &exists).unwrap();
+        assert_eq!(
+            plan.run.stdin_file,
+            Some(PathBuf::from("/w/inputs/day01.txt"))
+        );
+        // Arg
+        let ctx = RunContext {
+            input_mode: InputMode::Arg,
+            ..RunContext::new("/w", "/w/day01.py")
+        };
+        let plan = single_file_plan(&ctx, &exists).unwrap();
+        assert!(plan.run.stdin_file.is_none());
+        assert_eq!(plan.run.args.last().unwrap(), "/w/inputs/day01.txt");
+        // None
+        let ctx = RunContext {
+            input_mode: InputMode::None,
+            ..RunContext::new("/w", "/w/day01.py")
+        };
+        let plan = single_file_plan(&ctx, &exists).unwrap();
+        assert!(plan.run.stdin_file.is_none());
+        assert!(!plan.run.args.iter().any(|a| a.contains("day01.txt")));
+        // Explicit override wins over candidates.
+        let ctx = RunContext {
+            input_override: Some(PathBuf::from("/elsewhere/sample.txt")),
+            ..RunContext::new("/w", "/w/day01.py")
+        };
+        let plan = single_file_plan(&ctx, &exists).unwrap();
+        assert_eq!(
+            plan.run.stdin_file,
+            Some(PathBuf::from("/elsewhere/sample.txt"))
+        );
+        // Missing input: run bare instead of inventing a path.
+        let never = |_: &Path| false;
+        let plan = single_file_plan(&RunContext::new("/w", "/w/day01.py"), &never).unwrap();
+        assert!(plan.run.stdin_file.is_none());
+    }
+
+    #[test]
+    fn gradle_project_plan_uses_day_and_root_cwd() {
+        let exists = exists_in(&["/w/gradlew", "/w/build.gradle.kts"]);
+        let plan = project_plan(
+            Path::new("/w"),
+            Some(Path::new("/w/src/main/java/aoc/day01/Day01.java")),
+            &exists,
+        )
+        .unwrap();
+        assert_eq!(plan.run.program, "./gradlew");
+        assert_eq!(plan.run.args, ["run", "-Pday=1"]);
+        assert_eq!(plan.run.cwd, Some(PathBuf::from("/w")));
+        assert!(
+            plan.run.stdin_file.is_none(),
+            "Gradle program reads inputs/ itself"
+        );
+        // Incompatible file (Python in a Gradle folder) gets no project plan.
+        assert!(project_plan(Path::new("/w"), Some(Path::new("/w/day01.py")), &exists).is_none());
+    }
+
+    #[test]
+    fn run_plan_falls_back_to_single_file() {
+        let never = |_: &Path| false;
+        let ctx = RunContext::new("/w", "/w/loose/day02.py");
+        let plan = run_plan(&ctx, &never).unwrap();
+        assert_eq!(plan.run.program, "python3");
+    }
+
+    #[test]
+    fn from_task_spec_substitutes_and_attaches_input() {
+        let exists = exists_in(&["/w/inputs/day01.txt"]);
+        let spec = crate::TaskSpec {
+            label: "Mine".to_string(),
+            command: "python3".to_string(),
+            args: vec!["$FILE".to_string()],
+            cwd: None,
+            env: Default::default(),
+            group: None,
+        };
+        let ctx = RunContext {
+            line: Some(7),
+            ..RunContext::new("/w", "/w/day01.py")
+        };
+        let run = from_task_spec(&spec, &ctx, &exists);
+        assert_eq!(run.args, ["/w/day01.py"]);
+        assert_eq!(run.stdin_file, Some(PathBuf::from("/w/inputs/day01.txt")));
+        assert_eq!(run.timeout_ms, Some(DEFAULT_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn serde_round_trip() {
+        let ctx = RunContext::new("/w", "/w/day01.rs");
+        let plan = single_file_plan(&ctx, &|_| false).unwrap();
+        let json = serde_json::to_string(&plan).unwrap();
+        let back: RunPlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, plan);
+    }
+}
