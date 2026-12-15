@@ -887,6 +887,24 @@ fn ensure_dir(
             );
             created.push(prefix.clone());
         }
+        // The final component naming an existing FILE fails exactly
+        // like `LocalFs` (std `create_dir_all` → AlreadyExists,
+        // issue #735): recursing would hit the empty-rest base case
+        // below and report Ok for a path that is not a directory.
+        // Intermediate files keep the NotADirectory from the
+        // recursive call's kind check.
+        if rest.is_empty()
+            && matches!(
+                children.get(name).expect("just inserted").kind,
+                NodeKind::File(_)
+            )
+        {
+            return Err(FsError::new(
+                FsErrorKind::AlreadyExists,
+                virtual_path(prefix),
+                "path already exists and is not a directory",
+            ));
+        }
         let child = children.get_mut(name).expect("just inserted");
         ensure_dir(child, rest, tick, prefix, created)
     })();
@@ -1956,6 +1974,16 @@ mod tests {
                 "create_dir_all through file"
             ),
             FsErrorKind::NotADirectory
+        );
+        // Regression (issue #735): create_dir_all AT an existing file
+        // fails too, matching LocalFs (AlreadyExists) — it used to
+        // return Ok, claiming a directory where a file sits.
+        assert_eq!(
+            err_kind(
+                block_on(fs.create_dir_all(p("a/file.txt"))),
+                "create_dir_all on existing file"
+            ),
+            FsErrorKind::AlreadyExists
         );
 
         // CRLF bytes survive a save byte-for-byte (no normalisation).
