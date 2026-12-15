@@ -843,6 +843,58 @@ enum KestrelStatus kestrel_editor_vim_poll_at(struct KestrelEditor *ed, uint64_t
 enum KestrelStatus kestrel_editor_vim_set_filename(struct KestrelEditor *ed, const char *name);
 
 /**
+ * Sets the full-page line count for `<C-f>`/`<C-b>` (half-page
+ * `<C-d>`/`<C-u>` use half of it), from the shell's viewport
+ * height. The engine clamps to at least 2. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ * Call after enabling Vim (and after any ideavimrc load); the
+ * value survives bridge reseeds (#348).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_page_lines(struct KestrelEditor *ed, size_t lines);
+
+/**
+ * Sets the soft-wrap width in columns used by `gj`/`gk` (and the
+ * shipped `<expr>` `j`/`k` mappings when `wrap` is on), from the
+ * shell's viewport width. 0 (the default) means lines are not
+ * wrapped. Reports [`KestrelStatus::InvalidArgument`] when Vim
+ * mode is disabled (#348).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_wrap_width(struct KestrelEditor *ed, size_t columns);
+
+/**
+ * Sets the `>`/`<` shift width in columns (the engine clamps to
+ * 1..=1024), e.g. from the editor's indent settings. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ * Note `load_ideavimrc` re-syncs shiftwidth from its `shiftwidth`
+ * option (default 8), so call this after loading a config (#348).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_shiftwidth(struct KestrelEditor *ed, size_t columns);
+
+/**
+ * Sets the commentstring used by commentary `gcc`/`gc{motion}`/
+ * Visual `gc`, e.g. `"// %s"` or `"/* %s */"`. An explicit value
+ * wins over the filename-derived one from
+ * [`kestrel_editor_vim_set_filename`]. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled;
+ * null `value` reports [`KestrelStatus::NullString`] (#348).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `value`
+ * must be a valid NUL-terminated string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_commentstring(struct KestrelEditor *ed,
+                                                        const char *value);
+
+/**
  * Opens the repository at `path` (a worktree root or `.git`
  * directory; no parent walking — see [`kestrel_git_discover`] for
  * that). Returns a handle on success (and `Ok` in `status_out` when

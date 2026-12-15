@@ -59,7 +59,12 @@
 //! [`kestrel_editor_vim_feed_at`] / [`kestrel_editor_vim_poll_at`] carry
 //! the shell's monotonic clock for `timeoutlen` expiry, and
 //! [`kestrel_editor_vim_set_filename`] supplies the commentstring
-//! derivation input (issue #307).
+//! derivation input (issue #307), and the viewport setters
+//! [`kestrel_editor_vim_set_page_lines`] /
+//! [`kestrel_editor_vim_set_wrap_width`] /
+//! [`kestrel_editor_vim_set_shiftwidth`] /
+//! [`kestrel_editor_vim_set_commentstring`] supply page size,
+//! wrap width, indent width and an explicit commentstring (#348).
 //! Cursor/visual selections are readable through the ordinary
 //! selection exports. While Vim is enabled, undo goes through Vim
 //! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
@@ -1177,6 +1182,62 @@ fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> Kestrel
     KestrelStatus::Ok
 }
 
+fn vim_set_page_lines_impl(ed: *mut KestrelEditor, lines: usize) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_page_lines(lines);
+    KestrelStatus::Ok
+}
+
+fn vim_set_wrap_width_impl(ed: *mut KestrelEditor, columns: usize) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_wrap_width(columns);
+    KestrelStatus::Ok
+}
+
+fn vim_set_shiftwidth_impl(ed: *mut KestrelEditor, columns: usize) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_shiftwidth(columns);
+    KestrelStatus::Ok
+}
+
+fn vim_set_commentstring_impl(ed: *mut KestrelEditor, value: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `value` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(value) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let value = valid.to_owned();
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_commentstring(value);
+    KestrelStatus::Ok
+}
+
 // ---------------------------------------------------------------------------
 // Exports. Signatures are the stable C ABI generated into kestrel.h.
 // ---------------------------------------------------------------------------
@@ -1623,6 +1684,73 @@ pub unsafe extern "C" fn kestrel_editor_vim_set_filename(
     name: *const c_char,
 ) -> KestrelStatus {
     guard_status(|| vim_set_filename_impl(ed, name))
+}
+
+/// Sets the full-page line count for `<C-f>`/`<C-b>` (half-page
+/// `<C-d>`/`<C-u>` use half of it), from the shell's viewport
+/// height. The engine clamps to at least 2. Reports
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+/// Call after enabling Vim (and after any ideavimrc load); the
+/// value survives bridge reseeds (#348).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_page_lines(
+    ed: *mut KestrelEditor,
+    lines: usize,
+) -> KestrelStatus {
+    guard_status(|| vim_set_page_lines_impl(ed, lines))
+}
+
+/// Sets the soft-wrap width in columns used by `gj`/`gk` (and the
+/// shipped `<expr>` `j`/`k` mappings when `wrap` is on), from the
+/// shell's viewport width. 0 (the default) means lines are not
+/// wrapped. Reports [`KestrelStatus::InvalidArgument`] when Vim
+/// mode is disabled (#348).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_wrap_width(
+    ed: *mut KestrelEditor,
+    columns: usize,
+) -> KestrelStatus {
+    guard_status(|| vim_set_wrap_width_impl(ed, columns))
+}
+
+/// Sets the `>`/`<` shift width in columns (the engine clamps to
+/// 1..=1024), e.g. from the editor's indent settings. Reports
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+/// Note `load_ideavimrc` re-syncs shiftwidth from its `shiftwidth`
+/// option (default 8), so call this after loading a config (#348).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_shiftwidth(
+    ed: *mut KestrelEditor,
+    columns: usize,
+) -> KestrelStatus {
+    guard_status(|| vim_set_shiftwidth_impl(ed, columns))
+}
+
+/// Sets the commentstring used by commentary `gcc`/`gc{motion}`/
+/// Visual `gc`, e.g. `"// %s"` or `"/* %s */"`. An explicit value
+/// wins over the filename-derived one from
+/// [`kestrel_editor_vim_set_filename`]. Reports
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled;
+/// null `value` reports [`KestrelStatus::NullString`] (#348).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `value`
+/// must be a valid NUL-terminated string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_commentstring(
+    ed: *mut KestrelEditor,
+    value: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| vim_set_commentstring_impl(ed, value))
 }
 
 #[cfg(test)]
@@ -2536,6 +2664,132 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
             assert_eq!(ffi_editor_text(ed), "x = 1");
             assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_viewport_setters_through_c_abi() {
+        // #348: page_lines / wrap_width / shiftwidth / commentstring
+        // on the editor path (the pure kestrel_vim_* setters'
+        // counterparts), exercised through real feeds.
+        unsafe fn head_line(ed: *mut KestrelEditor) -> usize {
+            let (mut anchor, mut head) = (0usize, 0usize);
+            assert_eq!(
+                unsafe { kestrel_editor_selection_utf16(ed, &mut anchor, &mut head) },
+                KestrelStatus::Ok
+            );
+            let text = unsafe { ffi_editor_text(ed) };
+            text[..head.min(text.len())].matches('\n').count()
+        }
+
+        let text30: String = (0..30)
+            .map(|i| format!("l{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text30_c = CString::new(text30).unwrap();
+        let ed = unsafe { kestrel_editor_open(text30_c.as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Disabled / null errors.
+            for status in [
+                kestrel_editor_vim_set_page_lines(ed, 4),
+                kestrel_editor_vim_set_wrap_width(ed, 5),
+                kestrel_editor_vim_set_shiftwidth(ed, 4),
+            ] {
+                assert_eq!(status, KestrelStatus::InvalidArgument);
+            }
+            assert_eq!(
+                kestrel_editor_vim_set_commentstring(ed, c"/* %s */".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_page_lines(std::ptr::null_mut(), 4),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_set_commentstring(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+
+            // Page size 4: <C-f> lands 4 lines down, <C-b> returns.
+            assert_eq!(kestrel_editor_vim_set_page_lines(ed, 4), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-f>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head_line(ed), 4);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-b>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head_line(ed), 0);
+            // Half page is half of the configured size.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-d>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head_line(ed), 2);
+
+            // The setter survives an external-edit reseed (#305 carry-over).
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-f>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head_line(ed), 2 + 4);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // Wrap width makes the shipped expr `j`/`gj` display motions work.
+        let ed = unsafe { kestrel_editor_open(c"abcdefghij\nsecond".as_ptr()) };
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_vim_set_wrap_width(ed, 5), KestrelStatus::Ok);
+            // Shipped config is nowrap; <leader>uw toggles wrap on.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c" uw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"j".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let (mut anchor, mut head) = (0usize, 0usize);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head, 5, "gj to the second display segment");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // Shiftwidth drives visual indent; commentstring drives gcc.
+        let ed = unsafe { kestrel_editor_open(c"a\nb".as_ptr()) };
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_vim_set_shiftwidth(ed, 4), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"Vj>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "    a\n    b");
+            assert_eq!(
+                kestrel_editor_vim_set_commentstring(ed, c"/* %s */".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<Esc>gcc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            // Cursor rests on the second line after the visual indent,
+            // so <Esc>gcc comments that line with the explicit token.
+            assert_eq!(ffi_editor_text(ed), "    a\n    /* b */");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
