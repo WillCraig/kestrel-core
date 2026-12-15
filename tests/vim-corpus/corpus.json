@@ -14956,7 +14956,7 @@
   {
    "id": "arg-cia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -14984,7 +14984,7 @@
   {
    "id": "arg-dia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -15012,7 +15012,7 @@
   {
    "id": "arg-daa-mid-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -15041,7 +15041,7 @@
   {
    "id": "arg-daa-first-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 18,
@@ -15069,7 +15069,7 @@
   {
    "id": "arg-daa-last-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 31,
@@ -15098,7 +15098,7 @@
   {
    "id": "arg-yia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -15113,21 +15113,22 @@
     "a"
    ],
    "expect_buffer": "result = compute(alpha, beta, gamma)",
-   "expect_cursor": 25,
+   "expect_cursor": 24,
    "expect_cursor_lc": [
     0,
-    25
+    24
    ],
    "expect_mode": "normal",
    "registers": {
     "\"": "beta",
     "0": "beta"
-   }
+   },
+   "notes": "yank leaves the cursor at the start of the yanked region (Vim change.txt; probed yiw/yi\" on Vim 9.1)"
   },
   {
    "id": "arg-dia-nested-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "outer(inner(x, y), z)",
    "cursor": 15,
@@ -15156,7 +15157,7 @@
   {
    "id": "arg-cia-list-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "vals = [one, two, three]",
    "cursor": 14,
@@ -15184,7 +15185,7 @@
   {
    "id": "arg-dia-brace-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "point = {x: 10, y: 20}",
    "cursor": 11,
@@ -15213,7 +15214,7 @@
   {
    "id": "arg-dia-quote-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "log(\"value, with comma\", other)",
    "cursor": 26,
@@ -15238,6 +15239,62 @@
     "\"": "other"
    },
    "notes": "verify: commas inside quotes must not split arguments (implementation must be quote-aware)"
+  },
+  {
+   "id": "arg-daa-single-001",
+   "category": "argtextobj",
+   "needs": null,
+   "live_mode": false,
+   "buffer": "f(alpha)",
+   "cursor": 3,
+   "cursor_lc": [
+    0,
+    3
+   ],
+   "mode": "normal",
+   "keys": [
+    "d",
+    "a",
+    "a"
+   ],
+   "expect_buffer": "f()",
+   "expect_cursor": 2,
+   "expect_cursor_lc": [
+    0,
+    2
+   ],
+   "expect_mode": "normal",
+   "registers": {
+    "\"": "alpha"
+   },
+   "notes": "aa on a sole argument takes just the argument (no separator exists)"
+  },
+  {
+   "id": "arg-via-001",
+   "category": "argtextobj",
+   "needs": null,
+   "live_mode": true,
+   "buffer": "result = compute(alpha, beta, gamma)",
+   "cursor": 25,
+   "cursor_lc": [
+    0,
+    25
+   ],
+   "mode": "normal",
+   "keys": [
+    "v",
+    "i",
+    "a"
+   ],
+   "expect_buffer": "result = compute(alpha, beta, gamma)",
+   "expect_cursor": 27,
+   "expect_cursor_lc": [
+    0,
+    27
+   ],
+   "expect_mode": "visual",
+   "expect_sel_anchor": 24,
+   "notes": "visual ia selects the current argument without an operator"
   },
   {
    "id": "config-jj-001",

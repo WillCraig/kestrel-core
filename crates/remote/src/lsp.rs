@@ -1151,9 +1151,11 @@ while True:
         assert_eq!(hover["result"]["rootUri"], root_uri);
         assert_eq!(hover["result"]["openUri"], open_uri);
         assert_eq!(hover["result"]["envMark"], "from-request-env");
+        // `getcwd()` resolves symlinks (macOS reports /private/var/…),
+        // so compare against the canonicalized directory.
         assert_eq!(
             hover["result"]["cwd"].as_str().unwrap(),
-            dir.to_str().unwrap()
+            std::fs::canonicalize(&dir).unwrap().to_str().unwrap()
         );
 
         // shutdown + exit -> the server exits itself; LspClose then
