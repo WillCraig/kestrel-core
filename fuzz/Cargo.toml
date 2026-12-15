@@ -1,35 +1,25 @@
-# Fuzz targets for kestrel-core parsers of untrusted input. This is a
-# standalone cargo-fuzz workspace, deliberately not a member of the root
-# workspace (cargo-fuzz builds it separately with a nightly toolchain),
-# so `cargo test --workspace` at the repo root ignores it.
-#
-# Run with:
-#   cargo install cargo-fuzz
-#   cargo fuzz run jsonc_parse
-#   cargo fuzz run settings_layers
-#   cargo fuzz run width
 [package]
 name = "kestrel-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
-license = "MIT"
 
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
-# MIT/Apache-2.0; standard cargo-fuzz runtime.
 libfuzzer-sys = "0.4"
-# MIT/Apache-2.0; provides the `Arbitrary` derive macro the width target uses.
-arbitrary = { version = "1", features = ["derive"] }
 unicode-segmentation = "1"
 kestrel-text = { path = "../crates/text" }
+kestrel-render = { path = "../crates/render" }
+kestrel-remote-proto = { path = "../crates/remote-proto" }
+kestrel-buffer = { path = "../crates/buffer" }
+kestrel-theme = { path = "../crates/theme" }
+arbitrary = { version = "1", features = ["derive"] }
 kestrel-settings = { path = "../crates/settings" }
 
-[profile.release]
-debug = 1
-
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
 [workspace]
 
 [[bin]]
@@ -39,15 +29,49 @@ test = false
 doc = false
 
 [[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_request"
+path = "fuzz_targets/decode_request.rs"
+
+[[bin]]
+name = "decode_response"
+path = "fuzz_targets/decode_response.rs"
+
+[[bin]]
+name = "load"
+path = "fuzz_targets/load.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "theme_json"
+path = "fuzz_targets/theme_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_hex"
+path = "fuzz_targets/parse_hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "jsonc_parse"
 path = "fuzz_targets/jsonc_parse.rs"
 
 [[bin]]
 name = "settings_layers"
 path = "fuzz_targets/settings_layers.rs"
-
-[[bin]]
-name = "wrap_text"
-path = "fuzz_targets/wrap_text.rs"
-test = false
-doc = false
