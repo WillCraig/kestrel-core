@@ -972,6 +972,14 @@ one key-sequence replay engine on top:
   option (#96) calls it; off by default so `s`/`S` keep their
   substitute meanings. Forward jumps are operator-inclusive,
   backward exclusive; a find motion supersedes sneak repeat.
+  `set easymotion` (#460) is accepted/stored alongside, and the
+  parenthesised `<Plug>(easymotion-s)` / `<Plug>(easymotion-f)`
+  mappings tokenise and resolve through the same pending-sneak /
+  pending-find machinery (first-match landing, counts, operators
+  and visual included; `;`/`,` repeat keys off the shared
+  last-jump memory); other `(easymotion-…)` plugs report
+  `Unsupported …` instead of silence. The label overlay itself
+  remains open.
 - `state`: Select mode (`gh`/`gH`, `<C-G>` Visual↔Select toggle,
   typing replaces the selection; `map_scope()` = `'s'` for `smap`
   dispatch, #208). `VimState` replays notation strings (`"ciwbye<Esc>"`,
