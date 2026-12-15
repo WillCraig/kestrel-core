@@ -736,8 +736,9 @@ int32_t kestrel_editor_vim_enabled(const struct KestrelEditor *ed);
  * text change is applied as one undo transaction per feed
  * (insert-mode typing fed key by key groups like typed input),
  * selections follow the Vim cursor/visual segments, and a
- * [`KestrelEventKind::BufferChanged`] event is queued iff the text
- * changed. Feeding ends any IME composition (its text stays).
+ * [`KestrelEventKind::BufferChanged`] event is queued iff the
+ * editor buffer text changed during the feed. Feeding ends any
+ * IME composition (its text stays).
  *
  * Engine effects (`:w`, messages, shell commands) are not surfaced
  * through the event queue yet; the shell reads mode/cursor through

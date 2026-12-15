@@ -994,10 +994,15 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     // A Vim feed is an explicit command: it ends any IME composition
     // the same way apply_command does (the composed text stays).
     state.marked = None;
-    let before = bridge.vim().text().to_owned();
+    // Compare editor text, not the Vim snapshot: bridge.feed first
+    // reseeds a diverged snapshot from the editor, so a snapshot
+    // comparison both misses real changes (feed restores the old
+    // snapshot text) and invents spurious ones (motion-only feed
+    // after an external edit).
+    let before = state.editor.buffer().text();
     // Disjoint field borrows: the bridge and the editor it drives.
     let _effects = bridge.feed(&mut state.editor, &notation);
-    let changed = bridge.vim().text() != before;
+    let changed = state.editor.buffer().text() != before;
     if changed {
         state.push_buffer_changed();
     }
@@ -1337,8 +1342,9 @@ pub unsafe extern "C" fn kestrel_editor_vim_enabled(ed: *const KestrelEditor) ->
 /// text change is applied as one undo transaction per feed
 /// (insert-mode typing fed key by key groups like typed input),
 /// selections follow the Vim cursor/visual segments, and a
-/// [`KestrelEventKind::BufferChanged`] event is queued iff the text
-/// changed. Feeding ends any IME composition (its text stays).
+/// [`KestrelEventKind::BufferChanged`] event is queued iff the
+/// editor buffer text changed during the feed. Feeding ends any
+/// IME composition (its text stays).
 ///
 /// Engine effects (`:w`, messages, shell commands) are not surfaced
 /// through the event queue yet; the shell reads mode/cursor through
@@ -2153,6 +2159,59 @@ BUILD FAILED in 2s\n";
             assert_eq!(
                 kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
                 KestrelStatus::InvalidArgument
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_feed_buffer_changed_tracks_editor_text_not_vim_snapshot() {
+        // Regression (#268): after an external edit diverges the
+        // editor from the Vim snapshot, the BufferChanged decision
+        // must follow the editor buffer, not the snapshot compare.
+        unsafe {
+            // Missed-event case: the feed deletes the externally
+            // inserted '!', returning Vim text to its pre-feed
+            // snapshot — the editor text DID change during the feed.
+            let ed = kestrel_editor_open(c"hello".as_ptr());
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "!hello");
+            while ffi_next_event(ed).is_some() {}
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"hx".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hello");
+            assert_eq!(
+                ffi_next_event(ed).map(|ev| ev.0),
+                Some(KestrelEventKind::BufferChanged),
+                "feed changed the editor text: exactly one event"
+            );
+            assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Spurious-event case: motion-only feed after an
+            // external edit reseeds the Vim snapshot but must not
+            // queue BufferChanged (editor text unchanged by the feed).
+            let ed = kestrel_editor_open(c"hello".as_ptr());
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"h".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "!hello");
+            assert!(
+                ffi_next_event(ed).is_none(),
+                "motion-only feed queues no BufferChanged"
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
