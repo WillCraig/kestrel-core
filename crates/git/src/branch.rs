@@ -480,6 +480,11 @@ impl Repository {
         // checkout below rewrites index-listed files whose stat does
         // not match, so dirty contents (and worktree deletions) on
         // carried-over paths are restored afterwards, like git does.
+        // Capture is fallible and happens before anything is mutated
+        // (issue #589): a dirty path that cannot be snapshotted
+        // aborts the checkout here, leaving the worktree, index and
+        // HEAD exactly as they were, instead of risking truncating
+        // the user's bytes during the restore afterwards.
         let mut snapshots: Vec<(PathBuf, WorktreeSnapshot)> = Vec::new();
         for entry in &status {
             if affected.contains(&entry.path) {
@@ -491,7 +496,7 @@ impl Repository {
                 | FileWorktreeStatus::Deleted => {
                     snapshots.push((
                         entry.path.clone(),
-                        WorktreeSnapshot::of(&work_dir.join(&entry.path)),
+                        WorktreeSnapshot::of(&work_dir.join(&entry.path))?,
                     ));
                 }
                 _ => {}
@@ -559,8 +564,12 @@ impl Repository {
             opts,
         )
         .map_err(|e| GitError::Object(format!("{e}")))?;
+        // Restore errors propagate (issue #589) instead of being
+        // swallowed: this runs before the index write and the HEAD
+        // move below, so a failed restore leaves HEAD unmoved and
+        // the caller sees the failure rather than silent data loss.
         for (path, snapshot) in &snapshots {
-            snapshot.restore(&work_dir.join(path));
+            snapshot.restore(&work_dir.join(path))?;
         }
         index
             .write(Default::default())
@@ -612,7 +621,11 @@ fn tree_entries(repo: &Repository, tree: gix::hash::ObjectId) -> Result<TreeEntr
 }
 
 /// On-disk state of one carried-over dirty path, restored after the
-/// checkout rewrites the worktree.
+/// checkout rewrites the worktree. Capture ([`WorktreeSnapshot::of`])
+/// and restore are both fallible (issue #589): anything that cannot
+/// be captured exactly aborts the checkout before mutation, and
+/// restore failures propagate instead of being swallowed.
+#[derive(Debug)]
 enum WorktreeSnapshot {
     Missing,
     File { bytes: Vec<u8>, mode: u32 },
@@ -620,40 +633,80 @@ enum WorktreeSnapshot {
 }
 
 impl WorktreeSnapshot {
-    fn of(abs: &Path) -> Self {
+    /// Capture the on-disk state at `abs`.
+    ///
+    /// Fallible on purpose (issue #589): only a genuinely missing
+    /// path (`NotFound`) snapshots as [`WorktreeSnapshot::Missing`].
+    /// An unreadable regular file, a symlink whose target cannot be
+    /// read, a metadata failure other than `NotFound`, or a path
+    /// that is neither a regular file nor a symlink (directory,
+    /// FIFO, device, …) is an error — callers must abort before
+    /// mutating anything rather than snapshot empty/`Missing` bytes
+    /// and later "restore" them over the user's file.
+    fn of(abs: &Path) -> Result<Self, GitError> {
+        let err = |e: std::io::Error| {
+            GitError::Io(format!("cannot snapshot dirty path {}: {e}", abs.display()))
+        };
         match std::fs::symlink_metadata(abs) {
-            Err(_) => WorktreeSnapshot::Missing,
-            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(abs) {
-                Ok(target) => WorktreeSnapshot::Symlink(target),
-                Err(_) => WorktreeSnapshot::Missing,
-            },
-            Ok(meta) if meta.is_file() => WorktreeSnapshot::File {
-                bytes: std::fs::read(abs).unwrap_or_default(),
-                mode: file_mode(&meta),
-            },
-            Ok(_) => WorktreeSnapshot::Missing,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WorktreeSnapshot::Missing),
+            Err(e) => Err(err(e)),
+            Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(abs)
+                .map(WorktreeSnapshot::Symlink)
+                .map_err(err),
+            Ok(meta) if meta.is_file() => std::fs::read(abs)
+                .map(|bytes| WorktreeSnapshot::File {
+                    bytes,
+                    mode: file_mode(&meta),
+                })
+                .map_err(err),
+            Ok(_) => Err(GitError::Io(format!(
+                "cannot snapshot dirty path {}: not a regular file or symlink",
+                abs.display()
+            ))),
         }
     }
 
-    fn restore(&self, abs: &Path) {
+    /// Restore the captured state at `abs`, recreating parent
+    /// directories the checkout may have pruned and propagating
+    /// every failure (issue #589) instead of swallowing it.
+    fn restore(&self, abs: &Path) -> Result<(), GitError> {
+        let err = |e: std::io::Error| {
+            GitError::Io(format!("cannot restore dirty path {}: {e}", abs.display()))
+        };
         match self {
-            WorktreeSnapshot::Missing => {
-                let _ = std::fs::remove_file(abs);
-            }
+            WorktreeSnapshot::Missing => match std::fs::remove_file(abs) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(err(e)),
+            },
             WorktreeSnapshot::Symlink(target) => {
-                let _ = std::fs::remove_file(abs);
+                if let Some(parent) = abs.parent() {
+                    std::fs::create_dir_all(parent).map_err(err)?;
+                }
+                match std::fs::remove_file(abs) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(err(e)),
+                }
                 #[cfg(unix)]
                 {
-                    let _ = std::os::unix::fs::symlink(target, abs);
+                    std::os::unix::fs::symlink(target, abs).map_err(err)?;
                 }
+                #[cfg(not(unix))]
+                {
+                    // No symlinks off Unix: keep the target bytes as a
+                    // regular file (mirrors `write_blob_path`) instead
+                    // of deleting the path and losing them.
+                    write_atomic(abs, target.as_os_str().as_encoded_bytes()).map_err(err)?;
+                }
+                Ok(())
             }
             WorktreeSnapshot::File { bytes, mode } => {
                 if let Some(parent) = abs.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    std::fs::create_dir_all(parent).map_err(err)?;
                 }
-                if write_atomic(abs, bytes).is_ok() {
-                    set_file_mode(abs, *mode);
-                }
+                write_atomic(abs, bytes).map_err(err)?;
+                set_file_mode(abs, *mode).map_err(err)
             }
         }
     }
@@ -671,13 +724,15 @@ fn file_mode(_meta: &std::fs::Metadata) -> u32 {
 }
 
 #[cfg(unix)]
-fn set_file_mode(path: &Path, mode: u32) {
+fn set_file_mode(path: &Path, mode: u32) -> Result<(), std::io::Error> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_file_mode(_path: &Path, _mode: u32) {}
+fn set_file_mode(_path: &Path, _mode: u32) -> Result<(), std::io::Error> {
+    Ok(())
+}
 
 /// Raw path bytes for index entry insertion.
 fn path_to_bytes(path: &Path) -> Vec<u8> {
@@ -708,6 +763,151 @@ fn prune_empty_parents(root: &Path, mut dir: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal unique tempdir for snapshot unit tests (removed on drop).
+    struct SnapshotTempDir(PathBuf);
+
+    impl SnapshotTempDir {
+        fn new(label: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "kestrel-git-snapshot-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            Self(base)
+        }
+    }
+
+    impl Drop for SnapshotTempDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Restore writability so cleanup works even if a
+                // test left a 0o000 file behind on failure paths.
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn snapshot_of_missing_path_is_missing() {
+        let dir = SnapshotTempDir::new("missing");
+        let abs = dir.0.join("gone.txt");
+        assert!(matches!(
+            WorktreeSnapshot::of(&abs).unwrap(),
+            WorktreeSnapshot::Missing
+        ));
+    }
+
+    /// Issue #589: an unreadable dirty regular file must fail
+    /// capture, never snapshot as empty bytes that a later restore
+    /// would write over the user's file.
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_of_unreadable_file_errors_and_preserves_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = SnapshotTempDir::new("unreadable");
+        let abs = dir.0.join("dirty.txt");
+        std::fs::write(&abs, b"user bytes").unwrap();
+        std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&abs).is_ok() {
+            // Running as root: 0o000 does not block reads, so the
+            // unreadable scenario cannot be reproduced here.
+            let _ = std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(0o644));
+            return;
+        }
+        let result = WorktreeSnapshot::of(&abs);
+        assert!(
+            matches!(result, Err(GitError::Io(ref m)) if m.contains("dirty.txt")),
+            "unreadable snapshot must be a typed Io error, got {result:?}"
+        );
+        // The file itself is untouched: still mode 0, still the
+        // original bytes once readable again.
+        let mode = std::fs::symlink_metadata(&abs)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0);
+        std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&abs).unwrap(), b"user bytes");
+    }
+
+    /// Issue #589: a dirty path that is neither a regular file nor
+    /// a symlink (here a FIFO) must fail capture instead of
+    /// snapshotting as `Missing` (whose restore would delete it).
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_of_fifo_errors() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = SnapshotTempDir::new("fifo");
+        let abs = dir.0.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&abs)
+            .status()
+            .expect("spawn mkfifo");
+        if !status.success() {
+            return;
+        }
+        let result = WorktreeSnapshot::of(&abs);
+        assert!(
+            matches!(result, Err(GitError::Io(ref m)) if m.contains("pipe")),
+            "FIFO snapshot must be a typed Io error, got {result:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&abs)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "the FIFO itself must be left in place"
+        );
+    }
+
+    /// Issue #589: symlink restore recreates parent directories the
+    /// checkout pruned, and recreates the link itself.
+    #[cfg(unix)]
+    #[test]
+    fn restore_symlink_recreates_pruned_parent() {
+        let dir = SnapshotTempDir::new("pruned");
+        let link = dir.0.join("a/b/link");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("dirty-target", &link).unwrap();
+        let snapshot = WorktreeSnapshot::of(&link).unwrap();
+        // Simulate checkout pruning the whole parent chain.
+        std::fs::remove_dir_all(dir.0.join("a")).unwrap();
+        snapshot.restore(&link).unwrap();
+        let read_back = std::fs::read_link(&link).unwrap();
+        assert_eq!(read_back, PathBuf::from("dirty-target"));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "restored path must be a symlink, not a regular file"
+        );
+    }
+
+    /// Issue #589: restore failures propagate. `Missing` restore
+    /// over a directory cannot remove it with `remove_file`, so it
+    /// must surface an error rather than swallow it.
+    #[test]
+    fn restore_missing_over_directory_errors() {
+        let dir = SnapshotTempDir::new("missing-dir");
+        let abs = dir.0.join("adir");
+        std::fs::create_dir_all(&abs).unwrap();
+        let result = WorktreeSnapshot::Missing.restore(&abs);
+        assert!(
+            matches!(result, Err(GitError::Io(_))),
+            "restore over a directory must error, got {result:?}"
+        );
+        assert!(abs.is_dir(), "the directory must be left in place");
+    }
 
     #[test]
     fn prune_stops_at_root() {

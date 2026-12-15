@@ -823,6 +823,13 @@ impl IncrementalSession {
     /// and a reopened document's version numbering starts fresh.
     pub fn initial_job(&mut self, source: Arc<[u8]>, version: u64) -> ReparseJob {
         self.head_tree = None;
+        // The previous document's committed tree/source must go too
+        // (issue #638): leaving them in place made `committed_tree()`
+        // hand back the old document (with `committed_version() ==
+        // None`) and `highlight_viewport` fill the new document's
+        // cache from the old tree before the initial job commits.
+        self.committed_tree = None;
+        self.committed_source = None;
         self.committed_version = None;
         self.cache.clear();
         self.head_source = Some(Arc::clone(&source));
@@ -1215,6 +1222,36 @@ mod tests {
         assert_eq!(session.committed_version(), Some(1));
         let fresh = parser.parse(&new_source, None).unwrap();
         assert_eq!(session.committed_tree().unwrap().to_sexp(), fresh.to_sexp());
+    }
+
+    #[test]
+    fn initial_job_drops_previous_committed_tree_and_source() {
+        // Regression (issue #638): `initial_job` reset the version
+        // and head tree but left the previous document's committed
+        // tree/source installed, so between issuing the initial job
+        // and committing it, `highlight_viewport` filled the new
+        // document's cache from the old document's tree.
+        let doc_a = "fn a() { let x = 1; }";
+        let (mut session, _parser) = session_with(doc_a);
+        let filled = session.highlight_viewport(0..doc_a.len());
+        assert!(!filled.is_empty(), "fixture: doc A highlights");
+
+        let doc_b = "fn bbbbb() { let yyyyy = \"hello\"; let z = 2; }";
+        let _initial = session.initial_job(Arc::from(doc_b.as_bytes()), 0);
+        assert_eq!(session.committed_version(), None);
+        assert!(
+            session.committed_tree().is_none(),
+            "doc A's tree must not survive initial_job for doc B"
+        );
+        assert!(
+            session.committed_source().is_none(),
+            "doc A's source must not survive initial_job for doc B"
+        );
+        assert!(
+            session.highlight_viewport(0..doc_b.len()).is_empty(),
+            "nothing committed for doc B yet: no spans may be served from doc A"
+        );
+        assert!(session.cache().all().is_empty());
     }
 
     #[test]

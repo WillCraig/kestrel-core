@@ -273,10 +273,85 @@ fn ctrl_window_and_tab_keys() {
     assert_eq!(commands(&s.feed("gT")), vec!["buffer.previousTab"]);
     assert_eq!(commands(&s.feed(" bb")), vec!["buffer.alternate"]);
     assert_eq!(commands(&s.feed(" `")), vec!["buffer.alternate"]);
-    assert_eq!(commands(&s.feed(" bd")), vec!["buffer.close"]);
-    assert_eq!(commands(&s.feed(" bD")), vec!["buffer.close"]);
-    assert_eq!(commands(&s.feed(":bd<CR>")), vec!["buffer.close"]);
-    assert_eq!(commands(&s.feed(":bdelete<CR>")), vec!["buffer.close"]);
+    // `<leader>bd`/`:bd` now emit the typed BufferDelete effect
+    // (#532); see `bd_with_count_name_and_force_surface_the_target`.
+}
+
+/// Collects the target carried by each `BufferDelete` effect, in
+/// order (#532): `(range, name, force)`.
+fn buffer_deletes(
+    effects: &[VimEffect],
+) -> Vec<(Option<kestrel_vim::ex::AddressRange>, Option<String>, bool)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            VimEffect::BufferDelete { range, name, force } => {
+                Some((range.clone(), name.clone(), *force))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn bd_with_count_name_and_force_surface_the_target() {
+    // #532 probes (shipped ideavimrc loaded): `:2bdelete` used to
+    // error E492 and `:bd foo.txt` used to close the *current*
+    // buffer while discarding `foo.txt`. Both now surface the
+    // typed target for the shell; plain `:bd` targets current.
+    let mut s = shipped("hello");
+    assert_eq!(
+        buffer_deletes(&s.feed(":bd<CR>")),
+        vec![(None, None, false)]
+    );
+    assert_eq!(
+        buffer_deletes(&s.feed(":bdelete<CR>")),
+        vec![(None, None, false)]
+    );
+    // The shipped `<leader>bd`/`<leader>bD` mappings expand to
+    // `:bdelete<CR>` and surface the same current-buffer target.
+    assert_eq!(buffer_deletes(&s.feed(" bd")), vec![(None, None, false)]);
+    assert_eq!(buffer_deletes(&s.feed(" bD")), vec![(None, None, false)]);
+
+    // Count: buffer number 2 from the leading address, no E492.
+    let deletes = buffer_deletes(&s.feed(":2bdelete<CR>"));
+    assert_eq!(
+        deletes.len(),
+        1,
+        "expected one BufferDelete, got {deletes:?}"
+    );
+    let (range, name, force) = &deletes[0];
+    assert_eq!(name, &None);
+    assert!(!force);
+    let range = range.as_ref().expect("count range");
+    assert_eq!(range.start, range.end);
+    assert!(matches!(
+        range.start.base,
+        kestrel_vim::ex::LineBase::Absolute(2)
+    ));
+
+    // Name: `:bd foo.txt` targets foo.txt, not the current buffer.
+    assert_eq!(
+        buffer_deletes(&s.feed(":bd foo.txt<CR>")),
+        vec![(None, Some("foo.txt".to_string()), false)]
+    );
+    // Force, with and without a name/count alongside.
+    assert_eq!(
+        buffer_deletes(&s.feed(":bd! foo.txt<CR>")),
+        vec![(None, Some("foo.txt".to_string()), true)]
+    );
+    let deletes = buffer_deletes(&s.feed(":2bd!<CR>"));
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].2, "force carried");
+    assert!(deletes[0].0.is_some(), "count carried alongside force");
+
+    // None of the above produced an error message (no E492).
+    assert!(
+        messages(&s.feed(":2bd<CR>"))
+            .iter()
+            .all(|m| !m.starts_with("E492")),
+        "no E492 for :2bd"
+    );
 }
 
 #[test]
@@ -813,6 +888,108 @@ fn operator_search_motion() {
     // match, exclusive of it — "one " + the target "two" remains.
     assert_eq!(s.text(), "one two");
     assert_eq!(s.cursor(), 4);
+}
+
+#[test]
+fn gn_gn_select_next_and_previous_matches() {
+    // Issue #620: `gn`/`gN` were silent no-ops. Vim: select the
+    // next/previous match of the last search (Visual), or operate
+    // on it with a pending operator (`dgn`/`cgn`).
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    assert_eq!(s.cursor(), 4);
+    let fx = s.feed("gn");
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(s.mode(), Mode::Visual);
+    assert_eq!(
+        s.visual_selections(),
+        vec![4..7],
+        "cursor on match selects it"
+    );
+    assert_eq!(s.cursor(), 6, "head on the match's last char");
+
+    // Repeat walks to the following match, gN back.
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![12..15]);
+    s.feed("gN");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Corpus shape (smartcase-insensitive `foo`): after `/foo<CR>`
+    // the cursor sits on `Foo`; gn selects it, gn again the next.
+    let mut s = shipped("start Foo middle foo FOO end foo");
+    s.feed("/foo<CR>");
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![6..9]);
+    assert_eq!(s.cursor(), 8);
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![17..20]);
+    assert_eq!(s.cursor(), 19);
+
+    // Cursor inside a match selects the enclosing match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.set_cursor(5);
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Counts step multiple matches; wrapscan wraps to the first.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("2gn");
+    assert_eq!(s.visual_selections(), vec![12..15]);
+
+    let mut s = shipped("one two one two three");
+    s.feed("/two<CR>n");
+    assert_eq!(s.cursor(), 12);
+    s.set_cursor(16); // past the last match
+    s.feed("gn");
+    assert_eq!(
+        s.visual_selections(),
+        vec![4..7],
+        "gn wraps to the first match"
+    );
+
+    // gN from Normal selects the enclosing/previous match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>n");
+    s.feed("gN");
+    assert_eq!(
+        s.visual_selections(),
+        vec![12..15],
+        "cursor on match: gN selects it"
+    );
+    s.feed("gN");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Operators over the match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("dgn");
+    assert_eq!(s.text(), "one  one two");
+    assert_eq!(s.cursor(), 4);
+    assert_eq!(
+        s.registers()
+            .get(kestrel_vim::register::RegisterName::Unnamed)
+            .unwrap()
+            .text,
+        "two"
+    );
+
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("cgn");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("2<Esc>");
+    assert_eq!(s.text(), "one 2 one two", "cgn changes the match");
+
+    // No pattern: no-op, and a pending operator cancels (the `w`
+    // after `dgn` is a motion, not a delete).
+    let mut s = shipped("one two three");
+    s.feed("dgn");
+    assert_eq!(s.text(), "one two three");
+    s.feed("w");
+    assert_eq!(s.cursor(), 4, "operator was cancelled, w moved");
+    assert_eq!(s.text(), "one two three");
 }
 
 #[test]
@@ -1620,6 +1797,56 @@ fn gq_operator_formats_via_lsp_command() {
     let fx = s.feed("w");
     assert!(commands(&fx).is_empty(), "{fx:?}");
     assert_eq!(s.cursor(), 4);
+    assert_eq!(s.text(), "one two three");
+}
+
+#[test]
+fn visual_case_operators_and_gw_format() {
+    // Issue #621: Visual `gu`/`gU`/`g~` were silent no-ops (the
+    // pending-`g` visual handler only knew `gq`), and `gw` was
+    // swallowed so following keys (`i`, `p`) leaked into the buffer
+    // as edits. Vim: visual g-case operators case-change the
+    // selection; `gw{motion}` formats like `gq`.
+    let mut s = shipped("FOO BAR");
+    s.feed("viwgu");
+    assert_eq!(s.text(), "foo BAR", "visual gu lowercases the selection");
+    assert_eq!(s.mode(), Mode::Normal, "visual gu exits Visual");
+
+    let mut s = shipped("foo bar");
+    s.feed("viwgU");
+    assert_eq!(s.text(), "FOO bar");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = shipped("fOO");
+    s.feed("vllg~");
+    assert_eq!(s.text(), "Foo", "visual g~ toggles case");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // The g-prefix forms repeat as one undo step like the plain ones.
+    let mut s = shipped("FOO");
+    s.feed("viwgu");
+    s.feed("u");
+    assert_eq!(s.text(), "FOO");
+
+    // `gw` formats exactly like `gq` (#529/#564): no leaked letters.
+    let mut s = shipped("one two three");
+    let fx = s.feed("gwip");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.text(), "one two three", "no leaked motion characters");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = shipped("l1\nl2\nl3");
+    assert_eq!(
+        commands(&s.feed("gww")),
+        vec!["lsp.format"],
+        "gw doubles like gqq"
+    );
+
+    // Visual `gw` formats the selection and returns to Normal.
+    let mut s = shipped("one two three");
+    let fx = s.feed("viwgw");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.mode(), Mode::Normal);
     assert_eq!(s.text(), "one two three");
 }
 

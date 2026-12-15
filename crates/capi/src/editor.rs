@@ -1375,15 +1375,18 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
         }
     }
     // Highlight only the covered range from the committed tree.
+    // Go through the session cache (head == committed here) so
+    // the spans survive into the next edit's issuance serve —
+    // highlighting directly left the cache empty and the first
+    // edit after open/reseed served no colours at all (#604).
     let spans = {
         let session = state
             .syntax_session
-            .as_ref()
+            .as_mut()
             .expect("session present after sync");
-        let (Some(tree), Some(source)) = (session.committed_tree(), session.committed_source())
-        else {
+        if session.committed_tree().is_none() || session.committed_source().is_none() {
             return;
-        };
+        }
         let buffer = state.editor.buffer();
         let start_char = buffer.line_start_char(covered_start);
         let end_char = if covered_end >= buffer.line_count() {
@@ -1392,7 +1395,7 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
             buffer.line_start_char(covered_end)
         };
         let byte_range = buffer.char_to_byte(start_char)..buffer.char_to_byte(end_char);
-        session.highlighter().highlight(tree, source, byte_range)
+        session.highlight_viewport(byte_range)
     };
     state
         .editor
@@ -2894,6 +2897,26 @@ fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> Kestrel
         return KestrelStatus::InvalidArgument;
     };
     bridge.vim_mut().set_filename(name);
+    KestrelStatus::Ok
+}
+
+fn vim_set_workspace_root_impl(ed: *mut KestrelEditor, root: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `root` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(root) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let root = valid.to_owned();
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_workspace_root(root);
     KestrelStatus::Ok
 }
 
@@ -4401,6 +4424,23 @@ pub unsafe extern "C" fn kestrel_editor_vim_set_filename(
     name: *const c_char,
 ) -> KestrelStatus {
     guard_status(|| vim_set_filename_impl(ed, name))
+}
+
+/// Sets the workspace root on the editor's Vim engine, used to
+/// resolve `gf` file names when the buffer filename has no
+/// directory component (#531). An empty string clears it.
+/// Reports [`KestrelStatus::InvalidArgument`] when Vim mode is
+/// disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `root` must
+/// be a valid NUL-terminated string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_workspace_root(
+    ed: *mut KestrelEditor,
+    root: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| vim_set_workspace_root_impl(ed, root))
 }
 
 /// Sets the full-page line count for `<C-f>`/`<C-b>` (half-page
@@ -7047,6 +7087,38 @@ BUILD FAILED in 2s\n";
     }
 
     #[test]
+    fn first_frame_after_edit_keeps_surviving_highlight_colours() {
+        // Regression (#604): the synchronous highlight path must
+        // populate the session cache, or the first edit after
+        // open serves an empty cache and every colour vanishes
+        // until the background reparse commits.
+        let ed = unsafe { kestrel_editor_open(c"public final class Day01 { }".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(before >= 10, "keywords coloured after open: {before}");
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"x ".as_ptr()),
+                KestrelStatus::Ok
+            );
+            // The issuance frame dispatches the background reparse
+            // inside this very refresh, so it deterministically
+            // serves the edit-invalidated cache: keywords away
+            // from the edit (`final`, `class`, shifted) survive.
+            let issuance = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(
+                issuance > 0,
+                "surviving keywords stay coloured while reparse is pending: {before} -> {issuance}"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
     fn set_language_highlights_viewport_after_scrolling_outside_initial_coverage() {
         // Issue #407: only the viewport ± margin is highlighted per
         // frame, so scrolling far past the initial coverage must
@@ -7603,6 +7675,62 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
             assert_eq!(ffi_editor_text(ed), "x = 1");
             assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_gf_open_file_effect_through_editor_c_abi() {
+        // #531: on the editor path, `gf` retains an `open_file`
+        // effect drained via `kestrel_editor_vim_effects`, with
+        // the path resolved against the buffer filename's
+        // directory (set through the same filename surface).
+        let ed = unsafe { kestrel_editor_open(c"see Main.java here".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            // Disabled / null errors mirror the filename setter.
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, c"/aoc".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(std::ptr::null_mut(), c"/aoc".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_filename(ed, c"/aoc/src/Day01.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, c"/aoc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"w".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gf".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "see Main.java here");
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                drained.contains("\"kind\":\"open_file\"")
+                    && drained.contains("\"path\":\"/aoc/src/Main.java\"")
+                    && drained.contains("\"raw\":\"Main.java\""),
+                "{drained}"
+            );
+            // Drained: a second call is empty.
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(take_ffi_string(&out), "[]");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

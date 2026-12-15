@@ -138,7 +138,11 @@ remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
 symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
 byte-exact (line endings never normalised; existing permissions preserved;
 a read-only file refuses the save with `PermissionDenied` and is left
-untouched, issue #504).
+untouched, issue #504). Traversal through a dangling symlink component
+(`..` or any further component after it) fails with `FsErrorKind::NotFound`,
+matching the OS's ENOENT instead of lexically popping the link name onto a
+sibling file (issue #587); paths that merely end at a dangling symlink keep
+the #507/#567 behaviour.
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
 API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
@@ -1011,14 +1015,30 @@ one key-sequence replay engine on top:
   `ignorecase`/`smartcase`/`wrapscan`/`hlsearch`/`incsearch`,
   `n`/`N` following the last search direction (IdeaVim's LazyVim
   remap in #96 layers on top), `*`/`#`, and search history.
-- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
+- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:bd[elete][!] [name]`
+  (#532: the leading count/range addresses *buffer numbers*, not
+  lines, and the name argument is carried verbatim — both surface
+  as the typed `BufferDelete` effect for the shell, which owns the
+  buffer list and resolves E94/E516/E89; at the C API it encodes as
+  `command`/`buffer.close` with additive `buffer`/`range`/`name`/
+  `force` fields, plain `:bd` unchanged), `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
   addresses and ranges — numeric, mark (`'a`, `` `a ``, `'<,'>`, `''`,
   #417), and Vim-regex pattern (`/pat/`, `?pat?`, #421) — plus `:noh`.
   File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer
   (bare `:set` lists current values and `:set opt?` queries one
-  option, #353).
+  option, #353). `gf`/`gF` (#531) return `VimEffect::OpenFile
+  { path, raw }`: the file name under the cursor (Vim `isfname`
+  chars, so `src/Main.java` comes back whole) resolved lexically
+  against the current file's directory, else the workspace root
+  (`VimState::set_workspace_root`, C API
+  `kestrel_vim_set_workspace_root` /
+  `kestrel_editor_vim_set_workspace_root`); `raw` is the name as
+  written for the shell's workspace-root fallback, `~/…` passes
+  through for the shell to expand, and no name under the cursor
+  yields an `E447` message. The shell opens `path` (same plumbing
+  as `:e`) and reports open failures itself.
 - `sneak` (#209): two-character jump (`s{aa}`/`S{aa}`, `;`/`,`
   repeat) gated by `VimState::set_sneak` — the future `set sneak`
   option (#96) calls it; off by default so `s`/`S` keep their

@@ -1,5 +1,6 @@
 //! `:` ex commands: parsing and execution for the common set
-//! (`:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags, `:<line>`, `:noh`,
+//! (`:w`, `:q`, `:wq`/`:x`, `:e`, `:bd[elete][!] [name]` (#532),
+//! `:s///` with flags, `:<line>`, `:noh`,
 //! `:d`, `:g`/`:v` with pure-ex inner commands, and `:normal` parsing —
 //! `:normal` and `:g` with a `:normal` inner run in the VimState replay
 //! layer, which feeds keys; [`execute_ex`] reports those as E492).
@@ -241,25 +242,45 @@ fn pattern_address_line(
             );
             Ok(li)
         }
-        None => Err(if wrapscan {
-            format!("E486: Pattern not found: {effective}")
-        } else if backward {
-            format!("E384: Search hit TOP without match for: {effective}")
-        } else {
-            format!("E385: Search hit BOTTOM without match for: {effective}")
-        }),
+        None => {
+            // Vim stores the pattern in @/ even when it is not
+            // found, so a following empty pattern reuses it
+            // (issue #599).
+            let _ = search.set_pattern(
+                &effective,
+                if backward {
+                    SearchDirection::Backward
+                } else {
+                    SearchDirection::Forward
+                },
+            );
+            Err(if wrapscan {
+                format!("E486: Pattern not found: {effective}")
+            } else if backward {
+                format!("E384: Search hit TOP without match for: {effective}")
+            } else {
+                format!("E385: Search hit BOTTOM without match for: {effective}")
+            })
+        }
     }
 }
 
 /// Resolves one address expression against the buffer lines,
-/// pattern-aware (see [`pattern_address_line`]). Non-pattern bases
-/// go through the legacy [`LineExpr::resolve`] with the `E20` check.
+/// pattern-aware (see [`pattern_address_line`]). Pattern bases
+/// clamp their offsets into the buffer (Vim-probed: even with a
+/// command, `:/pat/+999d` deletes the last line). Non-pattern
+/// bases are checked instead of clamped (issue #598): a result
+/// below line 0 — 1-based line 0 itself is legal and means the
+/// first line — is always `E16`, and overflow above the last
+/// line is `E16` too unless `clamp_overflow` (bare goto, where
+/// Vim clamps).
 fn resolve_expr_aware(
     expr: &LineExpr,
     cursor_line: usize,
     lines: &[String],
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
+    clamp_overflow: bool,
 ) -> Result<usize, String> {
     match &expr.base {
         LineBase::Pattern { pattern, backward } => {
@@ -273,17 +294,61 @@ fn resolve_expr_aware(
             if expr.missing_mark(mark_lines).is_some() {
                 return Err("E20: Mark not set".into());
             }
-            Ok(expr.resolve(cursor_line, lines.len(), mark_lines))
+            resolve_nonpattern_checked(expr, cursor_line, lines.len(), mark_lines, clamp_overflow)
         }
     }
 }
 
+/// Checked resolution of a non-pattern address (issue #598).
+/// The arithmetic is 1-based in spirit: base and offset combine
+/// into a 0-based value where `-1` is Vim's legal line 0 (the
+/// first line); anything below that, or above the last line
+/// when `clamp_overflow` is false, is `E16: Invalid range`.
+/// Mark bases are clamped into the buffer first (a stale mark
+/// past EOF resolves to the last line until marks track edits,
+/// issue #575), then the offset is checked like any other.
+fn resolve_nonpattern_checked(
+    expr: &LineExpr,
+    cursor_line: usize,
+    line_count: usize,
+    mark_lines: &[(char, usize)],
+    clamp_overflow: bool,
+) -> Result<usize, String> {
+    let last = line_count.saturating_sub(1) as i64;
+    let base: i64 = match expr.base {
+        LineBase::Absolute(n) => n as i64 - 1,
+        LineBase::Dollar => last,
+        LineBase::Dot => (cursor_line as i64).min(last),
+        LineBase::Mark(ch) => mark_lines
+            .iter()
+            .find(|(name, _)| *name == ch)
+            .map_or((cursor_line as i64).min(last), |(_, line)| {
+                (*line as i64).clamp(0, last)
+            }),
+        // Pattern bases are handled by the caller.
+        LineBase::Pattern { .. } => (cursor_line as i64).min(last),
+    };
+    let value = base.saturating_add(expr.offset);
+    if value < -1 {
+        return Err("E16: Invalid range".into());
+    }
+    if value > last {
+        return if clamp_overflow {
+            Ok(last.max(0) as usize)
+        } else {
+            Err("E16: Invalid range".into())
+        };
+    }
+    Ok(value.max(0) as usize)
+}
+
 /// Resolves a range pattern-aware. Both ends search independently
 /// from the cursor line (Vim-probed: in `:/aa/,/bb/` the second
-/// address does not start from the first address's line). A
-/// pattern-involving range whose end lands above its start reports
-/// `E493: Backwards range given`; purely numeric/mark ranges keep
-/// the legacy end-ordering of [`AddressRange::resolve`].
+/// address does not start from the first address's line). Vim
+/// auto-swaps backwards ranges of every flavour, pattern
+/// addresses included, so the pair is unordered (issue #599).
+/// Ranges always resolve in command context: out-of-buffer
+/// non-pattern addresses are E16 (issue #598), never clamped.
 fn resolve_range_aware(
     range: &AddressRange,
     cursor_line: usize,
@@ -291,13 +356,8 @@ fn resolve_range_aware(
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
 ) -> Result<(usize, usize), String> {
-    let a = resolve_expr_aware(&range.start, cursor_line, lines, mark_lines, search)?;
-    let b = resolve_expr_aware(&range.end, cursor_line, lines, mark_lines, search)?;
-    let patterned = matches!(range.start.base, LineBase::Pattern { .. })
-        || matches!(range.end.base, LineBase::Pattern { .. });
-    if patterned && b < a {
-        return Err("E493: Backwards range given".into());
-    }
+    let a = resolve_expr_aware(&range.start, cursor_line, lines, mark_lines, search, false)?;
+    let b = resolve_expr_aware(&range.end, cursor_line, lines, mark_lines, search, false)?;
     Ok((a.min(b), a.max(b)))
 }
 
@@ -319,16 +379,27 @@ pub(crate) fn resolve_range_lines(
 
 /// Resolves a single address (standalone pattern goto `:/pat/`)
 /// against `text`/`cursor`; see [`resolve_range_lines`].
+/// `clamp_overflow` selects goto semantics (Vim clamps a bare
+/// goto address to the last line) over command semantics
+/// (`E16`, issue #598); underflow is `E16` either way.
 pub(crate) fn resolve_line_lines(
     expr: &LineExpr,
     text: &str,
     cursor: usize,
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
+    clamp_overflow: bool,
 ) -> Result<usize, String> {
     let lines = buffer_lines(text);
     let cursor_line = line_of_char(text, cursor);
-    resolve_expr_aware(expr, cursor_line, &lines, mark_lines, search)
+    resolve_expr_aware(
+        expr,
+        cursor_line,
+        &lines,
+        mark_lines,
+        search,
+        clamp_overflow,
+    )
 }
 
 /// `:s` flag set.
@@ -384,6 +455,26 @@ pub enum ExCommand {
         /// Optional path (a lone `%` expands to the current file).
         path: Option<String>,
         /// `!` — discard changes without writing.
+        force: bool,
+    },
+    /// `:[range]bd[elete][!] [name]`, `:bd[elete][!] [N]` (#532) —
+    /// unload/delete a buffer. Unlike other ex commands the leading
+    /// address range names *buffer numbers*, not lines: a single
+    /// absolute address is the buffer count (`:2bd`), `N,M`/`%` is a
+    /// buffer-number range, and `.`/`$`/offsets are buffer-relative.
+    /// `name` is the verbatim buffer-name argument (`:bd foo.txt`,
+    /// `:bd 2`, `:bd %`/`#`); resolution (E94/E516/E89) belongs to
+    /// the shell, which owns the buffer list.
+    BufferDelete {
+        /// Leading address range (buffer numbers; see above);
+        /// `None` when no address was typed (current buffer, unless
+        /// `name` selects another).
+        range: Option<AddressRange>,
+        /// Optional buffer-name argument, verbatim after trimming
+        /// surrounding blanks (further arguments stay in the string;
+        /// Vim allows `:bd N1 N2 …`).
+        name: Option<String>,
+        /// `!` — delete even when the target buffer is modified.
         force: bool,
     },
     /// `:s/pat/repl/flags`, with optional address range.
@@ -509,6 +600,17 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
         },
         "e" | "edit" => ExCommand::Edit {
             path: nonempty(args),
+            force,
+        },
+        // Vim `bd[elete]` truncations (#532, Vim-9.1-probed: `bde`,
+        // `bdel`, … all work; bare `b` is `:buffer`, handled
+        // elsewhere/unknown here). The leading address range was
+        // already consumed by `parse_address_range` — for `:bd` it
+        // addresses buffer numbers, not lines, so it is carried
+        // verbatim for the shell to resolve against its buffer list.
+        "bd" | "bde" | "bdel" | "bdele" | "bdelet" | "bdelete" => ExCommand::BufferDelete {
+            range,
+            name: nonempty(args),
             force,
         },
         "noh" | "nohl" | "nohls" | "nohlse" | "nohlsearch" => ExCommand::NoHighlight,
@@ -912,6 +1014,20 @@ pub enum ExEffect {
         /// `!` discards unsaved changes.
         force: bool,
     },
+    /// Delete a buffer (`:bd[elete]`, #532). Carries the parsed
+    /// target verbatim — buffer-number `range` and/or buffer-name
+    /// `name` (both `None` = the current buffer) plus `force` — for
+    /// the shell to resolve against its buffer list (Vim's E94 no
+    /// matching buffer / E516 no buffers deleted / E89 modified
+    /// without `!` outcomes are resolution-time, hence shell-side).
+    BufferDelete {
+        /// Leading buffer-number address range, if typed.
+        range: Option<AddressRange>,
+        /// Verbatim buffer-name argument, if typed.
+        name: Option<String>,
+        /// `!` was given (delete even if modified).
+        force: bool,
+    },
     /// Clear search highlighting (`:noh`).
     ClearHighlight,
 }
@@ -1014,6 +1130,20 @@ pub fn execute_ex(
             }],
             ..ExOutcome::unchanged(text, cursor)
         },
+        ExCommand::BufferDelete { range, name, force } => ExOutcome {
+            // The target (buffer number/range/name) is surfaced
+            // verbatim (#532): this layer owns one buffer snapshot,
+            // not the shell's buffer list, so E94/E516/E89 and the
+            // "current buffer" fallback resolve shell-side. Never
+            // silently retarget a named/numbered deletion onto the
+            // current buffer.
+            effects: vec![ExEffect::BufferDelete {
+                range: range.clone(),
+                name: name.clone(),
+                force: *force,
+            }],
+            ..ExOutcome::unchanged(text, cursor)
+        },
         ExCommand::Edit { path, force } => {
             let path = path.as_deref().map(|p| {
                 if p == "%" {
@@ -1042,7 +1172,7 @@ pub fn execute_ex(
                 // Pattern-aware (also sets @/ for pattern
                 // addresses); non-pattern bases resolve exactly
                 // as before.
-                match resolve_line_lines(expr, text, cursor, ctx.marks, search) {
+                match resolve_line_lines(expr, text, cursor, ctx.marks, search, true) {
                     Ok(li) => {
                         let ranges = line_ranges(&chars_all);
                         ExOutcome {
@@ -1215,9 +1345,18 @@ fn execute_move_copy(
     // `0` is the top of the buffer (`pos = 0`), which the 0-based
     // resolver cannot express, so it is computed directly.
     let pos: i64 = if matches!(dest.base, LineBase::Absolute(0)) {
-        dest.offset
+        // Checked like every other command address (issue #636):
+        // the 1-based value must stay within `[0, len]` (`0` is the
+        // top, `len` is after the last line). The direct computation
+        // used to skip this and the clamp below silently clamped
+        // `0-1` to the top and `0+999` to the bottom.
+        let value = dest.offset;
+        if value < 0 || value > ranges.len() as i64 {
+            return failed("E16: Invalid range".into());
+        }
+        value
     } else {
-        match resolve_line_lines(dest, text, cursor, ctx.marks, search) {
+        match resolve_line_lines(dest, text, cursor, ctx.marks, search, false) {
             Ok(line) => line as i64 + 1,
             Err(e) => return failed(e),
         }
@@ -1313,6 +1452,24 @@ fn execute_global(
     ctx: &ExContext<'_>,
     confirm: &mut dyn FnMut(usize, &str, &str) -> bool,
 ) -> ExOutcome {
+    // Vim resolves the range BEFORE the :g pattern replaces
+    // @/: an empty // in the range reuses the preset pattern,
+    // and an empty :g pattern reuses whatever pattern the
+    // range just set (issue #599).
+    let chars0: Vec<char> = text.chars().collect();
+    let ranges0 = line_ranges(&chars0);
+    let (first, last) = match range {
+        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return ExOutcome {
+                    message: Some(e),
+                    ..ExOutcome::unchanged(text, cursor)
+                };
+            }
+        },
+        None => (0, ranges0.len() - 1),
+    };
     let pattern_eff = if pattern.is_empty() {
         search.pattern().to_string()
     } else {
@@ -1334,22 +1491,9 @@ fn execute_global(
             };
         }
     };
-    // Vim: `:g` sets the search pattern (probed via getreg('/')).
+    // Vim: `:g` sets the search pattern (probed via getreg('/')),
+    // after the range has resolved (issue #599).
     let _ = search.set_pattern(&pattern_eff, SearchDirection::Forward);
-    let chars0: Vec<char> = text.chars().collect();
-    let ranges0 = line_ranges(&chars0);
-    let (first, last) = match range {
-        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
-            Ok(pair) => pair,
-            Err(e) => {
-                return ExOutcome {
-                    message: Some(e),
-                    ..ExOutcome::unchanged(text, cursor)
-                };
-            }
-        },
-        None => (0, ranges0.len() - 1),
-    };
     let matched: Vec<usize> = (first..=last)
         .filter(|&li| {
             let line: String = chars0[ranges0[li].0..ranges0[li].1].iter().collect();
@@ -1947,6 +2091,160 @@ mod tests {
     }
 
     #[test]
+    fn buffer_delete_parses_count_name_force_and_abbreviations() {
+        // #532 (Vim 9.1 probed): bare :bd targets the current buffer.
+        assert_eq!(
+            parse_ex(":bd").unwrap(),
+            ExCommand::BufferDelete {
+                range: None,
+                name: None,
+                force: false,
+            }
+        );
+        assert_eq!(
+            parse_ex(":bdelete").unwrap(),
+            ExCommand::BufferDelete {
+                range: None,
+                name: None,
+                force: false,
+            }
+        );
+        // `bd[elete]` truncations all parse (bare `b` does not).
+        for abbrev in ["bde", "bdel", "bdele", "bdelet"] {
+            assert!(
+                matches!(parse_ex(abbrev).unwrap(), ExCommand::BufferDelete { .. }),
+                "{abbrev}"
+            );
+        }
+        assert!(matches!(parse_ex(":b").unwrap(), ExCommand::Unknown { .. }));
+        // Leading count: the address parser's range carries the
+        // buffer number (start == end for a single address). This
+        // used to fall through to Unknown -> E492.
+        assert!(matches!(
+            parse_ex(":2bdelete").unwrap(),
+            ExCommand::BufferDelete {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Absolute(2),
+                        offset: 0,
+                    },
+                    end: LineExpr {
+                        base: LineBase::Absolute(2),
+                        offset: 0,
+                    },
+                }),
+                name: None,
+                force: false,
+            }
+        ));
+        // Buffer-number ranges and `%` parse as ranges too.
+        assert!(matches!(
+            parse_ex(":1,3bd").unwrap(),
+            ExCommand::BufferDelete {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Absolute(1),
+                        ..
+                    },
+                    end: LineExpr {
+                        base: LineBase::Absolute(3),
+                        ..
+                    },
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_ex(":%bd").unwrap(),
+            ExCommand::BufferDelete {
+                range: Some(AddressRange {
+                    end: LineExpr {
+                        base: LineBase::Dollar,
+                        ..
+                    },
+                    ..
+                }),
+                ..
+            }
+        ));
+        // Name argument, kept verbatim (never silently dropped).
+        assert_eq!(
+            parse_ex(":bd foo.txt").unwrap(),
+            ExCommand::BufferDelete {
+                range: None,
+                name: Some("foo.txt".to_string()),
+                force: false,
+            }
+        );
+        // A numeric argument stays a name string; the shell resolves
+        // buffer-number-or-name (Vim's own ambiguity there).
+        assert!(matches!(
+            parse_ex(":bd 2").unwrap(),
+            ExCommand::BufferDelete {
+                name: Some(ref n),
+                ..
+            } if n == "2"
+        ));
+        // `!` forces, with count and/or name alongside.
+        assert_eq!(
+            parse_ex(":bd! foo.txt").unwrap(),
+            ExCommand::BufferDelete {
+                range: None,
+                name: Some("foo.txt".to_string()),
+                force: true,
+            }
+        );
+        assert!(matches!(
+            parse_ex(":2bdelete! foo.txt").unwrap(),
+            ExCommand::BufferDelete {
+                name: Some(ref n),
+                force: true,
+                range: Some(_),
+            } if n == "foo.txt"
+        ));
+        // Regression: a bare address is still a goto, not a :bd.
+        assert!(matches!(parse_ex(":2").unwrap(), ExCommand::GotoLine(_)));
+    }
+
+    #[test]
+    fn buffer_delete_executes_as_typed_effect() {
+        // #532: the executor surfaces the target for the shell;
+        // text/cursor are untouched and no E492 is reported. The
+        // named form must NOT degrade to a bare current-buffer
+        // delete (the old placeholder behaviour).
+        let out = run("hello", ":bd foo.txt");
+        assert_eq!(out.text, "hello");
+        assert_eq!(out.message, None);
+        assert_eq!(
+            out.effects,
+            vec![ExEffect::BufferDelete {
+                range: None,
+                name: Some("foo.txt".to_string()),
+                force: false,
+            }]
+        );
+        let out = run("hello", ":2bd");
+        assert_eq!(out.message, None);
+        assert!(matches!(
+            out.effects.as_slice(),
+            [ExEffect::BufferDelete {
+                range: Some(_),
+                name: None,
+                force: false,
+            }]
+        ));
+        let out = run("hello", ":bd");
+        assert_eq!(
+            out.effects,
+            vec![ExEffect::BufferDelete {
+                range: None,
+                name: None,
+                force: false,
+            }]
+        );
+    }
+
+    #[test]
     fn unknown_and_bad_flags_error() {
         let out = run("x", ":frobnicate");
         assert_eq!(
@@ -2245,13 +2543,105 @@ mod tests {
     }
 
     #[test]
-    fn pattern_backwards_range_errors() {
-        // Vim-probed: E493 (the typed command trails the message in
-        // real Vim; this layer reports the bare form).
+    fn pattern_backwards_range_swaps() {
+        // Regression (#599): Vim auto-swaps backwards pattern
+        // ranges exactly like numeric ones; there is no E493.
         let text = "aa\nbb\ncc\ndd\nee\nff";
-        let (out, _) = run_search(text, ":/ff/,/bb/s/x/y/", 0, SearchOptions::default(), None);
-        assert_eq!(out.message.as_deref(), Some("E493: Backwards range given"));
+        let (out, _) = run_search(text, ":/ff/,/bb/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.message, None);
+        assert_eq!(out.text, "aa");
+    }
+
+    #[test]
+    fn global_resolves_range_before_setting_its_pattern() {
+        // Regression (#599): Vim resolves the :g range first
+        // (an empty // reuses the preset @/), then sets @/ to
+        // the :g pattern. Setting @/ first resolved // against
+        // cc and deleted the wrong line.
+        let text = "aa x\nbb x\ncc x\ndd x";
+        let (out, search) = run_search(text, "://g/cc/d", 0, SearchOptions::default(), Some("bb"));
         assert_eq!(out.text, text);
+        assert_eq!(search.pattern(), "cc");
+        // Empty :g pattern reuses the pattern the range set.
+        let (out, search) = run_search(text, ":/aa/g//d", 0, SearchOptions::default(), Some("bb"));
+        assert_eq!(out.text, "bb x\ncc x\ndd x");
+        assert_eq!(search.pattern(), "aa");
+    }
+
+    #[test]
+    fn failed_pattern_address_sets_search_pattern() {
+        // Regression (#599): Vim stores the pattern in @/ even
+        // when it is not found, so a following // reuses it
+        // (and fails the same way) instead of the older preset.
+        let text = "l1\nl2\nl3\nl4\nl5";
+        let (out, search) = run_search(text, ":/zz/", 0, SearchOptions::default(), Some("l2"));
+        assert_eq!(out.message.as_deref(), Some("E486: Pattern not found: zz"));
+        assert_eq!(search.pattern(), "zz");
+    }
+
+    #[test]
+    fn pattern_address_smartcase_counts_non_ascii_uppercase() {
+        // Regression (#599): É is uppercase for smartcase, so
+        // the address is case-sensitive and wraps back to its
+        // own line instead of the lowercase match above it.
+        let text = "éclair\nÉclair\nzz";
+        let options = SearchOptions {
+            ignorecase: true,
+            smartcase: true,
+            ..SearchOptions::default()
+        };
+        let (out, _) = run_search(text, ":/É/", 7, options, None);
+        assert_eq!(out.cursor, 7);
+    }
+
+    #[test]
+    fn out_of_range_command_addresses_error_e16() {
+        // Regression (#598): a command-following address outside the
+        // buffer is E16 in Vim, not a silent clamp to the edge line
+        // (`:1,999d` used to delete the whole buffer).
+        let five = "l1\nl2\nl3\nl4\nl5";
+        for cmd in [":1,999d", ":999d", ":$+1d", ":2m999", ":999s/l5/L5/"] {
+            let out = run(five, cmd);
+            assert_eq!(out.text, five, "{cmd}");
+            assert_eq!(out.message.as_deref(), Some("E16: Invalid range"), "{cmd}");
+        }
+        // The typed-count prefill shape `2:s/...` on the last line
+        // (`. , .+1`) errors the same way instead of substituting it.
+        let (out, _) = run_search(five, ":.+1s/l5/L5/", 12, SearchOptions::default(), None);
+        assert_eq!(out.text, five);
+        assert_eq!(out.message.as_deref(), Some("E16: Invalid range"));
+    }
+
+    #[test]
+    fn zero_and_offset_addresses_at_the_edge_stay_legal() {
+        // Result exactly line 0 (1-based) is legal in Vim: `:1-1d`
+        // and `:0d` both address the first line.
+        let five = "l1\nl2\nl3\nl4\nl5";
+        assert_eq!(run(five, ":1-1d").text, "l2\nl3\nl4\nl5");
+        assert_eq!(run(five, ":0d").text, "l2\nl3\nl4\nl5");
+    }
+
+    #[test]
+    fn pattern_address_offsets_still_clamp() {
+        // Vim clamps pattern-base offsets even with a command.
+        let text = "l1\nl2 foo\nl3\nl4\nl5";
+        assert_eq!(run(text, ":/foo/+999d").text, "l1\nl2 foo\nl3\nl4");
+    }
+
+    #[test]
+    fn goto_overflow_clamps_but_underflow_errors() {
+        // Bare goto: overflow clamps to the last line in Vim, but
+        // underflow below line 0 is E16 (no move).
+        let five = "l1\nl2\nl3\nl4\nl5";
+        let out = run(five, ":999");
+        assert_eq!(out.message, None);
+        assert_eq!(out.cursor, 12);
+        for cmd in [":1-2", ":-5"] {
+            let out = run(five, cmd);
+            assert_eq!(out.text, five, "{cmd}");
+            assert_eq!(out.cursor, 0, "{cmd}");
+            assert_eq!(out.message.as_deref(), Some("E16: Invalid range"), "{cmd}");
+        }
     }
 
     #[test]
@@ -2406,6 +2796,20 @@ mod tests {
         let out = run("a\nb\nc\nd", ":2,3m0");
         assert_eq!(out.text, "b\nc\na\nd");
         assert_eq!(out.cursor, 0);
+        // Offsets on address 0 go through the same E16 check as
+        // every other command address (issue #636): `0-1` and
+        // `0+999` used to clamp silently to the edges.
+        for cmd in [":2m0-1", ":1m0+999", ":1t0-1", ":1t0+999"] {
+            let out = run("a\nb\nc\nd", cmd);
+            assert_eq!(out.text, "a\nb\nc\nd", "{cmd}");
+            assert_eq!(out.message.as_deref(), Some("E16: Invalid range"), "{cmd}");
+        }
+        // ...while in-range 0 offsets land exactly where the
+        // equivalent plain address would (`0+1` == line 1).
+        let out = run("a\nb\nc\nd", ":3m0+1");
+        assert_eq!(out.text, "a\nc\nb\nd");
+        let out = run("a\nb\nc\nd", ":1t0+4");
+        assert_eq!(out.text, "a\nb\nc\nd\na");
         // Into itself: E134, unchanged.
         let out = run("a\nb\nc\nd", ":2,3m2");
         assert_eq!(out.text, "a\nb\nc\nd");
