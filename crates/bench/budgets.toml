@@ -329,3 +329,11 @@ max_ns_per_iter = 2000000
 [[bench]]
 name = "vim/percent_count_100k_lines"
 max_ns_per_iter = 25000000
+
+[[bench]]
+name = "vim/operator_delete_word"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "vim/visual_block_delete"
+max_ns_per_iter = 100000

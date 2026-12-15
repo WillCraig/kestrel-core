@@ -23,6 +23,8 @@ use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
+use kestrel_vim::operator::{apply_operator_motion, Operator};
+use kestrel_vim::visual::{apply_visual_operator, VisualKind, VisualState};
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -855,6 +857,28 @@ fn vim_benches(c: &mut Criterion) {
     });
     c.bench_function("vim/percent_count_100k_lines", |b| {
         b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::Percent, 50), &mut ctx))
+    });
+    // Operator/visual layers (issue #52) on short, realistic lines.
+    let small = "hello world\nfoo bar baz\nthe quick brown fox\njumps over\n".repeat(4);
+    c.bench_function("vim/operator_delete_word", |b| {
+        b.iter(|| {
+            let mut op_ctx = MotionContext::default();
+            apply_operator_motion(
+                black_box(&small),
+                0,
+                Operator::Delete,
+                spec(Motion::WordForward, 0),
+                &mut op_ctx,
+                4,
+            )
+        })
+    });
+    c.bench_function("vim/visual_block_delete", |b| {
+        b.iter(|| {
+            let state = VisualState::new(VisualKind::Block, 0);
+            let sel = state.selection(black_box(&small), 30);
+            apply_visual_operator(&small, &sel, Operator::Delete, 4)
+        })
     });
 }
 

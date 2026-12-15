@@ -1,0 +1,505 @@
+//! Visual selections: charwise (`v`), linewise (`V`) and blockwise
+//! (`<C-V>`) ranges, and applying operators over them.
+//!
+//! The blockwise selection is the multi-cursor surface of this crate:
+//! [`VisualState::selections`] returns one char range per line, which
+//! the editor maps one-to-one onto its multi-cursor `SelectionSet`
+//! (the iPad shell draws one caret/selection per range). Blockwise
+//! delete/change/yank operate on exactly those per-line segments, so
+//! block editing and multi-cursor editing cannot drift apart.
+//!
+//! Semantics follow Vim 9.1 `visual` mode as probed against a real Vim:
+//!
+//! * Charwise visual selection includes both endpoints (the anchor and
+//!   the cursor character), whether the cursor is before or after the
+//!   anchor.
+//! * Linewise selection covers whole lines.
+//! * Blockwise selection is the rectangle between the anchor and cursor
+//!   columns over the spanned lines; lines shorter than the rectangle
+//!   contribute an empty segment (or, with `$`, everything to their last
+//!   character). `$` in block mode stretches the rectangle to end-of-line
+//!   on every line ([`VisualState::to_eol`]) until a horizontal motion
+//!   clears it.
+//! * Indent (`>`/`<`) in block mode shifts each selected line at the
+//!   block's left column, not at column 0.
+//! * `gv` reselects the last visual range: the state layer stores the
+//!   [`VisualSelection`] (or its endpoints) when leaving visual mode.
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_vim::visual::{VisualKind, VisualState};
+//!
+//! let text = "abcd\nefgh\nijkl";
+//! // Anchor at offset 0 ('a'), cursor moved to offset 7 ('g'): the
+//! // block covers columns 0..=2 on lines 1-2.
+//! let state = VisualState::new(VisualKind::Block, 0);
+//! let sel = state.selection(text, 7);
+//! let ranges: Vec<(usize, usize)> = sel.ranges.iter().map(|r| (r.start, r.end)).collect();
+//! assert_eq!(ranges, vec![(0, 3), (5, 8)]);
+//! ```
+
+use crate::operator::{apply_operator, change_linewise, OpRange, Operator, RangeKind};
+use crate::register::{splice, RegisterContent};
+use crate::text::*;
+
+/// The shape of a visual selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualKind {
+    /// `v` — characterwise, both endpoints inclusive.
+    Char,
+    /// `V` — whole lines.
+    Line,
+    /// `<C-V>` — rectangular block (see module docs).
+    Block,
+}
+
+/// A live visual selection: anchor fixed, head at the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualState {
+    /// Which visual mode is active.
+    pub kind: VisualKind,
+    /// Char offset where the selection started (the fixed end).
+    pub anchor: usize,
+    /// Blockwise `$`: extend the rectangle to end-of-line on each line.
+    /// Set when a `LineEnd` motion lands in block mode, cleared by
+    /// horizontal motions.
+    pub to_eol: bool,
+}
+
+impl VisualState {
+    /// Starts a selection of `kind` anchored at `anchor`.
+    pub fn new(kind: VisualKind, anchor: usize) -> Self {
+        Self {
+            kind,
+            anchor,
+            to_eol: false,
+        }
+    }
+
+    /// The current selection for a head (cursor) at `head` in `text`.
+    pub fn selection(&self, text: &str, head: usize) -> VisualSelection {
+        selection_range(text, self.anchor, head, self.kind, self.to_eol)
+    }
+
+    /// Per-line selection ranges for the editor's multi-cursor model:
+    /// one range per segment — a single range for char/line visual, one
+    /// range per line for blockwise. Ranges are `(start, end)` char
+    /// offsets with `end` exclusive, sorted ascending, non-overlapping;
+    /// empty block segments on short lines are included (start == end)
+    /// so row alignment is preserved.
+    pub fn selections(&self, text: &str, head: usize) -> Vec<std::ops::Range<usize>> {
+        self.selection(text, head).ranges
+    }
+}
+
+/// A computed visual selection over a specific text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualSelection {
+    /// The visual mode that produced it.
+    pub kind: VisualKind,
+    /// Segment ranges (one for char/line, one per line for block).
+    pub ranges: Vec<std::ops::Range<usize>>,
+    /// Left column of a block selection, in chars.
+    pub block_left: usize,
+    /// Right column (inclusive) of a block selection, in chars.
+    pub block_right: usize,
+    /// Whether `$` stretched this block to end-of-line.
+    pub to_eol: bool,
+}
+
+impl VisualSelection {
+    /// Whether this is a blockwise selection.
+    pub fn is_block(&self) -> bool {
+        self.kind == VisualKind::Block
+    }
+
+    /// The single range for char/line selections, as an [`OpRange`].
+    /// For block selections this is the bounding linewise range and is
+    /// only meaningful for line-oriented operators; prefer
+    /// [`Self::ranges`] for block work.
+    pub fn op_range(&self, chars: &[char]) -> OpRange {
+        match self.kind {
+            VisualKind::Char => OpRange {
+                start: self.ranges[0].start,
+                end: self.ranges[0].end,
+                kind: RangeKind::Charwise,
+            },
+            VisualKind::Line => OpRange {
+                start: self.ranges[0].start,
+                end: self.ranges[0].end,
+                kind: RangeKind::Linewise,
+            },
+            VisualKind::Block => {
+                let first_line = line_of(chars, self.ranges[0].start);
+                let last_line = line_of(
+                    chars,
+                    self.ranges[self.ranges.len() - 1].end.saturating_sub(1),
+                );
+                let ranges = line_ranges(chars);
+                OpRange {
+                    start: ranges[first_line].0,
+                    end: ranges[last_line].1,
+                    kind: RangeKind::Linewise,
+                }
+            }
+        }
+    }
+
+    /// The register payload for yank/delete/change over this selection.
+    pub fn content(&self, text: &str) -> RegisterContent {
+        let chars = to_chars(text);
+        match self.kind {
+            VisualKind::Char => {
+                RegisterContent::charwise(slice_to_string(&chars, self.ranges[0].clone()))
+            }
+            VisualKind::Line => {
+                RegisterContent::linewise(slice_to_string(&chars, self.ranges[0].clone()))
+            }
+            VisualKind::Block => {
+                let rows: Vec<String> = self
+                    .ranges
+                    .iter()
+                    .map(|r| slice_to_string(&chars, r.clone()))
+                    .collect();
+                let width = if self.to_eol {
+                    rows.iter().map(|r| r.chars().count()).max().unwrap_or(0)
+                } else {
+                    self.block_right + 1 - self.block_left
+                };
+                RegisterContent::blockwise(&rows, width)
+            }
+        }
+    }
+}
+
+/// Computes the selection between `anchor` and `head` (both char
+/// offsets) in `text`.
+#[allow(clippy::single_range_in_vec_init)] // one range per segment, uniform with Block
+pub fn selection_range(
+    text: &str,
+    anchor: usize,
+    head: usize,
+    kind: VisualKind,
+    to_eol: bool,
+) -> VisualSelection {
+    let chars = to_chars(text);
+    let anchor = clamp_normal_cursor(chars.len(), anchor);
+    let head = clamp_normal_cursor(chars.len(), head);
+    match kind {
+        VisualKind::Char => {
+            let (lo, hi) = (anchor.min(head), anchor.max(head));
+            VisualSelection {
+                kind,
+                ranges: vec![lo..hi + 1],
+                block_left: col_of(&chars, lo),
+                block_right: col_of(&chars, hi),
+                to_eol: false,
+            }
+        }
+        VisualKind::Line => {
+            let ranges = line_ranges(&chars);
+            let (lo, hi) = (line_of(&chars, anchor), line_of(&chars, head));
+            let (first, last) = (lo.min(hi), lo.max(hi));
+            VisualSelection {
+                kind,
+                ranges: vec![ranges[first].0..ranges[last].1],
+                block_left: 0,
+                block_right: 0,
+                to_eol: false,
+            }
+        }
+        VisualKind::Block => {
+            let ranges = line_ranges(&chars);
+            let (ca, ch) = (col_of(&chars, anchor), col_of(&chars, head));
+            let (left, right) = (ca.min(ch), ca.max(ch));
+            let (la, lh) = (line_of(&chars, anchor), line_of(&chars, head));
+            let (first, last) = (la.min(lh), la.max(lh));
+            let mut segs = Vec::new();
+            for &(ls, le) in &ranges[first..=last] {
+                let start = (ls + left).min(le);
+                let end = if to_eol {
+                    le
+                } else {
+                    (ls + right + 1).min(le).max(start)
+                };
+                segs.push(start..end);
+            }
+            VisualSelection {
+                kind,
+                ranges: segs,
+                block_left: left,
+                block_right: right,
+                to_eol,
+            }
+        }
+    }
+}
+
+/// The result of applying an operator to a visual selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualOutcome {
+    /// New buffer text.
+    pub text: String,
+    /// New cursor (char offset).
+    pub cursor: usize,
+    /// Register payload for delete/change/yank.
+    pub content: Option<RegisterContent>,
+    /// Whether Insert mode follows (`c` over a selection).
+    pub enter_insert: bool,
+    /// Whether the text changed.
+    pub changed: bool,
+}
+
+/// Applies `op` to every segment of `sel` (bottom-up, so offsets stay
+/// valid). For char/line selections this delegates to
+/// [`apply_operator`]; for block selections each per-line segment is
+/// operated on — which is exactly the multi-cursor edit the editor
+/// performs for the same ranges.
+pub fn apply_visual_operator(
+    text: &str,
+    sel: &VisualSelection,
+    op: Operator,
+    shiftwidth: usize,
+) -> VisualOutcome {
+    if !sel.is_block() {
+        let chars = to_chars(text);
+        let range = sel.op_range(&chars);
+        if op == Operator::Change && range.kind == RangeKind::Linewise {
+            let content = sel.content(text);
+            let mut owned = chars.clone();
+            let cur = change_linewise(&mut owned, range);
+            return VisualOutcome {
+                text: owned.iter().collect(),
+                cursor: cur,
+                content: Some(content),
+                enter_insert: true,
+                changed: true,
+            };
+        }
+        let out = apply_operator(text, range.start, op, range, shiftwidth);
+        return VisualOutcome {
+            text: out.text,
+            cursor: out.cursor,
+            content: out.content,
+            enter_insert: out.enter_insert,
+            changed: out.changed,
+        };
+    }
+
+    // Blockwise: gather content first (offsets shift as we edit).
+    let content = match op {
+        Operator::Delete | Operator::Change | Operator::Yank => Some(sel.content(text)),
+        _ => None,
+    };
+    let mut chars = to_chars(text);
+    let mut changed = false;
+    match op {
+        Operator::Yank => VisualOutcome {
+            text: text.to_string(),
+            cursor: sel.ranges[0].start,
+            content,
+            enter_insert: false,
+            changed: false,
+        },
+        Operator::Delete | Operator::Change => {
+            for seg in sel.ranges.iter().rev() {
+                if seg.start < seg.end {
+                    splice(&mut chars, seg.clone(), &[]);
+                    changed = true;
+                }
+            }
+            // Cursor at the block's top-left segment start (clamped):
+            // for `c`, Insert begins there; for `d`, Normal rests there.
+            let lines = line_ranges(&chars);
+            let top_line = line_of(&chars, sel.ranges[0].start.min(chars.len()));
+            let ls = lines.get(top_line).map_or(0, |r| r.0);
+            let cursor = clamp_normal_cursor(
+                chars.len(),
+                (ls + sel.block_left)
+                    .min(lines[top_line].1.max(ls + sel.block_left).min(chars.len())),
+            );
+            VisualOutcome {
+                text: chars.iter().collect(),
+                cursor,
+                content,
+                enter_insert: op == Operator::Change,
+                changed,
+            }
+        }
+        Operator::IndentRight | Operator::IndentLeft => {
+            let sw = shiftwidth.max(1);
+            for seg in sel.ranges.iter().rev() {
+                let ls = line_start(&chars, seg.start);
+                let at = ls + sel.block_left;
+                if at > line_end(&chars, seg.start) && !sel.ranges.is_empty() {
+                    // Line shorter than the block column: Vim pads only
+                    // in `$` blocks; plain blocks leave it alone.
+                    if !sel.to_eol {
+                        continue;
+                    }
+                }
+                if op == Operator::IndentRight {
+                    let indent: Vec<char> = std::iter::repeat_n(' ', sw).collect();
+                    splice(&mut chars, at..at, &indent);
+                    changed = true;
+                } else {
+                    let le = line_end(&chars, seg.start);
+                    let mut cols = 0usize;
+                    let mut end = at;
+                    while end < le && cols < sw {
+                        match chars[end] {
+                            ' ' => {
+                                cols += 1;
+                                end += 1;
+                            }
+                            '\t' => {
+                                cols += sw;
+                                end += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if end > at {
+                        splice(&mut chars, at..end, &[]);
+                        changed = true;
+                    }
+                }
+            }
+            VisualOutcome {
+                text: chars.iter().collect(),
+                cursor: clamp_normal_cursor(chars.len(), sel.ranges[0].start),
+                content: None,
+                enter_insert: false,
+                changed,
+            }
+        }
+        Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
+            for seg in sel.ranges.iter() {
+                for c in &mut chars[seg.clone()] {
+                    *c = map_case(*c, op);
+                    changed = true;
+                }
+            }
+            VisualOutcome {
+                text: chars.iter().collect(),
+                cursor: clamp_normal_cursor(chars.len(), sel.ranges[0].start),
+                content: None,
+                enter_insert: false,
+                changed,
+            }
+        }
+        Operator::Equal => {
+            // Block `=` reindents the spanned lines (linewise).
+            let range = sel.op_range(&chars);
+            let out = apply_operator(text, range.start, Operator::Equal, range, shiftwidth);
+            VisualOutcome {
+                text: out.text,
+                cursor: out.cursor,
+                content: None,
+                enter_insert: false,
+                changed: out.changed,
+            }
+        }
+    }
+}
+
+fn map_case(c: char, op: Operator) -> char {
+    match op {
+        Operator::Lowercase => c.to_lowercase().next().unwrap_or(c),
+        Operator::Uppercase => c.to_uppercase().next().unwrap_or(c),
+        Operator::ToggleCase => {
+            if c.is_lowercase() {
+                c.to_uppercase().next().unwrap_or(c)
+            } else if c.is_uppercase() {
+                c.to_lowercase().next().unwrap_or(c)
+            } else {
+                c
+            }
+        }
+        _ => c,
+    }
+}
+
+/// Builds the blockwise register for a selection — the payload a block
+/// yank/delete stores (rows joined in [`RegisterContent::blockwise`]).
+pub fn block_register(text: &str, sel: &VisualSelection) -> RegisterContent {
+    debug_assert!(sel.is_block());
+    sel.content(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::register::RegisterKind;
+
+    #[test]
+    fn char_selection_inclusive_both_directions() {
+        let sel = selection_range("hello world", 2, 4, VisualKind::Char, false);
+        assert_eq!(sel.ranges, vec![2..5]);
+        let sel = selection_range("hello world", 4, 2, VisualKind::Char, false);
+        assert_eq!(sel.ranges, vec![2..5]);
+    }
+
+    #[test]
+    fn line_selection_whole_lines() {
+        let sel = selection_range("one\ntwo\nthree", 5, 1, VisualKind::Line, false);
+        assert_eq!(sel.ranges, vec![0..7]);
+    }
+
+    #[test]
+    fn block_selection_per_line_ranges() {
+        let text = "abcd\nefgh\nijkl";
+        let state = VisualState::new(VisualKind::Block, 0);
+        let sel = state.selection(text, 7); // line 2, col 2 ('g')
+        assert_eq!(sel.ranges, vec![0..3, 5..8]);
+        // Short line inside the block contributes an empty segment.
+        let sel = selection_range("abcd\ne\nijkl", 0, 9, VisualKind::Block, false);
+        assert_eq!(sel.ranges, vec![0..3, 5..6, 7..10]);
+    }
+
+    #[test]
+    fn block_to_eol_stretches_each_line() {
+        let sel = selection_range("a\nabcd\nab", 0, 7, VisualKind::Block, true);
+        assert_eq!(sel.ranges, vec![0..1, 2..6, 7..9]);
+    }
+
+    #[test]
+    fn block_delete_and_yank_content() {
+        let text = "abcd\nefgh\nijkl";
+        let sel = selection_range(text, 0, 7, VisualKind::Block, false);
+        let out = apply_visual_operator(text, &sel, Operator::Delete, 4);
+        assert_eq!(out.text, "d\nh\nijkl");
+        let content = out.content.unwrap();
+        assert_eq!(content.kind, RegisterKind::Blockwise { width: 3 });
+        assert_eq!(content.text, "abc\nefg");
+        let out = apply_visual_operator(text, &sel, Operator::Yank, 4);
+        assert_eq!(out.text, text);
+    }
+
+    #[test]
+    fn block_indent_at_left_column() {
+        let text = "abcd\nefgh";
+        let sel = selection_range(text, 2, 7, VisualKind::Block, false);
+        let out = apply_visual_operator(text, &sel, Operator::IndentRight, 2);
+        assert_eq!(out.text, "ab  cd\nef  gh");
+    }
+
+    #[test]
+    fn visual_line_delete_content() {
+        let text = "one\ntwo\nthree";
+        let sel = selection_range(text, 0, 5, VisualKind::Line, false);
+        let out = apply_visual_operator(text, &sel, Operator::Delete, 4);
+        assert_eq!(out.text, "three");
+        assert_eq!(out.content.unwrap().kind, RegisterKind::Linewise);
+    }
+
+    #[test]
+    fn visual_char_delete_inclusive() {
+        let text = "hello world";
+        let sel = selection_range(text, 0, 2, VisualKind::Char, false);
+        let out = apply_visual_operator(text, &sel, Operator::Delete, 4);
+        assert_eq!(out.text, "lo world");
+        assert_eq!(out.content.unwrap().text, "hel");
+    }
+}
