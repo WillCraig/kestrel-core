@@ -2389,9 +2389,7 @@ mod tests {
         // empty :s pattern reuses it — not the preset @/='bar'.
         let cmd = parse_ex(":/foo/s//BAZ/").unwrap();
         let mut search = SearchState::default();
-        search
-            .set_pattern("bar", SearchDirection::Forward)
-            .unwrap();
+        search.set_pattern("bar", SearchDirection::Forward).unwrap();
         let ctx = ExContext {
             filename: None,
             modified: false,
@@ -2400,7 +2398,14 @@ mod tests {
         };
         // Cursor on the 'bar' line (char 4); /foo/ lands strictly
         // after it, on line 3.
-        let out = execute_ex("foo\nbar\nfoo", 4, &mut search, &cmd, &ctx, &mut |_, _, _| true);
+        let out = execute_ex(
+            "foo\nbar\nfoo",
+            4,
+            &mut search,
+            &cmd,
+            &ctx,
+            &mut |_, _, _| true,
+        );
         assert_eq!(out.text, "foo\nbar\nBAZ");
         assert_eq!(search.pattern(), "foo");
     }
