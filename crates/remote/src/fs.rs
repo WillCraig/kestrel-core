@@ -249,6 +249,39 @@ fn sync_dir(path: &Path) {
 #[cfg(not(unix))]
 fn sync_dir(_path: &Path) {}
 
+/// Best-effort fsync of a regular file's contents (issue #733):
+/// an Acked copy whose bytes were never synced can come back
+/// empty/torn after power loss even when its directory entry is
+/// durable.
+fn sync_file_contents(path: &Path) {
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.sync_all();
+    }
+}
+
+/// Whether `to` (already known to exist as a file) is the same
+/// file as the source: device+inode equality on unix (catches
+/// hardlink aliases), canonical-path equality everywhere (catches
+/// symlink aliases). This is a check-then-copy guard, not a race
+/// proof — an attacker swapping the destination between the check
+/// and `fs::copy` can still alias it (issue #733).
+fn is_same_file_as(from: &Path, from_metadata: &std::fs::Metadata, to: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(to_metadata) = std::fs::metadata(to) {
+            if from_metadata.dev() == to_metadata.dev() && from_metadata.ino() == to_metadata.ino()
+            {
+                return true;
+            }
+        }
+    }
+    match (std::fs::canonicalize(from), std::fs::canonicalize(to)) {
+        (Ok(from_canon), Ok(to_canon)) => from_canon == to_canon,
+        _ => false,
+    }
+}
+
 /// Directories a `create_dir_all` of `path` would create, deepest
 /// first, plus the pre-existing ancestor that will name them
 /// (issue #648). Empty-ish (just `path` itself) when `path`
@@ -904,6 +937,18 @@ impl DaemonFs {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return io_error_response_v2(id, &error),
         }
+        // Issue #733: a destination that *aliases* the source (a
+        // symlink to it, or a hardlink of it) previously slipped
+        // past the lexical `from == to` check: `fs::copy` truncates
+        // the shared inode, then reads EOF — emptying the source
+        // while Acking. Refuse before touching anything.
+        if std::fs::metadata(&to).is_ok() && is_same_file_as(&from, &source, &to) {
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!("source and destination are the same file: {raw_from}"),
+            );
+        }
         if let Some(error) = self.parent_error(id, &to, raw_to) {
             return error;
         }
@@ -912,6 +957,10 @@ impl DaemonFs {
         // destination fails with PermissionDenied for non-root users.
         match std::fs::copy(&from, &to) {
             Ok(_) => {
+                // Issue #733: sync the copied contents before the
+                // directory entry, so an Ack means durable bytes,
+                // not just a durable name.
+                sync_file_contents(&to);
                 // Issue #648: sync the destination parent so a
                 // newly created entry is crash-durable.
                 if let Some(parent) = to.parent() {
@@ -3907,6 +3956,44 @@ mod tests {
         ));
         assert_eq!(code, ErrorCode::InvalidInput);
         assert!(message.contains("same path"), "{message}");
+    }
+
+    /// Issue #733: copying onto a symlink/hardlink alias of the
+    /// source must be refused — `fs::copy` truncates the shared
+    /// inode before reading, emptying the source while Acking.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_fs_copy_onto_source_alias_is_refused_and_preserves_source() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempRoot::new();
+        root.write("src/precious.txt", b"precious bytes\n");
+        symlink(root.0.join("src/precious.txt"), root.0.join("src/link.txt")).unwrap();
+        std::fs::hard_link(root.0.join("src/precious.txt"), root.0.join("src/hard.txt")).unwrap();
+        let fs = daemon(&root);
+
+        for (id, to) in [(71u64, "src/link.txt"), (72, "src/hard.txt")] {
+            let (code, message) = error_parts(&daemon_call(
+                &fs,
+                &Request::FsCopy {
+                    id,
+                    path: abs(&root, "src/precious.txt"),
+                    to: abs(&root, to),
+                    overwrite: true,
+                },
+            ));
+            assert_eq!(code, ErrorCode::InvalidInput, "{to}: {message}");
+            assert!(
+                message.contains("same file"),
+                "{to} must name the alias refusal: {message}"
+            );
+            // The source survived byte-exact (pre-fix: emptied).
+            assert_eq!(
+                std::fs::read(root.0.join("src/precious.txt")).unwrap(),
+                b"precious bytes\n",
+                "{to}"
+            );
+        }
     }
 
     #[test]
