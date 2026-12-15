@@ -1626,7 +1626,7 @@ impl VimState {
         let change_watch = (self.mapping_depth == 0
             && self.macro_depth == 0
             && self.dot_depth == 0)
-            .then(|| (self.text_version, self.cursor, self.mode));
+            .then_some((self.text_version, self.cursor, self.mode));
         // Per-key unconsumed signal (#352): reset before dispatch so
         // `last_unconsumed_key()` after a feed describes its final
         // key. Mapping expansions drive this recursively; their last

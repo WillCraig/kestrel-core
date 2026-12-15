@@ -1176,7 +1176,7 @@ fn jump_list_ctrl_o_ctrl_i_and_search_landings() {
     s.feed("<C-i>");
     assert_eq!(s.cursor(), last_line_start, "<C-i> jumps forward");
     s.feed("<C-o>");
-    s.feed("\t");
+    s.feed("<Tab>");
     assert_eq!(s.cursor(), last_line_start, "Tab is <C-i> in Normal");
 
     // Counts walk multiple entries.
@@ -1244,9 +1244,17 @@ fn change_list_g_semicolon_g_comma() {
     s.feed("XYZ<Esc>");
     s.feed("gg");
     s.feed("g;");
-    assert_eq!(s.cursor(), line3_start, "insert session recorded at its start");
+    assert_eq!(
+        s.cursor(),
+        line3_start,
+        "insert session recorded at its start"
+    );
     s.feed("g,");
-    assert_eq!(s.cursor(), 0, "forward returns to the pre-gg present position");
+    assert_eq!(
+        s.cursor(),
+        0,
+        "forward returns to the pre-gg present position"
+    );
 
     // Two edits: g; steps back through both, counts included.
     let mut s = shipped("one two\nthree four");
