@@ -807,6 +807,60 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn uncommented_move_line_action_mappings_move_lines() {
+    // Issue #457: the shipped file's optional <A-j>/<A-k> block,
+    // with the comment markers removed, must move lines (the
+    // engine's built-in move-line), not emit a bare
+    // editor.moveLineDown/Up command the shell cannot fulfil.
+    const CFG: &str = "nmap <A-j> <Action>(MoveLineDown)\n\
+nmap <A-k> <Action>(MoveLineUp)\n\
+xmap <A-j> <Action>(MoveLineDown)\n\
+xmap <A-k> <Action>(MoveLineUp)\n\
+imap <A-j> <Action>(MoveLineDown)\n\
+imap <A-k> <Action>(MoveLineUp)\n";
+    let load = |text: &str| {
+        let mut s = VimState::new(text);
+        assert!(s.load_ideavimrc(CFG).is_empty());
+        s
+    };
+
+    let mut s = load("one\ntwo\nthree");
+    let fx = s.feed("<A-j>");
+    assert_eq!(s.text(), "two\none\nthree");
+    assert!(commands(&fx).is_empty(), "no command effect: {fx:?}");
+    s.feed("<A-k>");
+    assert_eq!(s.text(), "one\ntwo\nthree");
+    // Counts still apply through the mapping.
+    s.feed("2<A-j>");
+    assert_eq!(s.text(), "two\nthree\none");
+    // And the plain-Normal form dot-repeats like the built-in.
+    let mut s = load("one\ntwo\nthree\nfour");
+    s.feed("<A-j>.");
+    assert_eq!(s.text(), "two\nthree\none\nfour");
+
+    // Visual: selected lines move and stay selected.
+    let mut s = load("one\ntwo\nthree");
+    s.feed("Vj");
+    let fx = s.feed("<A-j>");
+    assert_eq!(s.text(), "three\none\ntwo");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert!(commands(&fx).is_empty(), "no command effect: {fx:?}");
+    s.feed("<A-k>");
+    assert_eq!(s.text(), "one\ntwo\nthree");
+
+    // Insert: line moves, Insert mode retained.
+    let mut s = load("one\ntwo");
+    s.feed("i");
+    let fx = s.feed("<A-j>");
+    assert_eq!(s.text(), "two\none");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert!(commands(&fx).is_empty(), "no command effect: {fx:?}");
+    s.feed("<A-k><Esc>");
+    assert_eq!(s.text(), "one\ntwo");
+    assert_eq!(s.mode(), Mode::Normal);
+}
+
+#[test]
 fn user_config_overrides_shipped_leader() {
     // A user file with a different leader falls back to itself, not
     // to the shipped defaults (the shell decides which to load).
