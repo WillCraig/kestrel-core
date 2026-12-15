@@ -1189,6 +1189,7 @@ dependencies = [
  "kestrel-syntax",
  "kestrel-text",
  "kestrel-theme",
+ "kestrel-vim",
  "proptest",
 ]
 
@@ -1217,6 +1218,7 @@ version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
  "proptest",
+ "regex",
  "unicode-segmentation",
 ]
 
@@ -1283,6 +1285,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "kestrel-project",
  "proptest",
 ]
 
@@ -1334,6 +1337,20 @@ dependencies = [
 [[package]]
 name = "kestrel-vim"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "kestrel-vim-corpus"
+version = "0.1.0"
+dependencies = [
+ "kestrel-buffer",
+ "kestrel-editor",
+ "kestrel-vim",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "libc"

@@ -101,7 +101,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-remote-proto` | Remote wire protocol types and framing | serde |
 | `kestrel-remote` | Daemon binary + client transport (SSH via russh, or stdio) | remote-proto |
 | `kestrel-project` | Worktrees, file tree, ignore rules, file watching, local/remote fs trait | — |
-| `kestrel-search` | Fuzzy matcher, file finder index, project text search | — |
+| `kestrel-search` | Fuzzy matcher, file finder index, project text search | project (finder builds on the scanner's `FileTree`) |
 | `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
 | `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
 | `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
@@ -147,6 +147,28 @@ searches `.git` internals):
   generated tree) with entries in `crates/bench/budgets.toml`. Fuzz targets in
   `fuzz/` cover untrusted contents/patterns and the preview builder.
 
+### File finder (`kestrel-search::finder`)
+
+The Cmd-P list (issue #56): a `FinderIndex` fed by the worktree scanner's
+file entries (`from_file_tree`), kept current by watcher events
+(`apply`/`add`/`remove`/`rename`, directory events via
+`remove_under`/`rename_under`) and by `sync_with_file_tree` after each
+incremental rescan. Ranking is the fuzzy score plus a flat open-buffer
+boost and an exponentially decaying recency boost (24 h default
+half-life, `FinderConfig`); an empty query therefore lists files
+most-recently-used first, and every hit carries the fuzzy match's
+character indices for highlighting. Touch records for paths outside the
+index live in a bounded history, so a file touched before its scan
+finished, or deleted and recreated by an atomic save, re-enters with
+its recency intact; renames move the touch state with the entry.
+Updates are O(1) (dense entries + path map, swap-remove); a
+per-keystroke query scores every path with the fuzzy matcher's batch
+scorer (`fuzzy_batch_scores`, parallel over scoped threads) and keeps
+the top-k under the combined ranking — budgeted at 16 ms over 100k
+paths (`search/finder_query_*` in `crates/bench/budgets.toml`, ~5.1 ms
+measured). Results are deterministic for a given index state:
+combined score, then latest access, then display path.
+
 ### Settings contract (`kestrel-settings`)
 
 Settings files are JSONC (comments and trailing commas; `crates/settings/src/jsonc.rs`
@@ -177,6 +199,26 @@ settings file.
   (ties downstream) and clamps out-of-range input. Lines are shaped without
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
+
+### Find/replace contract (`kestrel-editor::find`)
+
+- Search scans the rope in bounded windows (32K chars pulled via
+  `Buffer::slice`), never copying the whole buffer, so find-all memory is
+  one window plus the matches on files of any size (100 MB find-all
+  budgets ~184 ms locally; see `crates/bench/budgets.toml`). Windows
+  overlap — exactly needle-length for literals (provably equivalent to a
+  whole-buffer scan), a fixed 4K-char bound for regex, whose matches
+  touching a window end rescan with a doubled window.
+- All offsets are char offsets. Case-insensitive literal search folds
+  with Unicode lowercase and maps folded offsets back to exact original
+  ranges. Regex uses the linear-time `regex` crate (`^`/`$` are line
+  anchors); zero-length matches mirror `Regex::find_iter`, including
+  suppression of an empty match right after a non-empty one.
+- Replace-one/replace-all build a single multi-cursor `Transaction`
+  (one undo step); select-all/add-next occurrences produce
+  `SelectionSet`s for the same multi-cursor edit path. Regex replacement
+  expansion (`$1`, `${name}`, `$$`) re-matches with one char of context
+  per side so boundary-sensitive patterns expand correctly.
 
 ## Threading model
 
@@ -297,6 +339,14 @@ loads live in `crates/bench`.
 - Property tests (proptest) for rope, selections and undo invariants.
 - cargo-fuzz targets for the rope, LSP framing and remote framing.
 - Criterion benches for anything on the frame path; CI runs a bench smoke (`cargo test --benches`).
+- Vim conformance corpus (`tests/vim-corpus`, issue #97): 592 data-driven
+  key-sequence → buffer/cursor/mode cases pinning Will's IdeaVim/LazyVim config
+  (motions, operators, text objects, registers, dot-repeat, visual, search incl.
+  smartcase and the LazyVim `n`/`N` rule, `jj`, surround/commentary/mini-ai/
+  argtextobj, `<`/`>` reselect). Live replay covers mode transitions
+  (`kestrel-vim::transition`) and basic motions (`kestrel-editor::movement`);
+  everything else is `#[ignore]`d per owning issue (#22/#51/#52/#21/#98) and
+  lights up as the engine lands. See `tests/vim-corpus/README.md`.
 
 ## Diff gutter engine (`kestrel-git::diff`)
 

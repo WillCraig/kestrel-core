@@ -301,6 +301,53 @@ fn execute(buffer: &mut Buffer, before: Vec<Selection>, planned: Vec<Planned>) -
     }
 }
 
+/// Applies one replacement text per range as a single transaction
+/// (crate-internal; the find/replace engine in [`crate::find`] builds on
+/// this so replace-one/replace-all undo as one multi-cursor step).
+///
+/// Preconditions (guaranteed by callers in this crate): `texts` is parallel
+/// to `ranges`, ranges are ascending and non-overlapping in pre-edit
+/// coordinates, and `before` is the normalised selection set those ranges
+/// came from. Out-of-bounds ranges are rejected without touching the
+/// buffer, matching [`prepare`]'s contract.
+pub(crate) fn replace_ranges(
+    buffer: &mut Buffer,
+    ranges: &[Range<usize>],
+    texts: &[String],
+    before: Vec<Selection>,
+) -> Result<EditOutcome, EditError> {
+    debug_assert_eq!(ranges.len(), texts.len(), "one replacement text per range");
+    debug_assert!(
+        ranges.windows(2).all(|w| w[0].end <= w[1].start),
+        "ranges must be ascending and non-overlapping"
+    );
+    let len_chars = buffer.len_chars();
+    for range in ranges {
+        if range.end > len_chars {
+            return Err(EditError::SelectionOutOfBounds {
+                offset: range.end,
+                len_chars,
+            });
+        }
+    }
+    if ranges.len() != texts.len() {
+        return Err(EditError::SelectionOutOfBounds {
+            offset: ranges.last().map_or(0, |range| range.end),
+            len_chars,
+        });
+    }
+    let planned = ranges
+        .iter()
+        .zip(texts)
+        .map(|(range, text)| Planned {
+            range: range.clone(),
+            replacement: text.clone(),
+            cursor_after: text.chars().count(),
+        })
+        .collect();
+    Ok(execute(buffer, before, planned))
+}
+
 fn prepare(buffer: &Buffer, selections: &SelectionSet) -> Result<Vec<Selection>, EditError> {
     let normalized = normalize(selections);
     validate(buffer, &normalized)?;
