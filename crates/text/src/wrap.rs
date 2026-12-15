@@ -112,9 +112,14 @@ fn to_next_stop(at_x: f64, stop: f64) -> f64 {
     }
 }
 
-/// Column-based widths: every non-tab char is one column; tabs advance to
-/// the next multiple of `tab_width` columns. Wrap widths are then columns
-/// (e.g. 80.0).
+/// Column-based widths: a non-tab scalar advances by its
+/// [`char_grapheme_width`](crate::width::char_grapheme_width) — the same
+/// single width model the shaper uses — so wide CJK/emoji scalars are
+/// 2 columns and combining/control scalars are 0; tabs advance to the
+/// next multiple of `tab_width` columns. Wrap widths are then columns
+/// (e.g. 80.0). Measurement is per scalar (see the `WidthProvider`
+/// docs), so a multi-scalar grapheme such as a ZWJ sequence measures as
+/// the sum of its scalars' widths rather than one cluster width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnWidth {
     /// Tab stop interval in columns, at least 1.
@@ -135,17 +140,22 @@ impl WidthProvider for ColumnWidth {
         if ch == '\t' {
             to_next_stop(at_x, self.tab_width.max(1) as f64)
         } else {
-            1.0
+            crate::width::char_grapheme_width(ch) as f64
         }
     }
 }
 
-/// Fixed-pitch pixel/point widths: every non-tab char is `char_width`;
-/// tabs advance to the next multiple of `tab_width`. Wrap widths are then
-/// in the same unit as `char_width` (e.g. points).
+/// Fixed-pitch pixel/point widths: a non-tab scalar advances by
+/// `char_width` times its
+/// [`char_grapheme_width`](crate::width::char_grapheme_width) — the same
+/// single width model the shaper uses — so wide CJK/emoji scalars cost
+/// `2 * char_width` and combining/control scalars cost 0; tabs advance
+/// to the next multiple of `tab_width`. Wrap widths are then in the same
+/// unit as `char_width` (e.g. points). Measurement is per scalar, like
+/// [`ColumnWidth`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonospaceWidth {
-    /// Advance of every non-tab character.
+    /// Advance of one display column of a non-tab character.
     pub char_width: f64,
     /// Tab stop interval; non-positive or non-finite falls back to
     /// `char_width`.
@@ -171,7 +181,7 @@ impl WidthProvider for MonospaceWidth {
                 sanitize_width(self.char_width)
             }
         } else {
-            sanitize_width(self.char_width)
+            sanitize_width(self.char_width) * crate::width::char_grapheme_width(ch) as f64
         }
     }
 }
@@ -322,8 +332,15 @@ impl<P: WidthProvider> WrapMap<P> {
 
     /// Re-wraps all lines with the existing config, discarding the old map.
     pub fn rebuild<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) {
-        let mut entries = Vec::new();
-        let mut segments = Vec::new();
+        // Reserve from the iterator's size hint (exact for slice
+        // iterators, the common caller) so building a 100k-line map
+        // does not repeatedly reallocate and copy both Vecs. Every
+        // line produces at least one segment, so the line count is a
+        // valid lower-bound capacity for segments too.
+        let lines = lines.into_iter();
+        let hint = lines.size_hint().0;
+        let mut entries = Vec::with_capacity(hint);
+        let mut segments = Vec::with_capacity(hint);
         for line in lines {
             let byte_len = strip_line_ending(line).len();
             let first_row = segments.len();
@@ -1032,6 +1049,25 @@ mod tests {
     }
 
     #[test]
+    fn edit_with_same_total_rows_but_new_distribution_matches_fresh_build() {
+        // Removed lines wrap to [1, 2] rows and the replacements to
+        // [2, 1]: same total row count, redistributed between the
+        // lines. The following line's row offset must not move.
+        let lines = ["aaa bbb", "aaa bbb ccc", "tail line here"];
+        let mut map = WrapMap::new(cols(7.0), lines);
+        assert_eq!(map.row_range_for_line(2), Some(3..6));
+        let rows_before = map.row_count();
+        map.apply_edit(0, 2, ["aaa bbb ccc", "aaa bbb"]);
+        assert_eq!(map.row_count(), rows_before);
+        assert_eq!(map.row_range_for_line(2), Some(3..6));
+        assert_maps_equal(
+            &map,
+            &WrapMap::new(cols(7.0), ["aaa bbb ccc", "aaa bbb", "tail line here"]),
+        );
+        assert_invariants(&map, &["aaa bbb ccc", "aaa bbb", "tail line here"], true);
+    }
+
+    #[test]
     fn resize_and_rebuild_match_fresh_build() {
         let lines = ["aaa bbb ccc", "    dddd eeee ffff"];
         let mut map = WrapMap::new(cols(20.0), lines);
@@ -1063,6 +1099,30 @@ mod tests {
         assert_eq!(segs[0].byte_range, 0..10);
         assert_eq!(segs[0].width, 90.0);
         assert_eq!(segs[1].width, 40.0);
+    }
+
+    #[test]
+    fn monospace_and_column_widths_use_grapheme_widths() {
+        // Both built-in providers route through width::char_grapheme_width:
+        // a wide scalar costs 2 columns, a combining mark costs 0.
+        let mono = MonospaceWidth::new(10.0, 40.0);
+        assert_eq!(mono.advance('a', 0.0), 10.0);
+        assert_eq!(mono.advance('中', 0.0), 20.0);
+        assert_eq!(mono.advance('\u{301}', 0.0), 0.0);
+        assert_eq!(mono.advance('\0', 0.0), 0.0);
+        assert_eq!(mono.width_of("a中e\u{301}", 0.0), 40.0);
+
+        let cols = ColumnWidth::new(4);
+        assert_eq!(cols.advance('a', 0.0), 1.0);
+        assert_eq!(cols.advance('中', 0.0), 2.0);
+        assert_eq!(cols.advance('\u{301}', 0.0), 0.0);
+        assert_eq!(cols.width_of("a中b", 0.0), 4.0);
+        // Consistency with the line-based column model for single-scalar
+        // graphemes: wrapping counts the same columns display_columns does.
+        assert_eq!(
+            cols.width_of("中a中", 0.0),
+            crate::width::display_columns("中a中", 4) as f64
+        );
     }
 
     #[test]

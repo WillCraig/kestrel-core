@@ -1,0 +1,29 @@
+// Day 1 board view
+import { useState } from "react";
+
+interface Row {
+  label: string;
+  count: number;
+}
+
+export function Board(props: { rows: Row[] }): JSX.Element {
+  const [total, setTotal] = useState<number>(0);
+  const title: string = "Day 1";
+  return (
+    <div className="board">
+      <h1>{title}</h1>
+      <ul>
+        {props.rows.map((row) => (
+          <li key={row.label} data-count={row.count}>
+            {row.label}: {row.count}
+          </li>
+        ))}
+      </ul>
+      <Footer total={total} active />
+    </div>
+  );
+}
+
+function Footer(props: { total: number; active?: boolean }): JSX.Element {
+  return <footer>{props.total > 0 ? "done" : "waiting"}</footer>;
+}

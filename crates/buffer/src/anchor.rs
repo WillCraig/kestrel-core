@@ -7,10 +7,15 @@
 //! version, transforming the offset through every intervening edit.
 //!
 //! Resolution is therefore `O(edits since anchor)` time and `O(1)` extra
-//! space. The edit log itself grows by one small entry per edit until
-//! [`Buffer::prune_edit_log`](crate::Buffer::prune_edit_log) is called, so
-//! long-lived buffers that no longer need old anchors should prune rather
-//! than accumulate history indefinitely.
+//! space. The edit log itself grows by one small entry per edit, but
+//! [`Buffer`] prunes it automatically once it passes
+//! [`EDIT_LOG_PRUNE_THRESHOLD`](crate::EDIT_LOG_PRUNE_THRESHOLD) entries
+//! (keeping the newest [`EDIT_LOG_RETAINED`](crate::EDIT_LOG_RETAINED)),
+//! so long-lived buffers and their clones stay bounded; callers needing a
+//! longer exact window for a specific anchor can still prune manually
+//! with [`Buffer::prune_edit_log`](crate::Buffer::prune_edit_log) — or
+//! not at all, accepting the documented approximate resolution for
+//! anchors older than the retained window.
 //!
 //! Anchors are plain `Copy` values: they can be stored in selections,
 //! diagnostics, folds, git hunks or any other consumer state, cloned freely,
@@ -221,6 +226,17 @@ pub(crate) struct EditLog {
 impl EditLog {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty log whose horizon is `version`: the starting point for a
+    /// snapshot taken at that version, where anchors created afterwards
+    /// resolve exactly and older anchors take the documented approximate
+    /// (skip-and-clamp) path.
+    pub(crate) fn empty_at(version: u64) -> Self {
+        Self {
+            base_version: version,
+            edits: Vec::new(),
+        }
     }
 
     /// Appends the edit that the caller is about to apply (and then

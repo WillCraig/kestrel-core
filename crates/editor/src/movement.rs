@@ -32,7 +32,11 @@
 //! `O(position)`; each function pays that once, plus `O(distance moved)`
 //! for the scan itself. Callers on the hot path pass the current line (or
 //! a window of lines) as the `&str`, which bounds the conversion by the
-//! window size rather than the document size.
+//! window size rather than the document size. For ASCII text none of
+//! this applies: char and byte offsets coincide (guarded by a fast
+//! SIMD `is_ascii` scan) and grapheme steps are single bytes except
+//! CRLF pairs, so whole-document motions on ASCII stay near O(1) per
+//! keystroke plus their scan distance.
 //!
 //! # Example
 //!
@@ -162,6 +166,21 @@ pub fn is_grapheme_boundary(text: &str, pos: usize) -> bool {
 /// assert_eq!(next_grapheme(text, 4), 4); // clamped at end
 /// ```
 pub fn next_grapheme(text: &str, pos: usize) -> usize {
+    // ASCII fast path (single `is_ascii` scan for the whole call):
+    // char offset == byte offset, and the next grapheme is one byte
+    // except for a CRLF pair.
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let pos = pos.min(bytes.len());
+        if pos == bytes.len() {
+            return pos;
+        }
+        return if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+            pos + 2
+        } else {
+            pos + 1
+        };
+    }
     let len = len_chars(text);
     let pos = pos.min(len);
     if pos == len {
@@ -182,6 +201,18 @@ pub fn next_grapheme(text: &str, pos: usize) -> usize {
 /// assert_eq!(prev_grapheme(text, 0), 0); // clamped at start
 /// ```
 pub fn prev_grapheme(text: &str, pos: usize) -> usize {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let pos = pos.min(bytes.len());
+        if pos == 0 {
+            return 0;
+        }
+        return if bytes[pos - 1] == b'\n' && pos >= 2 && bytes[pos - 2] == b'\r' {
+            pos - 2
+        } else {
+            pos - 1
+        };
+    }
     let pos = pos.min(len_chars(text));
     if pos == 0 {
         return 0;
@@ -354,12 +385,20 @@ pub fn smart_line_start(text: &str, pos: usize) -> usize {
     let byte = snap_down_byte(text, char_to_byte(text, pos));
     let ls = line_start_byte(text, byte);
     let le = line_end_byte(text, ls);
-    let first_non_ws = text[ls..le]
-        .grapheme_indices(true)
-        .map(|(i, g)| (ls + i, g))
-        .find(|(_, g)| !matches!(g.chars().next(), Some(' ' | '\t')))
-        .map(|(b, _)| b)
-        .unwrap_or(le);
+    let first_non_ws = if text.is_ascii() {
+        text.as_bytes()[ls..le]
+            .iter()
+            .position(|&b| b != b' ' && b != b'\t')
+            .map(|off| ls + off)
+            .unwrap_or(le)
+    } else {
+        text[ls..le]
+            .grapheme_indices(true)
+            .map(|(i, g)| (ls + i, g))
+            .find(|(_, g)| !matches!(g.chars().next(), Some(' ' | '\t')))
+            .map(|(b, _)| b)
+            .unwrap_or(le)
+    };
     let target = if byte == ls {
         first_non_ws
     } else if byte == first_non_ws {
@@ -408,7 +447,7 @@ pub fn grapheme_column(text: &str, pos: usize) -> usize {
     let pos = pos.min(len_chars(text));
     let byte = snap_down_byte(text, char_to_byte(text, pos));
     let ls = line_start_byte(text, byte);
-    text[ls..byte].graphemes(true).count()
+    grapheme_count(&text[ls..byte])
 }
 
 /// Moves one line up, preserving the goal column.
@@ -432,10 +471,22 @@ pub fn grapheme_column(text: &str, pos: usize) -> usize {
 /// assert_eq!(pos, 21); // goal column 4 restored on the long line
 /// ```
 pub fn move_up(text: &str, pos: usize, goal_column: Option<usize>) -> (usize, Option<usize>) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let byte = snap_down_ascii_byte(bytes, pos.min(bytes.len()));
+        let ls = line_start_byte(text, byte);
+        let goal = goal_column.unwrap_or_else(|| grapheme_count(&text[ls..byte]));
+        if ls == 0 {
+            return (0, Some(goal));
+        }
+        let pls = prev_line_start_byte(text, ls);
+        let target = byte_at_grapheme_column(text, pls, line_end_byte(text, pls), goal);
+        return (target, Some(goal));
+    }
     let pos = pos.min(len_chars(text));
     let byte = snap_down_byte(text, char_to_byte(text, pos));
     let ls = line_start_byte(text, byte);
-    let goal = goal_column.unwrap_or_else(|| text[ls..byte].graphemes(true).count());
+    let goal = goal_column.unwrap_or_else(|| grapheme_count(&text[ls..byte]));
     if ls == 0 {
         return (0, Some(goal));
     }
@@ -448,10 +499,23 @@ pub fn move_up(text: &str, pos: usize, goal_column: Option<usize>) -> (usize, Op
 ///
 /// On the last line this moves to that line's end.
 pub fn move_down(text: &str, pos: usize, goal_column: Option<usize>) -> (usize, Option<usize>) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let byte = snap_down_ascii_byte(bytes, pos.min(bytes.len()));
+        let ls = line_start_byte(text, byte);
+        let goal = goal_column.unwrap_or_else(|| grapheme_count(&text[ls..byte]));
+        return match next_line_start_byte(text, ls) {
+            None => (line_end_byte(text, ls), Some(goal)),
+            Some(nls) => {
+                let target = byte_at_grapheme_column(text, nls, line_end_byte(text, nls), goal);
+                (target, Some(goal))
+            }
+        };
+    }
     let pos = pos.min(len_chars(text));
     let byte = snap_down_byte(text, char_to_byte(text, pos));
     let ls = line_start_byte(text, byte);
-    let goal = goal_column.unwrap_or_else(|| text[ls..byte].graphemes(true).count());
+    let goal = goal_column.unwrap_or_else(|| grapheme_count(&text[ls..byte]));
     match next_line_start_byte(text, ls) {
         None => (byte_to_char(text, line_end_byte(text, ls)), Some(goal)),
         Some(nls) => {
@@ -464,20 +528,49 @@ pub fn move_down(text: &str, pos: usize, goal_column: Option<usize>) -> (usize, 
 // --- internal helpers (byte offsets unless noted) ---
 
 fn len_chars(text: &str) -> usize {
-    text.chars().count()
+    // ASCII: char count == byte count. `is_ascii` is a fast SIMD scan,
+    // far cheaper than decoding every char (and it short-circuits on
+    // the first non-ASCII byte for mixed text).
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
 }
 
 fn char_to_byte(text: &str, char_pos: usize) -> usize {
+    if text.is_ascii() {
+        return char_pos.min(text.len());
+    }
     text.char_indices()
         .nth(char_pos)
         .map_or(text.len(), |(b, _)| b)
 }
 
 fn byte_to_char(text: &str, byte: usize) -> usize {
-    text[..byte.min(text.len())].chars().count()
+    let byte = byte.min(text.len());
+    if text.is_ascii() {
+        return byte;
+    }
+    text[..byte].chars().count()
 }
 
 fn next_boundary_byte(text: &str, byte: usize) -> usize {
+    // ASCII grapheme clusters are single bytes, except CRLF pairs
+    // which are one cluster. From a mid-cluster byte (between CR and
+    // LF) the next boundary is just past the LF, which the generic
+    // single-byte step also yields.
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        if byte >= bytes.len() {
+            return bytes.len();
+        }
+        return if bytes[byte] == b'\r' && bytes.get(byte + 1) == Some(&b'\n') {
+            byte + 2
+        } else {
+            byte + 1
+        };
+    }
     let mut cursor = GraphemeCursor::new(byte, text.len(), true);
     match cursor.next_boundary(text, 0) {
         Ok(Some(end)) => end,
@@ -486,6 +579,19 @@ fn next_boundary_byte(text: &str, byte: usize) -> usize {
 }
 
 fn prev_boundary_byte(text: &str, byte: usize) -> usize {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let byte = byte.min(bytes.len());
+        if byte == 0 {
+            return 0;
+        }
+        return if bytes[byte - 1] == b'\n' && byte >= 2 && bytes[byte - 2] == b'\r' {
+            // Just past a CRLF pair: the cluster starts at the CR.
+            byte - 2
+        } else {
+            byte - 1
+        };
+    }
     let mut cursor = GraphemeCursor::new(byte, text.len(), true);
     match cursor.prev_boundary(text, 0) {
         Ok(Some(start)) => start,
@@ -493,10 +599,45 @@ fn prev_boundary_byte(text: &str, byte: usize) -> usize {
     }
 }
 
+/// Snaps a byte offset down to a grapheme boundary in ASCII text:
+/// the only non-boundary offset is between the CR and LF of a pair.
+fn snap_down_ascii_byte(bytes: &[u8], byte: usize) -> usize {
+    let byte = byte.min(bytes.len());
+    if byte > 0 && byte < bytes.len() && bytes[byte - 1] == b'\r' && bytes[byte] == b'\n' {
+        byte - 1
+    } else {
+        byte
+    }
+}
+
+/// Number of extended grapheme clusters in `s`.
+fn grapheme_count(s: &str) -> usize {
+    if s.is_ascii() {
+        // One cluster per byte, minus one per CRLF pair.
+        let bytes = s.as_bytes();
+        let crlf_pairs = bytes
+            .windows(2)
+            .filter(|w| w[0] == b'\r' && w[1] == b'\n')
+            .count();
+        return bytes.len() - crlf_pairs;
+    }
+    s.graphemes(true).count()
+}
+
 fn snap_down_byte(text: &str, byte: usize) -> usize {
     let byte = byte.min(text.len());
     if byte == 0 || byte == text.len() {
         return byte;
+    }
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        // The only non-boundary byte offset in ASCII text is between
+        // the CR and LF of a CRLF pair.
+        return if bytes[byte - 1] == b'\r' && bytes[byte] == b'\n' {
+            byte - 1
+        } else {
+            byte
+        };
     }
     let mut cursor = GraphemeCursor::new(byte, text.len(), true);
     if matches!(cursor.is_boundary(text, 0), Ok(true)) {
@@ -756,6 +897,22 @@ fn byte_at_grapheme_column(
 ) -> usize {
     if column == 0 {
         return line_start;
+    }
+    let slice = &text[line_start..content_end];
+    if slice.is_ascii() {
+        // Grapheme starts are every byte except the LF of a CRLF pair.
+        let bytes = slice.as_bytes();
+        let mut seen = 0usize;
+        for i in 0..bytes.len() {
+            if i > 0 && bytes[i] == b'\n' && bytes[i - 1] == b'\r' {
+                continue;
+            }
+            if seen == column {
+                return line_start + i;
+            }
+            seen += 1;
+        }
+        return content_end;
     }
     for (i, (off, _)) in text[line_start..content_end]
         .grapheme_indices(true)
