@@ -17,10 +17,11 @@
 //! `Exit.code` is the child's exit code. A child killed by a signal reports
 //! the shell convention `128 + signo` (protocol v1's `Exit` carries no
 //! signal field), matching the daemon's `Exec` reporting. portable-pty
-//! exposes signals by name only, so the name is mapped through
-//! [`signal_number`]'s table of POSIX-stable signals (1–15, whose numbers
-//! agree on Linux and macOS); an unmapped signal name falls back to
-//! portable-pty's own exit code (1 for signalled children).
+//! exposes signals by name only, so the name is mapped by
+//! [`signal_number`] (description and `SIG…` forms for the POSIX-stable
+//! signals 1–15, plus portable-pty's numeric `"Signal {n}"` fallback,
+//! whose number is the child's real signo); an unrecognised name falls
+//! back to portable-pty's own exit code (1 for signalled children).
 //!
 //! # Backpressure and batching
 //!
@@ -378,25 +379,44 @@ pub fn validate_size(cols: u16, rows: u16) -> Result<(), PtyError> {
 }
 
 /// The POSIX signal number for a signal *name* as reported by
-/// portable-pty (from `strsignal`), or `None` when the name is not in the
-/// table. Only signals 1–15 are listed: their numbers are the same on
-/// Linux and macOS, unlike e.g. SIGUSR1 (10 on Linux, 30 on macOS), which
-/// is deliberately left unmapped.
+/// portable-pty, or `None` when the name is not recognised.
+///
+/// portable-pty derives the name with `strsignal`, whose spelling varies
+/// by platform, so three forms are accepted: the glibc/BSD description
+/// ("Hangup", "Terminated", …), the canonical `SIG…` name ("SIGHUP",
+/// "SIGTERM", …), and portable-pty's own `"Signal {n}"` fallback when
+/// `strsignal` returns null (the number there is the child's real
+/// signo, so it is trusted verbatim). Description and `SIG…` forms are
+/// limited to signals 1–15, whose numbers agree on Linux and macOS —
+/// e.g. SIGUSR1 is 10 on Linux but 30 on macOS, so its *name* forms stay
+/// deliberately unmapped (the numeric `"Signal 30"` form still works).
 pub fn signal_number(name: &str) -> Option<i32> {
+    // Some platforms report "SIGHUP: Hangup"; retry on the suffix.
+    let name = match name.rsplit_once(": ") {
+        Some((_, suffix)) => suffix,
+        None => name,
+    };
+    if let Some(rest) = name.strip_prefix("Signal ") {
+        return rest
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|n| (1..=64).contains(n));
+    }
     let number = match name {
-        "Hangup" => 1,
-        "Interrupt" => 2,
-        "Quit" => 3,
-        "Illegal instruction" => 4,
-        "Trace/breakpoint trap" | "Trace/BPT trap" => 5,
-        "Aborted" | "Abort trap" => 6,
-        "Bus error" => 7,
-        "Floating point exception" => 8,
-        "Killed" => 9,
-        "Segmentation fault" => 11,
-        "Broken pipe" => 13,
-        "Alarm clock" => 14,
-        "Terminated" => 15,
+        "Hangup" | "SIGHUP" => 1,
+        "Interrupt" | "SIGINT" => 2,
+        "Quit" | "SIGQUIT" => 3,
+        "Illegal instruction" | "SIGILL" => 4,
+        "Trace/breakpoint trap" | "Trace/BPT trap" | "SIGTRAP" => 5,
+        "Aborted" | "Abort trap" | "SIGABRT" | "SIGIOT" => 6,
+        "Bus error" | "SIGBUS" => 7,
+        "Floating point exception" | "SIGFPE" => 8,
+        "Killed" | "SIGKILL" => 9,
+        "Segmentation fault" | "SIGSEGV" => 11,
+        "Broken pipe" | "SIGPIPE" => 13,
+        "Alarm clock" | "SIGALRM" => 14,
+        "Terminated" | "SIGTERM" => 15,
         _ => return None,
     };
     Some(number)
@@ -1264,9 +1284,19 @@ mod tests {
         assert_eq!(signal_number("Killed"), Some(9));
         assert_eq!(signal_number("Segmentation fault"), Some(11));
         assert_eq!(signal_number("Terminated"), Some(15));
-        // Not stable across Linux/macOS; deliberately unmapped.
+        // Canonical SIG… spellings (other platforms' strsignal).
+        assert_eq!(signal_number("SIGHUP"), Some(1));
+        assert_eq!(signal_number("SIGTERM"), Some(15));
+        assert_eq!(signal_number("SIGHUP: Hangup"), Some(1));
+        // portable-pty's numeric fallback carries the real signo.
+        assert_eq!(signal_number("Signal 1"), Some(1));
+        assert_eq!(signal_number("Signal 15"), Some(15));
+        assert_eq!(signal_number("Signal 30"), Some(30));
+        // Name forms are not stable across Linux/macOS; unmapped.
         assert_eq!(signal_number("User defined signal 1"), None);
+        assert_eq!(signal_number("SIGUSR1"), None);
         assert_eq!(signal_number("Nonsense"), None);
+        assert_eq!(signal_number("Signal 999"), None);
     }
 
     #[test]
@@ -1290,6 +1320,14 @@ mod tests {
         assert_eq!(
             exit_code_for_status(&portable_pty::ExitStatus::with_signal("Killed")),
             137
+        );
+        assert_eq!(
+            exit_code_for_status(&portable_pty::ExitStatus::with_signal("SIGHUP")),
+            129
+        );
+        assert_eq!(
+            exit_code_for_status(&portable_pty::ExitStatus::with_signal("Signal 15")),
+            143
         );
         // Unknown signal name: portable-pty's fallback code (1).
         assert_eq!(
@@ -1704,8 +1742,20 @@ mod tests {
             assert!(!text2.contains("token-one\r\n"));
             manager.close(1);
             manager.close(2);
-            let _ = collect_until(&rx, 1, is_terminal);
-            let _ = collect_until(&rx, 2, is_terminal);
+            // Collect both terminal frames in one pass: sequential
+            // per-id collection could discard session 2's Exit while
+            // waiting for session 1's.
+            let mut terminated = [false, false];
+            let deadline = Instant::now() + TIMEOUT;
+            while !terminated.iter().all(|done| *done) {
+                assert!(Instant::now() < deadline, "sessions did not terminate");
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(frame) if frame.is_terminal() && frame.id() == 1 => terminated[0] = true,
+                    Ok(frame) if frame.is_terminal() && frame.id() == 2 => terminated[1] = true,
+                    Ok(_) => {}
+                    Err(err) => panic!("{err}"),
+                }
+            }
         }
 
         #[test]
