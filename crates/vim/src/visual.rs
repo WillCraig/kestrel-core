@@ -219,12 +219,19 @@ pub fn selection_range(
             let (first, last) = (la.min(lh), la.max(lh));
             let mut segs = Vec::new();
             for li in first..=last {
-                let (ls, le) = line_range_by_index_char(text, li);
-                let start = (ls + left).min(le);
+                let (ls, _) = line_range_by_index_char(text, li);
+                // Content end (#626, #639): a CRLF `'\r'` is part of
+                // the line terminator, not content, so a `$`-stretched
+                // (or over-wide plain) segment must stop before it —
+                // never swallow the `'\r'` half of a `"\r\n"` ending.
+                // Short/empty lines cap at the content end, yielding
+                // an empty segment there (row alignment preserved).
+                let ce = line_end_char_content(text, ls);
+                let start = (ls + left).min(ce);
                 let end = if to_eol {
-                    le
+                    ce
                 } else {
-                    (ls + right + 1).min(le).max(start)
+                    (ls + right + 1).min(ce).max(start)
                 };
                 segs.push(start..end);
             }
@@ -348,7 +355,11 @@ pub fn apply_visual_operator(
             for seg in sel.ranges.iter().rev() {
                 let ls = line_start_char(&owned, seg.start);
                 let at = ls + sel.block_left;
-                if at > line_end_char(&owned, seg.start) && !sel.ranges.is_empty() {
+                // Content end (#639): padding a short CRLF line in a
+                // `$` block inserts before the `'\r'`, never inside
+                // the `"\r\n"` terminator.
+                let ce = line_end_char_content(&owned, seg.start);
+                if at > ce && !sel.ranges.is_empty() {
                     // Line shorter than the block column: Vim pads only
                     // in `$` blocks; plain blocks leave it alone.
                     if !sel.to_eol {
@@ -357,11 +368,11 @@ pub fn apply_visual_operator(
                 }
                 if op == Operator::IndentRight {
                     let indent = " ".repeat(sw);
-                    let atb = byte_of_char(&owned, at.min(char_len(&owned)));
+                    let atb = byte_of_char(&owned, at.min(ce));
                     owned.insert_str(atb, &indent);
                     changed = true;
                 } else {
-                    let le = line_end_char(&owned, seg.start);
+                    let le = ce;
                     let mut cols = 0usize;
                     let mut end = at;
                     while end < le && cols < sw {
@@ -491,6 +502,25 @@ mod tests {
     fn block_to_eol_stretches_each_line() {
         let sel = selection_range("a\nabcd\nab", 0, 7, VisualKind::Block, true);
         assert_eq!(sel.ranges, vec![0..1, 2..6, 7..9]);
+    }
+
+    #[test]
+    fn block_to_eol_crlf_uses_content_ends() {
+        // #626/#639: a `$`-stretched block over CRLF lines stops at
+        // each content end (before the `'\r'`), never swallowing
+        // half of the `"\r\n"` terminator.
+        let text = "abc\r\ndefgh\r\nij";
+        let sel = selection_range(text, 1, 13, VisualKind::Block, true);
+        assert_eq!(sel.ranges, vec![1..3, 6..10, 13..14]);
+        let out = apply_visual_operator(text, &sel, Operator::Delete, 4);
+        assert_eq!(out.text, "a\r\nd\r\ni");
+        let content = out.content.unwrap();
+        assert_eq!(content.kind, RegisterKind::Blockwise { width: 4 });
+        assert_eq!(content.text, "bc\nefgh\nj");
+        // A plain (non-`$`) block wider than a short CRLF line also
+        // stops at its content end instead of including the `'\r'`.
+        let sel = selection_range("a\r\nabcd", 0, 6, VisualKind::Block, false);
+        assert_eq!(sel.ranges, vec![0..1, 3..7]);
     }
 
     #[test]

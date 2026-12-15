@@ -3720,11 +3720,11 @@ impl VimState {
             return;
         }
         self.cursor = target;
-        if let Some(v) = &mut self.visual {
-            if v.kind == VisualKind::Block {
-                v.to_eol = false;
-            }
-        }
+        // Blockwise `$` (#626): `gj`/`gk` move straight up/down, so
+        // the `$`-to-end-of-line stretch survives them (Vim keeps it
+        // until a motion that does not move straight up or down).
+        // The shipped ideavimrc maps visual `j`/`k` to `gj`/`gk`, so
+        // clearing `to_eol` here collapsed `$` blocks to a rectangle.
         self.clamp_cursor();
         self.sync_goal();
     }
@@ -5920,8 +5920,45 @@ impl VimState {
             return;
         }
         // Plain motion (Normal or visual head extension).
+        let goal_before = self.motion_ctx.goal_column;
         let target = apply_motion(&self.text, self.cursor, raw_spec, &mut self.motion_ctx);
-        if let Some(target) = target {
+        if let Some(mut target) = target {
+            // Blockwise vertical line jumps (`gg`/`G`/`H`/`M`/`L`,
+            // #626): in Vim these keep the block column (and a `$`
+            // stretch) instead of landing on the target line's first
+            // non-blank, which would drag the block's left edge to
+            // column 0 and turn `<C-V>$G` into whole-line selections.
+            // Keep the target line, restore the pre-motion goal.
+            if self.visual.map(|v| v.kind) == Some(VisualKind::Block)
+                && matches!(
+                    raw_spec.motion,
+                    Motion::FirstLine
+                        | Motion::LastLine
+                        | Motion::ScreenTop
+                        | Motion::ScreenMiddle
+                        | Motion::ScreenBottom
+                )
+            {
+                let ls = line_start_char(&self.text, target);
+                let ce = line_end_char_content(&self.text, target);
+                target = match goal_before {
+                    GoalColumn::EndOfLine => {
+                        if ce > ls {
+                            ce - 1
+                        } else {
+                            ls
+                        }
+                    }
+                    GoalColumn::Column(c) => {
+                        if ce > ls {
+                            (ls + c).min(ce - 1)
+                        } else {
+                            ls
+                        }
+                    }
+                };
+                self.motion_ctx.goal_column = goal_before;
+            }
             // Jump motions record their origin as the context mark
             // (`''`/`` `` ``), as Vim's jump list does: `gg`, `G`,
             // counted `%`, and mark jumps (which toggle `''`).
@@ -8756,6 +8793,75 @@ mod tests {
         // Yank leaves view unchanged; block put at line 3 col 0.
         s.feed("j0p");
         assert_eq!(s.text(), "abcd\nabefgh\nefijkl");
+    }
+
+    #[test]
+    fn visual_block_dollar_stretches_every_covered_line() {
+        // #626: blockwise `$` stretches the block edge to
+        // end-of-line on every covered line, and operators act on
+        // all of them. From column 1 the covered segments are the
+        // per-line tails [1..3], [5..9], [11..12].
+        let mut s = st("abc\ndefgh\nij");
+        s.feed("l<C-V>jj$");
+        assert_eq!(s.visual_selections(), vec![1..3, 5..9, 11..12]);
+        s.feed("y");
+        let reg = s.registers().get(RegisterName::Unnamed).unwrap();
+        assert_eq!(reg.text, "bc\nefgh\nj");
+        assert_eq!(
+            reg.kind,
+            crate::register::RegisterKind::Blockwise { width: 4 }
+        );
+        assert_eq!(s.text(), "abc\ndefgh\nij");
+
+        // `$` first, then straight down: the stretch survives `j`.
+        let mut s = st("abc\ndefgh\nij");
+        s.feed("l<C-V>$jj");
+        assert_eq!(s.visual_selections(), vec![1..3, 5..9, 11..12]);
+        s.feed("d");
+        assert_eq!(s.text(), "a\nd\ni");
+        let reg = s.registers().get(RegisterName::Unnamed).unwrap();
+        assert_eq!(reg.text, "bc\nefgh\nj");
+        assert_eq!(
+            reg.kind,
+            crate::register::RegisterKind::Blockwise { width: 4 }
+        );
+
+        // `gj` (with wrap on) is also straight-down: `$` survives it
+        // instead of collapsing the block to a one-column rectangle.
+        let mut s = st("abc\ndefgh\nij");
+        s.set_wrap_width(80);
+        s.feed("l<C-V>$gjgj");
+        assert_eq!(s.visual_selections(), vec![1..3, 5..9, 11..12]);
+        s.feed("d");
+        assert_eq!(s.text(), "a\nd\ni");
+
+        // `$G`: `G` keeps the block column/left edge and the `$`
+        // stretch, so every covered line still ends at its EOL tail
+        // from column 1 (not whole lines from column 0).
+        let mut s = st("abc\ndefgh\nij");
+        s.feed("l<C-V>$G");
+        assert_eq!(s.visual_selections(), vec![1..3, 5..9, 11..12]);
+        s.feed("d");
+        assert_eq!(s.text(), "a\nd\ni");
+
+        // CRLF (#626/#639): segments stop at content ends, the
+        // delete keeps every `"\r\n"` terminator, and the register
+        // carries no `'\r'`.
+        let mut s = st("abc\r\ndefgh\r\nij");
+        s.feed("l<C-V>$jj");
+        assert_eq!(s.visual_selections(), vec![1..3, 6..10, 13..14]);
+        s.feed("y");
+        let reg = s.registers().get(RegisterName::Unnamed).unwrap();
+        assert_eq!(reg.text, "bc\nefgh\nj");
+        assert_eq!(
+            reg.kind,
+            crate::register::RegisterKind::Blockwise { width: 4 }
+        );
+        let mut s = st("abc\r\ndefgh\r\nij");
+        s.feed("l<C-V>jj$d");
+        assert_eq!(s.text(), "a\r\nd\r\ni");
+        let reg = s.registers().get(RegisterName::Unnamed).unwrap();
+        assert_eq!(reg.text, "bc\nefgh\nj");
     }
 
     #[test]
