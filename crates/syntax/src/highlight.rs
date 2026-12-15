@@ -26,7 +26,7 @@
 
 use crate::parser::{LanguageDefinition, SyntaxError, SyntaxTree};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use streaming_iterator::StreamingIterator;
@@ -421,60 +421,79 @@ impl Highlighter {
 /// Resolves overlapping `(start, end, scope, capture_index)` captures
 /// into sorted, disjoint, coalesced spans clipped to
 /// `range_start..range_end`.
+///
+/// Sweep-line over capture endpoints sorted once into a single
+/// events vector (ends before starts at each position). This
+/// replaced two `HashMap<pos, Vec<…>>` indexes plus a separate
+/// boundaries vector: on the 50-line viewport path the maps and
+/// their per-position allocations cost more than the sort.
 fn resolve_overlaps(
     raw: Vec<(usize, usize, Scope, u32)>,
     range_start: usize,
     range_end: usize,
 ) -> Vec<HighlightSpan> {
-    let mut boundaries: Vec<usize> = Vec::with_capacity(raw.len() * 2 + 2);
-    boundaries.push(range_start);
-    boundaries.push(range_end);
-    let mut starts_at: HashMap<usize, Vec<(usize, Reverse<u32>, Scope)>> = HashMap::new();
-    let mut ends_at: HashMap<usize, Vec<(usize, Reverse<u32>, Scope)>> = HashMap::new();
+    // (position, kind, length, index, scope); kind 0 = end, 1 = start,
+    // so sorting by (position, kind) applies ends before starts.
+    type Event = (usize, u8, usize, Reverse<u32>, Scope);
+    let mut events: Vec<Event> = Vec::with_capacity(raw.len() * 2);
     for (span_start, span_end, scope, capture_index) in raw {
-        boundaries.push(span_start);
-        boundaries.push(span_end);
-        let key = (span_end - span_start, Reverse(capture_index), scope);
-        starts_at.entry(span_start).or_default().push(key);
-        ends_at.entry(span_end).or_default().push(key);
+        let key = (span_end - span_start, Reverse(capture_index));
+        events.push((span_start, 1, key.0, key.1, scope));
+        events.push((span_end, 0, key.0, key.1, scope));
     }
-    boundaries.sort_unstable();
-    boundaries.dedup();
+    events.sort_unstable_by_key(|event| (event.0, event.1));
 
     // Winner key: (length, Reverse(capture_index)) ascending. Scope rides
     // along in the value; counts handle identical overlapping captures.
     let mut active: BTreeMap<(usize, Reverse<u32>), (Scope, usize)> = BTreeMap::new();
     let mut spans: Vec<HighlightSpan> = Vec::new();
-    for window in boundaries.windows(2) {
-        let (segment_start, segment_end) = (window[0], window[1]);
-        if let Some(ending) = ends_at.get(&segment_start) {
-            for (length, index, _scope) in ending {
-                let key = (*length, *index);
+    fn emit_segment(
+        spans: &mut Vec<HighlightSpan>,
+        active: &BTreeMap<(usize, Reverse<u32>), (Scope, usize)>,
+        start: usize,
+        end: usize,
+    ) {
+        let Some((scope, _)) = active.values().next() else {
+            return;
+        };
+        let scope = *scope;
+        if let Some(last) = spans.last_mut() {
+            if last.scope == scope && last.end_byte == start {
+                last.end_byte = end;
+                return;
+            }
+        }
+        spans.push(HighlightSpan::new(start, end, scope));
+    }
+
+    let mut segment_start = range_start;
+    let mut index = 0;
+    while index < events.len() {
+        let pos = events[index].0;
+        if pos > segment_start {
+            emit_segment(&mut spans, &active, segment_start, pos);
+            segment_start = pos;
+        }
+        // End events first, then start events at this position.
+        while index < events.len() && events[index].0 == pos {
+            let (_, kind, length, capture, scope) = events[index];
+            let key = (length, capture);
+            if kind == 0 {
                 if let Some((_, count)) = active.get_mut(&key) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
                         active.remove(&key);
                     }
                 }
-            }
-        }
-        if let Some(starting) = starts_at.get(&segment_start) {
-            for (length, index, scope) in starting {
-                let entry = active.entry((*length, *index)).or_insert((*scope, 0));
+            } else {
+                let entry = active.entry(key).or_insert((scope, 0));
                 entry.1 += 1;
             }
+            index += 1;
         }
-        let Some((scope, _)) = active.values().next() else {
-            continue;
-        };
-        let scope = *scope;
-        if let Some(last) = spans.last_mut() {
-            if last.scope == scope && last.end_byte == segment_start {
-                last.end_byte = segment_end;
-                continue;
-            }
-        }
-        spans.push(HighlightSpan::new(segment_start, segment_end, scope));
+    }
+    if segment_start < range_end {
+        emit_segment(&mut spans, &active, segment_start, range_end);
     }
     spans
 }

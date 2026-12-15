@@ -414,7 +414,14 @@ impl SyntaxTree {
         let start_byte = range.start.min(old_source.len());
         let old_end_byte = range.end.min(old_source.len()).max(start_byte);
         let start_position = point_at(old_source, start_byte);
-        let old_end_position = point_at(old_source, old_end_byte);
+        // Pure insertions (the per-keystroke case) have
+        // `old_end_byte == start_byte`: reuse the point instead of
+        // rescanning the whole prefix a second time.
+        let old_end_position = if old_end_byte == start_byte {
+            start_position
+        } else {
+            point_at(old_source, old_end_byte)
+        };
         let new_end_position = advance_point(start_position, inserted);
         self.inner.edit(&tree_sitter::InputEdit {
             start_byte,

@@ -846,6 +846,42 @@ fn syntax_benches(c: &mut Criterion) {
             )
         })
     });
+
+    // Incremental reparse after a one-character insert in the middle
+    // of the 10k-line file (issue #126): the ARCHITECTURE.md budget
+    // is <1ms typical. The fresh parse and edit notification are
+    // setup (untimed); the timed region is `edit_for_replacement`
+    // plus the incremental parse reusing the edited tree.
+    // Insert inside an identifier on line 5,000 (`pub fn comp|xute_…`),
+    // the realistic one-keystroke case.
+    let edit_at = source
+        .match_indices('\n')
+        .nth(5_000)
+        .map(|(index, _)| index + 1 + 10)
+        .unwrap_or(source.len() / 2);
+    let mut edited_source = source.clone();
+    edited_source.insert(edit_at, 'x');
+    c.bench_function("syntax/incremental_reparse_1char_10k_lines", |b| {
+        b.iter_batched(
+            || {
+                let mut parser = Parser::new(*definition).unwrap();
+                let tree = parser.parse(source.as_bytes(), None).unwrap();
+                (parser, tree)
+            },
+            |(mut parser, mut tree)| {
+                tree.edit_for_replacement(
+                    black_box(source.as_bytes()),
+                    black_box(edit_at..edit_at),
+                    black_box(b"x"),
+                );
+                let reparsed = parser
+                    .parse(black_box(edited_source.as_bytes()), Some(&tree))
+                    .unwrap();
+                (reparsed, tree)
+            },
+            BatchSize::SmallInput,
+        )
+    });
 }
 
 fn lsp_benches(c: &mut Criterion) {

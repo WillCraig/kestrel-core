@@ -325,11 +325,15 @@ max_ns_per_iter = 1000000000
 
 [[bench]]
 name = "syntax/parse_highlight_10k_lines"
-max_ns_per_iter = 2000000000
+max_ns_per_iter = 600000000 # measured ~106ms after event-sort overlap resolution (issue #126; was ~155ms)
 
 [[bench]]
 name = "syntax/highlight_viewport_50_lines"
-max_ns_per_iter = 100000000
+max_ns_per_iter = 2000000 # measured ~208µs after event-sort overlap resolution (issue #126; was ~283µs)
+
+[[bench]]
+name = "syntax/incremental_reparse_1char_10k_lines"
+max_ns_per_iter = 31000000 # measured ~7.7ms (issue #126); ~4x headroom. Still above the <1ms ARCHITECTURE.md aspiration — see PR notes
 
 [[bench]]
 name = "git/diff_texts_100k_lines_100_edits"
