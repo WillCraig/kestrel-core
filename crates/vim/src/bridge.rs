@@ -55,7 +55,7 @@
 
 use kestrel_editor::{Editor, EditorCommand, Selection, SelectionSet};
 
-use crate::state::{VimEffect, VimState};
+use crate::state::{Key, VimEffect, VimState};
 use crate::Mode;
 
 /// Stateful translation between one [`Editor`] and one [`VimState`].
@@ -116,6 +116,16 @@ impl VimBridge {
     /// The current Vim mode.
     pub fn mode(&self) -> Mode {
         self.vim.mode()
+    }
+
+    /// The key most recently dispatched by the engine without being
+    /// consumed (issue #352; see
+    /// [`VimState::last_unconsumed_key`]). The same keys also ride
+    /// the [`VimEffect::UnconsumedKey`] effects returned by
+    /// [`feed`](Self::feed); this accessor lets polling callers
+    /// (the C API status return) check without draining effects.
+    pub fn last_unconsumed_key(&self) -> Option<Key> {
+        self.vim.last_unconsumed_key()
     }
 
     /// Reconciles external editor changes into the Vim state.
@@ -506,6 +516,31 @@ mod tests {
         editor.handle(EditorCommand::Undo).unwrap();
         assert_eq!(editor.buffer().text(), "aaaa\nbbbb\ncccc");
         assert_eq!(editor.selections().len(), 2);
+    }
+
+    #[test]
+    fn insert_ctrl_w_and_unconsumed_pass_through_bridge() {
+        use crate::state::Key;
+
+        // Issue #352: the insert word kill applies to the editor
+        // through the bridge, and an unmapped Insert Ctrl key is
+        // reported (effect + accessor) instead of swallowed.
+        let mut editor = Editor::from_text("hello world");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "A<C-w>");
+        assert_eq!(editor.buffer().text(), "hello ");
+        let fx = bridge.feed(&mut editor, "<C-x>");
+        assert_eq!(bridge.last_unconsumed_key(), Some(Key::Ctrl('x')));
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, VimEffect::UnconsumedKey(Key::Ctrl('x')))),
+            "{fx:?}"
+        );
+        assert_eq!(editor.buffer().text(), "hello ");
+        // Consumed keys clear the signal.
+        bridge.feed(&mut editor, "!");
+        assert_eq!(bridge.last_unconsumed_key(), None);
+        assert_eq!(editor.buffer().text(), "hello !");
     }
 
     #[test]

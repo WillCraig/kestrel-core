@@ -953,5 +953,12 @@ one key-sequence replay engine on top:
   replays the whole corpus bridged vs `VimState` alone (one pinned
   reference-engine panic, #229). Capi exposes
   `kestrel_editor_set_vim_enabled` / `kestrel_editor_vim_feed` /
-  `kestrel_editor_vim_mode` / `kestrel_editor_vim_enabled`; engine effects (`:w`,
-  messages) are not yet surfaced through the event queue.
+  `kestrel_editor_vim_mode` / `kestrel_editor_vim_enabled`; engine
+  effects (`:w`, messages, shell commands) are retained and drained
+  via `kestrel_editor_vim_effects` (#306). Insert-mode `<C-W>` /
+  `<C-U>` / `<C-H>` are engine kills recorded for dot-repeat;
+  any other unmapped Insert Ctrl key is unconsumed (#352): it
+  emits a `VimEffect::UnconsumedKey` (JSON `unconsumed_key` +
+  `last_unconsumed_key` in the status JSON), and the editor-path
+  feeds return the appended `KestrelStatus::Unconsumed` so the
+  shell can fall back to its own handling for that key.

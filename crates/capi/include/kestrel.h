@@ -222,6 +222,16 @@ typedef enum KestrelStatus {
    * into `.git/`). Appended in the git-panel FFI.
    */
   InvalidPath = 9,
+  /**
+   * The call succeeded, but the Vim engine did not consume the
+   * last key fed (editor-path `kestrel_editor_vim_feed` /
+   * `kestrel_editor_vim_feed_at`, issue #352): an unmapped Ctrl
+   * key in Insert/Replace mode. Any text/selection effects of
+   * earlier keys in the same feed are already applied (and any
+   * `BufferChanged` event queued); the shell may now handle that
+   * key itself. Appended here; discriminants 0–9 are unchanged.
+   */
+  Unconsumed = 10,
 } KestrelStatus;
 
 /**
@@ -885,13 +895,19 @@ int32_t kestrel_editor_vim_enabled(const struct KestrelEditor *ed);
  * editor buffer text changed during the feed. Feeding ends any
  * IME composition (its text stays).
  *
- * Engine effects (`:w`, messages, shell commands) are not surfaced
- * through the event queue yet; the shell reads mode/cursor through
- * [`kestrel_editor_vim_mode`] and the selection exports.
+ * Engine effects (`:w`, messages, shell commands, unconsumed
+ * keys) are retained for [`kestrel_editor_vim_effects`]; the shell
+ * reads mode/cursor through [`kestrel_editor_vim_mode`] and the
+ * selection exports.
  *
- * Returns [`KestrelStatus::InvalidArgument`] when Vim mode is
- * disabled, [`KestrelStatus::NullString`] for a null `notation`,
- * and [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any
+ * Returns [`KestrelStatus::Unconsumed`] (issue #352) when the
+ * feed applied but its last key was not consumed by the engine —
+ * an unmapped Ctrl key in Insert/Replace mode, which the shell
+ * may handle itself (it also rides the retained effects as an
+ * `unconsumed_key` item). Returns
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled,
+ * [`KestrelStatus::NullString`] for a null `notation`, and
+ * [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any
  * error the editor is untouched.
  *
  * # Safety
@@ -1083,6 +1099,8 @@ enum KestrelStatus kestrel_editor_vim_which_key_hints(struct KestrelEditor *ed,
  * to `at_ms` (the shell's monotonic input timestamp) first, so
  * mapping timeouts (`timeoutlen`) apply (#307). Pair with
  * [`kestrel_editor_vim_poll_at`] to expire pending sequences.
+ * Reports [`KestrelStatus::Unconsumed`] exactly like
+ * [`kestrel_editor_vim_feed`](#352).
  *
  * # Safety
  * `ed` must be a live handle (or null, reported), and `notation`

@@ -1350,17 +1350,26 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     // (#306) instead of being dropped: they carry the command ids
     // (`finder.show`, `editor.saveAll`, …), stub messages and ex
     // file effects the shell must act on.
-    let effects = {
+    let (effects, unconsumed) = {
         // Checked above; this cannot be None.
         let bridge = state.vim.as_mut().unwrap();
-        bridge.feed(&mut state.editor, &notation)
+        let effects = bridge.feed(&mut state.editor, &notation);
+        let unconsumed = bridge.last_unconsumed_key();
+        (effects, unconsumed)
     };
     state.vim_effects = effects;
     if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
     }
-    KestrelStatus::Ok
+    // Unconsumed-key signal (#352): the feed applied, but its last
+    // key was not consumed by the engine (unmapped Insert Ctrl).
+    // The key also rides the retained effects as `unconsumed_key`
+    // for shells that drain them per feed.
+    match unconsumed {
+        Some(_) => KestrelStatus::Unconsumed,
+        None => KestrelStatus::Ok,
+    }
 }
 
 fn vim_mode_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
@@ -1554,12 +1563,17 @@ fn vim_feed_at_impl(ed: *mut KestrelEditor, notation: *const c_char, at_ms: u64)
     // Disjoint field borrows: the bridge and the editor it drives.
     // Retained for kestrel_editor_vim_effects (#306), like vim_feed.
     let effects = bridge.feed_at(&mut state.editor, &notation, at_ms);
+    // Unconsumed-key signal (#352), as in `vim_feed_impl`.
+    let unconsumed = bridge.last_unconsumed_key();
     state.vim_effects = effects;
     if state.editor.buffer().text() != before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
     }
-    KestrelStatus::Ok
+    match unconsumed {
+        Some(_) => KestrelStatus::Unconsumed,
+        None => KestrelStatus::Ok,
+    }
 }
 
 fn vim_poll_at_impl(ed: *mut KestrelEditor, at_ms: u64) -> KestrelStatus {
@@ -2091,13 +2105,19 @@ pub unsafe extern "C" fn kestrel_editor_vim_enabled(ed: *const KestrelEditor) ->
 /// editor buffer text changed during the feed. Feeding ends any
 /// IME composition (its text stays).
 ///
-/// Engine effects (`:w`, messages, shell commands) are not surfaced
-/// through the event queue yet; the shell reads mode/cursor through
-/// [`kestrel_editor_vim_mode`] and the selection exports.
+/// Engine effects (`:w`, messages, shell commands, unconsumed
+/// keys) are retained for [`kestrel_editor_vim_effects`]; the shell
+/// reads mode/cursor through [`kestrel_editor_vim_mode`] and the
+/// selection exports.
 ///
-/// Returns [`KestrelStatus::InvalidArgument`] when Vim mode is
-/// disabled, [`KestrelStatus::NullString`] for a null `notation`,
-/// and [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any
+/// Returns [`KestrelStatus::Unconsumed`] (issue #352) when the
+/// feed applied but its last key was not consumed by the engine —
+/// an unmapped Ctrl key in Insert/Replace mode, which the shell
+/// may handle itself (it also rides the retained effects as an
+/// `unconsumed_key` item). Returns
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled,
+/// [`KestrelStatus::NullString`] for a null `notation`, and
+/// [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any
 /// error the editor is untouched.
 ///
 /// # Safety
@@ -2324,6 +2344,8 @@ pub unsafe extern "C" fn kestrel_editor_vim_which_key_hints(
 /// to `at_ms` (the shell's monotonic input timestamp) first, so
 /// mapping timeouts (`timeoutlen`) apply (#307). Pair with
 /// [`kestrel_editor_vim_poll_at`] to expire pending sequences.
+/// Reports [`KestrelStatus::Unconsumed`] exactly like
+/// [`kestrel_editor_vim_feed`](#352).
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported), and `notation`
@@ -4161,6 +4183,87 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
             assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
             assert_eq!(take_ffi_string(&out), "[]");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_insert_ctrl_kills_and_unconsumed_signal_through_c_abi() {
+        // Issue #352: with the shipped config loaded on enable,
+        // Insert <C-w>/<C-u>/<C-h> edit through the bridge and
+        // return Ok; an unmapped Insert Ctrl key returns
+        // `Unconsumed`, rides the retained effects, and shows in
+        // the status JSON — so the shell can fall back to its own
+        // handling instead of the key vanishing.
+        let ed = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            let mut out = KestrelString::EMPTY;
+
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"A".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-w>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hello ");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"xy".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-u>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"zz".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-h>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "z");
+
+            // Unmapped in Insert (<C-g>n is the completion-next
+            // mapping): signalled, applied nowhere, still drained
+            // as an effect for shells that poll effects per feed.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-n>".as_ptr()),
+                KestrelStatus::Unconsumed
+            );
+            assert_eq!(ffi_editor_text(ed), "z", "unconsumed key edits nothing");
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                drained.contains("\"kind\":\"unconsumed_key\"")
+                    && drained.contains("\"key\":\"<C-N>\""),
+                "{drained}"
+            );
+            assert_eq!(kestrel_editor_vim_status(ed, &mut out), KestrelStatus::Ok);
+            let status = take_ffi_string(&out);
+            assert!(
+                status.contains("\"last_unconsumed_key\":\"<C-N>\""),
+                "{status}"
+            );
+
+            // A mapped Insert Ctrl key (<C-s> SaveAll) is consumed:
+            // Ok, command effect, and the signal clears.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-s>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(drained.contains("editor.saveAll"), "{drained}");
+            assert_eq!(kestrel_editor_vim_status(ed, &mut out), KestrelStatus::Ok);
+            let status = take_ffi_string(&out);
+            assert!(status.contains("\"last_unconsumed_key\":null"), "{status}");
+
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
