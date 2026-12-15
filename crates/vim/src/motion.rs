@@ -100,6 +100,10 @@ pub enum Motion {
     ParagraphForward,
     /// `{` — to the previous empty line (paragraph backward).
     ParagraphBackward,
+    /// `)` — to the beginning of the next sentence.
+    SentenceForward,
+    /// `(` — to the beginning of the previous sentence.
+    SentenceBackward,
     /// `'a` — to the first non-blank of the mark's line (linewise
     /// for operators). The mark name travels with the motion;
     /// `''` is the context mark (previous jump position).
@@ -160,6 +164,8 @@ impl MotionSpec {
             | Motion::FirstNonBlank
             | Motion::ParagraphForward
             | Motion::ParagraphBackward
+            | Motion::SentenceForward
+            | Motion::SentenceBackward
             | Motion::MarkToExact(_) => MotionEffect::Exclusive,
             Motion::Down
             | Motion::Up
@@ -354,6 +360,8 @@ fn parse_body(rest: &str) -> Option<Motion> {
         "%" => Some(Motion::Percent),
         "}" => Some(Motion::ParagraphForward),
         "{" => Some(Motion::ParagraphBackward),
+        ")" => Some(Motion::SentenceForward),
+        "(" => Some(Motion::SentenceBackward),
         _ => parse_find_body(rest),
     }
 }
@@ -1052,6 +1060,59 @@ impl<'a> Engine<'a> {
         Some(pos)
     }
 
+    // -- sentences -------------------------------------------------------
+
+    /// Byte offsets where sentences start: the first non-blank of
+    /// the buffer, and the first non-blank after each `.`/`!`/`?`
+    /// terminator followed by a blank or EOF. This mirrors the
+    /// char-level `sentence_spans` definition the `is`/`as` text
+    /// objects use (`operator.rs`), plus the trailing unterminated
+    /// sentence, which Vim motions also land on. Byte scanning is
+    /// safe: the delimiter/blank bytes never occur inside a
+    /// multi-byte char.
+    fn sentence_starts(&self) -> Vec<usize> {
+        let bytes = self.text.as_bytes();
+        let mut starts = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return starts;
+        }
+        starts.push(i);
+        while i < bytes.len() {
+            if matches!(bytes[i], b'.' | b'!' | b'?')
+                && (i + 1 >= bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'\n'))
+            {
+                let mut next = i + 1;
+                while next < bytes.len() && matches!(bytes[next], b' ' | b'\t' | b'\n') {
+                    next += 1;
+                }
+                if next < bytes.len() {
+                    starts.push(next);
+                }
+                i = next;
+            } else {
+                i += 1;
+            }
+        }
+        starts
+    }
+
+    fn counted_sentence(&self, count: usize, forward: bool) -> Option<usize> {
+        let starts = self.sentence_starts();
+        let mut pos = self.cursor;
+        for _ in 0..count {
+            pos = if forward {
+                *starts.iter().find(|&&s| s > pos)?
+            } else {
+                *starts.iter().rev().find(|&&s| s < pos)?
+            };
+        }
+        Some(pos)
+    }
+
     // -- percent ------------------------------------------------------------
 
     fn bracket_pair(ch: char) -> Option<(char, char, bool)> {
@@ -1277,6 +1338,8 @@ impl<'a> Engine<'a> {
             },
             Motion::ParagraphForward => self.counted_paragraph(count, true),
             Motion::ParagraphBackward => self.counted_paragraph(count, false),
+            Motion::SentenceForward => self.counted_sentence(count, true),
+            Motion::SentenceBackward => self.counted_sentence(count, false),
             Motion::MarkToLine(ch) => {
                 let (line, _) = ctx.marks.get(&ch)?;
                 let start = self.move_down(0, *line);
@@ -1609,6 +1672,36 @@ mod tests {
             apply_seq(text, 0, &["to", "0", ";"]),
             vec![Some(3), Some(0), Some(3)]
         );
+    }
+
+    #[test]
+    fn sentence_motions() {
+        // Starts: One@0, Three@9, Five@21, Seven@31 (unterminated tail).
+        let text = "One two. Three four! Five six? Seven eight";
+        assert_eq!(apply_keys(text, 0, ")"), Some(9));
+        assert_eq!(apply_keys(text, 9, ")"), Some(21));
+        assert_eq!(apply_keys(text, 31, ")"), None, "no next sentence");
+        assert_eq!(apply_keys(text, 22, ")"), Some(31));
+        assert_eq!(apply_keys(text, 21, "("), Some(9));
+        assert_eq!(apply_keys(text, 22, "("), Some(21), "own sentence start");
+        assert_eq!(apply_keys(text, 9, "("), Some(0));
+        assert_eq!(apply_keys(text, 0, "("), None);
+        // Counts step repeatedly; overshoot fails atomically.
+        assert_eq!(apply_keys(text, 0, "2)"), Some(21));
+        assert_eq!(apply_keys(text, 31, "2("), Some(9));
+        assert_eq!(apply_keys(text, 0, "9)"), None);
+        // Cursor in the gap after a terminator.
+        assert_eq!(apply_keys(text, 8, ")"), Some(9));
+        assert_eq!(apply_keys(text, 8, "("), Some(0));
+        // Unterminated trailing sentence is a valid target.
+        assert_eq!(apply_keys("One. Two three", 0, ")"), Some(5));
+        assert_eq!(apply_keys("One. Two three", 5, ")"), None);
+        // No terminator at all: the whole buffer is one sentence.
+        assert_eq!(apply_keys("hello world", 3, "("), Some(0));
+        assert_eq!(apply_keys("hello world", 0, ")"), None);
+        // A terminator not followed by a blank does not split.
+        assert_eq!(apply_keys("a.b c", 0, ")"), None);
+        assert_eq!(apply_keys("a.b c", 2, "("), Some(0));
     }
 
     #[test]
