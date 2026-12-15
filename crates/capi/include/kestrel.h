@@ -2228,6 +2228,32 @@ enum KestrelStatus kestrel_task_runner_cancel(struct KestrelTaskRunner *runner,
                                               uint64_t *id_out);
 
 /**
+ * Reports that the connection to the daemon is gone (socket drop,
+ * iPad sleep, daemon death) and finishes any in-flight run without
+ * waiting for a terminal frame that will never arrive (issue
+ * #401). Writes the effects JSON `{"outcome":"finished",
+ * "summary":{…}}` when a run was active — and queues the same
+ * `finished` event [`kestrel_task_runner_feed_frame`] queues for a
+ * daemon terminal frame, so pollers and callback shells see one
+ * path — or `{"outcome":"idle","summary":null}` when no run was
+ * active. The finished run's outcome is `failed` with code `io`
+ * and `message` (null/empty uses a built-in message naming the
+ * drop); problems matched so far are preserved and the run can be
+ * re-issued with [`kestrel_task_runner_rerun_last`].
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_task_runner_start_task`];
+ * `message` must be valid NUL-terminated UTF-8 or null; the shell
+ * must have already sent / given up on any `Cancel` frame for the
+ * dead connection (frames fed afterwards for the old id are
+ * `ignored`).
+ */
+enum KestrelStatus kestrel_task_runner_connection_lost(struct KestrelTaskRunner *runner,
+                                                       const char *message,
+                                                       uint64_t now_ms,
+                                                       struct KestrelString *effects_out);
+
+/**
  * Feeds exactly one daemon frame (`bytes`/`len` = one
  * `kestrel-remote-proto` frame, prefix included) to the runner at
  * monotonic `now_ms`, writing the effects JSON to `effects_out`:
