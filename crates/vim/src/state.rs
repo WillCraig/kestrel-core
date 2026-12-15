@@ -42,6 +42,7 @@
 //! assert_eq!(s.cursor(), 4);
 //! ```
 
+use crate::commentary::{toggle_comment, CommentString};
 use crate::config::{Diagnostic, VimConfig};
 use crate::ex::{execute_ex, parse_ex, ExContext, ExEffect};
 use crate::keymap_vim::{
@@ -383,6 +384,9 @@ pub struct VimState {
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
     filename: Option<String>,
+    /// commentstring for gcc/gc (#98); default from the file name.
+    commentstring: String,
+    commentstring_explicit: bool,
     modified: bool,
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
@@ -467,6 +471,8 @@ impl VimState {
             last_change: None,
             last_substitute: None,
             filename: None,
+            commentstring: "// %s".to_string(),
+            commentstring_explicit: false,
             modified: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -541,6 +547,14 @@ impl VimState {
         let name = name.into();
         self.registers.set_filename(name.clone());
         self.filename = Some(name);
+        if !self.commentstring_explicit {
+            let syn = plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
+            self.commentstring = if syn.suffix.is_empty() {
+                format!("{} %s", syn.prefix)
+            } else {
+                format!("{} %s {}", syn.prefix, syn.suffix)
+            };
+        }
     }
 
     /// Sets the `>`/`<` shift width in columns (Vim default 8).
@@ -550,6 +564,20 @@ impl VimState {
 
     /// Sets the full-page line count for `<C-F>`/`<C-B>` (half-page
     /// `<C-D>`/`<C-U>` use half of it). Default 10.
+    /// Sets the commentstring used by gcc/gc{motion}/visual gc (#98),
+    /// e.g. "// %s" (the default) or "/* %s */". The shell passes the
+    /// buffer language's comment token here; an explicit value wins over
+    /// the one derived from the file name.
+    pub fn set_commentstring(&mut self, v: impl Into<String>) {
+        self.commentstring = v.into();
+        self.commentstring_explicit = true;
+    }
+
+    /// The current commentstring value.
+    pub fn commentstring(&self) -> &str {
+        &self.commentstring
+    }
+
     pub fn set_page_lines(&mut self, n: usize) {
         self.page_lines = n.max(2);
     }
@@ -1389,25 +1417,17 @@ impl VimState {
         }
     }
 
-    fn gate_text_object(&self, spec: TextObjectSpec) -> Option<TextObjectSpec> {
-        use crate::operator::TextObjectKind;
-        // `iq`/`ib` are core engine text objects (#98), always on;
-        // `ia`/`aa` follow the argtextobj plugin option (#96).
-        match spec.kind {
-            TextObjectKind::Argument if !self.options.argtextobj => None,
-            _ => Some(spec),
-        }
-    }
-
     fn execute_commentary(&mut self, range: OpRange, dot_body: String, dot_count: Option<usize>) {
         let chars = to_chars(&self.text);
         let (first, last) = range.lines(&chars);
-        let syntax = plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
-        let new_text = plugins::toggle_comment_lines(&self.text, first, last, syntax);
-        if new_text != self.text {
-            self.push_undo();
-            self.text = new_text;
+        let pre = (self.text.clone(), self.cursor);
+        let cs = CommentString::parse(&self.commentstring);
+        let out = toggle_comment(&self.text, self.cursor, first, last, &cs);
+        if out.changed {
+            self.text = out.text;
+            self.cursor = out.cursor;
             self.modified = true;
+            self.push_undo_snapshot_taken(pre);
             self.last_change = Some(DotChange {
                 prefix: String::new(),
                 count: dot_count,
@@ -1423,24 +1443,30 @@ impl VimState {
 
     fn do_visual_commentary(&mut self) {
         let Some(v) = self.visual else { return };
+        self.count = None;
         let sel = v.selection(&self.text, self.cursor);
-        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
         let chars = to_chars(&self.text);
-        let first = line_of(&chars, sel.ranges[0].start);
-        let last_pos = sel.ranges[sel.ranges.len() - 1].end.saturating_sub(1);
-        let last = line_of(&chars, last_pos);
-        let syntax = plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
-        let new_text = plugins::toggle_comment_lines(&self.text, first, last, syntax);
-        if new_text != self.text {
-            self.push_undo();
-            self.text = new_text;
-            self.modified = true;
-        }
+        let first_line = line_of(&chars, sel.ranges[0].start);
+        let last_seg_end = sel.ranges[sel.ranges.len() - 1].end;
+        let last_line = line_of(&chars, last_seg_end.saturating_sub(1).min(chars.len()));
+        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        let pre = (self.text.clone(), self.cursor);
+        let cs = CommentString::parse(&self.commentstring);
+        let out = toggle_comment(&self.text, self.cursor, first_line, last_line, &cs);
         self.visual = None;
         self.mode = crate::Mode::Normal;
-        self.count = None;
-        self.clamp_cursor();
+        if out.changed {
+            self.text = out.text;
+            self.modified = true;
+            self.push_undo_snapshot_taken(pre);
+        }
+        // Visual operators park the cursor at the start of the selection.
+        let new_chars = to_chars(&self.text);
+        let ranges = line_ranges(&new_chars);
+        let li = first_line.min(ranges.len() - 1);
+        self.cursor = ranges[li].0;
         self.sync_goal();
+        self.clamp_cursor();
     }
 
     // -- surround ---------------------------------------------------------
@@ -2389,10 +2415,7 @@ impl VimState {
                 self.do_display_motion(false);
                 return;
             }
-            'c' if self.pending_surround.is_none()
-                && self.pending_operator.is_none()
-                && self.options.commentary =>
-            {
+            'c' if self.pending_surround.is_none() && self.pending_operator.is_none() => {
                 self.pending_plugin_op = Some(PluginOp::Comment {
                     op_count: self.count.take(),
                 });
@@ -2505,7 +2528,7 @@ impl VimState {
                     self.pending_operator = None;
                     let total = multiply_counts(op_ctx.op_count, self.count.take());
                     let range = linewise_range(&self.text, self.cursor, total.unwrap_or(1));
-                    let body = format!("{}{}", op_ctx.op.char_key(), op_ctx.op.char_key());
+                    let body = format!("{}{}", op_ctx.op.keys(), op_ctx.op.char_key());
                     self.execute_operator(
                         op_ctx.op,
                         range,
@@ -2620,7 +2643,7 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
-                    'c' if self.options.commentary => {
+                    'c' => {
                         self.do_visual_commentary();
                     }
                     's' if self.options.surround => {
@@ -2884,10 +2907,6 @@ impl VimState {
     }
 
     fn complete_text_object(&mut self, spec: TextObjectSpec) {
-        let Some(spec) = self.gate_text_object(spec) else {
-            self.cancel_pending_counts();
-            return;
-        };
         // Commentary `gc{textobj}`.
         if let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() {
             let count = multiply_counts(op_count, self.take_op_motion_count).unwrap_or(1);
@@ -2949,9 +2968,6 @@ impl VimState {
     }
 
     fn select_text_object(&mut self, spec: TextObjectSpec) {
-        let Some(spec) = self.gate_text_object(spec) else {
-            return;
-        };
         let count = self.take_op_motion_count.unwrap_or(1);
         let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
             return;
@@ -3225,7 +3241,12 @@ impl VimState {
         if self.cursor >= le {
             return;
         }
-        let end = (self.cursor + count).min(le);
+        // Vim fails the whole `r` when the count runs past the end of
+        // the line (no partial replace); probed against Vim 9.1.
+        if self.cursor + count > le {
+            return;
+        }
+        let end = self.cursor + count;
         self.push_undo();
         let mut out = chars.clone();
         for slot in &mut out[self.cursor..end] {
@@ -3233,6 +3254,8 @@ impl VimState {
         }
         self.text = out.iter().collect();
         self.modified = true;
+        // Cursor lands on the last replaced char.
+        self.cursor = end - 1;
         self.last_change = Some(DotChange {
             prefix: String::new(),
             count: Some(count),
@@ -3253,6 +3276,9 @@ impl VimState {
         }
         self.push_undo();
         let mut joined: Vec<char> = Vec::new();
+        // Join-point cursor (relative to `joined`), updated at every
+        // join so a counted join lands on the last one.
+        let mut joined_cursor = 0usize;
         for (i, li) in (first..=last).enumerate() {
             let (ls, le) = ranges[li];
             let seg = &chars[ls..le];
@@ -3266,6 +3292,7 @@ impl VimState {
                     }
                     t
                 };
+                let join_pos = joined.len();
                 if !no_space
                     && !joined.is_empty()
                     && !is_blank(*joined.last().unwrap())
@@ -3274,6 +3301,15 @@ impl VimState {
                     joined.push(' ');
                 }
                 joined.extend_from_slice(trimmed);
+                // Vim parks the cursor at the join point: on the
+                // inserted space, or on the first char of the joined
+                // segment; joining an empty segment lands on the last
+                // char before the join (all probed against Vim 9.1).
+                joined_cursor = if trimmed.is_empty() {
+                    join_pos.saturating_sub(1)
+                } else {
+                    join_pos
+                };
             }
         }
         let (start, _end) = ranges[first];
@@ -3283,11 +3319,7 @@ impl VimState {
         out.extend_from_slice(&chars[delete_end..]);
         self.text = out.iter().collect();
         self.modified = true;
-        // Park the cursor near the join point (end of joined text).
-        self.cursor = clamp_normal_cursor(
-            &to_chars(&self.text),
-            start + joined.len().saturating_sub(1).max(start),
-        );
+        self.cursor = start + joined_cursor;
         self.clamp_cursor();
         self.last_change = Some(DotChange {
             prefix: String::new(),
@@ -3300,7 +3332,7 @@ impl VimState {
 
     fn do_put(&mut self, after: bool) {
         let count = self.count.take().unwrap_or(1);
-        let (_, register) = self.take_register();
+        let (prefix, register) = self.take_register();
         let Some(content) = self.registers.get(register) else {
             return;
         };
@@ -3309,6 +3341,16 @@ impl VimState {
         self.text = text;
         self.cursor = cursor;
         self.modified = true;
+        // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
+        // the named register at repeat time, and a count before `.`
+        // replaces the original count (handled by `do_dot`).
+        self.last_change = Some(DotChange {
+            prefix,
+            count: Some(count),
+            body: if after { "p".into() } else { "P".into() },
+            insert: String::new(),
+            enter_insert: false,
+        });
         self.sync_goal();
         self.clamp_cursor();
     }
@@ -3984,6 +4026,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Equal, '=')
             | (Operator::Uppercase, 'U')
             | (Operator::Lowercase, 'u')
+            | (Operator::ToggleCase, '~')
     )
 }
 
@@ -4089,7 +4132,7 @@ impl OpKeys for Operator {
     }
 
     fn char_key(&self) -> char {
-        self.keys().chars().next().unwrap_or('d')
+        self.keys().chars().last().unwrap_or('d')
     }
 }
 

@@ -14300,7 +14300,7 @@
   {
    "id": "comment-gcc-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
    "cursor": 0,
@@ -14325,7 +14325,7 @@
   {
    "id": "comment-gcc-mid-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
    "cursor": 15,
@@ -14351,7 +14351,7 @@
   {
    "id": "comment-uncomment-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "// int x = 1;\nint y = 2;",
    "cursor": 5,
@@ -14377,7 +14377,7 @@
   {
    "id": "comment-2gcc-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
    "cursor": 0,
@@ -14403,7 +14403,7 @@
   {
    "id": "comment-3gcc-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
    "cursor": 11,
@@ -14418,18 +14418,19 @@
     "c",
     "c"
    ],
-   "expect_buffer": "// int x = 1;\n// int y = 2;\n// int z = 3;",
-   "expect_cursor": 3,
+   "expect_buffer": "int x = 1;\n// int y = 2;\n// int z = 3;",
+   "expect_cursor": 11,
    "expect_cursor_lc": [
-    0,
-    3
+    1,
+    0
    ],
-   "expect_mode": "normal"
+   "expect_mode": "normal",
+   "notes": "counted gcc comments count lines starting at the cursor line (like 3dd, probed on Vim 9.1): lines 2-3; cursor at the insertion point stays"
   },
   {
    "id": "comment-gcj-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
    "cursor": 0,
@@ -14454,7 +14455,7 @@
   {
    "id": "comment-gck-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
    "cursor": 13,
@@ -14469,17 +14470,18 @@
     "k"
    ],
    "expect_buffer": "// int x = 1;\n// int y = 2;\nint z = 3;",
-   "expect_cursor": 16,
+   "expect_cursor": 19,
    "expect_cursor_lc": [
     1,
-    2
+    5
    ],
-   "expect_mode": "normal"
+   "expect_mode": "normal",
+   "notes": "cursor keeps its column relative to the code (the 't' at line-2 col 2 lands at new line-2 start + col 5)"
   },
   {
    "id": "comment-gcw-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
    "cursor": 4,
@@ -14505,7 +14507,7 @@
   {
    "id": "comment-vis-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
    "cursor": 0,
@@ -14532,7 +14534,7 @@
   {
    "id": "comment-empty-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "int x;\n\nint y;",
    "cursor": 7,
@@ -14558,7 +14560,7 @@
   {
    "id": "comment-nospace-001",
    "category": "commentary",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "//int x;",
    "cursor": 4,
@@ -14580,6 +14582,61 @@
    ],
    "expect_mode": "normal",
    "notes": "uncomment removes only the commentstring marker"
+  },
+  {
+   "id": "comment-dot-001",
+   "category": "commentary",
+   "needs": null,
+   "live_mode": true,
+   "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
+   "cursor": 0,
+   "cursor_lc": [
+    0,
+    0
+   ],
+   "mode": "normal",
+   "keys": [
+    "g",
+    "c",
+    "c",
+    "j",
+    "."
+   ],
+   "expect_buffer": "// int x = 1;\n// int y = 2;\nint z = 3;",
+   "expect_cursor": 14,
+   "expect_cursor_lc": [
+    1,
+    0
+   ],
+   "expect_mode": "normal",
+   "notes": "dot-repeat replays gcc on the next line; cursor at the insertion point stays"
+  },
+  {
+   "id": "comment-gciw-001",
+   "category": "commentary",
+   "needs": null,
+   "live_mode": false,
+   "buffer": "int x = 1;\nint y = 2;\nint z = 3;",
+   "cursor": 15,
+   "cursor_lc": [
+    1,
+    4
+   ],
+   "mode": "normal",
+   "keys": [
+    "g",
+    "c",
+    "i",
+    "w"
+   ],
+   "expect_buffer": "int x = 1;\n// int y = 2;\nint z = 3;",
+   "expect_cursor": 18,
+   "expect_cursor_lc": [
+    1,
+    7
+   ],
+   "expect_mode": "normal",
+   "notes": "gc with a text object toggles the line(s) it spans"
   },
   {
    "id": "miniai-diq-001",
@@ -14956,7 +15013,7 @@
   {
    "id": "arg-cia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -14984,7 +15041,7 @@
   {
    "id": "arg-dia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -15012,7 +15069,7 @@
   {
    "id": "arg-daa-mid-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -15041,7 +15098,7 @@
   {
    "id": "arg-daa-first-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 18,
@@ -15069,7 +15126,7 @@
   {
    "id": "arg-daa-last-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 31,
@@ -15098,7 +15155,7 @@
   {
    "id": "arg-yia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -15113,21 +15170,22 @@
     "a"
    ],
    "expect_buffer": "result = compute(alpha, beta, gamma)",
-   "expect_cursor": 25,
+   "expect_cursor": 24,
    "expect_cursor_lc": [
     0,
-    25
+    24
    ],
    "expect_mode": "normal",
    "registers": {
     "\"": "beta",
     "0": "beta"
-   }
+   },
+   "notes": "yank leaves the cursor at the start of the yanked region (Vim change.txt; probed yiw/yi\" on Vim 9.1)"
   },
   {
    "id": "arg-dia-nested-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "outer(inner(x, y), z)",
    "cursor": 15,
@@ -15156,7 +15214,7 @@
   {
    "id": "arg-cia-list-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "vals = [one, two, three]",
    "cursor": 14,
@@ -15184,7 +15242,7 @@
   {
    "id": "arg-dia-brace-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "point = {x: 10, y: 20}",
    "cursor": 11,
@@ -15213,7 +15271,7 @@
   {
    "id": "arg-dia-quote-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "log(\"value, with comma\", other)",
    "cursor": 26,
@@ -15238,6 +15296,62 @@
     "\"": "other"
    },
    "notes": "verify: commas inside quotes must not split arguments (implementation must be quote-aware)"
+  },
+  {
+   "id": "arg-daa-single-001",
+   "category": "argtextobj",
+   "needs": null,
+   "live_mode": false,
+   "buffer": "f(alpha)",
+   "cursor": 3,
+   "cursor_lc": [
+    0,
+    3
+   ],
+   "mode": "normal",
+   "keys": [
+    "d",
+    "a",
+    "a"
+   ],
+   "expect_buffer": "f()",
+   "expect_cursor": 2,
+   "expect_cursor_lc": [
+    0,
+    2
+   ],
+   "expect_mode": "normal",
+   "registers": {
+    "\"": "alpha"
+   },
+   "notes": "aa on a sole argument takes just the argument (no separator exists)"
+  },
+  {
+   "id": "arg-via-001",
+   "category": "argtextobj",
+   "needs": null,
+   "live_mode": true,
+   "buffer": "result = compute(alpha, beta, gamma)",
+   "cursor": 25,
+   "cursor_lc": [
+    0,
+    25
+   ],
+   "mode": "normal",
+   "keys": [
+    "v",
+    "i",
+    "a"
+   ],
+   "expect_buffer": "result = compute(alpha, beta, gamma)",
+   "expect_cursor": 27,
+   "expect_cursor_lc": [
+    0,
+    27
+   ],
+   "expect_mode": "visual",
+   "expect_sel_anchor": 24,
+   "notes": "visual ia selects the current argument without an operator"
   },
   {
    "id": "config-jj-001",

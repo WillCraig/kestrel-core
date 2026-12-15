@@ -528,6 +528,36 @@ a host running **`kestrel-remote`** (macOS or Linux).
 - **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
   features multiplex over the one framed `DaemonChannel`.
 
+### Task execution and problem matchers (`kestrel-tasks::run` / `::problems`, issue #50)
+
+- **`TaskRunner` is a pure state machine** (no I/O, injected clock, like
+  `RunCapture`/`RunOnSave`): it turns an `ExpandedTask` or a `RunPlan`/`RunConfig`
+  step into a wire `Request::Exec` (cwd resolved against the workspace root, env
+  layered, puzzle-input stdin attached), consumes streamed `Response::Output`
+  frames, and reports `Consumed` / `Next` (compile step succeeded — start the
+  run step) / `Finished(RunSummary)`. `cancel()` issues `Request::Cancel` for the
+  active id; `rerun_last()` re-issues the last task/plan with a fresh id. The
+  shell owns the connection and the send/feed loop.
+- **`ProblemParser` turns streamed output into `Problem`s** (`file:line:col`,
+  severity, rustc/tsc/clang codes, context lines) with auto-detecting matchers
+  for cargo/rustc (incl. `panicked at` test failures; `could not compile`
+  summaries suppressed), swiftc/xcodebuild, clang/gcc (incl. `fatal error:` and
+  location-less linker failures), tsc (paren, dash and `--pretty` block forms),
+  Python tracebacks (anchored at the innermost frame; pytest colon lines), and
+  javac/Gradle (incl. runtime stack traces anchored at the throw site).
+  `ProblemParser::for_program` restricts the set per task program.
+- **Streaming invariant:** feeding output in any chunk split (mid-line,
+  mid-escape) yields exactly the one-shot `parse_problems` result; ANSI is
+  stripped per completed line and CR-progress rewrites keep the final segment.
+  The parser is fuzzed (`problem_match` target) and bench-gated
+  (`tasks/parse_problems_recorded_256kib`, `tasks/feed_problems_streaming_256kib`
+  in `crates/bench/budgets.toml`); the terminal grid's own clickable-link
+  detection remains the fallback for free-form output.
+- **End to end:** the daemon side is `ExecManager` (issue #15, PR #76) behind
+  the negotiated `exec` capability; a full remote build is
+  `Hello` → `Exec` (compile) → `Output`… → `Exit 0` → `Exec` (run) → `Exit`,
+  with problems accumulated across both steps into one `RunSummary`.
+
 ### Mac/Linux runner runbook (`kestrel-remote`)
 
 How to put the daemon on a Mac or Linux host and point the iPad at it — the setup behind a
@@ -623,6 +653,7 @@ there is no systemd/launchd unit and no listening port to manage.
   `Other` rather than pretending — they need a future protocol major (new variants are
   not additive within a major). `FsStat` does not follow symlinks; `RemoteFs::metadata`
   bridges that with one list probe to honour the trait's followed-symlinks contract.
+
 ### Language servers over the remote protocol (`kestrel-remote::lsp`, `kestrel-lsp::remote`)
 
 - **Daemon (`LspManager`):** `LspSpawn` starts the server process on the host (`LspSpawned`, or a

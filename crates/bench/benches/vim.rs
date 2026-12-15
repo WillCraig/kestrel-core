@@ -99,6 +99,26 @@ fn vim_benches(c: &mut Criterion) {
         })
     });
 
+    // argtextobj (#98): `dia` deletes the current argument.
+    c.bench_function("vim/feed_dia", |b| {
+        b.iter(|| {
+            let mut vim = VimState::new(black_box("result = compute(alpha, beta, gamma)\n"));
+            vim.set_cursor(black_box(25));
+            black_box(vim.feed("dia"));
+            black_box(vim.cursor())
+        })
+    });
+
+    // vim-commentary (#98): `gcc` toggles the current line.
+    c.bench_function("vim/feed_gcc", |b| {
+        b.iter(|| {
+            let mut vim = VimState::new(black_box("int x = 1;\nint y = 2;\nint z = 3;\n"));
+            vim.set_cursor(black_box(15));
+            black_box(vim.feed("gcc"));
+            black_box(vim.cursor())
+        })
+    });
+
     // One macro play: record `dw`, then replay it with `@a`.
     c.bench_function("vim/feed_macro_play", |b| {
         b.iter(|| {

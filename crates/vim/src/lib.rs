@@ -21,6 +21,10 @@
 //! * [`plugins`] — built-in commentary/surround text transforms.
 //! * [`whichkey`] — the pending-key hint model for the shell popup.
 
+//! * [`commentary`] — vim-commentary `gcc`/`gc{motion}`/visual `gc`
+//!   line toggling over a `commentstring` (#98).
+
+pub mod commentary;
 pub mod config;
 pub mod ex;
 pub mod keymap_vim;

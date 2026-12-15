@@ -456,13 +456,13 @@ fn mini_ai_and_arg_text_objects() {
 }
 
 #[test]
-fn text_objects_gated_by_plugin_options() {
-    // Without mini-ai/argtextobj, iq/ia do nothing (ib falls back
-    // to the plain-Vim paren alias).
+fn argument_text_object_is_always_available() {
+    // ia/aa are engine text objects since #182 (argtextobj landed on
+    // main), so they work without the argtextobj plugin option.
     let mut s = VimState::new("f(a, b)");
     s.set_cursor(3);
     s.feed("dia");
-    assert_eq!(s.text(), "f(a, b)");
+    assert_eq!(s.text(), "f(, b)");
 }
 
 #[test]

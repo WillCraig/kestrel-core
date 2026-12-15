@@ -132,13 +132,16 @@ pub enum TextObjectKind {
     /// `ib` means any bracket, and `i(`/`a(` remain available for the
     /// paren-specific object.
     AnyBracket,
+    /// `ia`/`aa` (argtextobj, #98) — the current argument inside the
+    /// innermost enclosing `()`/`[]`/`{}` pair. The inner form is the
+    /// argument trimmed of surrounding blanks; the outer form also
+    /// takes one separator (see [`argument_range`]).
+    Argument,
     /// `ip`/`ap` — a paragraph (run of non-blank lines).
     Paragraph,
     /// `is`/`as` — a sentence (up to `.`/`!`/`?` plus following blanks
     /// for the outer form).
     Sentence,
-    /// `ia`/`aa` — a function argument, comma-aware (argtextobj).
-    Argument,
 }
 
 /// A text object with its inner/outer form.
@@ -354,11 +357,9 @@ pub fn range_for_text_object(
         TextObjectKind::Bracket(open) => bracket_range(&chars, cursor, open, spec.outer, count)?,
         TextObjectKind::AnyQuote => any_quote_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::AnyBracket => any_bracket_range(&chars, cursor, spec.outer, count)?,
+        TextObjectKind::Argument => argument_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Paragraph => paragraph_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Sentence => sentence_range(&chars, cursor, spec.outer, count)?,
-        TextObjectKind::AnyQuote => any_quote_range(&chars, cursor, spec.outer, count)?,
-        TextObjectKind::AnyBracket => any_bracket_range(&chars, cursor, spec.outer, count)?,
-        TextObjectKind::Argument => argument_range(&chars, cursor, spec.outer, count)?,
     };
     Some(OpRange {
         start,
@@ -738,7 +739,8 @@ fn argument_range(
         containing.sort_by_key(|&(lo, hi)| hi - lo);
         match containing.first() {
             Some(&(lo, hi)) => (lo + 1, hi),
-            None => (line_start(chars, cursor), line_end(chars, cursor)),
+            // Outside every pair there is no argument (plugin does nothing).
+            None => return None,
         }
     };
     // Top-level commas inside the container (quote- and nest-aware).
@@ -789,7 +791,9 @@ fn argument_range(
         // The loop above already settled on the segment at/after the
         // cursor; a cursor exactly on a comma moves to the next arg.
         if let Some(k) = commas.iter().position(|&c| c == cursor) {
-            idx = (k + 1).min(raw.len() - 1);
+            // A cursor on a comma selects the preceding argument
+            // (corpus/plugin rule).
+            idx = k;
         }
     }
     let last_idx = (idx + count.max(1) - 1).min(raw.len() - 1);
@@ -814,8 +818,10 @@ fn argument_range(
         return Some((inner_start, end));
     }
     if idx > 0 {
+        // Start after the preceding comma: the outer form of the last
+        // argument keeps that comma (plugin rule pinned by the corpus).
         let comma = commas[idx - 1];
-        return Some((comma, inner_end));
+        return Some((comma + 1, inner_end));
     }
     Some((inner_start, inner_end))
 }
@@ -1121,7 +1127,8 @@ fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
     first_nonblank(chars, new_ranges[idx])
 }
 
-/// Linewise change helper: replaces whole lines with one empty line.
+/// Linewise change helper: replaces whole lines with one empty line
+/// carrying the first deleted line's indent.
 /// Used by the state layer for `cc`/`c` on a linewise range; exposed
 /// because [`apply_operator`] with `Change` + linewise range deletes
 /// the lines entirely, so the state calls this instead when it wants
@@ -1135,6 +1142,14 @@ pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
         range.end.min(chars.len())
     };
     let start = range.start;
+    // Vim's linewise change keeps the first deleted line's indent on
+    // the replacement line (`cc` on an indented line starts Insert
+    // after that indent; probed against Vim 9.1 with autoindent).
+    let mut indent_end = start;
+    while indent_end < range.end.min(chars.len()) && is_blank(chars[indent_end]) {
+        indent_end += 1;
+    }
+    let indent: Vec<char> = chars[start..indent_end].to_vec();
     splice(chars, start..del_end, &[]);
     // Vim's linewise change replaces the lines with ONE empty line to
     // type into. When the deleted lines carried their trailing
@@ -1144,8 +1159,9 @@ pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
     if had_trailing_newline {
         chars.insert(start, '\n');
     }
-    // Insert point: may be EOF on the empty trailing line.
-    start.min(chars.len())
+    splice(chars, start..start, &indent);
+    // Insert point: after the retained indent (may be EOF).
+    (start + indent.len()).min(chars.len())
 }
 
 fn shift_lines(
@@ -1627,5 +1643,48 @@ mod tests {
         assert_eq!(obj_range(d, 8, "ab", 1), Some((6, 29)));
         // Outside every pair: no object.
         assert_eq!(obj_range(t, 0, "ib", 1), None);
+    }
+
+    #[test]
+    fn argtextobj_ranges() {
+        assert_eq!(
+            TextObjectSpec::parse("ia").unwrap().0.kind,
+            TextObjectKind::Argument
+        );
+        assert!(TextObjectSpec::parse("aa").unwrap().0.outer);
+        let t = "result = compute(alpha, beta, gamma)";
+        // Inner trims surrounding blanks; indexes per the corpus cases.
+        assert_eq!(obj_range(t, 25, "ia", 1), Some((24, 28)));
+        assert_eq!(obj_range(t, 18, "ia", 1), Some((17, 22)));
+        // Outer on a middle arg takes the following separator.
+        assert_eq!(obj_range(t, 25, "aa", 1), Some((24, 30)));
+        assert_eq!(&t[24..30], "beta, ");
+        // Outer on the first arg takes the following separator.
+        assert_eq!(obj_range(t, 18, "aa", 1), Some((17, 24)));
+        // Outer on the last arg takes the preceding blanks but not the
+        // comma (plugin rule pinned by the corpus).
+        assert_eq!(obj_range(t, 31, "aa", 1), Some((29, 35)));
+        assert_eq!(&t[29..35], " gamma");
+        // Cursor on a comma selects the preceding argument.
+        assert_eq!(obj_range(t, 22, "ia", 1), Some((17, 22)));
+        // Innermost call wins.
+        assert_eq!(
+            obj_range("outer(inner(x, y), z)", 15, "ia", 1),
+            Some((15, 16))
+        );
+        // Commas inside quotes do not split.
+        let q = "log(\"value, with comma\", other)";
+        assert_eq!(obj_range(q, 26, "ia", 1), Some((25, 30)));
+        assert_eq!(obj_range(q, 6, "ia", 1), Some((4, 23)));
+        // Brace interiors split too.
+        assert_eq!(
+            obj_range("point = {x: 10, y: 20}", 11, "ia", 1),
+            Some((9, 14))
+        );
+        // A sole argument's outer form is the argument itself.
+        assert_eq!(obj_range("f(alpha)", 3, "aa", 1), Some((2, 7)));
+        // Outside every pair: no object.
+        assert_eq!(obj_range("alpha beta", 2, "ia", 1), None);
+        assert_eq!(obj_range(t, 0, "ia", 1), None);
     }
 }
