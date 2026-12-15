@@ -2496,3 +2496,48 @@ fn quote_objects_skip_escaped_quotes_in_java_strings() {
     s.feed("diq");
     assert_eq!(s.text(), "String s = \"\";");
 }
+
+#[test]
+fn gn_motion_count_survives_dot_repeat() {
+    // Regression (#731 narrowed by a Vim 9.1 oracle probe): counted
+    // gn/gN *step* to the count-th match (the engine already matched
+    // Vim there), but dot-repeat dropped a motion-side count:
+    // `c2gn` then `n.` changed only the first stepped-to match.
+    // Plain state (no incsearch) mirrors the oracle run exactly.
+    let mut s = VimState::new("two two two two two\n");
+    s.feed("/two<CR>");
+    assert_eq!(s.cursor(), 4, "search excludes the at-cursor match");
+    s.feed("c2gnXX<Esc>");
+    assert_eq!(s.text(), "two two XX two two\n");
+    s.feed("n.");
+    assert_eq!(
+        s.text(),
+        "two two XX two XX\n",
+        "dot repeats the two-step c2gn"
+    );
+
+    // Operator-side count form keeps working the same way.
+    let mut s = VimState::new("two two two two two\n");
+    s.feed("/two<CR>2cgnXX<Esc>n.");
+    assert_eq!(s.text(), "two two XX two XX\n");
+
+    // A second dot repeats two steps again, not four: the recorded
+    // multiplied count replaces the motion count on replay, so it
+    // never re-multiplies.
+    let mut s = VimState::new("two two two two two two two two two\n");
+    s.feed("/two<CR>c2gnXX<Esc>n.n.");
+    assert_eq!(s.text(), "two two XX two XX two XX two two\n");
+
+    // Delete form: `d2gn` then `n.` steps two again.
+    let mut s = VimState::new("two two two two two two two two two\n");
+    s.feed("/two<CR>d2gnn.");
+    assert_eq!(s.text(), "two two  two  two two two two\n");
+
+    // Empty last pattern: the gn family no-ops and records no dot
+    // change to repeat.
+    let mut s = VimState::new("two two two\n");
+    s.feed("c2gn");
+    assert_eq!(s.text(), "two two two\n");
+    s.feed(".");
+    assert_eq!(s.text(), "two two two\n");
+}

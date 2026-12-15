@@ -7949,7 +7949,16 @@ impl VimState {
                 op_ctx.register,
                 DotParts {
                     prefix: op_ctx.prefix_keys,
-                    count: op_ctx.op_count,
+                    // Record the multiplied count (#731, narrowed by
+                    // Vim 9.1 oracle probe): `c2gn` steps two matches
+                    // like `2cgn`, and `.` must repeat two steps for
+                    // both forms — the operator-side count alone
+                    // dropped the motion-side one.
+                    count: if count > 1 {
+                        Some(count)
+                    } else {
+                        op_ctx.op_count
+                    },
                     body_after: body,
                 },
             );
