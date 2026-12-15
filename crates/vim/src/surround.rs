@@ -12,7 +12,8 @@
 //!   the inside with one space on each side (`( hello )`); closing
 //!   bracket targets and quotes do not pad. Padding is inserted
 //!   unconditionally; the plugin's multiline reindent special
-//!   cases are not reproduced.
+//!   cases are not reproduced. The documented aliases `b`, `B`,
+//!   `r`, `a` name the closing forms `)`, `}`, `]`, `>` (#458).
 //! * `ds`/`cs` find the surrounding pair for the old target: for
 //!   brackets (and angle brackets) the innermost enclosing pair of
 //!   that type (nesting- and line-aware), for quotes the pair on
@@ -53,10 +54,10 @@ pub struct SurroundPair {
 /// bracket pair (either side).
 fn bracket_type(target: char) -> Option<(char, char)> {
     match target {
-        '(' | ')' => Some(('(', ')')),
-        '[' | ']' => Some(('[', ']')),
-        '{' | '}' => Some(('{', '}')),
-        '<' | '>' => Some(('<', '>')),
+        '(' | ')' | 'b' => Some(('(', ')')),
+        '[' | ']' | 'r' => Some(('[', ']')),
+        '{' | '}' | 'B' => Some(('{', '}')),
+        '<' | '>' | 'a' => Some(('<', '>')),
         _ => None,
     }
 }
@@ -314,6 +315,33 @@ mod tests {
         // Mismatched/odd counts fail cleanly.
         assert_eq!(pair("say \"hello there", 5, '"'), None);
         assert_eq!(pair("no brackets", 3, '('), None);
+    }
+
+    #[test]
+    fn target_aliases_resolve_to_closing_brackets() {
+        // #458: `b`/`B`/`r`/`a` alias `)`/`}`/`]`/`>` with no
+        // padding, as both wrap targets and find targets.
+        for (alias, closing) in [('b', ')'), ('B', '}'), ('r', ']'), ('a', '>')] {
+            assert_eq!(delimiters(alias), delimiters(closing), "delimiters {alias}");
+            assert!(!pads(alias), "alias {alias} must not pad");
+        }
+        assert_eq!(
+            add_surround("say hello there", 4, 9, 'b'),
+            ("say (hello) there".into(), 5)
+        );
+        assert_eq!(pair("f(a, (b, c), d)", 6, 'b'), Some((5, 10)));
+        assert_eq!(pair("say {hello} there", 5, 'B'), Some((4, 10)));
+        assert_eq!(pair("say [hello] there", 5, 'r'), Some((4, 10)));
+        assert_eq!(pair("say <hello> there", 5, 'a'), Some((4, 10)));
+        let p = SurroundPair { open: 4, close: 10 };
+        assert_eq!(
+            delete_surround("say <hello> there", 5, p).0,
+            "say hello there"
+        );
+        assert_eq!(
+            change_surround("say \"hello\" there", 5, p, 'r').0,
+            "say [hello] there"
+        );
     }
 
     #[test]

@@ -232,7 +232,10 @@ pub enum SurroundTarget {
 
 /// The `(open, close, pad)` triple for a bracket/quote char.
 /// Opening bracket forms pad one space inside; closing forms and
-/// quotes do not (vim-surround's rule).
+/// quotes do not (vim-surround's rule). The documented target
+/// aliases `b`, `B`, `r`, `a` name the closing forms `)`, `}`, `]`,
+/// `>` respectively (#458) — as wrap targets they never pad, and
+/// as delete/change targets they find the same pairs.
 fn pair_for_char(c: char) -> Option<(String, String, bool)> {
     Some(match c {
         '"' => ("\"".into(), "\"".into(), false),
@@ -246,6 +249,10 @@ fn pair_for_char(c: char) -> Option<(String, String, bool)> {
         '}' => ("{".into(), "}".into(), false),
         '<' => ("<".into(), ">".into(), true),
         '>' => ("<".into(), ">".into(), false),
+        'b' => ("(".into(), ")".into(), false),
+        'B' => ("{".into(), "}".into(), false),
+        'r' => ("[".into(), "]".into(), false),
+        'a' => ("<".into(), ">".into(), false),
         _ => return None,
     })
 }
@@ -311,10 +318,10 @@ pub struct Surrounding {
 
 fn canonical_bracket(open: char) -> (char, char) {
     match open {
-        '(' | ')' => ('(', ')'),
-        '[' | ']' => ('[', ']'),
-        '{' | '}' => ('{', '}'),
-        '<' | '>' => ('<', '>'),
+        '(' | ')' | 'b' => ('(', ')'),
+        '[' | ']' | 'r' => ('[', ']'),
+        '{' | '}' | 'B' => ('{', '}'),
+        '<' | '>' | 'a' => ('<', '>'),
         _ => ('(', ')'),
     }
 }
@@ -642,5 +649,66 @@ mod tests {
             "<span>hi</span>"
         );
         assert!(delete_surrounding("no quotes", 1, &SurroundTarget::Single('"')).is_none());
+    }
+
+    #[test]
+    fn surround_target_aliases_b_b_r_a() {
+        // #458: `b`/`B`/`r`/`a` are the closing-bracket aliases for
+        // `)`/`}`/`]`/`>` — no padding as wrap targets, and they
+        // find the same pairs as delete/change (old) targets.
+        let text = "hello world";
+        for (alias, closing) in [('b', ')'), ('B', '}'), ('r', ']'), ('a', '>')] {
+            assert_eq!(
+                wrap_range(text, 0, 5, &SurroundTarget::Single(alias)),
+                wrap_range(text, 0, 5, &SurroundTarget::Single(closing)),
+                "wrap alias {alias}"
+            );
+        }
+        assert_eq!(
+            wrap_range(text, 0, 5, &SurroundTarget::Single('b')).unwrap(),
+            "(hello) world"
+        );
+        assert_eq!(
+            delete_surrounding("(hello)", 2, &SurroundTarget::Single('b')).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            delete_surrounding("{hello}", 2, &SurroundTarget::Single('B')).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            delete_surrounding("[hello]", 2, &SurroundTarget::Single('r')).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            delete_surrounding("<hello>", 2, &SurroundTarget::Single('a')).unwrap(),
+            "hello"
+        );
+        // Aliases as the new target of a change never pad; as the
+        // old target they locate the closing-form pair.
+        assert_eq!(
+            change_surrounding(
+                "say \"hi\" ok",
+                5,
+                &SurroundTarget::Single('"'),
+                &SurroundTarget::Single('a')
+            )
+            .unwrap(),
+            "say <hi> ok"
+        );
+        assert_eq!(
+            change_surrounding(
+                "(hi) there",
+                1,
+                &SurroundTarget::Single('b'),
+                &SurroundTarget::Single('\'')
+            )
+            .unwrap(),
+            "'hi' there"
+        );
+        assert!(
+            find_surrounding("[hi]", 1, &SurroundTarget::Single('r')).is_some(),
+            "find resolves the r alias"
+        );
     }
 }

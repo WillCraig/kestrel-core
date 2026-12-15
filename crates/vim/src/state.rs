@@ -6758,6 +6758,60 @@ mod tests {
         s.set_cursor(5);
         s.feed("ds\"");
         assert_eq!(s.text(), "say hello there");
+        // Target aliases `b`/`B`/`r`/`a` = `)`/`}`/`]`/`>` (#458):
+        // typed-operator path, no padding, cursor like the closing
+        // form.
+        let mut s = stp("say hello there friend");
+        s.set_cursor(4);
+        s.feed("ysiwb");
+        assert_eq!(s.text(), "say (hello) there friend");
+        assert_eq!(s.cursor(), 5);
+        let mut s = stp("say hello there friend");
+        s.feed("yssB");
+        assert_eq!(s.text(), "{say hello there friend}");
+        assert_eq!(s.cursor(), 1);
+        let mut s = stp("say (hello) there");
+        s.set_cursor(5);
+        s.feed("dsb");
+        assert_eq!(s.text(), "say hello there");
+        assert_eq!(s.cursor(), 4);
+        let mut s = stp("say [hello] there");
+        s.set_cursor(5);
+        s.feed("csr'");
+        assert_eq!(s.text(), "say 'hello' there");
+        let mut s = stp("say \"hello\" there");
+        s.set_cursor(5);
+        s.feed("cs\"a");
+        assert_eq!(s.text(), "say <hello> there");
+        let mut s = stp("say hello there");
+        s.set_cursor(4);
+        s.feed("vllSb");
+        assert_eq!(s.text(), "say (hel)lo there");
+        assert_eq!(s.cursor(), 5);
+        // The `<Plug>`/gs path resolves the same aliases.
+        let mut s = stp("say hello there friend");
+        s.set_cursor(4);
+        s.feed("gsaiwb");
+        assert_eq!(s.text(), "say (hello) there friend");
+        let mut s = stp("say {hello} there");
+        s.set_cursor(5);
+        s.feed("gsdB");
+        assert_eq!(s.text(), "say hello there");
+        let mut s = stp("say \"hello\" there");
+        s.set_cursor(5);
+        s.feed("gsr\"r");
+        assert_eq!(s.text(), "say [hello] there");
+        // Shipped config: `ys`/`ds` arrive via the `<Plug>` mappings.
+        let mut s = VimState::new("say hello there");
+        s.load_shipped_ideavimrc();
+        s.feed("yssb");
+        assert_eq!(s.text(), "(say hello there)");
+        assert_eq!(s.cursor(), 1);
+        let mut s = VimState::new("say (hello) there");
+        s.load_shipped_ideavimrc();
+        s.set_cursor(5);
+        s.feed("dsb");
+        assert_eq!(s.text(), "say hello there");
     }
 
     #[test]
