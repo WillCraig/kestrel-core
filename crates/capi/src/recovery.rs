@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kestrel_project::fs::LocalFs;
-use kestrel_project::recovery::{RecoveryError, RecoveryStore};
+use kestrel_project::recovery::{RecoveryEntry, RecoveryError, RecoveryStore};
 
 use crate::{guard_status, json_out, required_string, KestrelStatus, KestrelString};
 
@@ -56,10 +56,10 @@ fn map_recovery_error(error: &RecoveryError) -> KestrelStatus {
 /// made `entry_meta` read `target_path` under the *recovery* dir, so
 /// `differs_from_target` missed every real (absolute) target and was
 /// effectively constant `true`. With a `/` root, absolute target
-/// paths resolve through the same backend as the entries. (Relative
-/// targets then resolve from `/` — the shell should pass absolute
-/// target paths, as it does for saves; a relative target simply
-/// reports the safe `differs == true` when it misses.)
+/// paths resolve through the same backend as the entries. The
+/// shell should pass absolute target paths, as it does for saves:
+/// a relative target would anchor at `/`, so list output forces
+/// `differs_from_target == true` for those (issue #602).
 fn store_for_dir(dir: &str) -> Result<RecoveryStore, KestrelStatus> {
     if dir.is_empty() {
         return Err(KestrelStatus::InvalidArgument);
@@ -109,14 +109,34 @@ fn list_impl(dir: &str, out_json: *mut KestrelString) -> KestrelStatus {
         Err(status) => return status,
     };
     match store.list() {
-        Ok(entries) => match serde_json::to_value(&entries) {
-            Ok(value) => {
-                // SAFETY: `out_json` checked non-null and writable.
-                unsafe { json_out(out_json, &value) }
+        Ok(mut entries) => {
+            force_differs_for_relative_targets(&mut entries);
+            match serde_json::to_value(&entries) {
+                Ok(value) => {
+                    // SAFETY: `out_json` checked non-null and writable.
+                    unsafe { json_out(out_json, &value) }
+                }
+                Err(_) => KestrelStatus::InvalidArgument,
             }
-            Err(_) => KestrelStatus::InvalidArgument,
-        },
+        }
         Err(e) => map_recovery_error(&e),
+    }
+}
+
+/// Forces `differs_from_target` for entries whose target cannot be
+/// resolved through this C API's `/`-rooted backend (issue #602):
+/// a relative target would anchor at the filesystem root, where a
+/// coincidental equal-bytes file could suppress the restore offer
+/// for genuinely unsaved edits. Empty payloads keep the core
+/// semantics (nothing to lose by skipping the offer).
+fn force_differs_for_relative_targets(entries: &mut [RecoveryEntry]) {
+    for entry in entries {
+        if entry.payload_len > 0
+            && !entry.target_path.is_empty()
+            && Path::new(&entry.target_path).is_relative()
+        {
+            entry.differs_from_target = true;
+        }
     }
 }
 
@@ -351,6 +371,38 @@ pub unsafe extern "C" fn kestrel_recovery_discard(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relative_targets_force_differs_in_list_output() {
+        // Regression (#602): a relative target anchors at the
+        // `/`-rooted backend, where a coincidental equal-bytes
+        // file used to report clean and suppress the restore
+        // offer. Absolute targets and empty payloads keep the
+        // core-computed verdict.
+        fn entry(target_path: &str, payload_len: u64) -> super::RecoveryEntry {
+            super::RecoveryEntry {
+                id: "0123456789abcdef".to_string(),
+                key: "k".to_string(),
+                target_path: target_path.to_string(),
+                saved_at_ms: 0,
+                payload_len,
+                payload_hash: String::new(),
+                saved_fingerprint: None,
+                differs_from_target: false,
+            }
+        }
+        let mut entries = vec![
+            entry("src/main.rs", 3),
+            entry("/abs/main.rs", 3),
+            entry("src/empty.rs", 0),
+            entry("", 3),
+        ];
+        super::force_differs_for_relative_targets(&mut entries);
+        assert!(entries[0].differs_from_target, "relative + payload");
+        assert!(!entries[1].differs_from_target, "absolute untouched");
+        assert!(!entries[2].differs_from_target, "empty payload untouched");
+        assert!(!entries[3].differs_from_target, "empty target untouched");
+    }
+
     use super::*;
     use crate::{kestrel_string_free, KestrelString};
     use std::ffi::CString;
