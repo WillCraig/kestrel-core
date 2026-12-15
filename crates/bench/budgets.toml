@@ -1,0 +1,36 @@
+# Absolute per-benchmark budgets for the CI bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
+# the backlog; until it lands in CI, this file is the declarative record
+# of the cap each bench must stay under on GitHub-hosted runners. PRs
+# that add a hot-path bench add an entry here and quote measured numbers
+# in the PR.
+#
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
+#
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Tighten as
+# runner numbers accumulate; overriding a budget needs a written
+# justification in the PR and Will's approval (ARCHITECTURE.md).
+
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
