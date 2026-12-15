@@ -498,3 +498,39 @@ name = "terminal/ingest_10mb_cargo_output"
 # One iteration ingests ~10 MB of cargo build output into the styled grid.
 # Measured 118ms (~81 MiB/s) on a linux x86_64 VM (see PR #86).
 max_ns_per_iter = 2_000_000_000
+
+[[bench]]
+name = "fs/fakefs_write_read_4k"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "fs/fakefs_read_dir_1000"
+max_ns_per_iter = 10000000
+
+[[bench]]
+name = "fs/localfs_write_atomic_64k"
+max_ns_per_iter = 25000000
+
+[[bench]]
+name = "fs/localfs_read_64k"
+max_ns_per_iter = 5000000
+
+[[bench]]
+name = "text/column_mapping_mixed_line"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "text/display_columns_100k_mixed_lines"
+max_ns_per_iter = 500000000
+
+[[bench]]
+name = "render/decode_60_line_viewport"
+max_ns_per_iter = 500000
+frame_path = true
+
+# Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
+# Whole-file loads are not frame-path work.
+
+[[bench]]
+name = "git/status_10k_files"
+max_ns_per_iter = 600000000

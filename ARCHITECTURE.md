@@ -84,9 +84,24 @@ Budgets are enforced, not aspirational:
    search). Results go to the job summary.
 3. **On-device numbers:** keystroke-to-pixel, scroll frame time and startup are measured on a real
    iPad with os_signpost and Instruments and recorded per release; CI cannot measure these.
-4. Overriding the gate needs a written justification in the PR and Will's approval.
+4. Overriding the gate needs the `bench-gate-override` label, a `bench-gate justification: <reason>`
+   line in the PR body, and Will's approval. The workflow enforces label + justification; branch
+   protection enforces the approval. An override is bannered in the job summary, never silent.
 
-Until the gate lands (tracked in the backlog), CI runs a bench smoke proving every bench compiles and runs once.
+The gate itself is the `bench-gate` binary in `kestrel-bench` (`crates/bench/src/gate.rs`, wrapped by
+`scripts/bench-gate`), driven by `.github/workflows/bench.yml` on a single `ubuntu-latest` job so
+base and head are measured on the same class of runner. "Noise-adjusted" means a >5% mean move only
+fails when the lower bound of the change computed from the two 95% confidence intervals is itself
+over 5% *and* proven past a >25% noise-adjusted bound *and* a 1 ms/iteration absolute floor; moves that don't clear that bar are reported
+as noise (mere interval non-overlap is not enough — sequential-run drift on a shared runner produces
+borderline +5% point estimates with tight within-run intervals and no code change behind them, and
+sub-microsecond benches drift 5–10% between runs while remaining irrelevant to the 8 ms frame
+budget; the absolute budgets still catch catastrophic moves there).
+New, removed, and not-yet-run benches are warnings, so budget entries can land ahead of their bench
+(parallel PRs union `budgets.toml`; unknown fields and duplicate names are tolerated, strictest
+budget wins). The gate runs a self-test with a deliberately slowed bench on every run
+(`bench-gate --self-test`) to prove it trips. CI also still runs a bench smoke proving every bench
+compiles and runs once.
 
 ## Crate map
 
@@ -114,6 +129,20 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
+
+### Filesystem abstraction (`kestrel-project::fs`)
+
+One rooted async `Fs` trait fronts local storage, security-scoped folders and
+remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
+`rename`, `remove`, `watch`. Paths resolve under the backend root; `..` or
+symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
+byte-exact (line endings never normalised; existing permissions preserved).
+`LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
+snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
+API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+watch events) so every behaviour is testable without touching disk. The trait
+uses boxed futures and needs no async runtime; `block_on` drives it from
+synchronous callers.
 
 ### Project search (`kestrel-search::project`)
 
@@ -277,6 +306,32 @@ file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
   expansion (`$1`, `${name}`, `$$`) re-matches with one char of context
   per side so boundary-sensitive patterns expand correctly.
 
+### LSP navigation contract (`kestrel-lsp::navigation`)
+
+`NavigationService<T: LspRequester>` implements go-to definition /
+declaration / typeDefinition / implementation, references, hover,
+signature help, document/workspace symbols, and rename
+(`prepareRename` + `rename`) over any request transport — the
+production `LspClient`, or a fake in tests. It does not depend on the
+language-server registry (#41): callers supply the transport plus the
+`ServerCapabilities` negotiated at `initialize`, and features the
+server did not advertise fail locally as `NavigationError::Unsupported`
+(a `-32601` reply maps to the same outcome). Results are normalized
+for the UI: all go-to shapes become `Vec<NavigationTarget>`, hover
+becomes markdown (`HoverInfo`), and both document-symbol wire shapes
+become one tree (`DocumentSymbolNode`, with a depth-first `flatten()`
+for outline lists). Rename returns a `WorkspaceEditPlan`: the server's
+edit validated (well-formed, non-overlapping ranges; annotation ids
+resolvable — read from the wire JSON directly, because `lsp-types`'
+untagged `OneOf<TextEdit, AnnotatedTextEdit>` drops `annotationId`),
+with per-document edits sorted into reverse document order and the
+expected document version carried for the editor to check before
+applying. `default_client_capabilities()` advertises these features
+(markdown-first hover/signature help, `LocationLink`, hierarchical
+document symbols, `prepareRename`, versioned `documentChanges` with
+resource operations); `workspace/applyEdit` is deliberately not
+advertised.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.
@@ -402,6 +457,20 @@ configured command takes its configured args verbatim, extra configured args app
 defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
 60s window and then give up, and a run stable for 60s resets the budget.
+
+### Diagnostics store (`kestrel-lsp::diagnostics`)
+
+`DiagnosticsStore` collects `publishDiagnostics` pushes and `textDocument/diagnostic` pull reports
+per URI. Incoming UTF-16 ranges are converted to char offsets against the buffer they were reported
+for (clamping/snapping per buffer-index rules) and stored as anchors that stick to the flagged
+characters (start `Bias::Right`, end `Bias::Left`, so text typed at a boundary is not absorbed) —
+so diagnostics survive arbitrary later edits and resolve on query. A publish whose
+version is older than the stored version for that URI is discarded as stale; unversioned publishes
+always apply. Pull `full` reports replace and remember their `resultId`; `unchanged` reports keep
+the diagnostics. Queries cover the whole document, overlap with a char range (zero-width
+diagnostics count as points at range edges), the caret point, and strict next/previous by
+diagnostic start, plus per-file and project severity counts (an omitted severity counts as an
+error, an unrecognised one as information). At most 10,000 diagnostics are kept per document.
 
 ## Large files
 

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Runs the Kestrel CI benchmark gate (issue #29).
+#
+# Examples:
+#   # Compare the PR head against main, both benched locally:
+#   cargo bench -p kestrel-bench --bench core --bench wrap --bench movement --bench remote_proto -- --save-baseline gate-head
+#   cp -r target/criterion head-criterion
+#   cargo bench -p kestrel-bench --bench core --bench wrap --bench movement --bench remote_proto -- --save-baseline gate-base
+#   cp -r target/criterion base-criterion
+#   scripts/bench-gate --base base-criterion --head head-criterion
+#
+#   # Prove the gate trips on a deliberately slowed bench:
+#   scripts/bench-gate --self-test
+#
+# Exit codes: 0 pass, 1 gate failure, 2 usage/IO/parse error.
+# The full CLI (--budgets, --threshold, --markdown, --allow-regression)
+# is `cargo run -p kestrel-bench --bin bench-gate -- ...`; see
+# crates/bench/src/gate.rs and .github/workflows/bench.yml.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+
+exec cargo run -q --manifest-path "$repo_root/Cargo.toml" \
+  -p kestrel-bench --bin bench-gate -- "$@"
