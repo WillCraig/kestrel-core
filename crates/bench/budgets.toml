@@ -686,3 +686,30 @@ max_ns_per_iter = 10000000
 name = "vim/feed_dia"
 max_ns_per_iter = 50000
 frame_path = true
+
+# End-to-end keystroke-to-frame through the C API on a 10k-line Java
+# file (issue #317; criterion --quick, cloud VM, 2026-12-15). The
+# thread bar is < 4ms keystroke-to-frame. The plain-typing and
+# highlight legs already sit far under it; the two Vim legs carry
+# pre-fix ceilings (~4-5x measured) that tighten to 4ms when the
+# VimBridge whole-document-copy fix lands (see that issue).
+
+[[bench]]
+name = "e2e/capi_type_to_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~64µs; thread bar <4ms
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_vim_insert_to_frame_java10k"
+max_ns_per_iter = 8_000_000 # measured ~1.59ms pre-fix; tightens to 4ms with the bridge fix
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_vim_dw_to_frame_java10k"
+max_ns_per_iter = 12_000_000 # measured ~2.16ms pre-fix; tightens to 4ms with the bridge fix
+frame_path = true
+
+[[bench]]
+name = "e2e/editor_highlight_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~0.30ms; thread bar <4ms
+frame_path = true
