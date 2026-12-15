@@ -1218,6 +1218,7 @@ dependencies = [
  "kestrel-syntax",
  "kestrel-text",
  "kestrel-theme",
+ "kestrel-vim",
  "proptest",
 ]
 
@@ -1313,6 +1314,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "kestrel-project",
  "proptest",
 ]
 
@@ -1364,6 +1366,9 @@ dependencies = [
 [[package]]
 name = "kestrel-vim"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "lazy_static"
