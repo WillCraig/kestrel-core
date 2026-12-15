@@ -5649,6 +5649,7 @@ mod tests {
         let selections = s.visual_selections();
         assert_eq!(selections.len(), 1);
         assert_eq!(selections[0], 0..0);
+    }
 
     #[test]
     fn arrow_keys_move_in_normal_with_counts_and_operators() {
