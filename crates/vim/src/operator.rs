@@ -42,7 +42,7 @@
 //! assert_eq!(content.text, "hello ");
 //! ```
 
-use crate::motion::{apply_motion, MotionContext, MotionEffect, MotionSpec};
+use crate::motion::{apply_motion, Motion, MotionContext, MotionEffect, MotionSpec};
 use crate::register::{splice, RegisterContent};
 use crate::text::*;
 
@@ -125,6 +125,9 @@ pub enum TextObjectKind {
     Bracket(char),
     /// `ip`/`ap` — a paragraph (run of non-blank lines).
     Paragraph,
+    /// `is`/`as` — a sentence (up to `.`/`!`/`?` plus following blanks
+    /// for the outer form).
+    Sentence,
 }
 
 /// A text object with its inner/outer form.
@@ -153,6 +156,7 @@ impl TextObjectSpec {
             'w' => TextObjectKind::Word,
             'W' => TextObjectKind::BigWord,
             'p' => TextObjectKind::Paragraph,
+            's' => TextObjectKind::Sentence,
             '"' | '\'' | '`' => TextObjectKind::Quote(c),
             '(' | ')' => TextObjectKind::Bracket('('),
             '[' | ']' => TextObjectKind::Bracket('['),
@@ -228,8 +232,27 @@ pub fn range_for_motion(
     let chars_len = text.chars().count();
     let cursor = clamp_normal_cursor(chars_len, cursor);
     let effect = spec.effect(ctx);
-    let target = apply_motion(text, cursor, spec, ctx)?;
     let chars: Vec<char> = text.chars().collect();
+    let target = match apply_motion(text, cursor, spec, ctx) {
+        Some(t) => t,
+        None => {
+            // Vim operator special case: `dw`/`dW` when the word
+            // motion runs out of words deletes to end-of-line instead
+            // of aborting the operator (probed: `dw` on the last word,
+            // and on a one-char buffer, deletes to EOL).
+            if matches!(spec.motion, Motion::WordForward | Motion::WordForwardBig) {
+                let le = line_end(&chars, cursor);
+                if cursor < le {
+                    return Some(OpRange {
+                        start: cursor,
+                        end: le,
+                        kind: RangeKind::Charwise,
+                    });
+                }
+            }
+            return None;
+        }
+    };
     Some(match effect {
         MotionEffect::Linewise => {
             let (first, last) = if target >= cursor {
@@ -255,20 +278,31 @@ pub fn range_for_motion(
         MotionEffect::Exclusive => {
             if target > cursor {
                 // dw-style: never eat the newline into the next line.
-                let end = if target > 0 && chars.get(target - 1) == Some(&'\n') {
+                let mut end = if target > 0 && chars.get(target - 1) == Some(&'\n') {
                     target - 1
                 } else {
                     target
                 };
+                // A word-forward motion clamped at the very last char
+                // of the buffer includes that char for operators
+                // (Vim: `dw` on the last word deletes the whole word).
+                if matches!(spec.motion, Motion::WordForward | Motion::WordForwardBig)
+                    && !chars.is_empty()
+                    && target == chars.len() - 1
+                {
+                    end = target + 1;
+                }
                 OpRange {
                     start: cursor,
                     end,
                     kind: RangeKind::Charwise,
                 }
             } else {
+                // Backward exclusive motions stop before the cursor
+                // character: db/d0 delete [target, cursor).
                 OpRange {
                     start: target,
-                    end: cursor + 1,
+                    end: cursor,
                     kind: RangeKind::Charwise,
                 }
             }
@@ -307,6 +341,7 @@ pub fn range_for_text_object(
         TextObjectKind::Quote(q) => quote_range(&chars, cursor, q, spec.outer, count)?,
         TextObjectKind::Bracket(open) => bracket_range(&chars, cursor, open, spec.outer, count)?,
         TextObjectKind::Paragraph => paragraph_range(&chars, cursor, spec.outer, count)?,
+        TextObjectKind::Sentence => sentence_range(&chars, cursor, spec.outer, count)?,
     };
     Some(OpRange {
         start,
@@ -345,6 +380,10 @@ fn word_range(
     if chars.is_empty() {
         return None;
     }
+    if chars[cursor] == '\n' {
+        // On an empty line's break the word object is empty (Vim).
+        return Some((cursor, cursor));
+    }
     let cls = class_of(chars[cursor], big);
     let mut start = cursor;
     let mut end = cursor + 1;
@@ -355,10 +394,63 @@ fn word_range(
     while end < chars.len() && chars[end] != '\n' && class_of(chars[end], big) == cls {
         end += 1;
     }
-    // Count: grow by whole words of the same class (aw-count semantics).
-    for _ in 1..count.min(100_000) {
+    if !outer {
+        // Each extra count extends the end over one more run (blank
+        // or word), never across a line break: d2iw is the word plus
+        // its trailing space, d3iw two words (Vim, probed).
+        for _ in 1..count.min(100_000) {
+            if end >= chars.len() || chars[end] == '\n' {
+                break;
+            }
+            let next_cls = class_of(chars[end], big);
+            let mut e = end;
+            while e < chars.len() && chars[e] != '\n' && class_of(chars[e], big) == next_cls {
+                e += 1;
+            }
+            if e == end {
+                break;
+            }
+            end = e;
+        }
+        return Some((start, end));
+    }
+    // Outer: word plus trailing blanks on the line; with none, the
+    // leading blanks instead. On blanks: the blank run plus the
+    // following word (or the preceding word at end of line).
+    let le = line_end(chars, end);
+    if cls == CharClass::Blank {
         let mut e = end;
-        while e < chars.len() && chars[e] != '\n' && class_of(chars[e], big) == cls {
+        while e < le && class_of(chars[e], big) != CharClass::Blank {
+            e += 1;
+        }
+        if e == end {
+            let mut s = start;
+            while s > 0 && chars[s - 1] != '\n' && class_of(chars[s - 1], big) != CharClass::Blank {
+                s -= 1;
+            }
+            start = s;
+        }
+        end = e;
+    } else {
+        let mut e = end;
+        while e < le && is_blank(chars[e]) {
+            e += 1;
+        }
+        if e == end {
+            while start > 0 && is_blank(chars[start - 1]) {
+                start -= 1;
+            }
+        }
+        end = e;
+    }
+    // Extra counts extend by word+blank pairs.
+    for _ in 1..count.min(100_000) {
+        let le = line_end(chars, end);
+        let mut e = end;
+        while e < le && class_of(chars[e], big) != CharClass::Blank {
+            e += 1;
+        }
+        while e < le && is_blank(chars[e]) {
             e += 1;
         }
         if e == end {
@@ -366,26 +458,7 @@ fn word_range(
         }
         end = e;
     }
-    if !outer {
-        return Some((start, end));
-    }
-    // Outer: trailing blanks of the line, else leading blanks.
-    let mut e = end;
-    while e < chars.len() && is_blank(chars[e]) {
-        e += 1;
-    }
-    if e > end {
-        // Vim's aw on a blank run selects following blanks too; when the
-        // cursor is in blanks the inner run already ate the blanks, and
-        // the outer form extends to the next word's leading edge (the
-        // while above, from `end`).
-        return Some((start, e));
-    }
-    let mut s = start;
-    while s > line_start(chars, start) && is_blank(chars[s - 1]) {
-        s -= 1;
-    }
-    Some((s, end))
+    Some((start, end))
 }
 
 fn quote_range(
@@ -414,11 +487,17 @@ fn quote_range(
         .or_else(|| pairs.iter().position(|&(a, _)| a > cursor))?;
     let first = idx.saturating_sub(count - 1).min(idx);
     let last = (idx + count - 1).min(pairs.len() - 1);
-    let (start, end) = if outer {
+    let (start, mut end) = if outer {
         (pairs[first].0, pairs[last].1 + 1)
     } else {
         (pairs[first].0 + 1, pairs[last].1)
     };
+    if outer {
+        // a" includes trailing blanks on the line (Vim, probed).
+        while end < le && is_blank(chars[end]) {
+            end += 1;
+        }
+    }
     Some((start, end))
 }
 
@@ -579,15 +658,80 @@ fn paragraph_range(
         last = l;
     }
     if outer {
-        // ap includes the blank lines following the paragraph; at EOF
-        // it includes preceding blanks instead.
+        // ap includes the blank lines following the paragraph; when
+        // the paragraph reaches EOF (no following blanks), Vim takes
+        // the preceding blank lines instead (probed).
         let mut end_line = last;
         while end_line + 1 < ranges.len() && is_blank_line(end_line + 1) {
             end_line += 1;
         }
-        return Some((ranges[first].0, ranges[end_line].1));
+        let mut first_line = first;
+        if end_line == last {
+            while first_line > 0 && is_blank_line(first_line - 1) {
+                first_line -= 1;
+            }
+        }
+        return Some((ranges[first_line].0, ranges[end_line].1));
     }
     Some((ranges[first].0, ranges[last].1))
+}
+
+/// Sentence spans: (start at first non-blank after the previous
+/// terminator, end just past the terminator `.`/`!`/`?`).
+fn sentence_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() && matches!(chars[start], ' ' | '\t' | '\n') {
+        start += 1;
+    }
+    let mut i = start;
+    while i < chars.len() {
+        if matches!(chars[i], '.' | '!' | '?')
+            && (i + 1 >= chars.len() || matches!(chars[i + 1], ' ' | '\t' | '\n'))
+        {
+            let term_end = i + 1;
+            spans.push((start, term_end));
+            let mut next = term_end;
+            while next < chars.len() && matches!(chars[next], ' ' | '\t' | '\n') {
+                next += 1;
+            }
+            start = next;
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+fn sentence_range(
+    chars: &[char],
+    cursor: usize,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let sentences = sentence_spans(chars);
+    if sentences.is_empty() {
+        return None;
+    }
+    let mut idx = sentences
+        .iter()
+        .position(|&(_, end)| cursor < end)
+        .unwrap_or(sentences.len() - 1);
+    if count > 1 {
+        idx = (idx + count - 1).min(sentences.len() - 1);
+    }
+    let (start, term_end) = sentences[idx];
+    let span_end = if idx + 1 < sentences.len() {
+        sentences[idx + 1].0
+    } else {
+        let mut e = term_end;
+        while e < chars.len() && matches!(chars[e], ' ' | '\t') {
+            e += 1;
+        }
+        e
+    };
+    Some((start, if outer { span_end } else { term_end }))
 }
 
 /// The result of applying an operator.
@@ -634,6 +778,14 @@ pub fn apply_operator(
                 change_linewise(&mut chars, range)
             } else {
                 delete_range(&mut chars, range)
+            };
+            // A charwise change enters Insert at the deletion point,
+            // which may be one past the last char (EOF) — Normal-mode
+            // clamping to the last char would offset typing by one.
+            let new_cursor = if op == Operator::Change && range.kind == RangeKind::Charwise {
+                range.start.min(chars.len())
+            } else {
+                new_cursor
             };
             OpOutcome {
                 text: chars.iter().collect(),
@@ -741,19 +893,24 @@ fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
 /// Vim's `cc` empty-line behaviour. (Kept here so the rule lives next
 /// to the other linewise rules.)
 pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
-    let del_end = if range.end < chars.len() && chars[range.end] == '\n' {
+    let had_trailing_newline = range.end < chars.len() && chars[range.end] == '\n';
+    let del_end = if had_trailing_newline {
         range.end + 1
     } else {
         range.end.min(chars.len())
     };
     let start = range.start;
     splice(chars, start..del_end, &[]);
-    // If the whole buffer vanished, `chars` is the single empty line.
-    // If we deleted the last line(s) and a dangling newline remains at
-    // EOF, the cursor sits on the empty trailing line — Vim's `cc` on
-    // the last line leaves exactly that. No fixup needed.
-    let _ = start;
-    clamp_normal_cursor(chars.len(), start)
+    // Vim's linewise change replaces the lines with ONE empty line to
+    // type into. When the deleted lines carried their trailing
+    // newline with them, put one newline back so the empty line
+    // exists; at EOF the preceding newline (or empty buffer) already
+    // provides it.
+    if had_trailing_newline {
+        chars.insert(start, '\n');
+    }
+    // Insert point: may be EOF on the empty trailing line.
+    start.min(chars.len())
 }
 
 fn shift_lines(

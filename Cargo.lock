@@ -2250,6 +2250,7 @@ dependencies = [
  "kestrel-text",
  "kestrel-theme",
  "kestrel-vim",
+ "lsp-types",
  "proptest",
  "serde",
  "serde_json",
@@ -2310,6 +2311,7 @@ name = "kestrel-lsp"
 version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
+ "kestrel-search",
  "kestrel-settings",
  "kestrel-syntax",
  "lsp-types",
@@ -2434,6 +2436,7 @@ name = "kestrel-vim"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "regex",
 ]
 
 [[package]]
