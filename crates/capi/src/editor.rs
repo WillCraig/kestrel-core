@@ -51,6 +51,10 @@
 //! per feed (insert-mode typing fed key by key groups like typed
 //! input), queues a buffer-changed event when the text changed, and
 //! [`kestrel_editor_vim_mode`] reports the engine mode for the status line.
+//! [`kestrel_editor_vim_feed_at`] / [`kestrel_editor_vim_poll_at`] carry
+//! the shell's monotonic clock for `timeoutlen` expiry, and
+//! [`kestrel_editor_vim_set_filename`] supplies the commentstring
+//! derivation input (issue #307).
 //! Cursor/visual selections are readable through the ordinary
 //! selection exports. While Vim is enabled, undo goes through Vim
 //! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
@@ -1027,6 +1031,71 @@ fn vim_mode_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
     KestrelStatus::Ok
 }
 
+fn vim_feed_at_impl(ed: *mut KestrelEditor, notation: *const c_char, at_ms: u64) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `notation` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(notation) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let notation = valid.to_owned();
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // A Vim feed is an explicit command: it ends any IME composition
+    // the same way apply_command does (the composed text stays).
+    state.marked = None;
+    let before = state.editor.buffer().text();
+    // Disjoint field borrows: the bridge and the editor it drives.
+    let _effects = bridge.feed_at(&mut state.editor, &notation, at_ms);
+    if state.editor.buffer().text() != before {
+        state.push_buffer_changed();
+    }
+    KestrelStatus::Ok
+}
+
+fn vim_poll_at_impl(ed: *mut KestrelEditor, at_ms: u64) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    let before = state.editor.buffer().text();
+    // Disjoint field borrows: the bridge and the editor it drives.
+    let _effects = bridge.poll_at(&mut state.editor, at_ms);
+    if state.editor.buffer().text() != before {
+        state.push_buffer_changed();
+    }
+    KestrelStatus::Ok
+}
+
+fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `name` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(name) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let name = valid.to_owned();
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_filename(name);
+    KestrelStatus::Ok
+}
+
 // ---------------------------------------------------------------------------
 // Exports. Signatures are the stable C ABI generated into kestrel.h.
 // ---------------------------------------------------------------------------
@@ -1382,6 +1451,53 @@ pub unsafe extern "C" fn kestrel_editor_vim_mode(
     out: *mut i32,
 ) -> KestrelStatus {
     guard_status(|| vim_mode_impl(ed, out))
+}
+
+/// Like [`kestrel_editor_vim_feed`], but sets the Vim engine clock
+/// to `at_ms` (the shell's monotonic input timestamp) first, so
+/// mapping timeouts (`timeoutlen`) apply (#307). Pair with
+/// [`kestrel_editor_vim_poll_at`] to expire pending sequences.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `notation`
+/// must be a valid NUL-terminated string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_feed_at(
+    ed: *mut KestrelEditor,
+    notation: *const c_char,
+    at_ms: u64,
+) -> KestrelStatus {
+    guard_status(|| vim_feed_at_impl(ed, notation, at_ms))
+}
+
+/// Advances the Vim engine clock to `at_ms`, expiring a pending
+/// mapping whose `timeoutlen` elapsed, and queues a
+/// buffer-changed event if the expiry changed the text (#307).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_poll_at(
+    ed: *mut KestrelEditor,
+    at_ms: u64,
+) -> KestrelStatus {
+    guard_status(|| vim_poll_at_impl(ed, at_ms))
+}
+
+/// Sets the buffer filename on the editor's Vim engine, deriving
+/// its commentstring (used by commentary `gcc`/`gc`) from the
+/// extension (#307). Reports
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `name` must
+/// be a valid NUL-terminated string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_filename(
+    ed: *mut KestrelEditor,
+    name: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| vim_set_filename_impl(ed, name))
 }
 
 #[cfg(test)]
@@ -2213,6 +2329,76 @@ BUILD FAILED in 2s\n";
                 ffi_next_event(ed).is_none(),
                 "motion-only feed queues no BufferChanged"
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_feed_at_poll_at_and_set_filename_through_c_abi() {
+        // #307: clock + filename surface on the editor path.
+        // Behaviour (jj timeout windows) is pinned at the bridge
+        // layer; here the C wiring and the filename→commentary
+        // effect are pinned end to end.
+        let ed = unsafe { kestrel_editor_open(c"x = 1".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Disabled / null errors.
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c"gcc".as_ptr(), 0),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_poll_at(ed, 0),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_filename(ed, c"script.py".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed_at(std::ptr::null_mut(), c"gcc".as_ptr(), 0),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_vim_poll_at(std::ptr::null_mut(), 0),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_filename(std::ptr::null_mut(), c"script.py".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, std::ptr::null(), 0),
+                KestrelStatus::NullString
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_filename(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+
+            // Filename drives commentary syntax: Python gets `#`.
+            assert_eq!(
+                kestrel_editor_vim_set_filename(ed, c"script.py".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c"gcc".as_ptr(), 1000),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "# x = 1");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gcc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "x = 1", "gcc toggled back off");
+
+            // Poll with nothing pending is a no-op Ok.
+            while ffi_next_event(ed).is_some() {}
+            assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
+            assert_eq!(ffi_editor_text(ed), "x = 1");
+            assert!(ffi_next_event(ed).is_none());
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

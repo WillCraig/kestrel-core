@@ -155,6 +155,29 @@ impl VimBridge {
         apply_vim_to_editor(editor, &self.vim);
         effects
     }
+
+    /// Like [`feed`](Self::feed), but sets the engine clock to
+    /// `at_ms` first, so mapping timeouts (`timeoutlen`, e.g. the
+    /// Insert-mode `jj` escape window) apply (#307). The shell
+    /// passes its monotonic input timestamp.
+    pub fn feed_at(&mut self, editor: &mut Editor, notation: &str, at_ms: u64) -> Vec<VimEffect> {
+        self.sync_from_editor(editor);
+        let effects = self.vim.feed_at(notation, at_ms);
+        apply_vim_to_editor(editor, &self.vim);
+        effects
+    }
+
+    /// Advances the engine clock to `at_ms`, expiring a pending
+    /// mapping whose `timeoutlen` elapsed (a lone buffered Insert
+    /// `j` lands as text; an exact mapping fires), and applies any
+    /// resulting text change to `editor` (#307). Returns the
+    /// effects produced.
+    pub fn poll_at(&mut self, editor: &mut Editor, at_ms: u64) -> Vec<VimEffect> {
+        self.sync_from_editor(editor);
+        let effects = self.vim.poll_at(at_ms);
+        apply_vim_to_editor(editor, &self.vim);
+        effects
+    }
 }
 
 /// Applies `vim`'s text + selections to `editor` as at most one undo
@@ -394,6 +417,35 @@ mod tests {
         // cleanly on top of it.
         bridge.feed(&mut editor, "D");
         assert_eq!(editor.buffer().text(), "world");
+    }
+
+    #[test]
+    fn feed_at_poll_at_honour_jj_timeout() {
+        // #307: with the shipped config, a lone Insert `j` lands as
+        // text once `timeoutlen` (500 ms) passes; a second `j`
+        // inside the window still escapes.
+        let mut editor = Editor::from_text("ab");
+        let mut vim = VimState::new("ab");
+        vim.load_shipped_ideavimrc();
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed_at(&mut editor, "i", 0);
+        bridge.feed_at(&mut editor, "j", 0);
+        assert_eq!(editor.buffer().text(), "ab", "first j buffered");
+        bridge.poll_at(&mut editor, 300);
+        assert_eq!(editor.buffer().text(), "ab", "still within timeoutlen");
+        bridge.feed_at(&mut editor, "j", 300);
+        assert_eq!(bridge.mode(), Mode::Normal, "jj inside window escapes");
+        assert_eq!(editor.buffer().text(), "ab");
+
+        let mut editor = Editor::from_text("ab");
+        let mut vim = VimState::new("ab");
+        vim.load_shipped_ideavimrc();
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed_at(&mut editor, "i", 0);
+        bridge.feed_at(&mut editor, "j", 0);
+        bridge.poll_at(&mut editor, 600);
+        assert_eq!(editor.buffer().text(), "jab", "lone j landed after expiry");
+        assert_eq!(bridge.mode(), Mode::Insert);
     }
 
     #[test]

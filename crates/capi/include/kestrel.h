@@ -770,6 +770,42 @@ enum KestrelStatus kestrel_editor_vim_feed(struct KestrelEditor *ed, const char 
 enum KestrelStatus kestrel_editor_vim_mode(const struct KestrelEditor *ed, int32_t *out);
 
 /**
+ * Like [`kestrel_editor_vim_feed`], but sets the Vim engine clock
+ * to `at_ms` (the shell's monotonic input timestamp) first, so
+ * mapping timeouts (`timeoutlen`) apply (#307). Pair with
+ * [`kestrel_editor_vim_poll_at`] to expire pending sequences.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `notation`
+ * must be a valid NUL-terminated string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_feed_at(struct KestrelEditor *ed,
+                                              const char *notation,
+                                              uint64_t at_ms);
+
+/**
+ * Advances the Vim engine clock to `at_ms`, expiring a pending
+ * mapping whose `timeoutlen` elapsed, and queues a
+ * buffer-changed event if the expiry changed the text (#307).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_poll_at(struct KestrelEditor *ed, uint64_t at_ms);
+
+/**
+ * Sets the buffer filename on the editor's Vim engine, deriving
+ * its commentstring (used by commentary `gcc`/`gc`) from the
+ * extension (#307). Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `name` must
+ * be a valid NUL-terminated string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_filename(struct KestrelEditor *ed, const char *name);
+
+/**
  * Opens the repository at `path` (a worktree root or `.git`
  * directory; no parent walking — see [`kestrel_git_discover`] for
  * that). Returns a handle on success (and `Ok` in `status_out` when
