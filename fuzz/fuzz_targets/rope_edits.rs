@@ -53,15 +53,15 @@ const MAX_CHARS: usize = 4096;
 fn is_line_break(ch: char) -> bool {
     matches!(
         ch,
-        '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        '\n'
     )
 }
 
-/// The model's lines, following ropey's (default `unicode_lines`) line
-/// indexing: a line ends after LF, CRLF, CR, VT, FF, NEL, LS or PS, and a
-/// final segment (possibly empty) always exists. This exact set matters —
-/// an earlier version of this target only split on `\n` and "crashed" on
-/// the first vertical tab libFuzzer fed it (kept as corpus seed-007).
+/// The model's lines, following the workspace ropey configuration
+/// (`cr_lines` only, no `unicode_lines`): a line ends after LF, CRLF or CR,
+/// and a final segment (possibly empty) always exists. VT, FF, NEL, LS and
+/// PS are ordinary characters. Corpus seed-007 pins that a vertical tab does
+/// not start a new line.
 fn model_lines(model: &[char]) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
