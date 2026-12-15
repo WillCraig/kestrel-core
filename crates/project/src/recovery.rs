@@ -64,6 +64,7 @@ use crate::fs::{block_on, Fs, FsError, FsErrorKind};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -618,27 +619,92 @@ impl RecoveryStore {
     }
 
     fn prune_excluding(&self, keep: Option<&str>) -> Result<usize, RecoveryError> {
-        // scan() is oldest-first, so indices grow younger left to right.
-        let mut entries = self.scan()?;
+        // Re-scan per removal: the snapshot that justifies a delete
+        // must be fresh, and a delete that loses the claim race
+        // (issue #647) stops this pass — the next save/prune retries
+        // against current state rather than acting on stale verdicts.
         let mut removed = 0;
         loop {
-            let over_count = entries.len() > self.config.max_entries;
+            let entries = self.scan()?;
             let total: u64 = entries.iter().map(|e| e.header.payload_len).sum();
+            let over_count = entries.len() > self.config.max_entries;
             let over_bytes = total > self.config.max_total_bytes;
             if !over_count && !over_bytes {
                 break;
             }
-            let Some(pos) = entries
-                .iter()
-                .position(|e| Some(e.header.id.as_str()) != keep)
-            else {
+            // scan() is oldest-first, so the first non-kept entry is
+            // the oldest prunable one.
+            let Some(victim) = entries.iter().find(|e| Some(e.header.id.as_str()) != keep) else {
                 break; // only the kept entry remains
             };
-            let victim = entries.remove(pos);
-            self.discard(&victim.header.id)?;
-            removed += 1;
+            if self.discard_if_unchanged(victim)? {
+                removed += 1;
+            } else {
+                break;
+            }
         }
         Ok(removed)
+    }
+
+    /// Deletes the entry `expected` was scanned as, but only if it is
+    /// still exactly that entry (issue #647): the file is first
+    /// claimed by renaming it to a trash name no scan recognises,
+    /// the claimed bytes are verified against the snapshot, and only
+    /// a match is deleted. A concurrent re-save (autosave is
+    /// frequent by design, and store methods take `&self`) therefore
+    /// survives: a changed claim is renamed back when the entry path
+    /// is free, or dropped as superseded when a newer save already
+    /// landed there. Returns whether an entry was deleted.
+    fn discard_if_unchanged(&self, expected: &ParsedEntry) -> Result<bool, RecoveryError> {
+        let id = &expected.header.id;
+        let path = self.entry_path(id);
+        let trash = self.prune_trash_path(id);
+        match block_on(self.fs.rename(&path, &trash)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == FsErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(RecoveryError::Io(e)),
+        }
+        let claimed = block_on(self.fs.read(&trash))
+            .ok()
+            .and_then(|bytes| parse_entry(&bytes, &trash).ok());
+        let unchanged = claimed.as_ref().is_some_and(|claimed| {
+            claimed.header == expected.header && claimed.payload == expected.payload
+        });
+        if !unchanged {
+            match block_on(self.fs.metadata(&path)) {
+                // Nobody re-saved in the window: put the entry back.
+                Err(e) if e.kind() == FsErrorKind::NotFound => {
+                    block_on(self.fs.rename(&trash, &path))?;
+                }
+                // A newer save already occupies the path; the claimed
+                // copy is strictly older, so it can go.
+                Ok(_) => {
+                    let _ = block_on(self.fs.remove(&trash));
+                }
+                Err(e) => return Err(RecoveryError::Io(e)),
+            }
+            return Ok(false);
+        }
+        match block_on(self.fs.remove(&trash)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == FsErrorKind::NotFound => Ok(true),
+            Err(e) => Err(RecoveryError::Io(e)),
+        }
+    }
+
+    /// A trash name for a prune claim: under the store dir, carrying
+    /// the entry id for debuggability, never ending in
+    /// [`ENTRY_SUFFIX`] (scans must not see claimed files), and unique
+    /// across processes/restarts via pid + counter (best-effort: a
+    /// colliding name from a crashed claim is overwritten by the
+    /// rename, which only ever holds an already-superseded copy).
+    fn prune_trash_path(&self, id: &str) -> PathBuf {
+        static CLAIM_COUNTER: AtomicU64 = AtomicU64::new(0);
+        self.dir.join(format!(
+            ".kestrel-prune-{}-{}-{id}",
+            std::process::id(),
+            CLAIM_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 
     /// Discards every entry for `target_path` whose payload already
@@ -654,10 +720,16 @@ impl RecoveryStore {
         target_path: &str,
         target_bytes: &[u8],
     ) -> Result<usize, RecoveryError> {
+        // Claim-and-verify per entry (issue #647): equality is judged
+        // on the scan snapshot, but the delete only lands when the
+        // claimed file still matches it.
+        let entries = self.scan()?;
         let mut removed = 0;
-        for parsed in self.scan()? {
-            if parsed.header.target_path == target_path && parsed.payload == target_bytes {
-                self.discard(&parsed.header.id)?;
+        for parsed in &entries {
+            if parsed.header.target_path == target_path
+                && parsed.payload == target_bytes
+                && self.discard_if_unchanged(parsed)?
+            {
                 removed += 1;
             }
         }
@@ -750,7 +822,7 @@ impl RecoveryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::{FakeFs, LocalFs};
+    use crate::fs::{FakeFs, FsFuture, LocalFs};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     fn fake_store() -> (Arc<dyn Fs>, RecoveryStore) {
@@ -1014,6 +1086,133 @@ mod tests {
             .map(|e| e.key.clone())
             .collect();
         assert_eq!(keys, ["k2", "k3"]);
+    }
+
+    #[test]
+    fn discard_if_unchanged_spares_just_resaved_entry() {
+        // Regression (issue #647): a re-save between the prune scan
+        // and the delete must not lose its newest payload.
+        let (_fs, store) = fake_store();
+        let id = store.save("k", "t.rs", b"payload-one", None).unwrap();
+        let snapshot = store.scan().unwrap().remove(0);
+        assert_eq!(snapshot.header.id, id);
+        store.save("k", "t.rs", b"payload-two", None).unwrap();
+        assert!(!store.discard_if_unchanged(&snapshot).unwrap());
+        assert_eq!(store.restore(&id).unwrap(), b"payload-two");
+        // A fresh snapshot of the current entry discards normally.
+        let current = store.scan().unwrap().remove(0);
+        assert!(store.discard_if_unchanged(&current).unwrap());
+        assert!(matches!(
+            store.restore(&id),
+            Err(RecoveryError::NotFound { .. })
+        ));
+    }
+
+    /// Test `Fs` wrapper: fires a one-shot hook the first time a
+    /// prune claim rename (`to` under `.kestrel-prune-`) passes
+    /// through, simulating a concurrent re-save landing between the
+    /// prune scan and the delete (issue #647).
+    struct ClaimHookFs {
+        inner: Arc<FakeFs>,
+        hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl ClaimHookFs {
+        fn rename_hook(&self, to: &Path) {
+            let is_claim = to
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".kestrel-prune-"));
+            if is_claim {
+                if let Some(hook) = self.hook.lock().unwrap().take() {
+                    hook();
+                }
+            }
+        }
+    }
+
+    impl Fs for ClaimHookFs {
+        fn read<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<u8>, FsError>> {
+            self.inner.read(path)
+        }
+
+        fn write_atomic<'a>(
+            &'a self,
+            path: &'a Path,
+            data: &'a [u8],
+        ) -> FsFuture<'a, Result<(), FsError>> {
+            self.inner.write_atomic(path, data)
+        }
+
+        fn metadata<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> FsFuture<'a, Result<crate::fs::Metadata, FsError>> {
+            self.inner.metadata(path)
+        }
+
+        fn read_dir<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> FsFuture<'a, Result<Vec<crate::fs::DirEntry>, FsError>> {
+            self.inner.read_dir(path)
+        }
+
+        fn create_dir_all<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+            self.inner.create_dir_all(path)
+        }
+
+        fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+            self.rename_hook(to);
+            self.inner.rename(from, to)
+        }
+
+        fn remove<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+            self.inner.remove(path)
+        }
+
+        fn watch<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> FsFuture<'a, Result<crate::fs::WatchStream, FsError>> {
+            self.inner.watch(path)
+        }
+    }
+
+    #[test]
+    fn prune_clean_does_not_delete_entry_resaved_mid_prune() {
+        // Regression (issue #647), barrier form: the re-save lands
+        // after prune_clean's scan judged the entry clean, before
+        // the delete. The new payload must survive.
+        let inner = Arc::new(FakeFs::new());
+        let id = RecoveryStore::new(Arc::clone(&inner) as Arc<dyn Fs>, "recovery")
+            .save("k", "t.rs", b"on-disk", None)
+            .unwrap();
+        let hook_inner = Arc::clone(&inner);
+        let fs: Arc<dyn Fs> = Arc::new(ClaimHookFs {
+            inner: Arc::clone(&inner),
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                RecoveryStore::new(hook_inner as Arc<dyn Fs>, "recovery")
+                    .save("k", "t.rs", b"newer unsaved edit", None)
+                    .unwrap();
+            }))),
+        });
+        let store = RecoveryStore::new(fs, "recovery");
+        // "on-disk" was clean at scan time; the hooked re-save must
+        // stop the delete and the count must report it.
+        assert_eq!(store.prune_clean("t.rs", b"on-disk").unwrap(), 0);
+        assert_eq!(store.restore(&id).unwrap(), b"newer unsaved edit");
+        // No claim-file litter left in the store directory.
+        let names: Vec<String> = block_on(
+            RecoveryStore::new(Arc::clone(&inner) as Arc<dyn Fs>, "recovery")
+                .fs
+                .read_dir(Path::new("recovery")),
+        )
+        .unwrap()
+        .iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .filter(|name| name != SEQ_FILE)
+        .collect();
+        assert_eq!(names, vec![format!("{id}{ENTRY_SUFFIX}")]);
     }
 
     #[test]
