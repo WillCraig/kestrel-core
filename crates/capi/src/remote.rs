@@ -836,6 +836,79 @@ pub unsafe extern "C" fn kestrel_remote_fs_write(
     })
 }
 
+/// Builds an `FsWrite` frame from length-prefixed `data` bytes:
+/// the byte-exact sibling of [`kestrel_remote_fs_write`] for
+/// payloads a C string cannot carry — interior NULs survive
+/// (the wire and the daemon already preserve them; only the
+/// NUL-terminated builder truncated, silently, at the first
+/// `\0`). `data` must be valid UTF-8 (the protocol carries
+/// strings; the daemon writes the string's bytes verbatim),
+/// reported as `InvalidUtf8` otherwise with `frame_out` zeroed
+/// and nothing queued. A null `data` with `data_len == 0` writes
+/// an empty file; null with `data_len > 0` is `NullString`.
+/// `atomic` (0/1) asks the daemon for temp-file+rename.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`] for `ws`/`path`/
+/// `frame_out`/`id_out`; `data` must point to `data_len` readable
+/// bytes (or be null with `data_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_write_bytes(
+    ws: *mut KestrelRemoteWorkspace,
+    path: *const c_char,
+    data: *const u8,
+    data_len: usize,
+    atomic: i32,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            state.last_error = "path is null or not UTF-8".to_string();
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        if data.is_null() && data_len > 0 {
+            state.last_error = "data is null but data_len > 0".to_string();
+            return KestrelStatus::NullString;
+        }
+        // SAFETY: caller guarantees `data_len` readable bytes.
+        let bytes: &[u8] = if data_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, data_len) }
+        };
+        let Ok(data) = std::str::from_utf8(bytes) else {
+            state.last_error = "data is not valid UTF-8".to_string();
+            return KestrelStatus::InvalidUtf8;
+        };
+        let Some(atomic) = bool_arg(atomic) else {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "atomic must be 0 or 1",
+            );
+        };
+        let id = alloc_id(state);
+        let request = Request::FsWrite {
+            id,
+            path,
+            data: data.to_string(),
+            atomic,
+        };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
 /// Builds an `FsList` frame for directory `path`. `include_hidden`
 /// is 0/1.
 ///
@@ -2877,6 +2950,83 @@ mod tests {
             other => panic!("expected FsWrite, got {other:?}"),
         }
         free(&frame);
+
+        // FsWriteBytes: interior NULs survive (the C-string builder
+        // above truncates at the first NUL); invalid UTF-8 and a
+        // null buffer with nonzero length refuse with outs zeroed;
+        // null + 0 writes an empty file.
+        let payload: &[u8] = b"a\0b\n";
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_write_bytes(
+                    ws,
+                    c("/w/main.rs").as_ptr(),
+                    payload.as_ptr(),
+                    payload.len(),
+                    1,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        match decode_frame(&frame) {
+            Request::FsWrite { data, atomic, .. } => {
+                assert_eq!(data, "a\0b\n");
+                assert!(atomic);
+            }
+            other => panic!("expected FsWrite, got {other:?}"),
+        }
+        free(&frame);
+
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_write_bytes(
+                    ws,
+                    c("/w/main.rs").as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        match decode_frame(&frame) {
+            Request::FsWrite { data, .. } => assert_eq!(data, ""),
+            other => panic!("expected FsWrite, got {other:?}"),
+        }
+        free(&frame);
+
+        let invalid_utf8: &[u8] = &[0xFF];
+        for (data, len, want) in [
+            (invalid_utf8.as_ptr(), 1usize, KestrelStatus::InvalidUtf8),
+            (std::ptr::null(), 3usize, KestrelStatus::NullString),
+        ] {
+            let mut frame = KestrelString::EMPTY;
+            let mut bad_id = 9u64;
+            assert_eq!(
+                unsafe {
+                    kestrel_remote_fs_write_bytes(
+                        ws,
+                        c("/w/main.rs").as_ptr(),
+                        data,
+                        len,
+                        1,
+                        &mut frame,
+                        &mut bad_id,
+                    )
+                },
+                want
+            );
+            assert_eq!(frame.len, 0, "frame_out zeroed on error");
+            assert_eq!(bad_id, 0, "id_out zeroed on error");
+            free(&frame);
+        }
 
         // FsList / FsStat / FsWatch.
         let mut frame = KestrelString::EMPTY;

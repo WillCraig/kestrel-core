@@ -2710,6 +2710,32 @@ enum KestrelStatus kestrel_remote_fs_write(struct KestrelRemoteWorkspace *ws,
                                            uint64_t *id_out);
 
 /**
+ * Builds an `FsWrite` frame from length-prefixed `data` bytes:
+ * the byte-exact sibling of [`kestrel_remote_fs_write`] for
+ * payloads a C string cannot carry — interior NULs survive
+ * (the wire and the daemon already preserve them; only the
+ * NUL-terminated builder truncated, silently, at the first
+ * `\0`). `data` must be valid UTF-8 (the protocol carries
+ * strings; the daemon writes the string's bytes verbatim),
+ * reported as `InvalidUtf8` otherwise with `frame_out` zeroed
+ * and nothing queued. A null `data` with `data_len == 0` writes
+ * an empty file; null with `data_len > 0` is `NullString`.
+ * `atomic` (0/1) asks the daemon for temp-file+rename.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`] for `ws`/`path`/
+ * `frame_out`/`id_out`; `data` must point to `data_len` readable
+ * bytes (or be null with `data_len == 0`).
+ */
+enum KestrelStatus kestrel_remote_fs_write_bytes(struct KestrelRemoteWorkspace *ws,
+                                                 const char *path,
+                                                 const uint8_t *data,
+                                                 size_t data_len,
+                                                 int32_t atomic,
+                                                 struct KestrelString *frame_out,
+                                                 uint64_t *id_out);
+
+/**
  * Builds an `FsList` frame for directory `path`. `include_hidden`
  * is 0/1.
  *
