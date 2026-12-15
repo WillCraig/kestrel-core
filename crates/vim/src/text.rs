@@ -72,6 +72,22 @@ pub(crate) fn line_end(chars: &[char], pos: usize) -> usize {
         .map_or(chars.len(), |i| pos + i)
 }
 
+/// End offset of the line's *content*: [`line_end`] minus the `'\r'`
+/// of a CRLF pair (issue #639). The `\r` is part of the terminator,
+/// not a character the cursor may rest on or insert after — landing
+/// there (or typing after it) splits the pair. A trailing `'\r'` at
+/// EOF with no `'\n'` after it is CR-terminated content here (CR-only
+/// files are one `\n`-line today) and is kept.
+pub(crate) fn line_content_end(chars: &[char], pos: usize) -> usize {
+    let le = line_end(chars, pos);
+    let ls = line_start(chars, pos);
+    if le > ls && le < chars.len() && chars[le - 1] == '\r' {
+        le - 1
+    } else {
+        le
+    }
+}
+
 /// `(start, end_excluding_newline)` for every line. A trailing `'\n'`
 /// yields a final empty line, mirroring Vim's extra empty line.
 pub(crate) fn line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
@@ -126,7 +142,9 @@ pub(crate) fn clamp_normal_cursor(chars: &[char], pos: usize) -> usize {
     }
     let pos = pos.min(chars.len());
     let ls = line_start(chars, pos);
-    let le = line_end(chars, pos);
+    // Content end, not the `'\n'` position: on a CRLF line the last
+    // restable character is the one before `'\r'` (issue #639).
+    let le = line_content_end(chars, pos);
     if le == ls {
         ls
     } else {
@@ -202,6 +220,20 @@ pub(crate) fn line_end_char(text: &str, pos: usize) -> usize {
     char_of_byte(text, le)
 }
 
+/// Content-end char offset of the line containing `pos`; see
+/// [`line_content_end`].
+pub(crate) fn line_content_end_char(text: &str, pos: usize) -> usize {
+    let byte = byte_of_char(text, pos);
+    let le = text[byte..].find('\n').map_or(text.len(), |i| byte + i);
+    let ls = text[..byte].rfind('\n').map_or(0, |i| i + 1);
+    let content_end = if le > ls && le < text.len() && text.as_bytes()[le - 1] == b'\r' {
+        le - 1
+    } else {
+        le
+    };
+    char_of_byte(text, content_end)
+}
+
 /// 0-based line index containing `pos`; see [`line_of`].
 pub(crate) fn line_of_char(text: &str, pos: usize) -> usize {
     let byte = byte_of_char(text, pos);
@@ -250,10 +282,18 @@ pub(crate) fn clamp_normal_cursor_str(text: &str, pos: usize) -> usize {
     let byte = byte_of_char(text, pos);
     let ls_byte = text[..byte].rfind('\n').map_or(0, |i| i + 1);
     let le_byte = text[byte..].find('\n').map_or(text.len(), |i| byte + i);
+    // Exclude the `'\r'` of a CRLF pair from the line's characters
+    // (issue #639), mirroring `clamp_normal_cursor`.
+    let le_byte =
+        if le_byte > ls_byte && le_byte < text.len() && text.as_bytes()[le_byte - 1] == b'\r' {
+            le_byte - 1
+        } else {
+            le_byte
+        };
     if le_byte == ls_byte {
         return char_of_byte(text, ls_byte);
     }
-    let col = text[ls_byte..byte].chars().count();
+    let col = text[ls_byte..byte.min(le_byte)].chars().count();
     let line_chars = text[ls_byte..le_byte].chars().count();
     char_of_byte(text, ls_byte) + col.min(line_chars - 1)
 }
@@ -429,5 +469,31 @@ mod tests {
         let t = to_chars("a\n\nb");
         assert_eq!(clamp_normal_cursor(&t, 2), 2);
         assert_eq!(clamp_normal_cursor(&[], 3), 0);
+    }
+
+    #[test]
+    fn clamp_and_content_end_exclude_cr_of_crlf() {
+        // Regression (issue #639): the `'\r'` of a CRLF pair is
+        // terminator, not a restable character.
+        let text = "ab\r\ncd\r\n";
+        let chars = to_chars(text);
+        assert_eq!(line_content_end(&chars, 0), 2);
+        assert_eq!(clamp_normal_cursor(&chars, 2), 1, "on '\\r' steps to 'b'");
+        assert_eq!(clamp_normal_cursor(&chars, 3), 1, "on '\\n' steps to 'b'");
+        assert_eq!(clamp_normal_cursor(&chars, 6), 5, "second line 'd'");
+        assert_eq!(line_content_end_char(text, 0), 2);
+        assert_eq!(clamp_normal_cursor_str(text, 2), 1);
+        assert_eq!(clamp_normal_cursor_str(text, 3), 1);
+        assert_eq!(clamp_normal_cursor_str(text, 6), 5);
+        // An empty CRLF line clamps to its line start.
+        let empty = "\r\nx";
+        assert_eq!(clamp_normal_cursor_str(empty, 0), 0);
+        assert_eq!(line_content_end_char(empty, 0), 0);
+        // A lone trailing `'\r'` at EOF (no `'\n'`) stays content:
+        // CR-only text is one `\n`-line in this engine.
+        assert_eq!(line_content_end_char("ab\r", 0), 3);
+        // LF lines are unchanged.
+        assert_eq!(line_content_end_char("ab\ncd", 0), 2);
+        assert_eq!(clamp_normal_cursor_str("ab\ncd", 2), 1);
     }
 }

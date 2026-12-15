@@ -3579,7 +3579,7 @@ impl VimState {
         match key {
             Key::Esc | Key::Ctrl('c') => self.leave_insert(),
             Key::Enter => {
-                self.insert_char('\n', key);
+                self.insert_line_break(key);
             }
             Key::Backspace => self.insert_backspace(key),
             Key::Char(c) => self.insert_char(c, key),
@@ -3643,17 +3643,29 @@ impl VimState {
         if self.cursor > 0 {
             // Delete the char before the cursor in place
             // (#326): byte span via the prev char boundary,
-            // no whole-document Vec<char> rebuild.
+            // no whole-document Vec<char> rebuild. At the start of
+            // a line after a CRLF break the pair deletes as one
+            // (issue #639) — deleting only `'\n'` would strand the
+            // `'\r'` mid-line.
             let end = byte_of_char(&self.text, self.cursor);
-            let start = self.text[..end]
+            let (prev_start, prev_len) = self.text[..end]
                 .char_indices()
                 .next_back()
-                .map_or(0, |(byte, _)| byte);
-            let mapped = self.mapped_marks_for_edit(self.cursor - 1, 1, 0);
+                .map_or((0, 0), |(byte, ch)| (byte, ch.len_utf8()));
+            let (start, delete_chars) = if prev_len == 1
+                && self.text.as_bytes().get(prev_start) == Some(&b'\n')
+                && prev_start >= 1
+                && self.text.as_bytes().get(prev_start - 1) == Some(&b'\r')
+            {
+                (prev_start - 1, 2)
+            } else {
+                (prev_start, 1)
+            };
+            let mapped = self.mapped_marks_for_edit(self.cursor - delete_chars, delete_chars, 0);
             self.text.drain(start..end);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
-            self.cursor -= 1;
+            self.cursor -= delete_chars;
         }
         self.note_insert_key(key);
     }
@@ -3764,10 +3776,30 @@ impl VimState {
             return;
         }
         self.cursor = match key {
-            Key::Left => self.cursor.saturating_sub(1),
-            Key::Right => (self.cursor + 1).min(char_len(&self.text)),
+            // Arrow keys step over a CRLF pair as one break
+            // (issue #639): there is no insert position between
+            // `'\r'` and `'\n'` to land on.
+            Key::Left => {
+                if self.cursor >= 2
+                    && char_at(&self.text, self.cursor - 1) == Some('\n')
+                    && char_at(&self.text, self.cursor - 2) == Some('\r')
+                {
+                    self.cursor - 2
+                } else {
+                    self.cursor.saturating_sub(1)
+                }
+            }
+            Key::Right => {
+                if char_at(&self.text, self.cursor) == Some('\r')
+                    && char_at(&self.text, self.cursor + 1) == Some('\n')
+                {
+                    (self.cursor + 2).min(char_len(&self.text))
+                } else {
+                    (self.cursor + 1).min(char_len(&self.text))
+                }
+            }
             Key::Home => line_start_char(&self.text, self.cursor),
-            Key::End => line_end_char(&self.text, self.cursor),
+            Key::End => line_content_end_char(&self.text, self.cursor),
             Key::Up | Key::Down => {
                 let line = line_of_char(&self.text, self.cursor);
                 let col = col_of_char(&self.text, self.cursor);
@@ -3784,6 +3816,40 @@ impl VimState {
             _ => self.cursor,
         };
         self.sync_goal();
+        self.note_insert_key(key);
+    }
+
+    /// `<CR>` in Insert: on a CRLF-terminated line the break is
+    /// `"\r\n"` (issue #639), so the new line keeps the file's
+    /// ending instead of introducing a lone LF; everywhere else
+    /// (LF lines, Replace mode, block-insert collection) it is the
+    /// plain `'\n'` insert. The key is noted once, so dot-repeat
+    /// replays `<CR>` and re-derives the terminator at the new
+    /// cursor.
+    fn insert_line_break(&mut self, key: Key) {
+        let is_block = self
+            .insert_session
+            .as_ref()
+            .map(|s| s.block.is_some())
+            .unwrap_or(false);
+        if is_block || self.mode != crate::Mode::Insert {
+            self.insert_char('\n', key);
+            return;
+        }
+        let le = line_end_char(&self.text, self.cursor);
+        let ls = line_start_char(&self.text, self.cursor);
+        let crlf =
+            le > ls && le < char_len(&self.text) && char_at(&self.text, le - 1) == Some('\r');
+        if !crlf {
+            self.insert_char('\n', key);
+            return;
+        }
+        let at = byte_of_char(&self.text, self.cursor);
+        let mapped = self.mapped_marks_for_edit(self.cursor, 0, 2);
+        self.text.insert_str(at, "\r\n");
+        self.bump_text_version();
+        self.install_marks_for_edit(mapped);
+        self.cursor += 2;
         self.note_insert_key(key);
     }
 
@@ -6324,7 +6390,15 @@ impl VimState {
         let mut joined_cursor = 0usize;
         for (i, li) in (first..=last).enumerate() {
             let (ls, le) = ranges[li];
+            // A joined-away CRLF break loses its `'\r'` with the
+            // `'\n'` (issue #639); the final segment keeps it,
+            // since its terminator survives after the join.
             let seg = &chars[ls..le];
+            let seg = if li < last && seg.last() == Some(&'\r') {
+                &seg[..seg.len() - 1]
+            } else {
+                seg
+            };
             if i == 0 {
                 joined.extend_from_slice(seg);
             } else {
@@ -7185,7 +7259,10 @@ impl VimState {
         let (insert_start, _) = match entry {
             InsertEntry::BeforeCursor => (self.cursor, ()),
             InsertEntry::AfterCursor => {
-                let le = line_end(&chars, self.cursor);
+                // Content end (issue #639): `a` at the last content
+                // character lands before the `'\r'` of a CRLF pair,
+                // so typed text stays inside the line.
+                let le = line_content_end(&chars, self.cursor);
                 self.cursor = (self.cursor + 1).min(le);
                 (self.cursor, ())
             }
@@ -7196,7 +7273,9 @@ impl VimState {
                 (self.cursor, ())
             }
             InsertEntry::EndOfLine => {
-                self.cursor = line_end(&chars, self.cursor);
+                // `A` lands at the content end: before the `'\r'`
+                // of a CRLF pair, never after it (issue #639).
+                self.cursor = line_content_end(&chars, self.cursor);
                 (self.cursor, ())
             }
             InsertEntry::NewLineBelow => {
@@ -7206,10 +7285,17 @@ impl VimState {
                     .take_while(|&&c| is_blank(c))
                     .copied()
                     .collect();
+                // On a CRLF line the new line ends CRLF too
+                // (issue #639): a `'\r'` joins the indent before
+                // the existing `'\n'` terminator.
+                let crlf = le < chars.len() && le > 0 && chars[le - 1] == '\r';
                 let mut out = chars.clone();
                 out.insert(le, '\n');
                 for (i, ch) in indent.iter().enumerate() {
                     out.insert(le + 1 + i, *ch);
+                }
+                if crlf {
+                    out.insert(le + 1 + indent.len(), '\r');
                 }
                 self.assign_text(out.iter().collect());
                 self.bump_text_version();
@@ -7218,16 +7304,21 @@ impl VimState {
             }
             InsertEntry::NewLineAbove => {
                 let ls = line_start(&chars, self.cursor);
-                let indent: Vec<char> = chars[ls..line_end(&chars, self.cursor)]
+                let le = line_end(&chars, self.cursor);
+                let indent: Vec<char> = chars[ls..le]
                     .iter()
                     .take_while(|&&c| is_blank(c))
                     .copied()
                     .collect();
+                let crlf = le < chars.len() && le > ls && chars[le - 1] == '\r';
                 let mut out = chars.clone();
                 for (i, ch) in indent.iter().enumerate() {
                     out.insert(ls + i, *ch);
                 }
                 out.insert(ls + indent.len(), '\n');
+                if crlf {
+                    out.insert(ls + indent.len(), '\r');
+                }
                 self.assign_text(out.iter().collect());
                 self.bump_text_version();
                 self.cursor = ls + indent.len();
@@ -9071,6 +9162,84 @@ mod tests {
         assert_eq!(s.text(), "abxd");
         s.feed("`a");
         assert_eq!(s.cursor(), 2);
+    }
+
+    #[test]
+    fn crlf_lines_keep_their_pair_at_eol() {
+        // Regression (issue #639): on CRLF lines the cursor rests
+        // on the last content character, and every EOL edit keeps
+        // the `'\r\n'` pair intact instead of splitting it.
+        let t = "ab\r\ncd\r\n";
+        let mut s = st(t);
+        s.feed("$");
+        assert_eq!(s.cursor(), 1, "$ lands on 'b', not '\\r'");
+        s.feed("j$");
+        assert_eq!(s.cursor(), 5, "j$ lands on 'd'");
+
+        let mut s = st(t);
+        s.feed("A!<Esc>");
+        assert_eq!(s.text(), "ab!\r\ncd\r\n", "A inserts before the pair");
+
+        let mut s = st(t);
+        s.feed("$a!<Esc>");
+        assert_eq!(s.text(), "ab!\r\ncd\r\n", "a at EOL inserts before '\\r'");
+
+        let mut s = st(t);
+        s.feed("D");
+        assert_eq!(s.text(), "\r\ncd\r\n", "D deletes content, keeps CRLF");
+
+        let mut s = st(t);
+        s.feed("d$");
+        assert_eq!(s.text(), "\r\ncd\r\n", "d$ deletes content, keeps CRLF");
+
+        let mut s = st(t);
+        s.feed("C!<Esc>");
+        assert_eq!(s.text(), "!\r\ncd\r\n", "C changes to EOL, keeps CRLF");
+
+        let mut s = st(t);
+        s.feed("ee");
+        assert_eq!(s.cursor(), 5, "second e lands on 'd', not '\\r'");
+
+        let mut s = st(t);
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "ab\r\nX\r\ncd\r\n", "o opens a CRLF line");
+
+        let mut s = st(t);
+        s.feed("jOX<Esc>");
+        assert_eq!(s.text(), "ab\r\nX\r\ncd\r\n", "O opens a CRLF line");
+
+        let mut s = st(t);
+        s.feed("li<CR>X<Esc>");
+        assert_eq!(s.text(), "a\r\nXb\r\ncd\r\n", "<CR> inserts a CRLF break");
+
+        let mut s = st(t);
+        s.feed("J");
+        assert_eq!(s.text(), "ab cd\r\n", "J consumes the pair with the break");
+
+        let mut s = st(t);
+        s.feed("ji<BS>X<Esc>");
+        assert_eq!(s.text(), "abXcd\r\n", "<BS> at line start deletes the pair");
+
+        let mut s = st(t);
+        s.feed("jdd");
+        assert_eq!(
+            s.text(),
+            "ab",
+            "dd on the last line drops the dangling CRLF whole"
+        );
+
+        let mut s = st(t);
+        s.feed("cc!<Esc>");
+        assert_eq!(s.text(), "!\r\ncd\r\n", "cc keeps a CRLF empty line");
+
+        let mut s = st("ab\r\ncd");
+        s.feed(":2d<CR>");
+        assert_eq!(s.text(), "ab", ":d eats the preceding CRLF pair");
+
+        // LF files are untouched by all of the above.
+        let mut s = st("ab\ncd\n");
+        s.feed("A!<Esc>");
+        assert_eq!(s.text(), "ab!\ncd\n");
     }
 
     #[test]

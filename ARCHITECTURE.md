@@ -993,7 +993,14 @@ and GPG signing are **not** run/supported on iOS (no subprocesses in the sandbox
 ### Vim engine contract (`kestrel-vim`, issues #22/#51/#52/#98)
 
 The Vim mode is layered pure functions over `&str` + char offsets, with
-one key-sequence replay engine on top:
+one key-sequence replay engine on top. CRLF files round-trip through
+the bridge byte-exact (issue #639): the `'\r'` of a pair is terminator,
+not content — the cursor clamps to the last content character (`$`,
+`A`, `End`, goal columns), word motions treat `'\r'` as a blank
+separator, and breaks the engine inserts or eats (`<CR>`, `o`/`O`,
+`J`/`gJ`, linewise delete/change, ex `:d`, insert-mode `<BS>`/arrows)
+consume or emit the pair whole. CR-only files remain a single
+`\n`-line, as before.
 
 - `motion` (#22): motions incl. counts, goal column, remembered find.
 - `register`: unnamed/named/numbered/small/system registers with Vim

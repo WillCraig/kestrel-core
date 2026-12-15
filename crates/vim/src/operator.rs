@@ -1437,11 +1437,17 @@ fn delete_linewise_str(text: &mut String, range: OpRange) -> usize {
         && char_at(text, range.start - 1) == Some('\n')
         && !text.is_empty()
     {
-        // `dd` on the last line: drop the now-dangling newline so the
-        // previous line is the last line, unless everything was deleted.
-        // `'\n'` is one byte and `range.start - 1` is its char offset.
+        // `dd` on the last line: drop the now-dangling break so the
+        // previous line is the last line, unless everything was
+        // deleted. A CRLF break drops as a pair (issue #639) —
+        // dropping only `'\n'` would strand a `'\r'` at EOF.
         let at = byte_of_char(text, range.start - 1);
-        text.drain(at..at + 1);
+        let from = if at > 0 && text.as_bytes()[at - 1] == b'\r' {
+            at - 1
+        } else {
+            at
+        };
+        text.drain(from..at + 1);
     }
     if text.is_empty() {
         return 0;
@@ -1461,6 +1467,11 @@ pub(crate) fn change_linewise_str(text: &mut String, range: OpRange) -> usize {
         kind: range.kind,
     };
     let had_trailing_newline = range.end < len_chars && char_at(text, range.end) == Some('\n');
+    // The deleted lines' break was CRLF when the char before its
+    // `'\n'` is `'\r'` (issue #639): the retained empty line below
+    // keeps the same terminator.
+    let had_crlf =
+        had_trailing_newline && range.end > 0 && char_at(text, range.end - 1) == Some('\r');
     let del_end = if had_trailing_newline {
         range.end + 1
     } else {
@@ -1490,7 +1501,7 @@ pub(crate) fn change_linewise_str(text: &mut String, range: OpRange) -> usize {
     // exists; at EOF the preceding newline (or empty buffer) already
     // provides it.
     if had_trailing_newline {
-        text.insert(bs, '\n');
+        text.insert_str(bs, if had_crlf { "\r\n" } else { "\n" });
     }
     text.insert_str(bs, &indent);
     // Insert point: after the retained indent (may be EOF).
@@ -1512,6 +1523,7 @@ pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
         kind: range.kind,
     };
     let had_trailing_newline = range.end < chars.len() && chars[range.end] == '\n';
+    let had_crlf = had_trailing_newline && range.end > 0 && chars[range.end - 1] == '\r';
     let del_end = if had_trailing_newline {
         range.end + 1
     } else {
@@ -1533,7 +1545,10 @@ pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
     // exists; at EOF the preceding newline (or empty buffer) already
     // provides it.
     if had_trailing_newline {
-        chars.insert(start, '\n');
+        if had_crlf {
+            chars.insert(start, '\r');
+        }
+        chars.insert(start + usize::from(had_crlf), '\n');
     }
     splice(chars, start..start, &indent);
     // Insert point: after the retained indent (may be EOF).

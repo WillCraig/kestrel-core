@@ -594,7 +594,11 @@ enum CharClass {
 
 fn class_of(ch: char) -> CharClass {
     match ch {
-        ' ' | '\t' | '\n' => CharClass::Blank,
+        // `'\r'` is a separator like the other line-break blanks:
+        // in a CRLF file it belongs to the terminator, so word
+        // motions must not stop on it as a punctuation word
+        // (issue #639).
+        ' ' | '\t' | '\n' | '\r' => CharClass::Blank,
         _ if is_word_char(ch) => CharClass::Keyword,
         _ => CharClass::Punct,
     }
@@ -767,8 +771,19 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn last_char_of_line(&self, line_start: usize) -> usize {
+    /// Byte end of the line's content: [`Self::line_end_of`] minus
+    /// the `'\r'` of a CRLF pair (issue #639).
+    fn content_end_of(&self, line_start: usize) -> usize {
         let end = self.line_end_of(line_start);
+        if end > line_start && end < self.len() && self.text.as_bytes()[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        }
+    }
+
+    fn last_char_of_line(&self, line_start: usize) -> usize {
+        let end = self.content_end_of(line_start);
         if end == line_start {
             line_start
         } else {
@@ -1421,7 +1436,10 @@ impl<'a> Engine<'a> {
                 }
                 let col = match ctx.goal_column {
                     GoalColumn::Column(c) => {
-                        let end = self.line_end_of(target_start);
+                        // Content length (CRLF `'\r'` excluded,
+                        // issue #639): a goal column may rest on
+                        // the last content character at most.
+                        let end = self.content_end_of(target_start);
                         let line_len = self.text[target_start..end].chars().count();
                         if line_len == 0 {
                             0
@@ -1430,7 +1448,7 @@ impl<'a> Engine<'a> {
                         }
                     }
                     GoalColumn::EndOfLine => {
-                        let end = self.line_end_of(target_start);
+                        let end = self.content_end_of(target_start);
                         if end == target_start {
                             0
                         } else {

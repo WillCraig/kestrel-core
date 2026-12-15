@@ -746,6 +746,25 @@ mod tests {
     }
 
     #[test]
+    fn crlf_buffer_edits_at_eol_preserve_pairs() {
+        // Regression (issue #639): the bridge feeds byte-exact
+        // buffer text (CRLF preserved) into the Vim engine; EOL
+        // edits must not split `'\r\n'` pairs.
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "A!<Esc>");
+        assert_eq!(editor.buffer().text(), "ab!\r\ncd\r\n");
+        assert_eq!(editor.buffer().to_bytes(), b"ab!\r\ncd\r\n");
+        bridge.feed(&mut editor, "jdd");
+        assert_eq!(
+            editor.buffer().text(),
+            "ab!",
+            "dd on the last line drops the dangling CRLF pair whole"
+        );
+        assert_eq!(editor.buffer().text(), bridge.vim().text());
+    }
+
+    #[test]
     fn external_edit_while_inserting_keeps_insert_mode() {
         // Regression (#600): an external edit (IME commit, touch
         // insert) reseeds the bridge mid-insert; the mode must
