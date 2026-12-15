@@ -25,7 +25,9 @@
 //!   changes (touch selection moves, IME commits): cursor-only moves
 //!   are adopted in place; a text change made outside the bridge
 //!   reseeds the Vim state from the editor text (registers, search
-//!   history and dot-repeat history reset). While Vim mode is on,
+//!   history and dot-repeat history reset; the applied ideavimrc
+//!   config, filename/commentstring and indent/view settings are
+//!   carried over, issue #305). While Vim mode is on,
 //!   route edits through the bridge and undo through Vim (`u`) so the
 //!   two undo histories stay in step — an editor-side undo of a
 //!   bridged edit is reconciled by the next [`feed`](VimBridge::feed)
@@ -108,6 +110,11 @@ impl VimBridge {
     /// from the editor text + primary cursor — the previous
     /// registers/search/dot-repeat history is discarded, because the
     /// engine's snapshot history no longer describes the buffer.
+    /// The applied ideavimrc config (mappings/options), filename,
+    /// commentstring, shiftwidth, page lines, wrap width and sneak
+    /// gate carry over (#305): they are configuration, not buffer
+    /// history, so an external edit must not silently revert the
+    /// editor to Vim defaults.
     pub fn sync_from_editor(&mut self, editor: &Editor) {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
         if editor.buffer().text() == self.vim.text() {
@@ -125,7 +132,21 @@ impl VimBridge {
                 self.vim.set_cursor(head);
             }
         } else {
+            let old = &self.vim;
             let mut vim = VimState::new(&editor.buffer().text());
+            if let Some(config) = old.applied_config() {
+                vim.apply_config(config.clone());
+            }
+            if let Some(name) = old.filename() {
+                vim.set_filename(name);
+            }
+            if old.commentstring_is_explicit() {
+                vim.set_commentstring(old.commentstring());
+            }
+            vim.set_shiftwidth(old.shiftwidth());
+            vim.set_page_lines(old.page_lines());
+            vim.set_wrap_width(old.wrap_width());
+            vim.set_sneak(old.sneak_enabled());
             vim.set_cursor(head);
             self.vim = vim;
         }
@@ -152,6 +173,29 @@ impl VimBridge {
     pub fn feed(&mut self, editor: &mut Editor, notation: &str) -> Vec<VimEffect> {
         self.sync_from_editor(editor);
         let effects = self.vim.feed(notation);
+        apply_vim_to_editor(editor, &self.vim);
+        effects
+    }
+
+    /// Like [`feed`](Self::feed), but sets the engine clock to
+    /// `at_ms` first, so mapping timeouts (`timeoutlen`, e.g. the
+    /// Insert-mode `jj` escape window) apply (#307). The shell
+    /// passes its monotonic input timestamp.
+    pub fn feed_at(&mut self, editor: &mut Editor, notation: &str, at_ms: u64) -> Vec<VimEffect> {
+        self.sync_from_editor(editor);
+        let effects = self.vim.feed_at(notation, at_ms);
+        apply_vim_to_editor(editor, &self.vim);
+        effects
+    }
+
+    /// Advances the engine clock to `at_ms`, expiring a pending
+    /// mapping whose `timeoutlen` elapsed (a lone buffered Insert
+    /// `j` lands as text; an exact mapping fires), and applies any
+    /// resulting text change to `editor` (#307). Returns the
+    /// effects produced.
+    pub fn poll_at(&mut self, editor: &mut Editor, at_ms: u64) -> Vec<VimEffect> {
+        self.sync_from_editor(editor);
+        let effects = self.vim.poll_at(at_ms);
         apply_vim_to_editor(editor, &self.vim);
         effects
     }
@@ -394,6 +438,88 @@ mod tests {
         // cleanly on top of it.
         bridge.feed(&mut editor, "D");
         assert_eq!(editor.buffer().text(), "world");
+    }
+
+    #[test]
+    fn feed_at_poll_at_honour_jj_timeout() {
+        // #307: with the shipped config, a lone Insert `j` lands as
+        // text once `timeoutlen` (500 ms) passes; a second `j`
+        // inside the window still escapes.
+        let mut editor = Editor::from_text("ab");
+        let mut vim = VimState::new("ab");
+        vim.load_shipped_ideavimrc();
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed_at(&mut editor, "i", 0);
+        bridge.feed_at(&mut editor, "j", 0);
+        assert_eq!(editor.buffer().text(), "ab", "first j buffered");
+        bridge.poll_at(&mut editor, 300);
+        assert_eq!(editor.buffer().text(), "ab", "still within timeoutlen");
+        bridge.feed_at(&mut editor, "j", 300);
+        assert_eq!(bridge.mode(), Mode::Normal, "jj inside window escapes");
+        assert_eq!(editor.buffer().text(), "ab");
+
+        let mut editor = Editor::from_text("ab");
+        let mut vim = VimState::new("ab");
+        vim.load_shipped_ideavimrc();
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed_at(&mut editor, "i", 0);
+        bridge.feed_at(&mut editor, "j", 0);
+        bridge.poll_at(&mut editor, 600);
+        assert_eq!(editor.buffer().text(), "jab", "lone j landed after expiry");
+        assert_eq!(bridge.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn external_edit_reseed_preserves_applied_config() {
+        // #305: a touch/IME edit while Vim is on reseeds the engine
+        // snapshot, but the ideavimrc config must survive — leader
+        // mappings and smartcase options included.
+        use crate::state::VimEffect;
+        let mut editor = Editor::from_text("one two");
+        let mut vim = VimState::new("one two");
+        vim.load_shipped_ideavimrc();
+        let mut bridge = VimBridge::from_vim(vim);
+        let fx = bridge.feed(&mut editor, " ff");
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, VimEffect::Command(id) if id == "finder.show")),
+            "leader works before the external edit: {fx:?}"
+        );
+        // External edit (touch typing) diverges the texts.
+        editor
+            .handle(EditorCommand::InsertText("!".to_owned()))
+            .unwrap();
+        assert_eq!(editor.buffer().text(), "!one two");
+        let fx = bridge.feed(&mut editor, " ff");
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, VimEffect::Command(id) if id == "finder.show")),
+            "leader still works after reseed: {fx:?}"
+        );
+        // Smartcase from the shipped config survived too.
+        bridge.feed(&mut editor, "/ONE<CR>");
+        assert_eq!(bridge.vim().cursor(), 1, "\"/ONE\" matched \"one\"");
+        assert!(bridge.vim().applied_config().is_some());
+    }
+
+    #[test]
+    fn external_edit_reseed_preserves_filename_commentstring() {
+        let mut editor = Editor::from_text("x = 1");
+        let mut vim = VimState::new("x = 1");
+        vim.load_shipped_ideavimrc();
+        vim.set_filename("script.py");
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "gcc");
+        assert_eq!(editor.buffer().text(), "# x = 1");
+        // A divergent external edit forces a reseed on the next
+        // feed; commentary must still use Python's `#` (the
+        // filename-derived commentstring survived).
+        editor
+            .handle(EditorCommand::InsertText("q".to_owned()))
+            .unwrap();
+        assert_eq!(editor.buffer().text(), "q# x = 1");
+        bridge.feed(&mut editor, "gcc");
+        assert_eq!(editor.buffer().text(), "# q# x = 1");
     }
 
     #[test]

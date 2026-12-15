@@ -84,6 +84,20 @@ use serde_json::{json, Value};
 /// -control root is the best available workspace-root guess.
 const VCS_MARKER: &str = ".git";
 
+/// Line prefix the host probe script prints for each candidate
+/// executable it finds (issue #300); see
+/// [`ServerDefinition::probe_exec`].
+pub const PROBE_OUTPUT_PREFIX: &str = "available:";
+
+/// Shell script the host probe runs under `sh -c` (issue #300).
+/// Candidates arrive as `"$@"` (argv after the `sh` script name),
+/// never interpolated into this text. The `if` compound exits 0
+/// whether or not a candidate was found, so the script's exit
+/// status is always 0 when it completes — availability travels
+/// only in the `available:<candidate>` stdout lines.
+const PROBE_SCRIPT: &str =
+    "for c in \"$@\"; do if command -v \"$c\" >/dev/null 2>&1; then printf 'available:%s\\n' \"$c\"; fi; done";
+
 /// Root markers shared by C and C++ (both are served by `clangd`).
 const CLANGD_ROOT_MARKERS: &[&str] = &[
     "compile_commands.json",
@@ -267,7 +281,7 @@ impl ServerDefinition {
         effective: Option<&EffectiveLanguageSettings>,
         root: Option<&Path>,
     ) -> Option<LaunchPlan> {
-        self.build_launch_inner(effective, root, &Value::Null, None)
+        self.build_launch_inner(effective, root, &Value::Null, None, None)
     }
 
     /// Like [`ServerDefinition::build_launch`], but `probe` decides
@@ -282,7 +296,111 @@ impl ServerDefinition {
         root: Option<&Path>,
         probe: &dyn Fn(&str) -> bool,
     ) -> Option<LaunchPlan> {
-        self.build_launch_inner(effective, root, &Value::Null, Some(probe))
+        self.build_launch_inner(effective, root, &Value::Null, Some(probe), None)
+    }
+
+    /// Like [`ServerDefinition::build_launch`], but constrained to
+    /// the executables a probe already confirmed on the target host
+    /// (issue #300): the first candidate named in `available` wins,
+    /// and when the probe ran but no candidate is available the
+    /// result is `None` — nothing is spawned blind, so the caller
+    /// can surface "install `<candidate>` on the host" instead of
+    /// an opaque spawn failure. Passing an empty `available` means
+    /// "probed, nothing found"; callers that have not probed should
+    /// use [`ServerDefinition::build_launch`] (blind default) or
+    /// [`ServerDefinition::build_launch_with_probe`] instead. A
+    /// settings-configured command still always wins over probing,
+    /// exactly as in `build_launch_with_probe`.
+    pub fn build_launch_with_availability(
+        &self,
+        effective: Option<&EffectiveLanguageSettings>,
+        root: Option<&Path>,
+        available: &[&str],
+    ) -> Option<LaunchPlan> {
+        self.build_launch_inner(effective, root, &Value::Null, None, Some(available))
+    }
+
+    /// The host probe for this definition's candidates (issue
+    /// #300): a `(program, args)` pair to run on the daemon host —
+    /// over the remote protocol's `Exec`, say — that reports which
+    /// candidates resolve there. Candidates travel as argv after
+    /// the script name and are never interpolated into the script
+    /// text, so a candidate string cannot inject shell syntax. The
+    /// script prints one `available:<candidate>` line per hit (see
+    /// [`PROBE_OUTPUT_PREFIX`]) and always exits 0 when it runs to
+    /// completion, so availability is read from stdout via
+    /// [`ServerDefinition::available_from_probe_output`], never
+    /// from the exit code. `None` when the definition is
+    /// unavailable or has no candidates.
+    pub fn probe_exec(&self) -> Option<(String, Vec<String>)> {
+        if !self.is_available() {
+            return None;
+        }
+        let mut args = vec!["-c".to_string(), PROBE_SCRIPT.to_string(), "sh".to_string()];
+        args.extend(self.command_candidates.iter().map(|c| (*c).to_string()));
+        Some(("sh".to_string(), args))
+    }
+
+    /// Parses the stdout of [`ServerDefinition::probe_exec`] into
+    /// the available candidates, in registry preference order and
+    /// without duplicates. Lines that are not
+    /// `available:<candidate>` markers for a known candidate are
+    /// ignored, so incidental shell output cannot manufacture
+    /// availability.
+    pub fn available_from_probe_output(&self, output: &str) -> Vec<String> {
+        let reported: Vec<&str> = output
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(PROBE_OUTPUT_PREFIX))
+            .collect();
+        self.command_candidates
+            .iter()
+            .filter(|candidate| reported.contains(candidate))
+            .map(|candidate| (*candidate).to_string())
+            .collect()
+    }
+
+    /// Everything the shell needs to probe this server on the
+    /// daemon host before spawning it. `None` when no launch is
+    /// possible at all (unavailable definition, or settings disable
+    /// the server — the same cases where
+    /// [`ServerDefinition::build_launch`] returns `None`).
+    pub fn probe_request(
+        &self,
+        effective: Option<&EffectiveLanguageSettings>,
+    ) -> Option<ProbeRequest> {
+        if !self.is_available() {
+            return None;
+        }
+        if effective.is_some_and(|e| !e.lsp_enabled) {
+            return None;
+        }
+        let configured_command = effective
+            .and_then(|e| e.lsp_command.as_deref())
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+        // A configured command is launched verbatim, so probing the
+        // registry candidates would be skipped work: the probe
+        // program stays `None` and the shell spawns directly.
+        let (program, args) = match configured_command {
+            Some(_) => (None, Vec::new()),
+            None => match self.probe_exec() {
+                Some((program, args)) => (Some(program), args),
+                None => (None, Vec::new()),
+            },
+        };
+        Some(ProbeRequest {
+            server_id: self.id.to_string(),
+            language: self.language,
+            candidates: self
+                .command_candidates
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect(),
+            configured_command,
+            program,
+            args,
+        })
     }
 
     /// Like [`ServerDefinition::build_launch`], with extra
@@ -294,7 +412,7 @@ impl ServerDefinition {
         root: Option<&Path>,
         configuration_extra: &Value,
     ) -> Option<LaunchPlan> {
-        self.build_launch_inner(effective, root, configuration_extra, None)
+        self.build_launch_inner(effective, root, configuration_extra, None, None)
     }
 
     fn build_launch_inner(
@@ -303,6 +421,7 @@ impl ServerDefinition {
         root: Option<&Path>,
         configuration_extra: &Value,
         probe: Option<&dyn Fn(&str) -> bool>,
+        available: Option<&[&str]>,
     ) -> Option<LaunchPlan> {
         if !self.is_available() {
             return None;
@@ -322,16 +441,27 @@ impl ServerDefinition {
                 effective.map_or_else(Vec::new, |e| e.lsp_args.clone()),
             ),
             None => {
-                let command = match probe {
-                    Some(probe) => self
+                // Availability-constrained launch (issue #300): the
+                // probe already ran on the host, so a candidate
+                // outside `available` must not be spawned blind.
+                let command = if let Some(available) = available {
+                    let candidate = self
                         .command_candidates
                         .iter()
-                        .find(|candidate| probe(candidate))
-                        .copied()
-                        .unwrap_or(self.command_candidates[0]),
-                    None => self.command_candidates[0],
-                }
-                .to_string();
+                        .find(|candidate| available.contains(candidate))?;
+                    (*candidate).to_string()
+                } else {
+                    match probe {
+                        Some(probe) => self
+                            .command_candidates
+                            .iter()
+                            .find(|candidate| probe(candidate))
+                            .copied()
+                            .unwrap_or(self.command_candidates[0]),
+                        None => self.command_candidates[0],
+                    }
+                    .to_string()
+                };
                 let mut args: Vec<String> =
                     self.default_args.iter().map(|a| (*a).to_string()).collect();
                 if let Some(e) = effective {
@@ -366,6 +496,36 @@ impl ServerDefinition {
             language_ids: self.language_ids.iter().map(|s| (*s).to_string()).collect(),
         })
     }
+}
+
+/// What to probe on the daemon host before spawning a language
+/// server (issue #300): the registry candidates for one file's
+/// language, plus the probe invocation that resolves them there.
+/// Build one with [`ServerDefinition::probe_request`], run
+/// `program`/`args` on the host (over the remote protocol's
+/// `Exec`), then feed the collected stdout to
+/// [`ServerDefinition::available_from_probe_output`] and the
+/// result to [`ServerDefinition::build_launch_with_availability`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeRequest {
+    /// [`ServerDefinition::id`] of the definition to probe.
+    pub server_id: String,
+    /// Language the server will serve.
+    pub language: Language,
+    /// Candidate executables, in registry preference order (the
+    /// same list [`ServerDefinition::command_candidates`] carries).
+    pub candidates: Vec<String>,
+    /// Settings-configured command, when one replaces the
+    /// candidates verbatim. Non-`None` means no probe is needed:
+    /// `program`/`args` are empty and the configured command is
+    /// launched directly.
+    pub configured_command: Option<String>,
+    /// Probe program to run on the host (`"sh"`), or `None` when
+    /// `configured_command` is set.
+    pub program: Option<String>,
+    /// Probe arguments, excluding the program name; empty when
+    /// `program` is `None`.
+    pub args: Vec<String>,
 }
 
 /// Everything needed to spawn one language server on a remote host.
@@ -779,6 +939,52 @@ impl ServerRegistry {
         let root = definition.detect_root(start_dir, exists);
         let effective = settings.for_language(definition.language.name());
         definition.build_launch(Some(&effective), Some(&root))
+    }
+
+    /// Like [`ServerRegistry::launch_for_path`], but `probe`
+    /// decides which candidate executable on the target host to
+    /// launch (issue #300) — the production-shaped entry point
+    /// `launch_for_path` alone never had, since it always takes
+    /// `command_candidates[0]` (for Java, blindly `"jdtls"`). When
+    /// the probe rejects every candidate the preferred candidate
+    /// is still used, so a spawn error names it; use
+    /// [`ServerRegistry::launch_for_path_with_availability`] when
+    /// the probe already ran and a missing server must yield no
+    /// launch at all.
+    pub fn launch_for_path_with_probe(
+        &self,
+        path: &Path,
+        settings: &kestrel_settings::Settings,
+        exists: &dyn Fn(&Path) -> bool,
+        probe: &dyn Fn(&str) -> bool,
+    ) -> Option<LaunchPlan> {
+        let definition = self.for_path(path)?;
+        let start_dir = path.parent().unwrap_or_else(|| Path::new(""));
+        let root = definition.detect_root(start_dir, exists);
+        let effective = settings.for_language(definition.language.name());
+        definition.build_launch_with_probe(Some(&effective), Some(&root), probe)
+    }
+
+    /// Like [`ServerRegistry::launch_for_path_with_probe`], but
+    /// constrained to the executables `available` already
+    /// confirmed on the target host (e.g. parsed from a probe
+    /// round-trip via
+    /// [`ServerDefinition::available_from_probe_output`]): when no
+    /// candidate is available — the host has no `jdtls` on its
+    /// PATH — the result is `None` and nothing should be spawned
+    /// (issue #300). A settings-configured command still wins.
+    pub fn launch_for_path_with_availability(
+        &self,
+        path: &Path,
+        settings: &kestrel_settings::Settings,
+        exists: &dyn Fn(&Path) -> bool,
+        available: &[&str],
+    ) -> Option<LaunchPlan> {
+        let definition = self.for_path(path)?;
+        let start_dir = path.parent().unwrap_or_else(|| Path::new(""));
+        let root = definition.detect_root(start_dir, exists);
+        let effective = settings.for_language(definition.language.name());
+        definition.build_launch_with_availability(Some(&effective), Some(&root), available)
     }
 }
 
@@ -1313,6 +1519,242 @@ mod tests {
             .build_launch_with_probe(Some(&effective), None, &|_| false)
             .unwrap();
         assert_eq!(plan.command, "configured");
+    }
+
+    #[test]
+    fn availability_constrains_launch_and_missing_server_yields_none() {
+        let registry = ServerRegistry::builtin();
+        let python = registry.for_language(Language::Python).unwrap();
+        // Only the fallback probed available: it wins, defaults kept.
+        let plan = python
+            .build_launch_with_availability(None, None, &["pyright-langserver"])
+            .unwrap();
+        assert_eq!(plan.command, "pyright-langserver");
+        assert_eq!(plan.args, ["--stdio"]);
+        // Preference order follows the registry, not the probe list.
+        let plan = python
+            .build_launch_with_availability(
+                None,
+                None,
+                &["pyright-langserver", "basedpyright-langserver"],
+            )
+            .unwrap();
+        assert_eq!(plan.command, "basedpyright-langserver");
+        // Probed, nothing there: no plan (issue #300) — unlike
+        // build_launch_with_probe, which falls back blind.
+        assert!(python
+            .build_launch_with_availability(None, None, &[])
+            .is_none());
+        assert!(python
+            .build_launch_with_availability(None, None, &["unrelated-tool"])
+            .is_none());
+        // jdtls: present keeps the -data workspace arg; absent is
+        // None even though build_launch would blindly return jdtls.
+        let java = registry.for_language(Language::Java).unwrap();
+        let plan = java
+            .build_launch_with_availability(None, Some(Path::new("/ws")), &["jdtls"])
+            .unwrap();
+        assert_eq!(plan.command, "jdtls");
+        assert!(plan.args.contains(&"-data".to_string()));
+        assert!(java
+            .build_launch_with_availability(None, Some(Path::new("/ws")), &[])
+            .is_none());
+        assert!(java.build_launch(None, Some(Path::new("/ws"))).is_some());
+
+        // A configured command beats availability, even "nothing
+        // available" — the user owns that invocation.
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "java".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: None,
+                    command: Some("/opt/jdtls/bin/jdtls".to_string()),
+                    args: None,
+                }),
+            },
+        );
+        let effective = settings.for_language("java");
+        let plan = java
+            .build_launch_with_availability(Some(&effective), None, &[])
+            .unwrap();
+        assert_eq!(plan.command, "/opt/jdtls/bin/jdtls");
+        // Disabled in settings stays disabled under availability.
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "java".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: Some(false),
+                    command: None,
+                    args: None,
+                }),
+            },
+        );
+        let effective = settings.for_language("java");
+        assert!(java
+            .build_launch_with_availability(Some(&effective), None, &["jdtls"])
+            .is_none());
+        // Blood stays unavailable whatever probed "available".
+        let blood = registry.for_language(Language::Blood).unwrap();
+        assert!(blood
+            .build_launch_with_availability(None, None, &["blood"])
+            .is_none());
+    }
+
+    #[test]
+    fn probe_exec_shape_and_output_parsing() {
+        let registry = ServerRegistry::builtin();
+        let python = registry.for_language(Language::Python).unwrap();
+        let (program, args) = python.probe_exec().unwrap();
+        assert_eq!(program, "sh");
+        assert_eq!(args[0], "-c");
+        assert_eq!(args[2], "sh");
+        // Candidates travel as argv, never inside the script text.
+        assert!(!args[1].contains("basedpyright-langserver"));
+        assert!(!args[1].contains("pyright-langserver"));
+        assert_eq!(args[3..], ["basedpyright-langserver", "pyright-langserver"]);
+        assert!(args[1].contains("command -v"));
+        assert!(args[1].contains(PROBE_OUTPUT_PREFIX));
+
+        // Parser: registry order, deduped, strict markers only.
+        let output = "available:pyright-langserver\nnoise line\n\
+                      available:basedpyright-langserver\navailable:pyright-langserver\n";
+        assert_eq!(
+            python.available_from_probe_output(output),
+            ["basedpyright-langserver", "pyright-langserver"]
+        );
+        assert!(python.available_from_probe_output("").is_empty());
+        assert!(python
+            .available_from_probe_output("/usr/bin/basedpyright-langserver\n")
+            .is_empty());
+        assert!(python
+            .available_from_probe_output("available:clangd\n")
+            .is_empty());
+        // Whitespace around a marker line is tolerated.
+        assert_eq!(
+            python.available_from_probe_output("  available:pyright-langserver  \n"),
+            ["pyright-langserver"]
+        );
+
+        // Blood has nothing to probe.
+        let blood = registry.for_language(Language::Blood).unwrap();
+        assert!(blood.probe_exec().is_none());
+        assert!(blood
+            .available_from_probe_output("available:blood\n")
+            .is_empty());
+    }
+
+    #[test]
+    fn probe_request_skips_probe_for_configured_command() {
+        let registry = ServerRegistry::builtin();
+        let java = registry.for_language(Language::Java).unwrap();
+        let request = java.probe_request(None).unwrap();
+        assert_eq!(request.server_id, "jdtls");
+        assert_eq!(request.language, Language::Java);
+        assert_eq!(request.candidates, ["jdtls"]);
+        assert_eq!(request.configured_command, None);
+        assert_eq!(request.program.as_deref(), Some("sh"));
+        assert_eq!(request.args.first().map(String::as_str), Some("-c"));
+
+        // Configured command: candidates still listed, probe gone.
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "java".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: None,
+                    command: Some("  /opt/jdtls/bin/jdtls  ".to_string()),
+                    args: None,
+                }),
+            },
+        );
+        let effective = settings.for_language("java");
+        let request = java.probe_request(Some(&effective)).unwrap();
+        assert_eq!(
+            request.configured_command.as_deref(),
+            Some("/opt/jdtls/bin/jdtls")
+        );
+        assert_eq!(request.program, None);
+        assert!(request.args.is_empty());
+        assert_eq!(request.candidates, ["jdtls"]);
+
+        // Disabled -> no request; Blood -> no request.
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "java".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: Some(false),
+                    command: None,
+                    args: None,
+                }),
+            },
+        );
+        let effective = settings.for_language("java");
+        assert!(java.probe_request(Some(&effective)).is_none());
+        let blood = registry.for_language(Language::Blood).unwrap();
+        assert!(blood.probe_request(None).is_none());
+    }
+
+    #[test]
+    fn launch_for_path_with_probe_and_availability() {
+        let registry = ServerRegistry::builtin();
+        let settings = kestrel_settings::Settings::default();
+        let exists = exists_from(&["/ws/build.gradle.kts", "/ws/settings.gradle.kts"]);
+        let java_file = Path::new("/ws/src/main/java/aoc/day01/Day01.java");
+        // Closure probe: jdtls confirmed -> jdtls plan at the
+        // Gradle root.
+        let plan = registry
+            .launch_for_path_with_probe(java_file, &settings, &exists, &|c| c == "jdtls")
+            .unwrap();
+        assert_eq!(plan.command, "jdtls");
+        assert_eq!(plan.root_path.as_deref(), Some(Path::new("/ws")));
+        // Probe rejects everything: closure form still returns the
+        // preferred candidate (spawn error will name it)…
+        let plan = registry
+            .launch_for_path_with_probe(java_file, &settings, &exists, &|_| false)
+            .unwrap();
+        assert_eq!(plan.command, "jdtls");
+        // …while the availability form returns nothing to spawn.
+        assert!(registry
+            .launch_for_path_with_availability(java_file, &settings, &exists, &[])
+            .is_none());
+        let plan = registry
+            .launch_for_path_with_availability(java_file, &settings, &exists, &["jdtls"])
+            .unwrap();
+        assert_eq!(plan.command, "jdtls");
+        // Python fallback end to end through the path entry point.
+        let exists = exists_from(&["/app/pyproject.toml"]);
+        let plan = registry
+            .launch_for_path_with_availability(
+                Path::new("/app/app/mod.py"),
+                &settings,
+                &exists,
+                &["pyright-langserver"],
+            )
+            .unwrap();
+        assert_eq!(plan.command, "pyright-langserver");
+        // Unknown extension / Blood: no plan either way.
+        assert!(registry
+            .launch_for_path_with_availability(
+                Path::new("/ws/README.md"),
+                &settings,
+                &exists,
+                &["jdtls"]
+            )
+            .is_none());
+        assert!(registry
+            .launch_for_path_with_probe(Path::new("/ws/main.blood"), &settings, &exists, &|_| true)
+            .is_none());
     }
 
     #[test]

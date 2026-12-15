@@ -10,7 +10,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kestrel_remote_proto::{decode, encode, Request, Response, PROTOCOL_VERSION};
+use kestrel_remote_proto::{
+    decode, encode, negotiate_capabilities, Capabilities, Request, Response, PROTOCOL_VERSION,
+};
 use russh::keys::PublicKey;
 use russh::server::{self, Auth, ChannelOpenHandle, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
@@ -162,13 +164,23 @@ impl server::Handler for FakeHandler {
                 buf.extend_from_slice(data);
                 loop {
                     match decode::<Request>(buf) {
-                        Ok(Some((Request::Hello { id, .. }, used))) => {
+                        Ok(Some((
+                            Request::Hello {
+                                id, capabilities, ..
+                            },
+                            used,
+                        ))) => {
                             buf.drain(..used);
+                            // Negotiate like the real daemon: intersect
+                            // the client's set with everything we offer.
                             let pong = Response::Pong {
                                 id,
                                 protocol: self.state.protocol,
                                 version: self.state.daemon_version.clone(),
-                                capabilities: Default::default(),
+                                capabilities: negotiate_capabilities(
+                                    &capabilities,
+                                    &Capabilities::all(),
+                                ),
                             };
                             let _ = session.data(channel, encode(&pong));
                         }
@@ -491,6 +503,10 @@ async fn ensure_daemon_uploads_missing_binary_then_handshakes() {
     assert_eq!(daemon.host_info.os, HostOs::Linux);
     assert_eq!(daemon.host_info.arch, HostArch::X86_64);
     assert_eq!(daemon.daemon_version, "0.2.0");
+    // Bootstrap must advertise every capability: the daemon enables
+    // only the intersection, so an empty advertisement would leave
+    // Fs/Search permanently Forbidden on the returned channel (#320).
+    assert_eq!(daemon.capabilities, Capabilities::all());
     assert_eq!(
         state.uploaded.lock().unwrap().as_slice(),
         b"REPLACEMENT-BINARY"
