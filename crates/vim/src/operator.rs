@@ -177,6 +177,7 @@ impl TextObjectSpec {
             '{' | '}' => TextObjectKind::Bracket('{'),
             '<' | '>' => TextObjectKind::Bracket('<'),
             'b' => TextObjectKind::AnyBracket,
+            'B' => TextObjectKind::Bracket('{'),
             'q' => TextObjectKind::AnyQuote,
             'a' => TextObjectKind::Argument,
             _ => return None,

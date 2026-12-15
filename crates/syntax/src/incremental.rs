@@ -901,10 +901,24 @@ impl IncrementalSession {
                 return CommitOutcome::StaleDropped;
             }
         }
-        self.cache.invalidate_ranges(&result.changed_ranges);
-        if let (Some(viewport), Some(spans)) = (result.viewport, result.viewport_spans.as_deref()) {
-            self.cache.insert_spans(spans);
-            self.cache.add_coverage(viewport);
+        if matches!(self.head_version, Some(head) if head != result.target_version) {
+            // Newer edits already issued: the cache is in head
+            // coordinates (apply_edit shifted it for serving before
+            // the reparse lands), while this result's changed ranges
+            // and viewport spans are in committed-source coordinates.
+            // Mixing the two corrupts offsets — a later apply_edit
+            // would shift committed spans by a head delta. Clear the
+            // cache instead; highlight_viewport refills from the
+            // committed tree on demand (issue #499).
+            self.cache.clear();
+        } else {
+            self.cache.invalidate_ranges(&result.changed_ranges);
+            if let (Some(viewport), Some(spans)) =
+                (result.viewport, result.viewport_spans.as_deref())
+            {
+                self.cache.insert_spans(spans);
+                self.cache.add_coverage(viewport);
+            }
         }
         // If this result is the edit head, rebase the head onto the
         // clean committed tree so the next edit chains from here.
@@ -1072,6 +1086,67 @@ mod tests {
             session.committed_source().unwrap(),
         );
         assert_eq!(session.cache().spans_in(0..new_source.len()), expected);
+    }
+
+    #[test]
+    fn commit_behind_head_clears_cache_instead_of_mixing_coordinates() {
+        // Issue #499: committing job A while edit B is already issued
+        // (head ahead) must not leave A-coordinate viewport spans —
+        // or B-coordinate survivors past A's length — in the cache:
+        // the next apply_edit would shift them by a head-coordinate
+        // delta and serve them at wrong offsets.
+        let source = "fn alpha() {} fn beta() {}";
+        let (mut session, mut parser) = session_with(source);
+        let filled = session.highlight_viewport(0..source.len());
+        assert!(!filled.is_empty());
+
+        // Edit A: insert "x" at 0. Run its job (viewport = whole A
+        // source so the result carries viewport spans) but do not
+        // commit yet.
+        let src_a = format!("x{source}");
+        let job_a = session.apply_edit(
+            ByteEdit::new(0..0, b"x".to_vec()),
+            Arc::from(src_a.as_bytes()),
+            1,
+            Some(0..src_a.len()),
+        );
+        let token = CancellationToken::new();
+        let result_a = job_a
+            .run(&mut parser, session.highlighter(), &token)
+            .unwrap();
+
+        // Edit B issued before A commits: insert "yy" at 0.
+        let src_b = format!("yy{src_a}");
+        let _job_b = session.apply_edit(
+            ByteEdit::new(0..0, b"yy".to_vec()),
+            Arc::from(src_b.as_bytes()),
+            2,
+            None,
+        );
+
+        // Commit A while head (B) is ahead: applied as the committed
+        // tree, but the cache must be cleared — neither coordinate
+        // system's spans are sound in the other.
+        assert_eq!(session.commit(result_a), CommitOutcome::Applied);
+        assert_eq!(session.committed_version(), Some(1));
+        assert!(
+            session.cache().all().is_empty() && session.cache().covered_ranges().is_empty(),
+            "commit behind head must clear the cache, got spans {:?} covered {:?}",
+            session.cache().all(),
+            session.cache().covered_ranges()
+        );
+
+        // A further edit C must not resurrect wrong-coordinate spans:
+        // the cache stays empty until a head commit refills it.
+        let src_c = format!("zzz{src_b}");
+        let _job_c = session.apply_edit(
+            ByteEdit::new(0..0, b"zzz".to_vec()),
+            Arc::from(src_c.as_bytes()),
+            3,
+            None,
+        );
+        assert!(session.cache().all().is_empty());
+        invariants(session.cache());
     }
 
     #[test]

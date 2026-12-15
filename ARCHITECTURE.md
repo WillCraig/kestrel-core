@@ -136,7 +136,9 @@ One rooted async `Fs` trait fronts local storage, security-scoped folders and
 remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
 `rename`, `remove`, `watch`. Paths resolve under the backend root; `..` or
 symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
-byte-exact (line endings never normalised; existing permissions preserved).
+byte-exact (line endings never normalised; existing permissions preserved;
+a read-only file refuses the save with `PermissionDenied` and is left
+untouched, issue #504).
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
 API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
@@ -494,6 +496,10 @@ advertised.
   wholesale, empty text clears it) + `kestrel_editor_commit_marked_text`; any explicit command,
   selection set, or close ends a composition with its text kept. Selections cross as single
   UTF-16 anchor/head pairs (`kestrel_editor_set_selection_utf16` / `..._selection_utf16`).
+  Task-problem coordinates (1-based line, 1-based char column — the units `Problem.col`
+  carries, #512) cross via `kestrel_editor_offset_utf16_for_line_col` /
+  `kestrel_editor_set_selection_line_col` (clamped like the buffer index; `col <= 1` is the
+  line start), so jump-to-error needs no whole-text fetch or shell-side column math.
   `kestrel_frame(editor, first_row, row_count, width_points, out)` returns the KDL1 blob above as
   a core-owned byte string via the editor's reused encode buffer (one copy out). The event queue
   is polled with `kestrel_editor_next_event` (`NoEvent` = drained): buffer-changed events are
@@ -985,14 +991,35 @@ one key-sequence replay engine on top:
   option (#96) calls it; off by default so `s`/`S` keep their
   substitute meanings. Forward jumps are operator-inclusive,
   backward exclusive; a find motion supersedes sneak repeat.
+- `easymotion` (#473): label overlay for easymotion-style jumps.
+  `easymotion::candidates` computes every forward match of a
+  one-char (`f`-style) or two-char (sneak-scan) target after the
+  cursor and assigns labels nearest-first from the home-row pool
+  (`asdf…`, expanding to two-char labels past the pool, capped at
+  the label space). `VimState::begin_easymotion` starts a pending
+  label session (capturing any pending operator; exactly one
+  match jumps immediately, none is a no-op) and the next fed
+  keypresses narrow/resolve/cancel it in Normal, Visual and
+  operator-pending alike; a two-char resolution records the
+  sneak repeat. With the API opt-in `set_easymotion_overlay`
+  (default off; `set easymotion` and the `<Plug>` routing are
+  #460), a typed forward `s{aa}` labels instead of
+  landing first-match — backward, repeats, counts and surround
+  keep sneak semantics. The shell draws the labels from the C API
+  (`easymotion_labels` in the vim status JSON, or
+  `kestrel_editor_vim_easymotion_labels` /
+  `kestrel_vim_easymotion_labels`, begun via
+  `…_easymotion_begin(ed/vim, kind, target, out)`) at char offsets;
+  bench `vim/easymotion_labels_100k_lines`.
   `set easymotion` (#460) is accepted/stored alongside, and the
   parenthesised `<Plug>(easymotion-s)` / `<Plug>(easymotion-f)`
   mappings tokenise and resolve through the same pending-sneak /
-  pending-find machinery (first-match landing, counts, operators
-  and visual included; `;`/`,` repeat keys off the shared
-  last-jump memory); other `(easymotion-…)` plugs report
-  `Unsupported …` instead of silence. The label overlay itself
-  remains open.
+  pending-find machinery (counts, operators and visual included;
+  `;`/`,` repeat keys off the shared last-jump memory); other
+  `(easymotion-…)` plugs report `Unsupported …` instead of
+  silence. Plug jumps label under the same activation rule as
+  above (`set easymotion` or the API overlay); with neither they
+  keep first-match landing, labels superseding counts when active.
 - `state`: Select mode (`gh`/`gH`, `<C-G>` Visual↔Select toggle,
   typing replaces the selection; `map_scope()` = `'s'` for `smap`
   dispatch, #208). `VimState` replays notation strings (`"ciwbye<Esc>"`,

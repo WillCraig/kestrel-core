@@ -44,15 +44,24 @@ fn map_recovery_error(error: &RecoveryError) -> KestrelStatus {
 }
 
 /// Builds the per-call store rooted at `dir` (created when missing).
+///
+/// The backend is rooted at the filesystem root and the store dir is
+/// passed absolute (issue #500): rooting at the recovery directory
+/// made `entry_meta` read `target_path` under the *recovery* dir, so
+/// `differs_from_target` missed every real (absolute) target and was
+/// effectively constant `true`. With a `/` root, absolute target
+/// paths resolve through the same backend as the entries. (Relative
+/// targets then resolve from `/` — the shell should pass absolute
+/// target paths, as it does for saves; a relative target simply
+/// reports the safe `differs == true` when it misses.)
 fn store_for_dir(dir: &str) -> Result<RecoveryStore, KestrelStatus> {
     if dir.is_empty() {
         return Err(KestrelStatus::InvalidArgument);
     }
     std::fs::create_dir_all(dir).map_err(|_| KestrelStatus::InvalidPath)?;
-    let fs = LocalFs::new(Path::new(dir)).map_err(|_| KestrelStatus::InvalidPath)?;
-    // The recovery directory is the LocalFs root itself, so entries
-    // live directly under "." in backend path space.
-    Ok(RecoveryStore::new(Arc::new(fs), "."))
+    let abs_dir = std::fs::canonicalize(dir).map_err(|_| KestrelStatus::InvalidPath)?;
+    let fs = LocalFs::new(Path::new("/")).map_err(|_| KestrelStatus::InvalidPath)?;
+    Ok(RecoveryStore::new(Arc::new(fs), abs_dir))
 }
 
 fn save_impl(
@@ -465,6 +474,74 @@ mod tests {
                 KestrelStatus::Ok
             );
             assert_eq!(take_string(&out_json), b"[]");
+        }
+    }
+
+    #[test]
+    fn list_differs_from_target_compares_absolute_target_path() {
+        // Issue #500: differs_from_target used to read the target
+        // through a LocalFs rooted at the recovery directory, so an
+        // absolute target path always missed (OutsideRoot) and every
+        // non-empty payload reported differs == true — even when the
+        // file on disk already matched the recovery bytes.
+        let temp = TempDir::new();
+        let recovery_dir = temp.0.join("recovery");
+        let target = temp.0.join("src").join("main.rs");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"on disk").unwrap();
+        let dir = CString::new(recovery_dir.to_string_lossy().as_ref()).unwrap();
+        let target_c = CString::new(target.to_string_lossy().as_ref()).unwrap();
+        unsafe {
+            // Payload identical to the target's current bytes.
+            assert_eq!(
+                kestrel_recovery_save(
+                    dir.as_ptr(),
+                    c"k1".as_ptr(),
+                    target_c.as_ptr(),
+                    b"on disk".as_ptr(),
+                    7,
+                    std::ptr::null_mut(),
+                ),
+                KestrelStatus::Ok
+            );
+            // Payload with an unsaved edit.
+            assert_eq!(
+                kestrel_recovery_save(
+                    dir.as_ptr(),
+                    c"k2".as_ptr(),
+                    target_c.as_ptr(),
+                    b"unsaved edit".as_ptr(),
+                    12,
+                    std::ptr::null_mut(),
+                ),
+                KestrelStatus::Ok
+            );
+
+            let mut out_json = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_recovery_list(dir.as_ptr(), &mut out_json),
+                KestrelStatus::Ok
+            );
+            let listed: serde_json::Value =
+                serde_json::from_slice(&take_string(&out_json)).unwrap();
+            let arr = listed.as_array().unwrap();
+            assert_eq!(arr.len(), 2);
+            let by_key = |key: &str| {
+                arr.iter()
+                    .find(|e| e["key"] == serde_json::json!(key))
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(
+                by_key("k1")["differs_from_target"],
+                serde_json::json!(false),
+                "payload equal to the target file must not report differs"
+            );
+            assert_eq!(
+                by_key("k2")["differs_from_target"],
+                serde_json::json!(true),
+                "payload with unsaved edits must report differs"
+            );
         }
     }
 
