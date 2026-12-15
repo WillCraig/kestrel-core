@@ -2110,7 +2110,7 @@ enum KestrelStatus kestrel_lsp_normalize_workspace_edit_json(const char *respons
  * [`KestrelStatus::InvalidArgument`] for a null `data` with non-zero
  * `len` or an empty `key`, [`KestrelStatus::InvalidPath`] when `dir`
  * cannot be created or is not a directory, and
- * [`KestrelStatus::InvalidArgument`] for other I/O failures. On any
+ * [`KestrelStatus::IoError`] for other I/O failures. On any
  * error `*out_id` (when non-null) is [`KestrelString::EMPTY`].
  *
  * # Safety
