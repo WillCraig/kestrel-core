@@ -529,6 +529,9 @@ pub struct VimState {
     pending_mark: Option<PendingMark>,
     pending_set_mark: bool,
     pending_g: bool,
+    /// `[`/`]` seen, awaiting the second bracket-motion
+    /// character (`[[`, `[]`, `[{`, `]]`, `][`, `]}`, #523).
+    pending_bracket: Option<char>,
     pending_textobj: Option<(bool, Option<OpCtx>, Option<usize>)>,
     pending_gs_surround: bool,
     pending_visual_surround: bool,
@@ -724,6 +727,7 @@ impl VimState {
             pending_mark: None,
             pending_set_mark: false,
             pending_g: false,
+            pending_bracket: None,
             pending_textobj: None,
             pending_gs_surround: false,
             pending_visual_surround: false,
@@ -1593,6 +1597,7 @@ impl VimState {
             || self.pending_z
             || self.pending_gs
             || self.pending_g
+            || self.pending_bracket.is_some()
             || self.pending_register_name
             || self.pending_macro.is_some()
             || self.pending_find.is_some()
@@ -3803,6 +3808,11 @@ impl VimState {
             }
             return;
         }
+        // Pending bracket motion second character (`[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
+            return;
+        }
         // Pending find target char.
         if let Some(find) = self.pending_find.take() {
             match key {
@@ -4106,6 +4116,9 @@ impl VimState {
             'z' => {
                 self.pending_z = true;
             }
+            '[' | ']' => {
+                self.pending_bracket = Some(c);
+            }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
                     let motion_count = self.count.take();
@@ -4115,6 +4128,22 @@ impl VimState {
                     self.cancel_pending_counts();
                 }
             }
+        }
+    }
+
+    /// Completes a two-character bracket motion (`[[`, `[]`,
+    /// `[{`, `]]`, `][`, `]}`) from the pending `[`/`]` char and
+    /// the arriving key (#523). Counts already typed ride along
+    /// via `parse_motion`'s count prefix; a pending operator is
+    /// still in place for `complete_motion` to consume.
+    fn complete_bracket_motion(&mut self, open: char, key: Key) {
+        let Key::Char(c2) = key else {
+            self.cancel_pending();
+            return;
+        };
+        match parse_motion(&format!("{}{}{}", self.count_prefix(), open, c2)) {
+            Some(spec) => self.complete_motion(spec),
+            None => self.cancel_pending(),
         }
     }
 
@@ -4267,6 +4296,11 @@ impl VimState {
             }
             return;
         }
+        // Pending bracket motion second character (`d[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
+            return;
+        }
         match key {
             Key::Esc | Key::Ctrl('c') => {
                 self.cancel_pending();
@@ -4276,6 +4310,9 @@ impl VimState {
             }
             Key::Char('g') => {
                 self.pending_g = true;
+            }
+            Key::Char(c @ ('[' | ']')) => {
+                self.pending_bracket = Some(c);
             }
             Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T') => {
                 let kind = match key {
@@ -4507,6 +4544,11 @@ impl VimState {
                     self.take_op_motion_count = None;
                 }
             }
+            return;
+        }
+        // Pending bracket motion second character (`v[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
             return;
         }
         if self.pending_g {
@@ -4741,6 +4783,9 @@ impl VimState {
                 // In visual, Vim's n keeps the selection extending to
                 // the next match. Approximate: move head to next match.
                 self.do_search_repeat(c == 'N');
+            }
+            '[' | ']' => {
+                self.pending_bracket = Some(c);
             }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
@@ -5185,6 +5230,12 @@ impl VimState {
                 Motion::FirstLine
                     | Motion::LastLine
                     | Motion::Percent
+                    | Motion::SectionOpenBackward
+                    | Motion::SectionOpenForward
+                    | Motion::SectionCloseForward
+                    | Motion::SectionCloseBackward
+                    | Motion::UnmatchedBraceBackward
+                    | Motion::UnmatchedBraceForward
                     | Motion::MarkToLine(_)
                     | Motion::MarkToExact(_)
             ) {
@@ -6787,6 +6838,7 @@ impl VimState {
         self.pending_mark = None;
         self.pending_set_mark = false;
         self.pending_g = false;
+        self.pending_bracket = None;
         self.pending_textobj = None;
         self.pending_gs_surround = false;
         self.pending_sneak = None;
@@ -6807,6 +6859,7 @@ impl VimState {
         self.pending_set_mark = false;
         self.pending_textobj = None;
         self.pending_g = false;
+        self.pending_bracket = None;
         self.pending_visual_surround = false;
         self.pending_gs_visual = false;
         self.pending_gs = false;
@@ -7208,6 +7261,12 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::Percent => "%".into(),
         Motion::ParagraphForward => "}".into(),
         Motion::ParagraphBackward => "{".into(),
+        Motion::SectionOpenBackward => "[[".into(),
+        Motion::SectionOpenForward => "]]".into(),
+        Motion::SectionCloseForward => "][".into(),
+        Motion::SectionCloseBackward => "[]".into(),
+        Motion::UnmatchedBraceBackward => "[{".into(),
+        Motion::UnmatchedBraceForward => "]}".into(),
         Motion::MarkToLine(c) => format!("'{}", notation_char(c)),
         Motion::MarkToExact(c) => format!("`{}", notation_char(c)),
     }

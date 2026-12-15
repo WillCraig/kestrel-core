@@ -1364,3 +1364,41 @@ fn ctrl_w_o_equalize_and_friends() {
         assert!(specs.iter().any(|sp| sp.id == id && !sp.stub), "{id}");
     }
 }
+
+#[test]
+fn block_motions_through_state() {
+    // Issue #523: `[[`/`]]`/`][`/`[]`/`[{`/`]}` were silent no-ops.
+    let text = "{\n  a;\n  if {\n    b;\n  }\n}\n{\n  c;\n}";
+    let mut s = shipped(text);
+    s.feed("]]");
+    assert_eq!(s.cursor(), 27);
+    assert_eq!(s.jump_positions(), &[0], "]] is a jump motion");
+    s.feed("]]");
+    assert_eq!(s.cursor(), 27, "no further open-brace line: stays put");
+    s.feed("[[");
+    assert_eq!(s.cursor(), 0);
+    s.feed("][");
+    assert_eq!(s.cursor(), 25);
+    s.feed("[]");
+    assert_eq!(s.cursor(), 25, "no earlier close-brace line: stays put");
+
+    // Unmatched-brace motions land on the brace itself.
+    let mut s = shipped(text);
+    s.set_cursor(16);
+    s.feed("[{");
+    assert_eq!(s.cursor(), 12);
+    s.feed("]}");
+    assert_eq!(s.cursor(), 23);
+
+    // Operator form is exclusive toward the target line start
+    // (the nearest `{` line above the last line is @27).
+    let mut s = shipped(text);
+    s.set_cursor(34);
+    s.feed("d[[");
+    assert_eq!(s.text(), "{\n  a;\n  if {\n    b;\n  }\n}\n}");
+
+    // Shipped `[b`/`]d` mappings still win over the raw brackets.
+    let mut s = shipped(text);
+    assert_eq!(commands(&s.feed("[b")), vec!["buffer.previousTab"]);
+    assert_eq!(commands(&s.feed("]b")), vec!["buffer.nextTab"]);
+}
