@@ -105,7 +105,7 @@ pub fn case_sensitivity(pattern: &str, options: &SearchOptions) -> CaseSensitivi
     if !options.ignorecase {
         return CaseSensitivity::Sensitive;
     }
-    if options.smartcase && pattern.chars().any(|c| c.is_ascii_uppercase()) {
+    if options.smartcase && pattern.chars().any(|c| c.is_uppercase()) {
         return CaseSensitivity::Sensitive;
     }
     CaseSensitivity::Insensitive
