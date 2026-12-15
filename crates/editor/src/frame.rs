@@ -113,6 +113,75 @@ impl HighlightSpan {
     }
 }
 
+/// Per-frame highlight resolver (#327): glyphs arrive in ascending
+/// buffer-offset order (rows in display order, clusters in x order),
+/// so one forward sweep replaces the old per-glyph binary search +
+/// reverse walk — which degenerated to O(spans-before-the-glyph)
+/// for every glyph sitting in a highlight gap.
+///
+/// Semantics are unchanged: the colour at an offset is the last
+/// installed span (in sorted order) covering it. The sweep keeps a
+/// stack of candidate spans in installed order; the answer is the
+/// stack top after popping expired spans (an expired span buried
+/// under a covering one is harmless — it is re-checked when it
+/// becomes the top). Non-monotonic offsets (exotic shaping) restart
+/// the sweep, keeping results exact for any glyph order.
+struct HighlightSweep {
+    /// Installed spans that can cover a glyph in the frame range,
+    /// in installed (sorted) order. Owned copies (range + colour)
+    /// so the sweep never borrows the editor across the glyph loop,
+    /// whose gutter pass needs `&mut self`.
+    candidates: Vec<HighlightSpan>,
+    /// Next candidate index to push onto the stack.
+    next: usize,
+    /// Pushed candidates, in order; the top is the current answer
+    /// once expired tops are popped.
+    stack: Vec<HighlightSpan>,
+    /// Last queried offset (monotonicity guard).
+    last_offset: Option<usize>,
+}
+
+impl HighlightSweep {
+    fn new(spans: &[HighlightSpan], frame_start: usize, frame_end: usize) -> Self {
+        // Only spans starting before frame_end can cover a glyph;
+        // among those, spans ending at/before frame_start cover
+        // nothing here. One scan per frame, not per glyph.
+        let hi = spans.partition_point(|s| s.range.start < frame_end);
+        let candidates = spans[..hi]
+            .iter()
+            .filter(|s| s.range.end > frame_start)
+            .cloned()
+            .collect();
+        Self {
+            candidates,
+            next: 0,
+            stack: Vec::new(),
+            last_offset: None,
+        }
+    }
+
+    /// Colour of the last candidate covering `offset`, or `None`.
+    fn color_at(&mut self, offset: usize) -> Option<u32> {
+        if self.last_offset.is_some_and(|last| offset < last) {
+            self.next = 0;
+            self.stack.clear();
+        }
+        self.last_offset = Some(offset);
+        while self.next < self.candidates.len() && self.candidates[self.next].range.start <= offset
+        {
+            self.stack.push(self.candidates[self.next].clone());
+            self.next += 1;
+        }
+        while let Some(top) = self.stack.last() {
+            if offset < top.range.end {
+                break;
+            }
+            self.stack.pop();
+        }
+        self.stack.last().map(|s| s.rgba)
+    }
+}
+
 fn pack(rgba: Rgba) -> u32 {
     ((u32::from(rgba.0)) << 24)
         | ((u32::from(rgba.1)) << 16)
@@ -153,7 +222,10 @@ pub struct FrameTheme {
 
 impl Default for FrameTheme {
     fn default() -> Self {
-        Self {
+        // Cached (#327): frame() asks for the default per frame, and
+        // palette() linear-scans + hex-parses on every call.
+        static DEFAULT: std::sync::OnceLock<FrameTheme> = std::sync::OnceLock::new();
+        *DEFAULT.get_or_init(|| Self {
             background: palette("background", 0x282a36ff),
             gutter_background: 0x2122_2cff,
             current_line: palette("current_line", 0x44475aff),
@@ -161,7 +233,7 @@ impl Default for FrameTheme {
             foreground: palette("foreground", 0xf8f8f2ff),
             gutter_foreground: palette("comment", 0x6272a4ff),
             caret: palette("foreground", 0xf8f8f2ff),
-        }
+        })
     }
 }
 
@@ -330,17 +402,10 @@ impl Editor {
         &self.highlights
     }
 
-    /// Colour of the last installed span covering buffer char offset
-    /// `offset`, or `None` for the theme foreground. Binary search over
-    /// span starts (installed sorted), then a short reverse walk for
-    /// the covering span.
-    fn highlight_color_at(&self, offset: usize) -> Option<u32> {
-        let idx = self.highlights.partition_point(|s| s.range.start <= offset);
-        self.highlights[..idx]
-            .iter()
-            .rev()
-            .find(|s| offset < s.range.end)
-            .map(|s| s.rgba)
+    /// Builds the per-frame highlight sweep over the installed
+    /// spans overlapping the visible char range (#327).
+    fn highlight_sweep(&self, frame_start: usize, frame_end: usize) -> HighlightSweep {
+        HighlightSweep::new(&self.highlights, frame_start, frame_end)
     }
 
     /// Gutter width in points for the current buffer/font: enough for
@@ -352,7 +417,15 @@ impl Editor {
         if !self.config().show_gutter {
             return 0.0;
         }
-        let digits = self.buffer().line_count().to_string().len().max(1);
+        let digits = {
+            let mut digits = 1usize;
+            let mut n = self.buffer().line_count();
+            while n >= 10 {
+                digits += 1;
+                n /= 10;
+            }
+            digits
+        };
         (digits + 2) as f32 * self.char_advance()
     }
 
@@ -443,10 +516,26 @@ impl Editor {
         }
 
         // Glyph runs (the text::layout::Glyph → encode::EncodedGlyph
-        // bridge) and gutter numbers.
+        // bridge) and gutter numbers. One highlight sweep serves the
+        // whole frame in ascending offset order (#327).
+        let (frame_start, frame_end) = rows.first().map_or((0, 0), |first| {
+            let last = rows.last().expect("first exists implies last exists");
+            (
+                first.line_start_char,
+                last.line_start_char + last.laid.source_char_count(),
+            )
+        });
+        let mut sweep = self.highlight_sweep(frame_start, frame_end);
         for (slot, row) in rows.iter().enumerate() {
             let y = slot as f32 * line_height;
-            self.push_text_runs(&mut primitives, row, gutter_w, y + metrics.ascent, theme);
+            self.push_text_runs(
+                &mut primitives,
+                row,
+                &mut sweep,
+                gutter_w,
+                y + metrics.ascent,
+                theme,
+            );
             if gutter_w > 0.0 && row.is_line_start() {
                 self.push_line_number(&mut primitives, row, gutter_w, y + metrics.ascent, theme);
             }
@@ -481,10 +570,12 @@ impl Editor {
         if want == 0 {
             return rows;
         }
-        // (display row, logical line, segment) triples to materialize.
-        let mut specs: Vec<(usize, usize, Option<Segment>)> = Vec::new();
-        if let Some(map) = self.wrap_map() {
+        if self.wrap_map().is_some() {
+            // Wrapped: (display row, logical line, segment) triples
+            // to materialize, through the map's row indexing.
+            let map = self.wrap_map().expect("checked above");
             let end = first.saturating_add(want).min(map.row_count());
+            let mut specs: Vec<(usize, usize, Option<Segment>)> = Vec::new();
             let mut row = first;
             while row < end {
                 if let Some(line) = map.line_for_row(row) {
@@ -492,26 +583,52 @@ impl Editor {
                 }
                 row += 1;
             }
-        } else {
-            let end = first.saturating_add(want).min(self.buffer().line_count());
-            let mut line = first;
-            while line < end {
-                specs.push((line, line, None));
-                line += 1;
+            for (row, logical_line, segment) in specs {
+                let raw = self.buffer().line(logical_line);
+                let stripped = strip_terminator(&raw).to_owned();
+                let laid = self.cache.layout(&stripped, font, font_size, &self.shaper);
+                rows.push(VisibleRow {
+                    row,
+                    logical_line,
+                    segment,
+                    line_start_char: self.buffer().line_start_char(logical_line),
+                    laid,
+                });
             }
+            return rows;
         }
-        for (row, logical_line, segment) in specs {
-            let raw = self.buffer().line(logical_line);
-            let stripped = strip_terminator(&raw).to_owned();
-            let laid = self.cache.layout(&stripped, font, font_size, &self.shaper);
+        // Unwrapped (#327): one streaming pass over the viewport
+        // lines — a single rope seek, borrowed line slices, and
+        // line starts accumulated from char counts instead of a
+        // `line()` seek + alloc and a `line_start_char` seek per row.
+        // The cache is taken out so the streaming closure can borrow
+        // it mutably beside the buffer; it is restored right after.
+        let end = first.saturating_add(want).min(self.buffer().line_count());
+        if first >= end {
+            return rows;
+        }
+        let mut cache = std::mem::take(&mut self.cache);
+        let shaper = &self.shaper;
+        let mut logical_line = first;
+        let mut line_start_char = self.buffer().line_start_char(first);
+        self.buffer().for_each_line_in_range(first..end, |line| {
+            let laid = cache.layout(strip_terminator(line), font, font_size, shaper);
+            let this_start = line_start_char;
+            line_start_char += if line.is_ascii() {
+                line.len()
+            } else {
+                line.chars().count()
+            };
             rows.push(VisibleRow {
-                row,
+                row: logical_line,
                 logical_line,
-                segment,
-                line_start_char: self.buffer().line_start_char(logical_line),
+                segment: None,
+                line_start_char: this_start,
                 laid,
             });
-        }
+            logical_line += 1;
+        });
+        self.cache = cache;
         rows
     }
 
@@ -522,6 +639,7 @@ impl Editor {
         &self,
         primitives: &mut Vec<EncodedPrimitive>,
         row: &VisibleRow,
+        sweep: &mut HighlightSweep,
         gutter_w: f32,
         baseline_y: f32,
         theme: &FrameTheme,
@@ -542,7 +660,7 @@ impl Editor {
                 continue;
             }
             let global = row.line_start_char + cluster.char_range.start;
-            let rgba = self.highlight_color_at(global).unwrap_or(theme.foreground);
+            let rgba = sweep.color_at(global).unwrap_or(theme.foreground);
             let dx_abs = indent + (glyph.x - origin_x);
             match runs.last_mut() {
                 Some((current, origin, glyphs)) if *current == rgba => {
@@ -850,6 +968,76 @@ mod tests {
             })
             .sum();
         assert_eq!(pink, 0);
+    }
+
+    #[test]
+    fn highlight_sweep_resolves_nested_overlaps_last_wins() {
+        // A=[0,100) red, B=[10,20) green, C=[30,40) blue: the sweep
+        // must expire B and C back to A, not stick on them (#327).
+        let mut editor = Editor::from_text(&"x".repeat(120));
+        editor.set_highlights(vec![
+            HighlightSpan::new(0..100, 0xff0000ff),
+            HighlightSpan::new(10..20, 0x00ff00ff),
+            HighlightSpan::new(30..40, 0x0000ffff),
+        ]);
+        let frame = editor.frame(&Viewport::new(0, 1, 900.0));
+        let count = |rgba: u32| {
+            frame
+                .primitives
+                .iter()
+                .map(|p| match p {
+                    EncodedPrimitive::GlyphRun {
+                        glyphs, rgba: r, ..
+                    } if *r == rgba => glyphs.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+        };
+        assert_eq!(count(0x00ff00ff), 10, "B glyphs");
+        assert_eq!(count(0x0000ffff), 10, "C glyphs");
+        assert_eq!(
+            count(0xff0000ff),
+            80,
+            "A glyphs outside B/C (incl. after expiry)"
+        );
+        assert_eq!(
+            count(FrameTheme::default().foreground),
+            20,
+            "uncovered tail paints foreground"
+        );
+    }
+
+    #[test]
+    fn highlight_sweep_filters_spans_before_the_viewport() {
+        // A span on line 0 must not leak into (or slow down) a frame
+        // showing lines 240..260; the line-250 span paints exactly
+        // its 5 glyphs there (#327).
+        let text = (0..300)
+            .map(|_| "abcdefghij")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut editor = Editor::from_text(&text);
+        editor.set_highlights(vec![
+            HighlightSpan::new(0..5, 0xff0000ff),
+            HighlightSpan::new(250 * 11..250 * 11 + 5, 0x00ff00ff),
+        ]);
+        let frame = editor.frame(&Viewport::new(240, 20, 400.0));
+        let count = |rgba: u32| {
+            frame
+                .primitives
+                .iter()
+                .map(|p| match p {
+                    EncodedPrimitive::GlyphRun {
+                        glyphs, rgba: r, ..
+                    } if *r == rgba => glyphs.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+        };
+        assert_eq!(count(0xff0000ff), 0, "line-0 span filtered out");
+        assert_eq!(count(0x00ff00ff), 5, "line-250 span paints its glyphs");
+        assert!(count(FrameTheme::default().foreground) > 0);
+        assert!(encode(&frame).is_ok());
     }
 
     #[test]
