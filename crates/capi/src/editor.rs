@@ -194,7 +194,7 @@
 //! ```
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, OsString};
 use std::io::Cursor;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -2333,21 +2333,46 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
     if text.is_empty() {
         return KestrelStatus::InvalidArgument;
     }
+    if text.ends_with(std::path::MAIN_SEPARATOR) {
+        // Trailing separator (issue #606): `Path::file_name` ignores
+        // it (`"/dir/newfile/"` yields `Some("newfile")`), so without
+        // this check the save would silently create a regular file
+        // at the slashless path and report `Ok` — or `IoError` for an
+        // existing directory — instead of the documented
+        // `InvalidArgument` for a path with no file to write.
+        return KestrelStatus::InvalidArgument;
+    }
     let path = Path::new(&text);
     let Some(file_name) = path.file_name() else {
-        // "/", "..", or a trailing-slash directory path: no file to write.
+        // "/" or "..": no file to write.
         return KestrelStatus::InvalidArgument;
     };
     // Root the atomic writer at the parent directory (#452): a bare
     // filename's parent is "" (the process cwd); otherwise the parent
     // as given (absolute, or relative to the process cwd).
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let root = if parent.as_os_str().is_empty() {
-        Path::new(".")
+    let mut root = if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
     } else {
-        parent
+        parent.to_path_buf()
     };
-    let Ok(fs) = LocalFs::new(root) else {
+    let mut target_name: OsString = file_name.to_os_string();
+    // Live symlink final component (issue #652): root at the
+    // *target's* parent and write by the target's name, so a link to
+    // a file in another directory saves through the link instead of
+    // failing `OutsideRoot` against the destination's parent.
+    // Dangling links and loops keep the parent-rooted behaviour
+    // (refused by `LocalFs`, issues #507/#590-family); non-symlink
+    // destinations are untouched.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if let (Some(tparent), Some(tname)) = (canonical.parent(), canonical.file_name()) {
+                root = tparent.to_path_buf();
+                target_name = tname.to_os_string();
+            }
+        }
+    }
+    let Ok(fs) = LocalFs::new(&root) else {
         // Missing parent, parent is a file, or not canonicalizable:
         // nothing was written and the editor stays dirty.
         return KestrelStatus::IoError;
@@ -2360,7 +2385,7 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
         // `git checkout`, iCloud sync) because the shell's earlier
         // check_external poll cannot close that window. The plain
         // variant keeps unconditional Save-As semantics.
-        match block_on(fs.read(Path::new(file_name))) {
+        match block_on(fs.read(Path::new(&target_name))) {
             Ok(disk) => match state.editor.check_external_change(Some(&disk)) {
                 ExternalChange::Unchanged | ExternalChange::LocalOnly => {}
                 ExternalChange::ExternalOnly | ExternalChange::Conflict => {
@@ -2376,7 +2401,7 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
         }
     }
     let bytes = state.editor.buffer().to_bytes();
-    if block_on(fs.write_atomic(Path::new(file_name), &bytes)).is_err() {
+    if block_on(fs.write_atomic(Path::new(&target_name), &bytes)).is_err() {
         return KestrelStatus::IoError;
     }
     state.editor.mark_saved();
@@ -5284,6 +5309,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_writes_through_cross_directory_symlink() {
+        // Regression (issue #652): the destination is a symlink to a
+        // file in a sibling directory. Rooting the writer at the
+        // destination's parent made the target `OutsideRoot` and the
+        // save failed `IoError`; it must write through the link
+        // (target updated, link intact, editor clean) for both the
+        // plain and guarded variants.
+        let dir = save_test_dir("symlink-sibling");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let real = b.join("real.txt");
+        std::fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink("../b/real.txt", a.join("link.txt")).unwrap();
+        let link = a.join("link.txt");
+
+        for guarded in [false, true] {
+            let ed = unsafe { kestrel_editor_open_bytes(b"old".as_ptr(), 3) };
+            assert!(!ed.is_null());
+            unsafe {
+                assert_eq!(
+                    kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                    KestrelStatus::Ok
+                );
+                let cpath = CString::new(link.to_str().unwrap()).unwrap();
+                let status = if guarded {
+                    kestrel_editor_save_to_path_guarded(ed, cpath.as_ptr())
+                } else {
+                    kestrel_editor_save_to_path(ed, cpath.as_ptr())
+                };
+                assert_eq!(status, KestrelStatus::Ok, "guarded={guarded}");
+                assert_eq!(std::fs::read(&real).unwrap(), b"!old");
+                assert!(
+                    a.join("link.txt")
+                        .symlink_metadata()
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "the link itself is preserved"
+                );
+                let mut dirty: i32 = 0;
+                assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+                assert_eq!(dirty, 0, "save through symlink marks clean");
+                assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+            }
+            // Reset for the next variant: target back to the opened bytes.
+            std::fs::write(&real, b"old").unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_to_path_errors_leave_dirty_state_unchanged() {
         // Issue #452: missing parent / directory target → IoError,
@@ -5351,6 +5430,79 @@ mod tests {
                 std::fs::read(dir.join("ok.txt")).unwrap(),
                 ffi_save_bytes(ed)
             );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_path_trailing_slash_is_invalid_argument() {
+        // Regression (issue #606): `Path::file_name` ignores a
+        // trailing separator, so "/dir/newfile/" used to create a
+        // regular file and report Ok (marking the editor saved),
+        // and an existing-directory trailing-slash path yielded
+        // IoError — both contradict the documented InvalidArgument
+        // for paths with no file to write. Both save variants share
+        // the impl, so both are pinned here.
+        let dir = save_test_dir("trailing-slash");
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let mut dirty: i32 = 0;
+
+            // Nonexistent target spelled with a trailing slash:
+            // refused, and no slashless file is created.
+            let newfile = dir.join("newfile");
+            let slashed = CString::new(format!("{}/", newfile.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(
+                !newfile.exists(),
+                "trailing-slash save must not create the slashless file"
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(!newfile.exists());
+
+            // Existing directory with a trailing slash: the
+            // documented InvalidArgument, not IoError.
+            let subdir = dir.join("subdir");
+            std::fs::create_dir_all(&subdir).unwrap();
+            let slashed_dir = CString::new(format!("{}/", subdir.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, slashed_dir.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(subdir.is_dir());
+
+            // Repeated trailing separators are refused too.
+            let double_slashed = CString::new(format!("{}//", newfile.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, double_slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(!newfile.exists());
+
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "refused saves leave the editor dirty");
+
+            // The slashless path still saves normally afterwards.
+            let good = CString::new(newfile.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, good.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(std::fs::read(&newfile).unwrap(), ffi_save_bytes(ed));
             assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
             assert_eq!(dirty, 0);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
