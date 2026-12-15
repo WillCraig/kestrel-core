@@ -27,6 +27,7 @@ include = [
     "KestrelGitTransport",
     "KestrelGitUntrackedMode",
     "KestrelVim",
+    "KestrelTaskRunner",
 ]
 
 
