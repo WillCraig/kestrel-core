@@ -2024,6 +2024,33 @@ enum KestrelStatus kestrel_remote_status(const struct KestrelRemoteWorkspace *ws
                                          struct KestrelString *out);
 
 /**
+ * Reports that the connection to the daemon is gone (socket drop,
+ * iPad sleep, daemon death; issue #402) and terminates every
+ * pending request locally: each pending id gets exactly one queued
+ * terminal `{"kind":"error","id":…,"code":"io","message":…}`
+ * event (ascending id order; the synchronous event callback sees
+ * them too), the pending set is cleared, and the effects JSON
+ * `{"outcome":"connection_lost","terminated":N}` is written to
+ * `effects_out`. `message` (nullable) becomes the error detail;
+ * null/empty uses a built-in message naming the drop. On an idle
+ * handle this is `Ok` with `terminated` 0 and no events.
+ *
+ * The shell owns the socket and calls this when it closes or on
+ * wake-from-sleep before reconnecting; frames fed afterwards for
+ * the old ids are `ignored` (see [`kestrel_remote_feed_frame`]),
+ * and new requests on the reconnected session allocate fresh ids.
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported); `message` must
+ * be valid NUL-terminated UTF-8 or null; `effects_out` must be
+ * writable (or null, reported — validated before any state is
+ * touched, so a null out never eats the termination).
+ */
+enum KestrelStatus kestrel_remote_connection_lost(struct KestrelRemoteWorkspace *ws,
+                                                  const char *message,
+                                                  struct KestrelString *effects_out);
+
+/**
  * Writes the builtin registry's launch plan for the daemon-side
  * file at `path` as JSON to `out`: `{server_id, language, command,
  * args, root_path|null, initialization_options, configuration,
