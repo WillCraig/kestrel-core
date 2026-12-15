@@ -138,7 +138,11 @@ remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
 symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
 byte-exact (line endings never normalised; existing permissions preserved;
 a read-only file refuses the save with `PermissionDenied` and is left
-untouched, issue #504).
+untouched, issue #504). Traversal through a dangling symlink component
+(`..` or any further component after it) fails with `FsErrorKind::NotFound`,
+matching the OS's ENOENT instead of lexically popping the link name onto a
+sibling file (issue #587); paths that merely end at a dangling symlink keep
+the #507/#567 behaviour.
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
 API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
@@ -1024,7 +1028,17 @@ one key-sequence replay engine on top:
   File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer
   (bare `:set` lists current values and `:set opt?` queries one
-  option, #353).
+  option, #353). `gf`/`gF` (#531) return `VimEffect::OpenFile
+  { path, raw }`: the file name under the cursor (Vim `isfname`
+  chars, so `src/Main.java` comes back whole) resolved lexically
+  against the current file's directory, else the workspace root
+  (`VimState::set_workspace_root`, C API
+  `kestrel_vim_set_workspace_root` /
+  `kestrel_editor_vim_set_workspace_root`); `raw` is the name as
+  written for the shell's workspace-root fallback, `~/…` passes
+  through for the shell to expand, and no name under the cursor
+  yields an `E447` message. The shell opens `path` (same plumbing
+  as `:e`) and reports open failures itself.
 - `sneak` (#209): two-character jump (`s{aa}`/`S{aa}`, `;`/`,`
   repeat) gated by `VimState::set_sneak` — the future `set sneak`
   option (#96) calls it; off by default so `s`/`S` keep their

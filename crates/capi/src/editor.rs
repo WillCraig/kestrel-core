@@ -2888,6 +2888,26 @@ fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> Kestrel
     KestrelStatus::Ok
 }
 
+fn vim_set_workspace_root_impl(ed: *mut KestrelEditor, root: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `root` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(root) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let root = valid.to_owned();
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_workspace_root(root);
+    KestrelStatus::Ok
+}
+
 fn vim_set_page_lines_impl(ed: *mut KestrelEditor, lines: usize) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -4392,6 +4412,23 @@ pub unsafe extern "C" fn kestrel_editor_vim_set_filename(
     name: *const c_char,
 ) -> KestrelStatus {
     guard_status(|| vim_set_filename_impl(ed, name))
+}
+
+/// Sets the workspace root on the editor's Vim engine, used to
+/// resolve `gf` file names when the buffer filename has no
+/// directory component (#531). An empty string clears it.
+/// Reports [`KestrelStatus::InvalidArgument`] when Vim mode is
+/// disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `root` must
+/// be a valid NUL-terminated string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_workspace_root(
+    ed: *mut KestrelEditor,
+    root: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| vim_set_workspace_root_impl(ed, root))
 }
 
 /// Sets the full-page line count for `<C-f>`/`<C-b>` (half-page
@@ -7521,6 +7558,62 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
             assert_eq!(ffi_editor_text(ed), "x = 1");
             assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_gf_open_file_effect_through_editor_c_abi() {
+        // #531: on the editor path, `gf` retains an `open_file`
+        // effect drained via `kestrel_editor_vim_effects`, with
+        // the path resolved against the buffer filename's
+        // directory (set through the same filename surface).
+        let ed = unsafe { kestrel_editor_open(c"see Main.java here".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            // Disabled / null errors mirror the filename setter.
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, c"/aoc".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(std::ptr::null_mut(), c"/aoc".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_filename(ed, c"/aoc/src/Day01.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, c"/aoc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"w".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gf".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "see Main.java here");
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                drained.contains("\"kind\":\"open_file\"")
+                    && drained.contains("\"path\":\"/aoc/src/Main.java\"")
+                    && drained.contains("\"raw\":\"Main.java\""),
+                "{drained}"
+            );
+            // Drained: a second call is empty.
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(take_ffi_string(&out), "[]");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
