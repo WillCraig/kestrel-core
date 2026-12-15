@@ -32,8 +32,9 @@
 //!
 //! # Tolerating parallel additions to `budgets.toml`
 //!
-//! The parser accepts entries in the minimal form other PRs already use
-//! (`name` + `max_ms`), ignores unknown fields, treats `frame_path` as
+//! The parser accepts entries in either form other PRs already use
+//! (`name` + `max_ms`, or `name` + `max_ns_per_iter` as merged from
+//! #58/#59), ignores unknown fields, treats `frame_path` as
 //! optional (inferring it from the bench name when absent — see
 //! [`infer_frame_path`](crate::gate::infer_frame_path)), and deduplicates repeated names keeping the
 //! strictest (smallest) budget. Adding an entry therefore never requires
@@ -163,7 +164,8 @@ pub fn infer_frame_path(name: &str) -> bool {
         }
         return rest.starts_with("insert") || rest.contains("edit");
     }
-    name.starts_with("text/layout")
+    name.starts_with("index/")
+        || name.starts_with("text/layout")
         || name.starts_with("text/hit_test")
         || name.starts_with("render/encode")
         || name.starts_with("render/display")
@@ -190,17 +192,37 @@ struct BudgetsFile {
 #[derive(Debug, Deserialize)]
 struct BudgetEntry {
     name: String,
-    max_ms: f64,
+    /// Budget in milliseconds (float or int in TOML). Kept as a generic
+    /// `toml::Value` so integer spellings deserialize too.
+    #[serde(default)]
+    max_ms: Option<toml::Value>,
+    /// Budget in nanoseconds per criterion iteration (the spelling
+    /// merged from #58/#59, required for throughput benches whose one
+    /// iteration is a whole batch). Also kept generic for int/float.
+    #[serde(default)]
+    max_ns_per_iter: Option<toml::Value>,
     #[serde(default)]
     frame_path: Option<bool>,
+}
+
+/// Numeric TOML value (int or float) as `f64`, if it is numeric at all.
+fn toml_number(value: &toml::Value) -> Option<f64> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|i| i as f64))
 }
 
 impl Budgets {
     /// Parses `budgets.toml` contents.
     ///
-    /// Tolerates entries written in the minimal `name`/`max_ms` form,
-    /// unknown extra fields, and repeated names (the strictest budget
-    /// wins). Rejects empty names and non-positive or non-finite budgets.
+    /// Tolerates entries written in either spelling already in use:
+    /// `max_ms` (float or int, milliseconds per iteration) or
+    /// `max_ns_per_iter` (integer nanoseconds per criterion iteration,
+    /// from #58/#59 — estimates.json divides batch/throughput benches
+    /// by iteration, so this is the correct unit there). If both are
+    /// present the strictest wins. Also tolerates unknown extra fields
+    /// and repeated names (strictest budget wins). Rejects empty names
+    /// and missing, non-positive, or non-finite budgets.
     ///
     /// # Example
     ///
@@ -219,15 +241,34 @@ impl Budgets {
             if entry.name.trim().is_empty() {
                 return Err(GateError::Budgets("bench entry with empty name".into()));
             }
-            if !entry.max_ms.is_finite() || entry.max_ms <= 0.0 {
+            let mut candidates: Vec<f64> = Vec::new();
+            if let Some(value) = &entry.max_ms {
+                candidates.push(toml_number(value).ok_or_else(|| {
+                    GateError::Budgets(format!(
+                        "bench `{}` has non-numeric max_ms {value}",
+                        entry.name
+                    ))
+                })?);
+            }
+            if let Some(value) = &entry.max_ns_per_iter {
+                let ns = toml_number(value).ok_or_else(|| {
+                    GateError::Budgets(format!(
+                        "bench `{}` has non-numeric max_ns_per_iter {value}",
+                        entry.name
+                    ))
+                })?;
+                candidates.push(ns / 1_000_000.0);
+            }
+            let max_ms = candidates.into_iter().fold(f64::INFINITY, f64::min);
+            if !max_ms.is_finite() || max_ms <= 0.0 {
                 return Err(GateError::Budgets(format!(
-                    "bench `{}` has invalid max_ms {} (must be finite and > 0)",
-                    entry.name, entry.max_ms
+                    "bench `{}` needs max_ms or max_ns_per_iter, finite and > 0",
+                    entry.name
                 )));
             }
             let budget = Budget {
                 name: entry.name.clone(),
-                max_ms: entry.max_ms,
+                max_ms,
                 frame_path: entry.frame_path,
             };
             match benches.get_mut(&entry.name) {
@@ -1089,6 +1130,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_max_ns_per_iter_spelling_from_merged_prs() {
+        // #58/#59 (already merged) spell budgets as integer ns/iteration,
+        // with underscore separators and a trailing comment.
+        let parsed = Budgets::from_toml_str(
+            "[[bench]]\nname = \"index/char_to_point_1m\"\n\
+             max_ns_per_iter = 3_000_000_000 # measured 718ms\n\
+             [[bench]]\nname = \"buffer/anchor_resolve_10k_no_edits\"\n\
+             max_ns_per_iter = 5_000_000\n\
+             [[bench]]\nname = \"a/b\"\nmax_ms = 7\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.for_name("index/char_to_point_1m").unwrap().max_ms,
+            3_000.0
+        );
+        assert_eq!(
+            parsed
+                .for_name("buffer/anchor_resolve_10k_no_edits")
+                .unwrap()
+                .max_ms,
+            5.0
+        );
+        assert_eq!(parsed.for_name("a/b").unwrap().max_ms, 7.0);
+    }
+
+    #[test]
+    fn both_budget_spellings_strictest_wins_and_neither_is_rejected() {
+        let parsed = Budgets::from_toml_str(
+            "[[bench]]\nname = \"a/b\"\nmax_ms = 10.0\nmax_ns_per_iter = 2_000_000\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.for_name("a/b").unwrap().max_ms, 2.0);
+        for contents in [
+            "[[bench]]\nname = \"a/b\"\nmax_ns_per_iter = 0\n",
+            "[[bench]]\nname = \"a/b\"\nmax_ns_per_iter = -5\n",
+            "[[bench]]\nname = \"a/b\"\nmax_ms = \"fast\"\n",
+            "[[bench]]\nname = \"a/b\"\nframe_path = true\n",
+        ] {
+            assert!(
+                Budgets::from_toml_str(contents).is_err(),
+                "expected Err for {contents:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_budgets() {
         for contents in [
             "[[bench]]\nname = \"\"\nmax_ms = 1.0\n",
@@ -1128,6 +1215,7 @@ mod tests {
             "render/encode_60_line_viewport",
             "search/fuzzy_10k_paths",
             "syntax/highlight_update",
+            "index/char_to_point_1m",
         ] {
             assert!(infer_frame_path(name), "{name} should be frame path");
         }
@@ -1149,6 +1237,12 @@ mod tests {
             "buffer/insert_middle_100k_lines",
             "buffer/load_100k_lines",
             "search/fuzzy_10k_paths",
+            // Benches merged from #58/#59 (max_ns_per_iter spelling).
+            "index/char_to_point_1m",
+            "index/point_to_char_1m",
+            "index/byte_to_char_1m",
+            "index/utf16_to_char_1m",
+            "index/char_to_byte_1m",
             // Benches added by parallel PRs #59, #61 and #63.
             "buffer/anchor_resolve_10k_after_1k_edits",
             "buffer/anchor_resolve_10k_no_edits",

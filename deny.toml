@@ -1,0 +1,106 @@
+# cargo-deny policy for kestrel-core, enforcing LICENSING.md in CI.
+#
+# Kestrel is MIT and ships on the App Store, so only permissive dependency
+# licences are acceptable. This file is the machine-checkable form of that
+# policy; .github/workflows/deny.yml runs it on every PR and weekly.
+#
+# How the ban works (cargo-deny >= 0.19): the old `deny`, `copyleft` and
+# `default` licence fields were removed -- every licence is now denied
+# unless it is explicitly allowed below. Anything not in `[licenses] allow`
+# (or in a per-crate `exceptions` entry) therefore fails the check. That
+# bans, in particular, every GNU licence and SSPL, deliberately and in every
+# form (`GPL-*-only`, `GPL-*-or-later`, the deprecated bare `GPL-*`, and the
+# same for LGPL and AGPL), plus MPL-2.0, which is allowed only when a crate
+# is granted an explicit, reasoned exception below. Model code on that
+# example: name the crate, pin its version, state why the licence is safe
+# here, and expect review scrutiny -- an exception is a deliberate act, not
+# a way to smuggle a copyleft dependency past review.
+#
+# Dual-licensed crates such as criterion and proptest
+# (`MIT OR Apache-2.0`) pass because both of their licences are allowed.
+#
+# Docs: <https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html>
+
+[advisories]
+# The RustSec advisory database; fetched by cargo-deny in CI.
+db-urls = ["https://github.com/RustSec/advisory-db"]
+
+# Vulnerability and unsound advisories always fail (there is no longer a
+# configurable level for them); ignore one only with a reason in `ignore`.
+# Yanked releases must never enter the lockfile silently.
+yanked = "deny"
+# Unmaintained/unsound advisories fail for crates we depend on directly and
+# warn for transitive ones, so a rotting direct dependency is surfaced
+# weekly even when no PR touches it.
+unmaintained = "workspace"
+unsound = "workspace"
+ignore = []
+
+[licenses]
+# The complete permissive allowlist (see LICENSING.md). BSD means the
+# 2-Clause and 3-Clause forms; Unicode-3.0 covers the Unicode software
+# licence used by recent unicode-* crates. Nothing copyleft is listed:
+# no GPL, LGPL or AGPL in any form, no SSPL, and no MPL-2.0 (see exceptions).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+# Check dev-dependencies too (proptest, criterion in this repo): a licence
+# problem must not become acceptable just because the crate is test-only,
+# and the weekly run covers the dev graph even between PRs.
+include-dev = true
+# Build dependencies can shape shipped artifacts; check them as well.
+include-build = true
+
+confidence-threshold = 0.8
+
+# The allowlist is standing policy, not a snapshot of today's graph, so a
+# licence that no current crate uses yet (e.g. ISC, Unicode-3.0) is not a
+# warning to chase -- it is permission for a future crate.
+unused-allowed-license = "allow"
+
+# Per-crate licence exceptions. MPL-2.0 lands here, never in `allow` above.
+# To grant one, uncomment the example shape below (cargo-deny 0.22 has no
+# `reason` field, so put the justification in a comment above the entry and
+# in the PR); the exact version pin keeps the exception from silently
+# widening when the crate releases a new version.
+exceptions = []
+
+# [[licenses.exceptions]]
+# name = "example-crate"
+# version = "=0.1.0"
+# allow = ["MPL-2.0"]
+# Justification: file-level copyleft only; this crate is a leaf with no
+# copyleft obligations for the rest of Kestrel (reviewed <date>, PR #<n>).
+
+[bans]
+# Duplicate versions are a binary-size and audit-surface problem worth
+# seeing on every PR, but duplicates pulled in transitively (e.g. two syn
+# majors via different proc-macro crates) are not always ours to fix, so
+# they warn rather than block. Include the dev graph (proptest/criterion
+# trees) in that warning.
+multiple-versions = "warn"
+multiple-versions-include-dev = true
+
+# A `*` version requirement hides the resolved version from review; warn.
+# Workspace path dependencies are exempt: they carry no version requirement
+# to hide, and warning on every internal crate would bury the real signal.
+wildcards = "warn"
+allow-wildcard-paths = true
+
+highlight = "all"
+
+[sources]
+# Crates may come only from crates.io. Any other registry or git source is
+# an error: it has not been through the licence/advisory review above and
+# its provenance cannot be checked the same way.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

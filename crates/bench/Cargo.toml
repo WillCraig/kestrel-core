@@ -20,7 +20,7 @@ kestrel-buffer = { path = "../buffer" }
 criterion = { workspace = true }
 kestrel-search = { path = "../search" }
 # Property tests for the gate comparators/parsers (MIT/Apache-2.0, tests only).
-proptest = "1"
+proptest = { workspace = true }
 
 [[bench]]
 name = "core"

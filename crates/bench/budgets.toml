@@ -1,20 +1,27 @@
 # Benchmark budgets for GitHub-hosted runners (see ARCHITECTURE.md,
 # "Benchmark gate in CI", enforced by .github/workflows/bench.yml via
-# the bench-gate binary in crates/bench/src/bin/bench-gate.rs).
+# the bench-gate binary in crates/bench/src/gate.rs).
 #
 # Each [[bench]] entry caps a criterion bench's *mean* iteration time on
-# a GitHub-hosted runner. Values carry generous headroom (~15-50x) over
-# local medians because shared runners are slower and noisier: the
-# absolute budgets catch order-of-magnitude regressions, while the
-# same-job base-vs-head comparison in bench.yml catches >5%
-# noise-adjusted regressions on frame-path benches. Tighten as numbers
-# settle; never loosen without a written justification in the PR.
+# a GitHub-hosted runner. Values carry generous headroom over local
+# medians because shared runners are slower and noisier: the absolute
+# budgets catch order-of-magnitude regressions, while the same-job
+# base-vs-head comparison in bench.yml catches >5% noise-adjusted
+# regressions on frame-path benches. Tighten as numbers settle; never
+# loosen without a written justification in the PR.
 #
-# Format (additive — parallel PRs just append entries):
+# Format (additive — parallel PRs just append entries). Two spellings
+# are accepted, because merged PRs already use both:
 #   [[bench]]
 #   name = "<criterion bench id, group/function>"
-#   max_ms = <budget in milliseconds>
+#   max_ms = <budget in milliseconds>            # float or int
+#   -- or --
+#   max_ns_per_iter = <budget in ns/iteration>   # integer; the unit
+#       criterion's estimates.json uses. For throughput benches one
+#       iteration is the whole batch (see index/* below), so this is
+#       the right unit there; max_ms is per-iteration too, in ms.
 #   frame_path = true|false   # optional; inferred from the name if absent
+# If both budgets are given, the strictest (smallest) wins.
 #
 # Unknown fields are ignored and a bench listed here but not (yet) run
 # is reported as NOT RUN, not a failure — so entries for benches landing
@@ -27,8 +34,6 @@
 # the job summary. See ARCHITECTURE.md.
 
 # -- Benches on main -----------------------------------------------------
-# Local short-run medians (x86_64 dev machine, release): insert 145 ns,
-# load 3.21 ms, fuzzy 1.01 ms.
 
 [[bench]]
 name = "buffer/insert_middle_100k_lines"
@@ -45,18 +50,48 @@ name = "search/fuzzy_10k_paths"
 max_ms = 20.0
 frame_path = true
 
-# -- Benches added by parallel PRs (union; keep when merging) ------------
+# Offset conversions (WillCraig/kestrel-core#58, merged). One iteration
+# is INDEX_CONVERSIONS (1M) conversions — see Throughput in
+# benches/core.rs. max_ns_per_iter is wall time for that whole batch;
+# values are ~4x the measurements quoted in #58's budgets.
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+frame_path = true
 
-# Buffer anchors — WillCraig/kestrel-core#59
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+frame_path = true
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+frame_path = true
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+frame_path = true
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+frame_path = true
+
+# Buffer anchors (WillCraig/kestrel-core#59, merged; originally max_ms
+# 100.0 / 5.0 — same values in the ns spelling merged on main).
 [[bench]]
 name = "buffer/anchor_resolve_10k_after_1k_edits"
-max_ms = 100.0
+max_ns_per_iter = 100_000_000
 frame_path = false
 
 [[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
-max_ms = 5.0
+max_ns_per_iter = 5_000_000
 frame_path = false
+
+# -- Benches from parallel PRs not yet merged (union; keep when merging) --
 
 # Text layout — WillCraig/kestrel-core#61
 [[bench]]
