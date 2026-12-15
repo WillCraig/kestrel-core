@@ -2383,6 +2383,8 @@ fn encoding_name(encoding: Encoding) -> &'static str {
         Encoding::Utf8 => "utf8",
         Encoding::Utf16Le => "utf16le",
         Encoding::Utf16Be => "utf16be",
+        Encoding::Utf32Le => "utf32le",
+        Encoding::Utf32Be => "utf32be",
     }
 }
 

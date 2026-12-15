@@ -550,7 +550,7 @@ advertised.
   the append-only `KestrelStatus::IoError` (12, after recovery's `Corrupt` 11) and leave
   the dirty state unchanged.
   `kestrel_editor_load_info(ed, out_json)` exports `LoadMetadata` as JSON (`encoding`
-  utf8/utf16le/utf16be, `had_bom`, `replacement_count`, `encoding_low_confidence`,
+  utf8/utf16le/utf16be/utf32le/utf32be, `had_bom`, `replacement_count`, `encoding_low_confidence`,
   live-text `line_ending`, `source_bytes`, `is_large_file`) so the shell can warn when a
   save would bake in lossy decoding.
   Syntax highlighting crosses the same boundary (issue #329):
@@ -918,7 +918,8 @@ highlighting limited to the viewport ± margin, no soft wrap by default, LSP dis
 
 Loading is implemented by `Buffer::load` / `Buffer::load_with_progress` in `kestrel-buffer`
 (`crates/buffer/src/load.rs`): the reader is consumed in 64 KiB chunks and decoded incrementally
-(UTF-8 with/without BOM, UTF-16 LE/BE by BOM or heuristic; invalid bytes become U+FFFD and are
+(UTF-8 with/without BOM, UTF-16 LE/BE by BOM or heuristic, UTF-32 LE/BE by BOM — the 4-byte
+BOMs are checked before the 2-byte UTF-16 ones, issue #679; invalid bytes become U+FFFD and are
 flagged in `LoadMetadata`, never a panic). The progress callback fires after the first sample
 chunk (2 KiB) and after every chunk with the partially-loaded buffer, so the first viewport can
 paint before the full load completes; peak memory during load is the rope plus one chunk.
