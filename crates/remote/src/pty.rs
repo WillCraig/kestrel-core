@@ -1457,6 +1457,8 @@ mod tests {
             args: vec![],
             cwd: None,
             env: vec![],
+            stdin: None,
+            timeout_ms: None,
         }));
     }
 
