@@ -17,7 +17,7 @@ publish = false
 # the first release whose tree carries patched gix-features (>= 0.41,
 # RUSTSEC-2025-0021) and gix-date (>= 0.12, RUSTSEC-2025-0140). Earlier
 # releases (0.68-0.76) resolve to vulnerable transitive versions.
-gix = { version = "0.77", default-features = false, features = ["parallel", "revision", "status", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls"] }
+gix = { version = "0.77", default-features = false, features = ["parallel", "revision", "status", "worktree-mutation", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls"] }
 # Only used to name `gix_dir::walk::EmissionMode`, which `gix` does not
 # re-export but whose dirwalk options need it (ignored-file emission).
 # Version must track gix's own gix-dir requirement (0.19 for gix 0.77).

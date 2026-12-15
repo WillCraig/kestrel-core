@@ -78,14 +78,24 @@ pub(crate) fn first_nonblank(chars: &[char], line: (usize, usize)) -> usize {
     }
 }
 
-/// Clamps a Normal-mode cursor offset: at most the last character, except
-/// the virtual empty line after a trailing newline (offset `len`) and the
+/// Clamps a Normal-mode cursor offset onto a character of its line: at
+/// most the last character before the line break (a position landing on
+/// the break itself, e.g. after `dw` deletes to end-of-line, steps back
+/// onto that last character), except the virtual empty line after a
+/// trailing newline (offset `len`, e.g. after `dip` at EOF) and the
 /// empty buffer (offset 0).
-pub(crate) fn clamp_normal_cursor(len: usize, pos: usize) -> usize {
-    if len == 0 {
+pub(crate) fn clamp_normal_cursor(chars: &[char], pos: usize) -> usize {
+    if chars.is_empty() {
         return 0;
     }
-    pos.min(len - 1)
+    let pos = pos.min(chars.len());
+    let ls = line_start(chars, pos);
+    let le = line_end(chars, pos);
+    if le == ls {
+        ls
+    } else {
+        pos.min(le - 1)
+    }
 }
 
 /// Whether `c` is a Vim "blank" for word/line purposes.
@@ -114,5 +124,23 @@ mod tests {
         let t = to_chars("  a\n \n");
         assert_eq!(first_nonblank(&t, (0, 3)), 2);
         assert_eq!(first_nonblank(&t, (4, 5)), 4);
+    }
+
+    #[test]
+    fn clamp_normal_cursor_is_line_aware() {
+        // On the line break itself (dw deleted to EOL): step back onto
+        // the last char of the line.
+        let t = to_chars("hello \nnext");
+        assert_eq!(clamp_normal_cursor(&t, 6), 5);
+        // EOF without a trailing newline clamps to the last char.
+        assert_eq!(clamp_normal_cursor(&t, t.len()), t.len() - 1);
+        // The virtual empty line after a trailing newline keeps
+        // offset `len` (dip at EOF lands here).
+        let t = to_chars("abc\n");
+        assert_eq!(clamp_normal_cursor(&t, t.len()), t.len());
+        // An empty middle line clamps to its start; empty buffer to 0.
+        let t = to_chars("a\n\nb");
+        assert_eq!(clamp_normal_cursor(&t, 2), 2);
+        assert_eq!(clamp_normal_cursor(&[], 3), 0);
     }
 }

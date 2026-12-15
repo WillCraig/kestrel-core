@@ -11,7 +11,9 @@
 //!   column cases remain ignored),
 //! - full-engine replay for `needs: "51"` cases against
 //!   `kestrel-vim::state::VimState` (`operators_51_live`: buffer,
-//!   cursor, mode, selection anchor and register contents).
+//!   cursor, mode, selection anchor and register contents),
+//! - full-engine replay for each flipped #98 plugin category
+//!   (`mini_ai_live` today; surround/commentary/argtextobj follow).
 //!
 //! The rest sits behind one `#[ignore = "needs #N"]` test per issue
 //! (#21 keymap layer, #52 visual/search/ex, #98
@@ -92,12 +94,11 @@ fn corpus_well_formed() {
                 case.id
             );
         }
-        if case.needs.is_none() {
-            assert_eq!(
-                case.category, "motions",
-                "case {}: only motions replay live today",
-                case.id
-            );
+        // Live (`needs: None`) cases may change the buffer outside the
+        // motions category; the allowed-needs table in `lib.rs`
+        // restricts which categories may be live. Motion cases never
+        // edit.
+        if case.needs.is_none() && case.category == "motions" {
             assert_eq!(
                 case.expect_buffer, case.buffer,
                 "case {}: live motion cases must not change the buffer",
@@ -417,7 +418,7 @@ fn live_motions_replay() {
     let corpus = load_corpus();
     let mut checked = 0_usize;
     for case in &corpus.cases {
-        if case.needs.is_some() {
+        if case.needs.is_some() || case.category != "motions" {
             continue;
         }
         checked += 1;
@@ -652,18 +653,7 @@ fn motions_needs_22() {
 /// here so the replay stays a regression gate: the test fails if an
 /// unlisted case regresses *or* a listed case starts passing (delete it
 /// from this list then).
-const KNOWN_ENGINE_GAPS: &[&str] = &[
-    "op-dw-eol-001",    // cursor after dw at end of line
-    "obj-quote-009",    // cursor after yi" (should land on first inner char)
-    "obj-para-003",     // cursor after dip
-    "op-cc-004",        // cc on an empty line keeps autoindent
-    "op-yy-001",        // yy keeps the cursor column
-    "op-yy-002",        // 2yy keeps the cursor column
-    "op-case-line-003", // g~~ toggles the whole line
-    "op-misc-007",      // 3rx cursor lands on the last replaced char
-    "op-misc-012",      // J cursor on the join point
-    "dot-yyp-001",      // . repeats p
-];
+const KNOWN_ENGINE_GAPS: &[&str] = &[];
 
 /// Live replay of every `needs: "51"` case (operators, text objects,
 /// registers, insert entries, dot-repeat) against `VimState` (#51).
@@ -711,6 +701,56 @@ fn operators_51_live() {
     assert!(
         fixed.is_empty(),
         "these cases now pass; remove them from KNOWN_ENGINE_GAPS: {fixed:?}"
+    );
+}
+
+/// Live replay of every `needs: None` case in one #98 plugin category
+/// against `VimState` (mini.ai `iq`/`aq`/`ib`/`ab` text objects land
+/// in the mini-ai PR of #98; each sibling plugin adds its own test
+/// below as it flips).
+fn replay_plugin_category(category: &str) -> usize {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    let mut failures: Vec<String> = Vec::new();
+    for case in &corpus.cases {
+        if case.category != category {
+            continue;
+        }
+        assert!(
+            case.needs.is_none(),
+            "case {}: category {category} should be fully live after its #98 PR",
+            case.id
+        );
+        checked += 1;
+        let problem = replay_case_51(case);
+        if !problem.is_empty() {
+            failures.push(format!("{}: {problem}", case.id));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{category} replay mismatches ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    checked
+}
+
+#[test]
+fn argtextobj_live() {
+    let checked = replay_plugin_category("argtextobj");
+    assert!(
+        checked >= 10,
+        "expected the argtextobj cases to replay live, checked {checked}"
+    );
+}
+
+#[test]
+fn mini_ai_live() {
+    let checked = replay_plugin_category("mini-ai");
+    assert!(
+        checked >= 10,
+        "expected the mini-ai cases to replay live, checked {checked}"
     );
 }
 

@@ -286,6 +286,124 @@ impl Buffer {
         self.rope.line(idx.min(self.line_count() - 1)).to_string()
     }
 
+    /// Calls `f` once per line in `lines` (including terminators, like
+    /// [`line`](Self::line)), in order, without allocating per line.
+    ///
+    /// This is the frame-building path: [`line`](Self::line) does a
+    /// fresh rope seek plus a `String` allocation per line, so a
+    /// 48-line viewport swept over a 100k-line file paid both 100k
+    /// times over. Here the range is sought once and streamed chunk
+    /// by chunk; lines contained in one rope chunk are handed to `f`
+    /// as borrowed `&str` slices of that chunk, and only a line that
+    /// crosses a chunk boundary is assembled into a scratch `String`
+    /// (reused across lines). Line breaks follow the same
+    /// `cr_lines` semantics as everywhere else (LF, CRLF as one
+    /// break, lone CR), including a CRLF split across chunks.
+    ///
+    /// `lines` clamps to `0..line_count()`; an empty or inverted
+    /// range visits nothing. The `&str` is only valid for the
+    /// duration of the call — copy it if it must outlive `f`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use kestrel_buffer::Buffer;
+    /// let buffer = Buffer::from_text("a\nb\nc");
+    /// let mut seen = Vec::new();
+    /// buffer.for_each_line_in_range(0..2, |line| seen.push(line.to_owned()));
+    /// assert_eq!(seen, ["a\n", "b\n"]);
+    /// ```
+    pub fn for_each_line_in_range(&self, lines: Range<usize>, mut f: impl FnMut(&str)) {
+        let line_count = self.line_count();
+        let end = lines.end.min(line_count);
+        let start = lines.start.min(end);
+        if start >= end {
+            return;
+        }
+        let char_start = self.line_start_char(start);
+        let char_end = if end < line_count {
+            self.line_start_char(end)
+        } else {
+            self.len_chars()
+        };
+        let expected = end - start;
+        let mut emitted = 0usize;
+        // Partial line carried across chunk boundaries; empty when
+        // the next line starts fresh in the current chunk.
+        let mut carry = String::new();
+        // The previous chunk ended with `\r`: the line break may be
+        // a lone CR or half of a CRLF whose `\n` opens the next chunk.
+        let mut pending_cr = false;
+
+        for chunk in self.rope.slice(char_start..char_end).chunks() {
+            let mut rest = chunk;
+            if pending_cr {
+                if let Some(stripped) = rest.strip_prefix('\n') {
+                    carry.push('\n');
+                    rest = stripped;
+                }
+                f(&carry);
+                emitted += 1;
+                carry.clear();
+                pending_cr = false;
+            }
+            let bytes = rest.as_bytes();
+            let mut line_start = 0usize;
+            // Jump break-to-break; the search itself is a tight byte
+            // scan the optimizer can vectorize, unlike a per-byte
+            // match loop over every character.
+            while let Some(rel) = bytes[line_start..]
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')
+            {
+                let i = line_start + rel;
+                if bytes[i] == b'\n' {
+                    let segment = &rest[line_start..=i];
+                    if carry.is_empty() {
+                        f(segment);
+                    } else {
+                        carry.push_str(segment);
+                        f(&carry);
+                        carry.clear();
+                    }
+                    emitted += 1;
+                    line_start = i + 1;
+                } else if i + 1 == bytes.len() {
+                    // CR at the chunk edge: hold the segment until
+                    // the next chunk decides CR vs CRLF.
+                    carry.push_str(&rest[line_start..=i]);
+                    pending_cr = true;
+                    line_start = i + 1;
+                } else {
+                    let break_end = if bytes[i + 1] == b'\n' { i + 2 } else { i + 1 };
+                    let segment = &rest[line_start..break_end];
+                    if carry.is_empty() {
+                        f(segment);
+                    } else {
+                        carry.push_str(segment);
+                        f(&carry);
+                        carry.clear();
+                    }
+                    emitted += 1;
+                    line_start = break_end;
+                }
+            }
+            if line_start < rest.len() {
+                carry.push_str(&rest[line_start..]);
+            }
+        }
+        if pending_cr || !carry.is_empty() {
+            f(&carry);
+            emitted += 1;
+        }
+        // A trailing break starts a final empty line that no chunk
+        // content announces (also the empty-last-line range case).
+        while emitted < expected {
+            f("");
+            emitted += 1;
+        }
+    }
+
     /// Returns the whole buffer as a String (O(n); avoid on hot paths).
     pub fn text(&self) -> String {
         self.rope.to_string()
@@ -334,6 +452,83 @@ mod tests {
             for (idx, expected) in expected_lines.iter().enumerate() {
                 assert_eq!(buffer.line(idx), *expected, "{text:?} line {idx}");
             }
+        }
+    }
+
+    fn collect_range(buffer: &Buffer, range: Range<usize>) -> Vec<String> {
+        let mut out = Vec::new();
+        buffer.for_each_line_in_range(range, |line| out.push(line.to_owned()));
+        out
+    }
+
+    // The inverted range below is the point of that assertion.
+    #[allow(clippy::reversed_empty_ranges)]
+    #[test]
+    fn for_each_line_in_range_matches_line_oracle() {
+        let cases: &[&str] = &[
+            "",
+            "a",
+            "a\n",
+            "a\nb",
+            "a\nb\n",
+            "a\r\nb\rc\n\r\nd",
+            "\n\n",
+            "\r\n",
+            "no breaks at all",
+            "héllo\nwörld\r\nthird",
+        ];
+        for text in cases {
+            let buffer = Buffer::from_text(text);
+            let count = buffer.line_count();
+            for start in 0..=count + 1 {
+                for end in start..=count + 1 {
+                    let expected: Vec<String> =
+                        (start..end.min(count)).map(|i| buffer.line(i)).collect();
+                    assert_eq!(
+                        collect_range(&buffer, start..end),
+                        expected,
+                        "{text:?} range {start}..{end}"
+                    );
+                }
+            }
+            // Inverted and past-the-end ranges visit nothing.
+            assert_eq!(
+                collect_range(&buffer, count..start_of(&buffer, count)),
+                Vec::<String>::new()
+            );
+            assert!(collect_range(&buffer, usize::MAX..usize::MAX).is_empty());
+            assert!(collect_range(&buffer, 3..1).is_empty());
+        }
+    }
+
+    fn start_of(buffer: &Buffer, line: usize) -> usize {
+        line.min(buffer.line_count())
+    }
+
+    #[test]
+    fn for_each_line_in_range_long_lines_crossing_chunks() {
+        // Lines far longer than a rope chunk, plus CRLFs swept across
+        // every nearby chunk-boundary offset by padding.
+        for pad in 0..600usize {
+            let text = format!(
+                "{}\n{}{}\r\nlast\r{}",
+                "p".repeat(pad),
+                "x".repeat(2500),
+                "y".repeat(17),
+                "z".repeat(1300)
+            );
+            let buffer = Buffer::from_text(&text);
+            let expected: Vec<String> = (0..buffer.line_count()).map(|i| buffer.line(i)).collect();
+            assert_eq!(
+                collect_range(&buffer, 0..buffer.line_count()),
+                expected,
+                "pad {pad}"
+            );
+            assert_eq!(
+                collect_range(&buffer, 1..3),
+                expected[1..3].to_vec(),
+                "pad {pad}"
+            );
         }
     }
 

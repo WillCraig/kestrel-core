@@ -400,7 +400,7 @@ impl VimState {
     /// clicks/taps — key-driven movement maintains goal state itself.
     pub fn set_cursor(&mut self, pos: usize) {
         let chars = to_chars(&self.text);
-        self.cursor = clamp_normal_cursor(chars.len(), pos);
+        self.cursor = clamp_normal_cursor(&chars, pos);
         self.motion_ctx.goal_column = GoalColumn::Column(col_of(&chars, self.cursor));
     }
 
@@ -850,7 +850,7 @@ impl VimState {
                 self.modified = true;
             }
             self.mode = crate::Mode::Normal;
-            self.cursor = clamp_normal_cursor(self.text.chars().count(), self.cursor);
+            self.cursor = clamp_normal_cursor(&to_chars(&self.text), self.cursor);
             self.sync_goal();
             return;
         }
@@ -893,7 +893,7 @@ impl VimState {
         if self.cursor > ls {
             self.cursor -= 1;
         }
-        self.cursor = clamp_normal_cursor(chars.len(), self.cursor);
+        self.cursor = clamp_normal_cursor(&chars, self.cursor);
         self.sync_goal();
     }
 
@@ -1261,7 +1261,7 @@ impl VimState {
                     self.pending_operator = None;
                     let total = multiply_counts(op_ctx.op_count, self.count.take());
                     let range = linewise_range(&self.text, self.cursor, total.unwrap_or(1));
-                    let body = format!("{}{}", op_ctx.op.char_key(), op_ctx.op.char_key());
+                    let body = format!("{}{}", op_ctx.op.keys(), op_ctx.op.char_key());
                     self.execute_operator(
                         op_ctx.op,
                         range,
@@ -1582,8 +1582,9 @@ impl VimState {
                 body_after.push_str(&mc.to_string());
             }
             body_after.push_str(&text_object_keys(spec));
+            let op = op_ctx.op;
             self.execute_operator(
-                op_ctx.op,
+                op,
                 range,
                 op_ctx.register,
                 DotParts {
@@ -1592,6 +1593,12 @@ impl VimState {
                     body_after,
                 },
             );
+            if op == Operator::Yank && range.kind == RangeKind::Linewise {
+                // Paragraph-object yank: cursor to the object start
+                // (see `apply_operator_text_object`).
+                let chars = to_chars(&self.text);
+                self.cursor = clamp_normal_cursor(&chars, range.start);
+            }
         }
     }
 
@@ -1608,7 +1615,7 @@ impl VimState {
                 v.to_eol = false;
             }
             self.mode = crate::Mode::VisualLine;
-            self.cursor = clamp_normal_cursor(chars.len(), range.end.saturating_sub(1));
+            self.cursor = clamp_normal_cursor(&chars, range.end.saturating_sub(1));
             // Head on the last line of the paragraph: park at its end.
             let le = line_end(&chars, self.cursor);
             if le > line_start(&chars, self.cursor) {
@@ -1621,7 +1628,7 @@ impl VimState {
                 v.to_eol = false;
             }
             self.mode = crate::Mode::Visual;
-            self.cursor = clamp_normal_cursor(chars.len(), range.end.saturating_sub(1));
+            self.cursor = clamp_normal_cursor(&chars, range.end.saturating_sub(1));
         }
         self.sync_goal();
     }
@@ -1869,7 +1876,12 @@ impl VimState {
         if self.cursor >= le {
             return;
         }
-        let end = (self.cursor + count).min(le);
+        // Vim fails the whole `r` when the count runs past the end of
+        // the line (no partial replace); probed against Vim 9.1.
+        if self.cursor + count > le {
+            return;
+        }
+        let end = self.cursor + count;
         self.push_undo();
         let mut out = chars.clone();
         for slot in &mut out[self.cursor..end] {
@@ -1877,6 +1889,8 @@ impl VimState {
         }
         self.text = out.iter().collect();
         self.modified = true;
+        // Cursor lands on the last replaced char.
+        self.cursor = end - 1;
         self.last_change = Some(DotChange {
             prefix: String::new(),
             count: Some(count),
@@ -1897,6 +1911,9 @@ impl VimState {
         }
         self.push_undo();
         let mut joined: Vec<char> = Vec::new();
+        // Join-point cursor (relative to `joined`), updated at every
+        // join so a counted join lands on the last one.
+        let mut joined_cursor = 0usize;
         for (i, li) in (first..=last).enumerate() {
             let (ls, le) = ranges[li];
             let seg = &chars[ls..le];
@@ -1910,6 +1927,7 @@ impl VimState {
                     }
                     t
                 };
+                let join_pos = joined.len();
                 if !no_space
                     && !joined.is_empty()
                     && !is_blank(*joined.last().unwrap())
@@ -1918,6 +1936,15 @@ impl VimState {
                     joined.push(' ');
                 }
                 joined.extend_from_slice(trimmed);
+                // Vim parks the cursor at the join point: on the
+                // inserted space, or on the first char of the joined
+                // segment; joining an empty segment lands on the last
+                // char before the join (all probed against Vim 9.1).
+                joined_cursor = if trimmed.is_empty() {
+                    join_pos.saturating_sub(1)
+                } else {
+                    join_pos
+                };
             }
         }
         let (start, _end) = ranges[first];
@@ -1927,11 +1954,7 @@ impl VimState {
         out.extend_from_slice(&chars[delete_end..]);
         self.text = out.iter().collect();
         self.modified = true;
-        // Park the cursor near the join point (end of joined text).
-        self.cursor = clamp_normal_cursor(
-            self.text.chars().count(),
-            start + joined.len().saturating_sub(1).max(start),
-        );
+        self.cursor = start + joined_cursor;
         self.clamp_cursor();
         self.last_change = Some(DotChange {
             prefix: String::new(),
@@ -1944,7 +1967,7 @@ impl VimState {
 
     fn do_put(&mut self, after: bool) {
         let count = self.count.take().unwrap_or(1);
-        let (_, register) = self.take_register();
+        let (prefix, register) = self.take_register();
         let Some(content) = self.registers.get(register) else {
             return;
         };
@@ -1953,6 +1976,16 @@ impl VimState {
         self.text = text;
         self.cursor = cursor;
         self.modified = true;
+        // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
+        // the named register at repeat time, and a count before `.`
+        // replaces the original count (handled by `do_dot`).
+        self.last_change = Some(DotChange {
+            prefix,
+            count: Some(count),
+            body: if after { "p".into() } else { "P".into() },
+            insert: String::new(),
+            enter_insert: false,
+        });
         self.sync_goal();
         self.clamp_cursor();
     }
@@ -2203,7 +2236,7 @@ impl VimState {
         let le = line_end(&chars, self.cursor);
         let new_anchor = (head_line_start + anchor_col).min(le.max(head_line_start));
         if let Some(vv) = &mut self.visual {
-            vv.anchor = clamp_normal_cursor(chars.len(), new_anchor);
+            vv.anchor = clamp_normal_cursor(&chars, new_anchor);
         }
         self.sync_goal();
     }
@@ -2487,11 +2520,11 @@ impl VimState {
     }
 
     fn clamp_cursor(&mut self) {
-        let len = self.text.chars().count();
+        let chars = to_chars(&self.text);
         if self.mode == crate::Mode::Insert || self.mode == crate::Mode::Replace {
-            self.cursor = self.cursor.min(len);
+            self.cursor = self.cursor.min(chars.len());
         } else {
-            self.cursor = clamp_normal_cursor(len, self.cursor);
+            self.cursor = clamp_normal_cursor(&chars, self.cursor);
         }
     }
 
@@ -2506,7 +2539,7 @@ impl VimState {
 
 fn line_col_of(text: &str, pos: usize) -> (usize, usize) {
     let chars = to_chars(text);
-    let pos = clamp_normal_cursor(chars.len(), pos);
+    let pos = clamp_normal_cursor(&chars, pos);
     (line_of(&chars, pos), col_of(&chars, pos))
 }
 
@@ -2580,6 +2613,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Equal, '=')
             | (Operator::Uppercase, 'U')
             | (Operator::Lowercase, 'u')
+            | (Operator::ToggleCase, '~')
     )
 }
 
@@ -2657,6 +2691,9 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::Sentence => 's',
         crate::operator::TextObjectKind::Quote(q) => q,
         crate::operator::TextObjectKind::Bracket(o) => o,
+        crate::operator::TextObjectKind::AnyQuote => 'q',
+        crate::operator::TextObjectKind::AnyBracket => 'b',
+        crate::operator::TextObjectKind::Argument => 'a',
     };
     format!("{inner}{c}")
 }
@@ -2682,7 +2719,9 @@ impl OpKeys for Operator {
     }
 
     fn char_key(&self) -> char {
-        self.keys().chars().next().unwrap_or('d')
+        // The doubling key: the operator's last key char (`d` for
+        // `dd`, `~` for `g~~`, `u` for `guu`, `U` for `gUU`).
+        self.keys().chars().last().unwrap_or('d')
     }
 }
 
@@ -2903,6 +2942,73 @@ mod tests {
         let mut s = st("f(a, b) g");
         s.feed("f(da(");
         assert_eq!(s.text(), "f g");
+    }
+
+    #[test]
+    fn replay_mini_ai_text_objects() {
+        // `iq` picks the quote pair of any quote character (#98).
+        let mut s = st("x = \"hello\" + 'world' end");
+        s.set_cursor(6);
+        s.feed("diq");
+        assert_eq!(s.text(), "x = \"\" + 'world' end");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "hello"
+        );
+        // Between pairs, `iq` takes the nearest forward pair.
+        let mut s = st("x = \"hello\" + 'world' end");
+        s.set_cursor(12);
+        s.feed("diq");
+        assert_eq!(s.text(), "x = \"hello\" + '' end");
+        // `ib` picks the innermost bracket pair of any type.
+        let mut s = st("cfg = {key: [1, 2], other: 3}");
+        s.set_cursor(16);
+        s.feed("dib");
+        assert_eq!(s.text(), "cfg = {key: [], other: 3}");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "1, 2"
+        );
+        // Visual `iq` selects without an operator.
+        let mut s = st("run `make build` now");
+        s.set_cursor(6);
+        s.feed("viq");
+        assert_eq!(s.mode(), crate::Mode::Visual);
+        assert_eq!(s.visual_selections(), vec![5..15]);
+        s.feed("d");
+        assert_eq!(s.text(), "run `` now");
+    }
+
+    #[test]
+    fn replay_argtextobj() {
+        // `ia` deletes the trimmed current argument only.
+        let mut s = st("result = compute(alpha, beta, gamma)");
+        s.set_cursor(25);
+        s.feed("dia");
+        assert_eq!(s.text(), "result = compute(alpha, , gamma)");
+        assert_eq!(s.cursor(), 24);
+        // `aa` on the last argument leaves the preceding comma behind.
+        let mut s = st("result = compute(alpha, beta, gamma)");
+        s.set_cursor(31);
+        s.feed("daa");
+        assert_eq!(s.text(), "result = compute(alpha, beta,)");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            " gamma"
+        );
+        // Quote-aware splitting: the quoted comma does not split.
+        let mut s = st("log(\"value, with comma\", other)");
+        s.set_cursor(26);
+        s.feed("dia");
+        assert_eq!(s.text(), "log(\"value, with comma\", )");
+        // Visual `ia` selects the argument.
+        let mut s = st("vals = [one, two, three]");
+        s.set_cursor(14);
+        s.feed("via");
+        assert_eq!(s.visual_selections(), vec![13..16]);
+        s.feed("c");
+        assert_eq!(s.text(), "vals = [one, , three]");
+        assert_eq!(s.mode(), crate::Mode::Insert);
     }
 
     #[test]

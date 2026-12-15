@@ -100,7 +100,7 @@ impl LanguageDefinition {
 /// Register a definition per language with [`LanguageRegistry::register`];
 /// registering the same language twice replaces the previous definition.
 /// [`LanguageRegistry::builtin`] returns the registry shipped with
-/// kestrel-core (currently Rust; see [`crate::languages`]).
+/// kestrel-core (see [`crate::languages`]).
 #[derive(Debug, Clone, Default)]
 pub struct LanguageRegistry {
     definitions: Vec<LanguageDefinition>,
@@ -125,8 +125,7 @@ impl LanguageRegistry {
     }
 
     /// The registry shipped with kestrel-core: every grammar that has
-    /// landed (Rust today; Swift, C, C++, Python, TypeScript plug in the
-    /// same way as their grammars arrive).
+    /// landed (Blood plugs in the same way when its compiler ships).
     pub fn builtin() -> Self {
         let mut registry = Self::new();
         for definition in crate::languages::builtin_definitions() {
@@ -487,7 +486,14 @@ impl SyntaxTree {
         let start_byte = range.start.min(old_source.len());
         let old_end_byte = range.end.min(old_source.len()).max(start_byte);
         let start_position = point_at(old_source, start_byte);
-        let old_end_position = point_at(old_source, old_end_byte);
+        // Pure insertions (the per-keystroke case) have
+        // `old_end_byte == start_byte`: reuse the point instead of
+        // rescanning the whole prefix a second time.
+        let old_end_position = if old_end_byte == start_byte {
+            start_position
+        } else {
+            point_at(old_source, old_end_byte)
+        };
         let new_end_position = advance_point(start_position, inserted);
         self.inner.edit(&tree_sitter::InputEdit {
             start_byte,
@@ -567,8 +573,9 @@ mod tests {
         assert!(registry.is_registered(Language::Python));
         assert!(registry.is_registered(Language::TypeScript));
         assert!(registry.is_registered(Language::Tsx));
+        assert!(registry.is_registered(Language::Java));
         assert!(!registry.is_registered(Language::Blood));
-        assert_eq!(registry.len(), 7);
+        assert_eq!(registry.len(), 8);
         let definition = registry.get(Language::Rust).unwrap();
         assert_eq!(definition.language(), Language::Rust);
         assert_eq!(definition.name(), "Rust");
@@ -589,6 +596,12 @@ mod tests {
                 .definition_for_path("app.tsx")
                 .map(|d| d.language()),
             Some(Language::Tsx)
+        );
+        assert_eq!(
+            registry
+                .definition_for_path("src/main/java/aoc/day01/Day01.java")
+                .map(|d| d.language()),
+            Some(Language::Java)
         );
         assert_eq!(
             registry.parser(Language::Blood).map(|_| ()),

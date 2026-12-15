@@ -58,8 +58,8 @@ pub const CATEGORY_ALLOWED_NEEDS: &[(&str, &[Option<&str>])] = &[
     ("config", &[Some("21")]),
     ("surround", &[Some("98")]),
     ("commentary", &[Some("98")]),
-    ("mini-ai", &[Some("98")]),
-    ("argtextobj", &[Some("98")]),
+    ("mini-ai", &[None]),
+    ("argtextobj", &[None]),
 ];
 
 /// Mode names the corpus may use. `visual_block` has no `Mode` variant yet
