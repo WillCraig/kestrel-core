@@ -982,12 +982,16 @@ enum KestrelStatus kestrel_editor_set_indent_options(struct KestrelEditor *ed,
  * [`KestrelStatus::NullString`], non-UTF-8 bytes
  * [`KestrelStatus::InvalidUtf8`].
  *
- * Highlighting is synchronous: the buffer is parsed and highlighted
- * here (and refreshed on the next frame after any buffer-changing
- * edit) using the Kestrel Night theme. It also enables
- * language-aware newline indent. Installing a language replaces any
- * manual spans from [`kestrel_editor_set_highlights`]; installing
- * manual spans replaces the language (see that export).
+ * Highlighting installs lazily with the Kestrel Night theme
+ * (issue #407): the first [`kestrel_frame`] after this call parses
+ * the document, and colours the frame's viewport (plus a margin);
+ * buffer-changing edits are then applied as incremental reparses
+ * on the next frame, and scrolling outside the coloured range
+ * re-highlights from the cached tree — a frame never re-highlights
+ * the whole document. It also enables language-aware newline
+ * indent. Installing a language replaces any manual spans from
+ * [`kestrel_editor_set_highlights`]; installing manual spans
+ * replaces the language (see that export).
  *
  * # Safety
  * `ed` must be a live handle (or null, reported), and `language` a

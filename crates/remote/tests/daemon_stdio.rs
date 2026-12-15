@@ -557,6 +557,55 @@ fn timeout_kills_child_and_reports_timeout_error() {
 }
 
 #[test]
+fn large_stdout_streams_without_blocking_other_execs() {
+    // Pin the multi-megabyte streaming path (issue #428): output far
+    // larger than the 64-frame daemon queue and every pipe buffer
+    // must stream frame-by-frame (never one giant frame, never a
+    // deadlock), reassemble byte-exact, end with Exit 0, and not
+    // stall a concurrent exec. A verbose Gradle build is the live
+    // case this protects.
+    const LINES: usize = 200_000;
+    const LINE: &str = "kestrel-streaming-line\n"; // 23 bytes
+    let mut daemon = Daemon::start();
+    daemon.exec(
+        40,
+        "sh",
+        &["-c", "yes kestrel-streaming-line | head -n 200000"],
+        None,
+        &[],
+    );
+    // A small exec issued while the large one is streaming.
+    daemon.exec(41, "echo", &["fast"], None, &[]);
+    let frames = daemon.collect(40);
+    assert_eq!(
+        frames.last().unwrap(),
+        &Response::Exit { id: 40, code: 0 },
+        "large exec must exit 0; frame count {}",
+        frames.len()
+    );
+    let text = stream_text(&frames, 40, Stream::Stdout);
+    assert_eq!(text.len(), LINE.len() * LINES);
+    assert_eq!(text.matches('\n').count(), LINES);
+    assert!(text.starts_with(LINE) && text.ends_with(LINE));
+    // Streamed, not buffered into one frame: comfortably above the
+    // daemon's 64-frame output queue capacity.
+    let output_frames = frames
+        .iter()
+        .filter(|f| matches!(f, Response::Output { id: 40, .. }))
+        .count();
+    assert!(
+        output_frames > 64,
+        "expected chunked streaming, got {output_frames} frames"
+    );
+    // The concurrent echo completed during the stream, intact.
+    assert!(frames
+        .iter()
+        .any(|f| matches!(f, Response::Exit { id: 41, code: 0 })));
+    assert_eq!(stream_text(&frames, 41, Stream::Stdout), "fast\n");
+    assert!(daemon.finish().success());
+}
+
+#[test]
 fn graceful_shutdown_kills_children() {
     let mut daemon = Daemon::start();
     daemon.exec(12, "sleep", &["30"], None, &[]);

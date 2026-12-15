@@ -368,6 +368,15 @@ struct PendingFind {
     motion_count: Option<usize>,
 }
 
+/// Pending mark jump (`'a` / `` `a `` typed, name still to come).
+#[derive(Debug, Clone)]
+struct PendingMark {
+    /// `` `a `` (exact position) vs `'a` (line / first non-blank).
+    exact: bool,
+    op: Option<OpCtx>,
+    motion_count: Option<usize>,
+}
+
 /// Pending sneak target: collecting the two target characters after
 /// `s`/`S` (issue #209).
 #[derive(Debug, Clone)]
@@ -465,6 +474,8 @@ pub struct VimState {
     register_prefix: Option<(RegisterName, String)>,
     pending_operator: Option<OpCtx>,
     pending_find: Option<PendingFind>,
+    pending_mark: Option<PendingMark>,
+    pending_set_mark: bool,
     pending_g: bool,
     pending_textobj: Option<(bool, Option<OpCtx>, Option<usize>)>,
     pending_gs_surround: bool,
@@ -483,6 +494,10 @@ pub struct VimState {
     /// `:normal!` is executing its keys: mappings are bypassed
     /// (`mapping_bypass`) for the duration.
     normal_raw: bool,
+    /// The pending ex prompt was opened from Visual (`'<,'>`
+    /// prefilled): Enter ends the visual selection first (Vim
+    /// sets `'<`/`'>` from it), Esc returns to it untouched.
+    pending_ex_from_visual: bool,
     pending_register_name: bool,
     pending_macro: Option<MacroKind>,
     pending_replace: bool,
@@ -624,6 +639,8 @@ impl VimState {
             register_prefix: None,
             pending_operator: None,
             pending_find: None,
+            pending_mark: None,
+            pending_set_mark: false,
             pending_g: false,
             pending_textobj: None,
             pending_gs_surround: false,
@@ -636,6 +653,7 @@ impl VimState {
             pending_ex: None,
             ex_undo_suppress: 0,
             normal_raw: false,
+            pending_ex_from_visual: false,
             pending_register_name: false,
             pending_macro: None,
             pending_replace: false,
@@ -742,6 +760,9 @@ impl VimState {
         self.pending_sneak = None;
         self.pending_search = None;
         self.pending_ex = None;
+        self.pending_ex_from_visual = false;
+        self.pending_mark = None;
+        self.pending_set_mark = false;
         self.pending_macro = None;
         self.pending_replace = false;
         self.pending_g = false;
@@ -1569,6 +1590,7 @@ impl VimState {
                 if pat.is_empty() {
                     // Empty pattern: reuse the previous one (Vim).
                     if let Some(m) = self.search.next_dir(&self.text, input.origin, dir, count) {
+                        self.set_context_mark_at(input.origin);
                         self.cursor = m.0;
                     }
                 } else {
@@ -1586,6 +1608,7 @@ impl VimState {
                             });
                             match found {
                                 Some((start, _)) => {
+                                    self.set_context_mark_at(input.origin);
                                     self.cursor = start;
                                     self.sync_goal();
                                 }
@@ -1645,8 +1668,16 @@ impl VimState {
     fn dispatch_ex_input(&mut self, key: Key) {
         let mut buf = self.pending_ex.take().unwrap();
         match key {
-            Key::Esc | Key::Ctrl('c') => {}
+            Key::Esc | Key::Ctrl('c') => {
+                // Cancelling from a visual-opened prompt returns to
+                // the selection, as in Vim.
+                self.pending_ex_from_visual = false;
+            }
             Key::Enter => {
+                if self.pending_ex_from_visual {
+                    self.pending_ex_from_visual = false;
+                    self.exit_visual();
+                }
                 self.run_ex(&buf);
             }
             Key::Backspace => {
@@ -1811,10 +1842,17 @@ impl VimState {
         }
         let pre_text = self.text.clone();
         let pre_cursor = self.cursor;
+        let mark_lines: Vec<(char, usize)> = self
+            .motion_ctx
+            .marks
+            .iter()
+            .map(|(name, (line, _))| (*name, *line))
+            .collect();
         let ctx = ExContext {
             filename: self.filename.as_deref(),
             modified: self.modified,
             last_substitute: self.last_substitute.as_deref(),
+            marks: &mark_lines,
         };
         let mut confirmations = std::mem::take(&mut self.confirmations);
         let out = {
@@ -1896,6 +1934,16 @@ impl VimState {
         }
     }
 
+    /// Mark name → 0-based line index, for ex address resolution
+    /// (`:'<,'>g/...`, `:normal` ranges; #434's marks layer).
+    fn mark_lines(&self) -> Vec<(char, usize)> {
+        self.motion_ctx
+            .marks
+            .iter()
+            .map(|(name, (line, _))| (*name, *line))
+            .collect()
+    }
+
     /// `:g[lobal][!]/pat/cmd` and `:v[global]/pat/cmd` (#418).
     ///
     /// Semantics (probed against Vim 9.1): the cursor is placed at
@@ -1938,8 +1986,15 @@ impl VimState {
         let chars = to_chars(&self.text);
         let ranges = line_ranges(&chars);
         let cur_line = line_of(&chars, self.cursor);
-        let (first, last0) = match range {
-            Some(r) => r.resolve(cur_line, ranges.len()),
+        let mark_lines = self.mark_lines();
+        let (first, last0) = match &range {
+            Some(r) => match r.resolve(cur_line, ranges.len(), &mark_lines) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.effects.push(VimEffect::Message(e));
+                    return;
+                }
+            },
             None => (0, ranges.len() - 1),
         };
         let pre = (self.text.clone(), self.cursor);
@@ -2005,8 +2060,15 @@ impl VimState {
         let chars = to_chars(&self.text);
         let ranges = line_ranges(&chars);
         let cur_line = line_of(&chars, self.cursor);
-        let (first, last) = match range {
-            Some(r) => r.resolve(cur_line, ranges.len()),
+        let mark_lines = self.mark_lines();
+        let (first, last) = match &range {
+            Some(r) => match r.resolve(cur_line, ranges.len(), &mark_lines) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.effects.push(VimEffect::Message(e));
+                    return;
+                }
+            },
             None => (cur_line, cur_line),
         };
         let pre = (self.text.clone(), self.cursor);
@@ -2024,6 +2086,7 @@ impl VimState {
             self.sync_goal();
             self.cancel_pending();
             self.pending_ex = None;
+            self.pending_ex_from_visual = false;
             self.pending_search = None;
             self.mapping_buffer.clear();
             for key in &parsed {
@@ -2053,6 +2116,7 @@ impl VimState {
             }
             self.cancel_pending();
             self.pending_ex = None;
+            self.pending_ex_from_visual = false;
             self.pending_search = None;
             self.clamp_cursor();
             self.sync_goal();
@@ -2140,7 +2204,7 @@ impl VimState {
         let first_line = line_of(&chars, sel.ranges[0].start);
         let last_seg_end = sel.ranges[sel.ranges.len() - 1].end;
         let last_line = line_of(&chars, last_seg_end.saturating_sub(1).min(chars.len()));
-        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        self.note_last_visual(&v);
         let pre = (self.text.clone(), self.cursor);
         let cs = CommentString::parse(&self.commentstring);
         let out = toggle_comment(&self.text, self.cursor, first_line, last_line, &cs);
@@ -2517,7 +2581,7 @@ impl VimState {
     fn wrap_visual_selection(&mut self, target: &SurroundTarget) {
         let Some(v) = self.visual else { return };
         let sel = v.selection(&self.text, self.cursor);
-        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        self.note_last_visual(&v);
         let start = sel.ranges[0].start;
         let mut new_text = self.text.clone();
         let mut ok = true;
@@ -3068,6 +3132,38 @@ impl VimState {
             }
             return;
         }
+        // Pending `m` mark-set name.
+        if self.pending_set_mark {
+            self.pending_set_mark = false;
+            if let Key::Char(c) = key {
+                if c.is_ascii_alphanumeric() {
+                    let pos = self.cursor_mark_pos();
+                    self.motion_ctx.marks.insert(c, pos);
+                }
+            }
+            self.count = None;
+            return;
+        }
+        // Pending mark jump name (`'a` / `` `a ``).
+        if let Some(pm) = self.pending_mark.take() {
+            match key {
+                Key::Char(c) if crate::ex::is_mark_name(c) => {
+                    let motion = if pm.exact {
+                        Motion::MarkToExact(c)
+                    } else {
+                        Motion::MarkToLine(c)
+                    };
+                    let spec = MotionSpec {
+                        motion,
+                        count: pm.motion_count.and_then(NonZeroUsize::new),
+                    };
+                    self.pending_operator = pm.op;
+                    self.complete_motion(spec);
+                }
+                _ => self.cancel_pending(),
+            }
+            return;
+        }
         // Pending find target char.
         if let Some(find) = self.pending_find.take() {
             match key {
@@ -3229,6 +3325,16 @@ impl VimState {
         match c {
             '"' => {
                 self.pending_register_name = true;
+            }
+            'm' => {
+                self.pending_set_mark = true;
+            }
+            '\'' | '`' => {
+                self.pending_mark = Some(PendingMark {
+                    exact: c == '`',
+                    op: None,
+                    motion_count: self.count.take(),
+                });
             }
             'q' => {
                 if self.recording.is_none() {
@@ -3508,6 +3614,14 @@ impl VimState {
                 let op = self.pending_operator.take();
                 self.pending_textobj = Some((key == Key::Char('a'), op, self.count.take()));
             }
+            Key::Char(c @ ('\'' | '`')) => {
+                let op = self.pending_operator.take();
+                self.pending_mark = Some(PendingMark {
+                    exact: c == '`',
+                    op,
+                    motion_count: self.count.take(),
+                });
+            }
             // vim-surround entry points: `ys` (add), `ds` (delete),
             // `cs` (change) ride on the pending operator. With a
             // surround already in flight (`yss`, `ysS`) the guard
@@ -3652,6 +3766,36 @@ impl VimState {
                     self.complete_motion(spec);
                 }
                 _ => self.cancel_visual_pending(),
+            }
+            return;
+        }
+        // Pending mark jump name (`'a` / `` `a `` in Visual).
+        if let Some(pm) = self.pending_mark.take() {
+            match key {
+                Key::Char(c) if crate::ex::is_mark_name(c) => {
+                    let motion = if pm.exact {
+                        Motion::MarkToExact(c)
+                    } else {
+                        Motion::MarkToLine(c)
+                    };
+                    let spec = MotionSpec {
+                        motion,
+                        count: pm.motion_count.and_then(NonZeroUsize::new),
+                    };
+                    self.complete_motion(spec);
+                }
+                _ => self.cancel_visual_pending(),
+            }
+            return;
+        }
+        // Pending `m` mark-set name (Visual keeps the selection).
+        if self.pending_set_mark {
+            self.pending_set_mark = false;
+            if let Key::Char(c) = key {
+                if c.is_ascii_alphanumeric() {
+                    let pos = self.cursor_mark_pos();
+                    self.motion_ctx.marks.insert(c, pos);
+                }
             }
             return;
         }
@@ -3853,6 +3997,16 @@ impl VimState {
             'i' | 'a' => {
                 self.pending_textobj = Some((c == 'a', None, self.count.take()));
             }
+            'm' => {
+                self.pending_set_mark = true;
+            }
+            '\'' | '`' => {
+                self.pending_mark = Some(PendingMark {
+                    exact: c == '`',
+                    op: None,
+                    motion_count: self.count.take(),
+                });
+            }
             'z' => {
                 self.pending_z = true;
             }
@@ -3868,7 +4022,16 @@ impl VimState {
                 self.do_visual_put();
             }
             ':' => {
-                self.pending_ex = Some(String::new());
+                // Vim prefills the visual range and records the
+                // `'<`/`'>` marks now; the selection itself stays
+                // alive until the command runs (Esc from the
+                // cmdline returns to it, Enter ends it first).
+                if let Some(v) = self.visual {
+                    self.note_last_visual(&v);
+                }
+                self.count = None;
+                self.pending_ex = Some("'<,'>".to_string());
+                self.pending_ex_from_visual = true;
             }
             '/' => self.begin_search(SearchDirection::Forward),
             'n' | 'N' => {
@@ -3947,13 +4110,13 @@ impl VimState {
         if sel.ranges.iter().all(|r| r.is_empty()) && typed.is_none() {
             // Nothing selected to delete and nothing typed (empty
             // block segments + <BS>): still enter Insert, as Vim does.
-            self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+            self.note_last_visual(&v);
             self.last_change = None;
             self.visual = None;
             self.start_insert_session(None, self.cursor, 1);
             return;
         }
-        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        self.note_last_visual(&v);
         let block_ctx = if sel.kind == VisualKind::Block {
             let chars = to_chars(&pre.0);
             let lines: Vec<usize> = sel
@@ -4293,6 +4456,19 @@ impl VimState {
         // Plain motion (Normal or visual head extension).
         let target = apply_motion(&self.text, self.cursor, raw_spec, &mut self.motion_ctx);
         if let Some(target) = target {
+            // Jump motions record their origin as the context mark
+            // (`''`/`` `` ``), as Vim's jump list does: `gg`, `G`,
+            // counted `%`, and mark jumps (which toggle `''`).
+            if matches!(
+                raw_spec.motion,
+                Motion::FirstLine
+                    | Motion::LastLine
+                    | Motion::Percent
+                    | Motion::MarkToLine(_)
+                    | Motion::MarkToExact(_)
+            ) {
+                self.set_context_mark();
+            }
             self.cursor = target;
             if let Some(v) = &mut self.visual {
                 if v.kind == VisualKind::Block {
@@ -4509,7 +4685,7 @@ impl VimState {
     fn do_visual_surround(&mut self, target: char) {
         let Some(v) = self.visual else { return };
         let sel = v.selection(&self.text, self.cursor);
-        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        self.note_last_visual(&v);
         let pre = (self.text.clone(), self.cursor);
         let (new_text, new_cursor) = match v.kind {
             VisualKind::Char => {
@@ -4743,7 +4919,7 @@ impl VimState {
         } else {
             Operator::Delete
         };
-        let mut ctx = self.motion_ctx;
+        let mut ctx = self.motion_ctx.clone();
         let Some(range) = range_for_motion(
             &self.text,
             self.cursor,
@@ -5185,6 +5361,7 @@ impl VimState {
         let pat = self.search.pattern().to_string();
         match self.search.next_dir(&self.text, self.cursor, dir, count) {
             Some((start, _)) => {
+                self.set_context_mark();
                 self.cursor = start;
                 // Re-highlight (n/N after :noh highlights again) while
                 // keeping the last-search direction for the next n.
@@ -5263,6 +5440,7 @@ impl VimState {
         self.search.set_word_pattern(pat.clone(), dir);
         self.registers.set_search_text(pat);
         if let Some((start, _)) = self.search.next_dir(&self.text, self.cursor, dir, count) {
+            self.set_context_mark();
             self.cursor = start;
             self.sync_goal();
         }
@@ -5375,11 +5553,48 @@ impl VimState {
         self.mode = visual_mode_of(kind);
     }
 
+    /// Records `gv` state from a visual selection and mirrors its
+    /// ends into the `'<`/`'>` marks (min/max of anchor/head), as
+    /// Vim sets them whenever a visual selection is left.
+    fn note_last_visual(&mut self, v: &VisualState) {
+        let lv = capture_visual(v, self.cursor, &self.text);
+        self.last_visual = Some(lv);
+        let (lo, hi) = if lv.anchor <= lv.head {
+            (lv.anchor, lv.head)
+        } else {
+            (lv.head, lv.anchor)
+        };
+        self.motion_ctx.marks.insert('<', lo);
+        self.motion_ctx.marks.insert('>', hi);
+    }
+
+    /// The cursor as a mark position `(line, col)`, char-based.
+    fn cursor_mark_pos(&self) -> (usize, usize) {
+        (
+            line_of_char(&self.text, self.cursor),
+            col_of_char(&self.text, self.cursor),
+        )
+    }
+
+    /// Records the current position as the context mark (`''` /
+    /// `` `` ``), which a jump motion/search sets to its origin.
+    fn set_context_mark(&mut self) {
+        let at = self.cursor;
+        self.set_context_mark_at(at);
+    }
+
+    /// Records the char offset `at` as the context mark.
+    fn set_context_mark_at(&mut self, at: usize) {
+        let pos = (line_of_char(&self.text, at), col_of_char(&self.text, at));
+        self.motion_ctx.marks.insert('\'', pos);
+        self.motion_ctx.marks.insert('`', pos);
+    }
+
     fn exit_visual(&mut self) {
         self.pending_visual_surround = false;
         self.pending_gs_visual = false;
         if let Some(v) = self.visual.take() {
-            self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+            self.note_last_visual(&v);
         }
         if matches!(
             self.mode,
@@ -5423,7 +5638,7 @@ impl VimState {
         let Some(v) = self.visual else { return };
         let sel = v.selection(&self.text, self.cursor);
         let (_, register) = self.take_register();
-        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        self.note_last_visual(&v);
         let pre = (self.text.clone(), self.cursor);
         let out = apply_visual_operator(&self.text, &sel, op, self.shiftwidth);
         let changed = out.changed || out.text != self.text;
@@ -5476,7 +5691,7 @@ impl VimState {
                 sel.ranges[0].start
             };
             self.visual = None;
-            self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+            self.note_last_visual(&v);
             self.mode = crate::Mode::Normal;
             self.start_insert_session(None, self.cursor, 1);
             return;
@@ -5508,7 +5723,7 @@ impl VimState {
         let first_ls = line_start(&chars, sel.ranges[0].start);
         self.cursor = (first_ls + column).min(line_end(&chars, sel.ranges[0].start));
         self.visual = None;
-        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        self.note_last_visual(&v);
         let mut session = InsertSession {
             dot: None,
             undo_snapshot: (self.text.clone(), self.cursor),
@@ -5670,6 +5885,8 @@ impl VimState {
         self.cancel_pending_counts();
         self.pending_operator = None;
         self.pending_find = None;
+        self.pending_mark = None;
+        self.pending_set_mark = false;
         self.pending_g = false;
         self.pending_textobj = None;
         self.pending_gs_surround = false;
@@ -5685,6 +5902,8 @@ impl VimState {
     fn cancel_visual_pending(&mut self) {
         self.pending_sneak = None;
         self.pending_find = None;
+        self.pending_mark = None;
+        self.pending_set_mark = false;
         self.pending_textobj = None;
         self.pending_g = false;
         self.pending_visual_surround = false;
@@ -5909,6 +6128,8 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::Percent => "%".into(),
         Motion::ParagraphForward => "}".into(),
         Motion::ParagraphBackward => "{".into(),
+        Motion::MarkToLine(c) => format!("'{}", notation_char(c)),
+        Motion::MarkToExact(c) => format!("`{}", notation_char(c)),
     }
 }
 
@@ -6964,5 +7185,85 @@ mod tests {
         assert_eq!(s.mode(), crate::Mode::Insert);
         s.feed("X");
         assert_eq!(s.text(), "hXallo");
+    }
+
+    #[test]
+    fn marks_set_jump_and_context() {
+        // `ma` on line 2 col 0; `'a` → first non-blank, `` `a `` →
+        // exact column (Vim-probed).
+        let mut s = st("l1\n  l2\nl3");
+        s.feed("jma");
+        s.feed("gg");
+        s.feed("'a");
+        assert_eq!(s.cursor(), 5); // line 2, first non-blank 'l'
+        s.feed("gg");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 3); // line 2, column 0
+                                   // Unset mark: no move, no message.
+        let mut s = st("l1\nl2");
+        let fx = s.feed("'z");
+        assert_eq!(s.cursor(), 0);
+        assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn mark_operator_and_context_toggle() {
+        // `d'a` is linewise inclusive (Vim-probed: lines 1-3 go).
+        let mut s = st("l1\nl2\nl3\nl4");
+        s.feed("jjma");
+        s.feed("ggd'a");
+        assert_eq!(s.text(), "l4");
+        // `` d`a `` is exclusive forward (mark char survives).
+        let mut s = st("abcd\nefgh\nijkl");
+        s.feed("jllma");
+        s.feed("ggd`a");
+        assert_eq!(s.text(), "gh\nijkl");
+        // Jump motions set the context mark; `''` toggles.
+        let mut s = st("l1\nl2\nl3");
+        s.feed("G");
+        assert_eq!(s.cursor(), 6);
+        s.feed("''");
+        assert_eq!(s.cursor(), 0);
+        s.feed("''");
+        assert_eq!(s.cursor(), 6);
+    }
+
+    #[test]
+    fn visual_colon_prefills_range_and_marks() {
+        // Visual `:` applies to the selected lines only.
+        let mut s = st("aa aa\nbb bb\ncc cc");
+        s.feed("Vj:s/bb/XX/g<CR>");
+        assert_eq!(s.text(), "aa aa\nXX XX\ncc cc");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        // The selection was recorded as `'<`/`'>` marks, reusable
+        // from Normal mode afterwards.
+        s.feed(":'<,'>s/XX/YY/g<CR>");
+        assert_eq!(s.text(), "aa aa\nYY YY\ncc cc");
+        // Escaping the cmdline returns to the visual selection.
+        let mut s = st("aa\nbb");
+        s.feed("Vj:");
+        assert_eq!(s.ex_input(), Some("'<,'>"));
+        assert_eq!(s.mode(), crate::Mode::VisualLine);
+        s.feed("<Esc>");
+        assert_eq!(s.mode(), crate::Mode::VisualLine);
+        s.feed("<Esc>");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn mark_address_in_ex_command() {
+        let mut s = st("l1\nl2 target\nl3");
+        s.feed("jma");
+        s.feed("gg");
+        s.feed(":'as/l2/L2/<CR>");
+        assert_eq!(s.text(), "l1\nL2 target\nl3");
+        assert_eq!(s.cursor(), 3); // mark line, first non-blank
+                                   // Unset mark address surfaces E20 and changes nothing.
+        let mut s = st("aa\nbb");
+        let fx = s.feed(":'zs/bb/XX/<CR>");
+        assert_eq!(s.text(), "aa\nbb");
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, VimEffect::Message(m) if m == "E20: Mark not set")));
     }
 }
