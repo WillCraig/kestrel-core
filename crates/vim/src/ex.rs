@@ -2866,10 +2866,7 @@ mod tests {
                 path: Some("other.java".to_string())
             }]
         );
-        assert_eq!(
-            exec(":w", None),
-            vec![ExEffect::Write { path: None }]
-        );
+        assert_eq!(exec(":w", None), vec![ExEffect::Write { path: None }]);
     }
 
     #[test]
