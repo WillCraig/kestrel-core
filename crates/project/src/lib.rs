@@ -17,11 +17,19 @@ pub use scan::{EntryId, EntryKind, FileEntry, FileTree, RescanReport, ScanError,
 use std::path::Path;
 
 /// Directory names skipped by default when scanning a worktree.
+///
+/// `build` and `.gradle` cover Gradle output/cache trees (the AoC
+/// Java projects): without them a scan walks generated sources,
+/// classes and test reports. The prune applies to directories only,
+/// and `ScanOptions { use_default_ignores: false, .. }` opts out for
+/// projects that keep real sources in a folder named `build`.
 pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".git",
     "target",
     "node_modules",
     ".build",
+    ".gradle",
+    "build",
     "DerivedData",
     "__pycache__",
 ];
@@ -44,5 +52,21 @@ mod tests {
         assert!(is_default_ignored(Path::new("app/node_modules/x.js")));
         assert!(is_default_ignored(Path::new("target/debug/a")));
         assert!(!is_default_ignored(Path::new("src/main.rs")));
+    }
+
+    #[test]
+    fn ignores_gradle_output_dirs() {
+        assert!(is_default_ignored(Path::new(
+            "build/classes/java/main/Day01.class"
+        )));
+        assert!(is_default_ignored(Path::new(".gradle/8.5/checksums.bin")));
+        // Lookalike names are not pruned (whole-component match).
+        assert!(!is_default_ignored(Path::new(
+            "buildSrc/src/main/java/Build.java"
+        )));
+        // The prune is name-based at any depth, like `target/`; a
+        // project with real sources under a `build/` folder opts out
+        // via `ScanOptions::use_default_ignores: false`.
+        assert!(is_default_ignored(Path::new("src/build/Day01.java")));
     }
 }
