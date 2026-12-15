@@ -292,7 +292,12 @@ async fn lsp_client_over_daemon_manager() {
     assert_eq!(hover["rootUri"], "file:///client/ws");
     assert_eq!(hover["openUri"], client_uri_open);
     assert_eq!(hover["envMark"], "e2e-mark");
-    assert_eq!(hover["cwd"].as_str().unwrap(), dir.to_str().unwrap());
+    // `getcwd()` resolves symlinks (macOS reports /private/var/…), so
+    // compare against the canonicalized directory.
+    assert_eq!(
+        hover["cwd"].as_str().unwrap(),
+        std::fs::canonicalize(&dir).unwrap().to_str().unwrap()
+    );
 
     // Clean LSP shutdown, then transport teardown (LspClose) — the
     // daemon session must drain to zero running sessions.
