@@ -360,6 +360,22 @@ typedef struct KestrelHighlightSpan {
 } KestrelHighlightSpan;
 
 /**
+ * Clipboard read callback: return non-zero and fill `out` with a
+ * core-owned string (`kestrel_string_clone`) to supply the current
+ * pasteboard text (kind is always charwise on read), or 0 for
+ * "empty/unavailable".
+ */
+typedef int32_t (*KestrelVimClipboardGetCallback)(void*, struct KestrelString*);
+
+/**
+ * Clipboard write callback: receives the register text as a
+ * NUL-terminated string (text containing interior NULs is skipped,
+ * never truncated) plus its kind code (0 charwise, 1 linewise,
+ * 2 blockwise) and block width in chars (0 unless blockwise).
+ */
+typedef void (*KestrelVimClipboardSetCallback)(void*, const char*, int32_t, size_t);
+
+/**
  * Supplies HTTPS credentials. Called on the fetch/pull/push thread
  * when the remote asks for authentication: return non-zero and fill
  * `username_out` / `password_out` with core-owned strings (allocate
@@ -429,22 +445,6 @@ typedef void (*KestrelRemoteEventCallback)(void*, const uint8_t*, size_t);
  * [`kestrel_task_runner_next_event`] sees the same events.
  */
 typedef void (*KestrelTaskEventCallback)(void*, const uint8_t*, size_t);
-
-/**
- * Clipboard read callback: return non-zero and fill `out` with a
- * core-owned string (`kestrel_string_clone`) to supply the current
- * pasteboard text (kind is always charwise on read), or 0 for
- * "empty/unavailable".
- */
-typedef int32_t (*KestrelVimClipboardGetCallback)(void*, struct KestrelString*);
-
-/**
- * Clipboard write callback: receives the register text as a
- * NUL-terminated string (text containing interior NULs is skipped,
- * never truncated) plus its kind code (0 charwise, 1 linewise,
- * 2 blockwise) and block width in chars (0 unless blockwise).
- */
-typedef void (*KestrelVimClipboardSetCallback)(void*, const char*, int32_t, size_t);
 
 /**
  * Returns the core version as a static NUL-terminated string.
@@ -1026,6 +1026,27 @@ enum KestrelStatus kestrel_editor_vim_load_ideavimrc(struct KestrelEditor *ed,
                                                      struct KestrelString *out);
 
 /**
+ * Reloads the shipped `.ideavimrc` into the editor's Vim engine,
+ * replacing whatever configuration is currently loaded, and writes
+ * the loader diagnostics as a JSON array (`[{"line", "message"}]`,
+ * empty for a clean file) to `out`. `*out` is zeroed first, so on
+ * error it holds [`KestrelString::EMPTY`]. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled or
+ * `out` is null. Mirrors
+ * [`crate::vim::kestrel_vim_load_shipped_ideavimrc`] on the
+ * standalone handle; enabling Vim already loads the shipped config
+ * once, so this is the explicit reset-to-shipped after a
+ * shell-supplied config was loaded via
+ * [`kestrel_editor_vim_load_ideavimrc`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must be
+ * writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_load_shipped_ideavimrc(struct KestrelEditor *ed,
+                                                             struct KestrelString *out);
+
+/**
  * Drains the effects of the most recent [`kestrel_editor_vim_feed`]
  * as a JSON array (the same shape as `kestrel_vim_feed`'s out
  * parameter: `{"kind":"command","id":…}`, `{"kind":"message",…}`,
@@ -1042,6 +1063,66 @@ enum KestrelStatus kestrel_editor_vim_load_ideavimrc(struct KestrelEditor *ed,
  * writable for one [`KestrelString`] (or null, reported).
  */
 enum KestrelStatus kestrel_editor_vim_effects(struct KestrelEditor *ed, struct KestrelString *out);
+
+/**
+ * Writes the Vim status JSON for the status line — the same shape
+ * as [`crate::vim::kestrel_vim_status`] (mode, cursor, modified,
+ * pending operator/count, search input + incsearch preview, ex
+ * input, visual selections, pending mapping, show-mode/cmd,
+ * sneak/wrap/clock fields, which-key delay, and the additive
+ * `options` object with number/relativenumber/wrap/scrolloff/
+ * sidescrolloff/timeout/timeoutlen/which_key). Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
+ * or `out` is null (#349).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must
+ * be writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_status(struct KestrelEditor *ed, struct KestrelString *out);
+
+/**
+ * Writes which-key hints for the currently buffered mapping
+ * prefix (leader-level hints when nothing is buffered) as a JSON
+ * array — the same shape as
+ * [`crate::vim::kestrel_vim_which_key_hints`]: `[{"name",
+ * "keys_display", "description", "hidden": bool, "is_group":
+ * bool, "next_key": string}]`. Empty when `which-key` is off or
+ * no config declared hints. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
+ * or `out` is null (#349).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must
+ * be writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_which_key_hints(struct KestrelEditor *ed,
+                                                      struct KestrelString *out);
+
+/**
+ * Installs pasteboard callbacks for `clipboard=unnamedplus`
+ * routing on the editor's Vim engine (null callbacks restore
+ * the engine's in-memory clipboard). Same callback contracts
+ * as [`crate::vim::kestrel_vim_set_clipboard_callbacks`]:
+ * user-data pointers must stay valid while Vim mode is
+ * enabled on this editor (disabling Vim drops the bridge and
+ * its callbacks), callbacks run on the feeding thread, and
+ * without `unnamedplus` in force they are dormant. The
+ * installed backend survives bridge reseeds from external
+ * edits (#350). Reports [`KestrelStatus::InvalidArgument`]
+ * when Vim mode is disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported); callbacks
+ * must be valid C callbacks (or null) honouring the
+ * [`crate::vim::KestrelVimClipboardGetCallback`] /
+ * [`crate::vim::KestrelVimClipboardSetCallback`] contracts.
+ */
+enum KestrelStatus kestrel_editor_vim_set_clipboard_callbacks(struct KestrelEditor *ed,
+                                                              KestrelVimClipboardGetCallback get,
+                                                              void *get_user_data,
+                                                              KestrelVimClipboardSetCallback set,
+                                                              void *set_user_data);
 
 /**
  * Like [`kestrel_editor_vim_feed`], but sets the Vim engine clock
@@ -1930,8 +2011,10 @@ enum KestrelStatus kestrel_remote_status(const struct KestrelRemoteWorkspace *ws
  * args, root_path|null, initialization_options, configuration,
  * language_ids}`, or JSON `null` when no server serves the path's
  * extension. `root` (nullable) overrides root detection; null
- * uses the file's parent directory (see the module docs for why no
- * marker probe is possible here). Pure defaults: no settings
+ * probes the local filesystem from the file's directory when
+ * `path` is absolute (strong `settings.gradle` markers first,
+ * issue #361), falling back to the file's parent directory when
+ * no marker is found. Pure defaults: no settings
  * layer is consulted. `language` is the engine's
  * `Language::name` spelling (e.g. `Rust`, `C++`, `Swift`).
  *

@@ -123,6 +123,137 @@ pub(crate) fn clamp_normal_cursor(chars: &[char], pos: usize) -> usize {
     }
 }
 
+/// Number of chars in `text` (byte length for ASCII, via the same
+/// SIMD `is_ascii` scan as [`byte_of_char`]).
+pub(crate) fn char_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
+/// Char offset of byte offset `byte` in `text`: clamped to the text
+/// length and snapped down to a char boundary first. The exact
+/// inverse of [`byte_of_char`] at char boundaries.
+pub(crate) fn char_of_byte(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    if byte == 0 {
+        return 0;
+    }
+    if text.is_ascii() {
+        return byte;
+    }
+    while !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    text[..byte].chars().count()
+}
+
+/// The char at char offset `pos`, or `None` past the last char.
+pub(crate) fn char_at(text: &str, pos: usize) -> Option<char> {
+    let byte = byte_of_char(text, pos);
+    text.get(byte..)?.chars().next()
+}
+
+/// Collects a char range of `text` into a `String`, with the same
+/// clamping as [`slice_to_string`]: a range running past the end
+/// (or reversed) degrades to a truncated/empty string, never a panic.
+pub(crate) fn slice_char_range(text: &str, range: core::ops::Range<usize>) -> String {
+    let len = char_len(text);
+    let start = range.start.min(len);
+    let end = range.end.min(len).max(start);
+    if start == end {
+        return String::new();
+    }
+    let bs = byte_of_char(text, start);
+    let be = byte_of_char(text, end);
+    text[bs..be].to_string()
+}
+
+/// Start char offset of the line containing `pos`; see [`line_start`].
+pub(crate) fn line_start_char(text: &str, pos: usize) -> usize {
+    let byte = byte_of_char(text, pos);
+    let ls = text[..byte].rfind('\n').map_or(0, |i| i + 1);
+    char_of_byte(text, ls)
+}
+
+/// End char offset (exclusive, at the `'\n'` or at EOF) of the line
+/// containing `pos`; see [`line_end`].
+pub(crate) fn line_end_char(text: &str, pos: usize) -> usize {
+    let byte = byte_of_char(text, pos);
+    let le = text[byte..].find('\n').map_or(text.len(), |i| byte + i);
+    char_of_byte(text, le)
+}
+
+/// 0-based line index containing `pos`; see [`line_of`].
+pub(crate) fn line_of_char(text: &str, pos: usize) -> usize {
+    let byte = byte_of_char(text, pos);
+    text[..byte].matches('\n').count()
+}
+
+/// 0-based char column of `pos` within its line; see [`col_of`].
+pub(crate) fn col_of_char(text: &str, pos: usize) -> usize {
+    let pos = pos.min(char_len(text));
+    pos - line_start_char(text, pos)
+}
+
+/// `(start, end_excluding_newline)` of line `idx` (char offsets),
+/// clamped to the last line, found by scanning newline bytes from
+/// the start — the lazy counterpart of indexing [`line_ranges`]
+/// without building the whole table.
+pub(crate) fn line_range_by_index_char(text: &str, idx: usize) -> (usize, usize) {
+    let mut start_byte = 0usize;
+    let mut cur = 0usize;
+    while cur < idx {
+        match text[start_byte..].find('\n') {
+            Some(i) => {
+                start_byte += i + 1;
+                cur += 1;
+            }
+            None => break,
+        }
+    }
+    let end_byte = text[start_byte..]
+        .find('\n')
+        .map_or(text.len(), |i| start_byte + i);
+    (char_of_byte(text, start_byte), char_of_byte(text, end_byte))
+}
+
+/// [`clamp_normal_cursor`] computed directly on the string: byte
+/// scans around the cursor only, no whole-document char vector.
+pub(crate) fn clamp_normal_cursor_str(text: &str, pos: usize) -> usize {
+    let len = char_len(text);
+    if len == 0 {
+        return 0;
+    }
+    let pos = pos.min(len);
+    let ls = line_start_char(text, pos);
+    let le = line_end_char(text, pos);
+    if le == ls {
+        ls
+    } else {
+        pos.min(le - 1)
+    }
+}
+
+/// [`first_nonblank`] computed directly on the string. Blanks are
+/// ASCII (`' '`/`'\t'`), so the scan runs on bytes.
+pub(crate) fn first_nonblank_char(text: &str, line: (usize, usize)) -> usize {
+    let bs = byte_of_char(text, line.0);
+    let be = byte_of_char(text, line.1);
+    let bytes = text.get(bs..be).map_or(&[][..], str::as_bytes);
+    let mut skipped = 0usize;
+    while skipped < bytes.len() && matches!(bytes[skipped], b' ' | b'\t') {
+        skipped += 1;
+    }
+    if skipped < bytes.len() {
+        line.0 + skipped
+    } else {
+        line.0
+    }
+}
+
 /// Whether `c` is a Vim "blank" for word/line purposes.
 pub(crate) fn is_blank(c: char) -> bool {
     c == ' ' || c == '\t'
@@ -161,6 +292,85 @@ mod tests {
         let t = to_chars("  a\n \n");
         assert_eq!(first_nonblank(&t, (0, 3)), 2);
         assert_eq!(first_nonblank(&t, (4, 5)), 4);
+    }
+
+    #[test]
+    fn str_helpers_match_char_helpers() {
+        // The byte-based helpers (#339) must agree with the &[char]
+        // originals at every position, ASCII and non-ASCII alike.
+        for text in [
+            "",
+            "\n",
+            "hello world\nfoo\n",
+            "héllo\nwörld ß\n\nend",
+            "  indented\n\ta tab\nlast",
+            "a\r\nb\r\n",
+            "trailing\n\n",
+        ] {
+            let chars = to_chars(text);
+            let len = chars.len();
+            let ranges = line_ranges(&chars);
+            for pos in 0..len + 2 {
+                assert_eq!(
+                    char_at(text, pos),
+                    chars.get(pos).copied(),
+                    "{text:?} @{pos}"
+                );
+                assert_eq!(
+                    line_start_char(text, pos),
+                    line_start(&chars, pos),
+                    "{text:?} @{pos}"
+                );
+                assert_eq!(
+                    line_end_char(text, pos),
+                    line_end(&chars, pos),
+                    "{text:?} @{pos}"
+                );
+                assert_eq!(
+                    line_of_char(text, pos),
+                    line_of(&chars, pos),
+                    "{text:?} @{pos}"
+                );
+                assert_eq!(
+                    col_of_char(text, pos),
+                    col_of(&chars, pos),
+                    "{text:?} @{pos}"
+                );
+                assert_eq!(
+                    clamp_normal_cursor_str(text, pos),
+                    clamp_normal_cursor(&chars, pos),
+                    "{text:?} @{pos}"
+                );
+            }
+            for pos in 0..=len {
+                assert_eq!(
+                    char_of_byte(text, byte_of_char(text, pos)),
+                    pos,
+                    "{text:?} @{pos}"
+                );
+            }
+            let reversed = core::ops::Range { start: 3, end: 1 };
+            for range in [0..len, 0..1, 1..3, len..len + 5, reversed, len + 2..len + 9] {
+                assert_eq!(
+                    slice_char_range(text, range.clone()),
+                    slice_to_string(&chars, range),
+                    "{text:?}"
+                );
+            }
+            for idx in 0..ranges.len() + 2 {
+                let expect = ranges[idx.min(ranges.len() - 1)];
+                assert_eq!(
+                    line_range_by_index_char(text, idx),
+                    expect,
+                    "{text:?} line {idx}"
+                );
+                assert_eq!(
+                    first_nonblank_char(text, expect),
+                    first_nonblank(&chars, expect),
+                    "{text:?} line {idx}"
+                );
+            }
+        }
     }
 
     #[test]
