@@ -8,6 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+kestrel-remote-proto = { path = "../remote-proto" }
+kestrel-terminal = { path = "../terminal" }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 
 [lints]

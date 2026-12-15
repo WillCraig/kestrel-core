@@ -1,5 +1,11 @@
 //! Tasks: run/build task definitions, variable substitution, local or remote execution.
 
+pub mod run_on_save;
+pub mod run_session;
+
+pub use run_on_save::{RunOnSave, RunRequest, SaveAction, DEFAULT_DEBOUNCE_MS};
+pub use run_session::{format_elapsed, RunCapture, RunOutcome, DEFAULT_MAX_LINES};
+
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1309,6 +1309,11 @@ dependencies = [
 [[package]]
 name = "kestrel-tasks"
 version = "0.1.0"
+dependencies = [
+ "kestrel-remote-proto",
+ "kestrel-terminal",
+ "proptest",
+]
 
 [[package]]
 name = "kestrel-terminal"
