@@ -476,8 +476,10 @@ impl DiagnosticsStore {
     /// `buffer_for` supplies the live buffer per URI (related
     /// documents are usually not open; reports for URIs it returns
     /// `None` for are skipped). Returns the outcome for the primary
-    /// document `uri`. Related outcomes are applied with the primary
-    /// report's `version`.
+    /// document `uri`. Related reports are applied unversioned:
+    /// pull versions are per-document, and related reports carry no
+    /// version of their own, so stamping them with the primary
+    /// document's version would corrupt their staleness checks.
     pub fn apply_pull_response(
         &mut self,
         uri: &str,
@@ -515,7 +517,7 @@ impl DiagnosticsStore {
                     continue;
                 }
                 if let Some(related_buffer) = buffer_for(&key) {
-                    self.apply_pull_report(&key, related_kind, version, &related_buffer);
+                    self.apply_pull_report(&key, related_kind, None, &related_buffer);
                 }
             }
         }
@@ -1273,6 +1275,49 @@ mod tests {
         assert_eq!(store.result_id_of("file:///other.txt"), Some("ro"));
         assert!(!store.contains("file:///missing.txt"));
         assert_eq!(store.project_counts().total(), 2);
+    }
+
+    #[test]
+    fn pull_response_related_documents_ignore_primary_version() {
+        // Versions are per-document: a related report must neither
+        // be dropped as stale by the primary's (lower) version nor
+        // overwrite the related document's own stored version.
+        let main = Buffer::from_text("main");
+        let other = Buffer::from_text("other text");
+        let mut store = DiagnosticsStore::new();
+        let seeded = store.publish(
+            "file:///other.txt",
+            Some(10),
+            vec![diag(0, 0, 0, 5, None, "old")],
+            &other,
+        );
+        assert_eq!(seeded, ApplyOutcome::Applied { count: 1 });
+
+        let report: DocumentDiagnosticReport = serde_json::from_value(serde_json::json!({
+            "kind": "full",
+            "items": [],
+            "relatedDocuments": {
+                "file:///other.txt": {
+                    "kind": "full",
+                    "items": [
+                        { "range": { "start": { "line": 0, "character": 0 },
+                                     "end": { "line": 0, "character": 5 } },
+                          "message": "new" }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let buffer_for = |uri: &str| match uri {
+            "file:///other.txt" => Some(other.clone()),
+            _ => None,
+        };
+        store.apply_pull_response("file:///main.txt", &report, Some(5), &main, &buffer_for);
+        assert_eq!(
+            messages(&store.document("file:///other.txt", &other)),
+            ["new"]
+        );
+        assert_eq!(store.version_of("file:///other.txt"), Some(10));
     }
 
     #[test]
