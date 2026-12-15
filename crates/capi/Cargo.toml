@@ -12,10 +12,15 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
+# Editor surface (issue #57): Editor, commands, Viewport and the frame
+# encoder, pulled in transitively by kestrel-editor.
+kestrel-editor = { path = "../editor" }
 
 [dev-dependencies]
 # Property tests for the FFI error/round-trip invariants (MIT/Apache-2.0).
 proptest = { workspace = true }
+# Test-only: decode KDL1 frame blobs produced through the C ABI.
+kestrel-render = { path = "../render" }
 
 [lints]
 workspace = true

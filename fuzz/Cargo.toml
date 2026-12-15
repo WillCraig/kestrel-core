@@ -272,3 +272,9 @@ doc = false
 [[bin]]
 name = "status-open"
 path = "fuzz_targets/status_open.rs"
+
+[[bin]]
+name = "remote_output_decode"
+path = "fuzz_targets/remote_output_decode.rs"
+test = false
+doc = false

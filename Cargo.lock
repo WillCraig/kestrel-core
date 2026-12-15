@@ -1159,6 +1159,7 @@ dependencies = [
  "gix-utils",
  "gix-validate",
  "gix-worktree",
+ "gix-worktree-state",
  "smallvec",
  "thiserror 2.0.21",
 ]
@@ -1853,6 +1854,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-worktree-state"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f34c19e29e0a359b97faaf92fdd053d4cc33aa0e69cabb30f0e120effe4ff3b"
+dependencies = [
+ "bstr",
+ "gix-features",
+ "gix-filter",
+ "gix-fs",
+ "gix-index",
+ "gix-object",
+ "gix-path",
+ "gix-worktree",
+ "io-close",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "globset"
 version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2079,6 +2098,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-close"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cadcf447f06744f8ce713d2d6239bb5bde2c357a452397a9ed90c625da390bc"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "is-terminal"
 version = "0.4.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2241,6 +2270,8 @@ name = "kestrel-capi"
 version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
+ "kestrel-editor",
+ "kestrel-render",
  "proptest",
 ]
 
@@ -2248,6 +2279,7 @@ dependencies = [
 name = "kestrel-commands"
 version = "0.1.0"
 dependencies = [
+ "kestrel-search",
  "proptest",
  "serde",
  "serde_json",
@@ -2354,6 +2386,7 @@ dependencies = [
 name = "kestrel-syntax"
 version = "0.1.0"
 dependencies = [
+ "kestrel-buffer",
  "proptest",
  "streaming-iterator",
  "tree-sitter",

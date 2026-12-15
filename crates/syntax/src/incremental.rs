@@ -1,0 +1,1300 @@
+//! Incremental reparse and highlight maintenance while typing.
+//!
+//! [`IncrementalSession`] is the per-document owner of the syntax state
+//! the editor displays: the last committed parse tree, the source
+//! snapshot it was parsed from, and a [`HighlightCache`] of styled spans
+//! for ranges already highlighted. Typing flows through it like this:
+//!
+//! 1. Foreground (per keystroke, [`IncrementalSession::apply_edit`]):
+//!    translate the buffer edit into a [`ByteEdit`], apply its
+//!    tree-sitter `InputEdit` to a clone of the current tree, invalidate
+//!    the highlight cache around the edit, and hand back a
+//!    [`ReparseJob`] carrying the edited tree and a snapshot of the new
+//!    source. This is O(edit + cached spans), never a parse.
+//! 2. Background ([`ReparseJob::run`], normally via
+//!    [`ReparseJob::spawn`]): reparse on a worker thread with its own
+//!    [`Parser`], honouring a [`CancellationToken`] (polled from
+//!    tree-sitter's parse-progress callback) and an optional deadline,
+//!    optionally highlight the viewport, and report the ranges to
+//!    invalidate in the highlight cache. By default that is the whole
+//!    source (conservative and cheap; the viewport refill on demand
+//!    costs a fraction of a millisecond); requesting exact
+//!    tree-to-tree changed ranges instead costs an O(tree) walk
+//!    ([`ReparseJob::with_exact_changed_ranges`]). If the previous
+//!    tree contains `ERROR` nodes the parse falls back to a full
+//!    parse (see [`Parser::parse`] and issue #128), so results always
+//!    equal a fresh parse.
+//! 3. Foreground ([`IncrementalSession::commit`]): accept the result
+//!    only if its version is newer than the committed version — older
+//!    results are stale and dropped — then invalidate cached spans in
+//!    the reported ranges so the viewport never shows styles from a
+//!    superseded tree.
+//!
+//! Versions are the buffer's monotonic edit counter
+//! (`kestrel_buffer::Buffer::version`): every edit the caller applies
+//! to its buffer gets the next version, and jobs/results carry the
+//! version of the source they describe. Rapid typing coalesces
+//! naturally: each `apply_edit` chains its `InputEdit` onto the
+//! previous job's edited tree, so a job issued later subsumes earlier
+//! ones, whose results then commit as stale and are dropped.
+
+use crate::highlight::{HighlightSpan, Highlighter};
+use crate::parser::{advance_point, point_at, LanguageDefinition, Parser, SyntaxError, SyntaxTree};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// A cloneable cancellation flag shared between the foreground (which
+/// cancels superseded work) and background reparse jobs (which check
+/// it). Cancellation is cooperative: a job checks before parsing and
+/// tree-sitter polls it from its progress callback during the parse,
+/// abandoning the parse when cancelled.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// A fresh token that has not been cancelled. Clones share the flag.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancels all work sharing this token. Idempotent.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`cancel`](Self::cancel) has been called on this token
+    /// or any of its clones.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+/// One buffer edit in byte coordinates: `range` of the old source was
+/// replaced by `inserted` bytes, so the new source is
+/// `old[..range.start] + inserted + old[range.end..]`.
+///
+/// This is the translation of a `kestrel-buffer` char-range edit into
+/// the byte ranges tree-sitter works in; use
+/// [`ByteEdit::from_char_edit`] when the caller has char offsets, or
+/// build the byte range directly from a rope index (both ends via
+/// `Buffer::char_to_byte`) to avoid rescanning the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteEdit {
+    range: Range<usize>,
+    inserted: Vec<u8>,
+}
+
+impl ByteEdit {
+    /// An edit replacing `range` (old-source bytes) with `inserted`.
+    pub fn new(range: Range<usize>, inserted: Vec<u8>) -> Self {
+        Self { range, inserted }
+    }
+
+    /// Builds the byte edit for a char-range replacement on
+    /// `old_source` (the source *before* the edit, e.g. a
+    /// `kestrel-buffer` buffer about to be mutated): char offsets are
+    /// converted to byte offsets by scanning `old_source`, clamping
+    /// past-the-end offsets to the end and treating an inverted range
+    /// as empty at its clamped start. Scans linearly; callers on the
+    /// hot path with a rope index should convert offsets there and use
+    /// [`ByteEdit::new`] instead.
+    ///
+    /// Whole-byte sources that are not valid UTF-8 are decoded lossily
+    /// for offset purposes only; the edit itself stays byte-exact for
+    /// ASCII-compatible ranges, which is all tree-sitter positions need.
+    pub fn from_char_edit(old_source: &[u8], char_range: Range<usize>, inserted: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(old_source);
+        let char_to_byte = |char_offset: usize| -> usize {
+            text.char_indices()
+                .nth(char_offset)
+                .map(|(byte, _)| byte)
+                .unwrap_or(text.len())
+        };
+        let start_byte = char_to_byte(char_range.start);
+        let mut end_byte = char_to_byte(char_range.end);
+        if end_byte < start_byte {
+            end_byte = start_byte;
+        }
+        Self {
+            range: start_byte..end_byte,
+            inserted: inserted.to_vec(),
+        }
+    }
+
+    /// The replaced range in old-source coordinates, as given (may
+    /// exceed the source; [`input_edit`](Self::input_edit) clamps).
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// The inserted replacement bytes.
+    pub fn inserted(&self) -> &[u8] {
+        &self.inserted
+    }
+
+    /// Length change this edit causes, in bytes (may be negative).
+    pub fn delta_len(&self, old_len: usize) -> isize {
+        let clamped = self.clamped_range(old_len);
+        self.inserted.len() as isize - clamped.len() as isize
+    }
+
+    /// The replaced range clamped to an old source of `old_len` bytes
+    /// (inverted ranges collapse to empty at the clamped start).
+    pub fn clamped_range(&self, old_len: usize) -> Range<usize> {
+        let start = self.range.start.min(old_len);
+        let end = self.range.end.min(old_len).max(start);
+        start..end
+    }
+
+    /// The range this edit occupies in the *new* source (for an old
+    /// source of `old_len` bytes).
+    pub fn new_range(&self, old_len: usize) -> Range<usize> {
+        let start = self.clamped_range(old_len).start;
+        start..start + self.inserted.len()
+    }
+
+    /// Applies this edit to `old_source`, returning the new source.
+    pub fn apply_to(&self, old_source: &[u8]) -> Vec<u8> {
+        let range = self.clamped_range(old_source.len());
+        let mut new_source =
+            Vec::with_capacity(old_source.len() - range.len() + self.inserted.len());
+        new_source.extend_from_slice(&old_source[..range.start]);
+        new_source.extend_from_slice(&self.inserted);
+        new_source.extend_from_slice(&old_source[range.end..]);
+        new_source
+    }
+
+    /// The tree-sitter [`tree_sitter::InputEdit`] for this edit against
+    /// `old_source` (the source the old tree was parsed from). Ranges
+    /// past the end clamp instead of panicking.
+    pub fn input_edit(&self, old_source: &[u8]) -> tree_sitter::InputEdit {
+        let range = self.clamped_range(old_source.len());
+        let start_position = point_at(old_source, range.start);
+        let old_end_position = point_at(old_source, range.end);
+        let new_end_position = advance_point(start_position, &self.inserted);
+        tree_sitter::InputEdit {
+            start_byte: range.start,
+            old_end_byte: range.end,
+            new_end_byte: range.start + self.inserted.len(),
+            start_position,
+            old_end_position,
+            new_end_position,
+        }
+    }
+}
+
+/// Sorted, disjoint highlight spans plus the byte ranges known to have
+/// been highlighted ("coverage").
+///
+/// Invariants: spans are non-empty, sorted by start, disjoint, and
+/// coalesced where adjacent with the same scope; coverage intervals
+/// are sorted, disjoint, and merged. Edits invalidate conservatively:
+/// any span or covered interval merely *touching* an edit range is
+/// dropped, because the edit may extend the token it abuts; spans and
+/// coverage entirely after the edit shift by the edit's length delta.
+#[derive(Debug, Clone, Default)]
+pub struct HighlightCache {
+    spans: Vec<HighlightSpan>,
+    covered: Vec<Range<usize>>,
+}
+
+impl HighlightCache {
+    /// An empty cache (nothing highlighted yet).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops all spans and coverage.
+    pub fn clear(&mut self) {
+        self.spans.clear();
+        self.covered.clear();
+    }
+
+    /// Whether no spans are cached.
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Number of cached spans.
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// All cached spans, sorted and disjoint.
+    pub fn all(&self) -> &[HighlightSpan] {
+        &self.spans
+    }
+
+    /// Coverage intervals: ranges whose highlighting is complete in
+    /// `spans` (ranges inside them may legitimately have no span where
+    /// the text is unstyled).
+    pub fn covered_ranges(&self) -> &[Range<usize>] {
+        &self.covered
+    }
+
+    /// Whether `range` is fully covered by previously highlighted
+    /// ranges (so its spans in the cache are complete).
+    pub fn covers(&self, range: Range<usize>) -> bool {
+        if range.is_empty() {
+            return true;
+        }
+        self.covered
+            .iter()
+            .any(|interval| interval.start <= range.start && range.end <= interval.end)
+    }
+
+    /// The parts of `range` not yet covered, in order (empty when
+    /// [`covers`](Self::covers) holds).
+    pub fn uncovered(&self, range: Range<usize>) -> Vec<Range<usize>> {
+        let mut gaps = Vec::new();
+        let mut cursor = range.start;
+        for interval in &self.covered {
+            if interval.end <= cursor {
+                continue;
+            }
+            if interval.start >= range.end {
+                break;
+            }
+            if interval.start > cursor {
+                gaps.push(cursor..interval.start.min(range.end));
+            }
+            cursor = cursor.max(interval.end);
+            if cursor >= range.end {
+                return gaps;
+            }
+        }
+        if cursor < range.end {
+            gaps.push(cursor..range.end);
+        }
+        gaps
+    }
+
+    /// Cached spans intersecting `range`, clipped to it, in order.
+    /// Ranges inside coverage gaps simply contribute no spans.
+    pub fn spans_in(&self, range: Range<usize>) -> Vec<HighlightSpan> {
+        let mut out = Vec::new();
+        for span in &self.spans {
+            if span.end_byte <= range.start {
+                continue;
+            }
+            if span.start_byte >= range.end {
+                break;
+            }
+            out.push(HighlightSpan::new(
+                span.start_byte.max(range.start),
+                span.end_byte.min(range.end),
+                span.scope,
+            ));
+        }
+        out
+    }
+
+    /// Marks `range` as highlighted and merges it into coverage.
+    pub fn add_coverage(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.covered.len() + 1);
+        let mut start = range.start;
+        let mut end = range.end;
+        let mut placed = false;
+        for interval in self.covered.drain(..) {
+            if interval.end < start {
+                merged.push(interval);
+            } else if end < interval.start {
+                if !placed {
+                    merged.push(start..end);
+                    placed = true;
+                }
+                merged.push(interval);
+            } else {
+                start = start.min(interval.start);
+                end = end.max(interval.end);
+            }
+        }
+        if !placed {
+            merged.push(start..end);
+        }
+        self.covered = merged;
+    }
+
+    /// Inserts `new_spans` (sorted, disjoint, as produced by
+    /// [`Highlighter`]), replacing any cached spans they overlap, and
+    /// coalesces adjacent same-scope spans.
+    pub fn insert_spans(&mut self, new_spans: &[HighlightSpan]) {
+        if new_spans.is_empty() {
+            return;
+        }
+        // Subtract each new span's range from the existing spans
+        // (trimming or splitting overlapped ones), then merge-sort the
+        // union and coalesce. Cache sizes are viewport-scale, so the
+        // quadratic worst case is a few hundred spans at most.
+        let mut kept: Vec<HighlightSpan> = Vec::with_capacity(self.spans.len());
+        for span in self.spans.drain(..) {
+            let mut pieces = vec![span];
+            for new_span in new_spans {
+                let mut next = Vec::new();
+                for piece in pieces {
+                    if piece.end_byte <= new_span.start_byte
+                        || new_span.end_byte <= piece.start_byte
+                    {
+                        next.push(piece);
+                        continue;
+                    }
+                    if piece.start_byte < new_span.start_byte {
+                        next.push(HighlightSpan::new(
+                            piece.start_byte,
+                            new_span.start_byte,
+                            piece.scope,
+                        ));
+                    }
+                    if new_span.end_byte < piece.end_byte {
+                        next.push(HighlightSpan::new(
+                            new_span.end_byte,
+                            piece.end_byte,
+                            piece.scope,
+                        ));
+                    }
+                }
+                pieces = next;
+                if pieces.is_empty() {
+                    break;
+                }
+            }
+            kept.extend(pieces);
+        }
+        kept.extend_from_slice(new_spans);
+        kept.sort_by_key(|span| (span.start_byte, span.end_byte));
+        let mut merged: Vec<HighlightSpan> = Vec::with_capacity(kept.len());
+        for span in kept {
+            if let Some(last) = merged.last_mut() {
+                let last: &mut HighlightSpan = last;
+                if last.scope == span.scope && last.end_byte == span.start_byte {
+                    last.end_byte = span.end_byte;
+                    continue;
+                }
+            }
+            merged.push(span);
+        }
+        self.spans = merged;
+    }
+
+    /// Invalidates an edit in old-source coordinates (`old_len` is the
+    /// old source length, `edit` replaces `old_range`): spans touching
+    /// the edit are dropped, later spans shift by the length delta,
+    /// and coverage is cut at the edit and shifted after it.
+    pub fn invalidate_for_edit(&mut self, old_range: Range<usize>, inserted_len: usize) {
+        let delta = inserted_len as isize - old_range.len() as isize;
+        self.spans.retain_mut(|span| {
+            // Touching counts as intersecting: the edit may extend the
+            // token the span styles.
+            if span.start_byte > old_range.end || span.end_byte < old_range.start {
+                if span.start_byte >= old_range.end {
+                    span.start_byte = (span.start_byte as isize + delta).max(0) as usize;
+                    span.end_byte = (span.end_byte as isize + delta).max(0) as usize;
+                }
+                return true;
+            }
+            false
+        });
+        // Coverage: keep the part before the edit, drop the part the
+        // edit replaces, shift the part after it.
+        let mut covered = Vec::with_capacity(self.covered.len());
+        for interval in self.covered.drain(..) {
+            if interval.end <= old_range.start {
+                covered.push(interval);
+                continue;
+            }
+            if interval.start < old_range.start {
+                covered.push(interval.start..old_range.start);
+            }
+            if interval.end > old_range.end {
+                let start = (old_range.end as isize + delta).max(0) as usize;
+                let end = (interval.end as isize + delta).max(0) as usize;
+                if start < end {
+                    covered.push(start..end);
+                }
+            }
+        }
+        self.covered = covered;
+    }
+
+    /// Drops cached spans intersecting any of `ranges` (new-source
+    /// coordinates, e.g. a reparse's changed ranges) and cuts coverage
+    /// intervals accordingly. Touching a range boundary counts as
+    /// intersecting, matching [`invalidate_for_edit`](Self::invalidate_for_edit).
+    pub fn invalidate_ranges(&mut self, ranges: &[Range<usize>]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let hits = |start: usize, end: usize| {
+            ranges
+                .iter()
+                .any(|range| start <= range.end && range.start <= end)
+        };
+        self.spans
+            .retain(|span| !hits(span.start_byte, span.end_byte));
+        let mut covered = Vec::with_capacity(self.covered.len());
+        for interval in self.covered.drain(..) {
+            // Subtract every invalidating range from this interval.
+            let mut pieces = vec![interval];
+            for range in ranges {
+                let mut next = Vec::new();
+                for piece in pieces {
+                    if piece.end <= range.start || range.end <= piece.start {
+                        next.push(piece);
+                        continue;
+                    }
+                    if piece.start < range.start {
+                        next.push(piece.start..range.start);
+                    }
+                    if range.end < piece.end {
+                        next.push(range.end..piece.end);
+                    }
+                }
+                pieces = next;
+                if pieces.is_empty() {
+                    break;
+                }
+            }
+            covered.extend(pieces);
+        }
+        self.covered = covered;
+    }
+}
+
+/// A unit of background reparse work produced by
+/// [`IncrementalSession::apply_edit`]: the edited old tree to reparse
+/// from, the new source snapshot, and the versions involved.
+#[derive(Debug)]
+pub struct ReparseJob {
+    old_tree: Option<SyntaxTree>,
+    source: Arc<[u8]>,
+    base_version: u64,
+    target_version: u64,
+    viewport: Option<Range<usize>>,
+    timeout: Option<Duration>,
+    exact_changed_ranges: bool,
+}
+
+impl ReparseJob {
+    /// The buffer version of the source this job reparses *from* (the
+    /// previous committed/head version).
+    pub fn base_version(&self) -> u64 {
+        self.base_version
+    }
+
+    /// The buffer version of the source this job reparses *to*.
+    pub fn target_version(&self) -> u64 {
+        self.target_version
+    }
+
+    /// The source snapshot to parse.
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// Caps the parse at roughly `timeout` from when
+    /// [`run`](Self::run) starts: the progress callback stops the
+    /// parse past the deadline and `run` returns `None`. Returns
+    /// `self` for chaining.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Requests exact tree-to-tree changed ranges in the result
+    /// (tree-sitter's O(tree) changed-range walk), instead of the
+    /// default conservative whole-source invalidation. Exact ranges
+    /// preserve cached spans far from the edit; they cost roughly as
+    /// much as the incremental reparse itself on large files, so the
+    /// typing hot path should leave this off and let the viewport
+    /// refill on demand. Returns `self` for chaining.
+    pub fn with_exact_changed_ranges(mut self, exact: bool) -> Self {
+        self.exact_changed_ranges = exact;
+        self
+    }
+
+    /// Runs the reparse: checks `token` first, reparses incrementally
+    /// (or in full when falling back, see [`Parser::parse`]), computes
+    /// changed ranges against the edited old tree, and highlights the
+    /// requested viewport if one was set. Returns `None` when the
+    /// token was already cancelled or the parse was abandoned/failed;
+    /// the caller keeps displaying the previous tree in that case.
+    pub fn run(
+        &self,
+        parser: &mut Parser,
+        highlighter: &Highlighter,
+        token: &CancellationToken,
+    ) -> Option<ReparseResult> {
+        if token.is_cancelled() {
+            return None;
+        }
+        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
+        let mut should_continue =
+            || !token.is_cancelled() && deadline.is_none_or(|deadline| Instant::now() < deadline);
+        let fell_back_full_parse = self
+            .old_tree
+            .as_ref()
+            .map(|tree| tree.has_error())
+            .unwrap_or(true);
+        let tree = parser
+            .parse_cancellable(&self.source, self.old_tree.as_ref(), &mut should_continue)
+            .ok()?;
+        let changed_ranges = match (&self.old_tree, self.exact_changed_ranges) {
+            (Some(old_tree), true) => old_tree.changed_ranges(&tree),
+            // Default: conservative whole-source invalidation. The
+            // commit path drops cached spans in these ranges and the
+            // viewport refills on demand, which is cheaper than the
+            // O(tree) exact walk on every keystroke.
+            _ => std::iter::once(0..self.source.len()).collect(),
+        };
+        let viewport_spans = self
+            .viewport
+            .clone()
+            .map(|viewport| highlighter.highlight(&tree, &self.source, viewport));
+        Some(ReparseResult {
+            tree,
+            source: Arc::clone(&self.source),
+            base_version: self.base_version,
+            target_version: self.target_version,
+            changed_ranges,
+            fell_back_full_parse,
+            viewport: self.viewport.clone(),
+            viewport_spans,
+        })
+    }
+
+    /// Runs [`run`](Self::run) on a fresh background thread with its
+    /// own [`Parser`] and [`Highlighter`] built from `definition`
+    /// (both are per-thread objects; the tree and source snapshot move
+    /// with the job). The shell's executor can instead keep worker
+    /// threads with resident parsers and call `run` directly.
+    pub fn spawn(
+        self,
+        definition: LanguageDefinition,
+        token: CancellationToken,
+    ) -> std::thread::JoinHandle<Option<ReparseResult>> {
+        std::thread::spawn(move || {
+            let mut parser = definition.parser().ok()?;
+            let highlighter = definition.highlighter().ok()?;
+            self.run(&mut parser, &highlighter, &token)
+        })
+    }
+}
+
+/// The outcome of a completed [`ReparseJob::run`], ready to be
+/// committed (or dropped as stale) by [`IncrementalSession::commit`].
+#[derive(Debug)]
+pub struct ReparseResult {
+    tree: SyntaxTree,
+    source: Arc<[u8]>,
+    base_version: u64,
+    target_version: u64,
+    changed_ranges: Vec<Range<usize>>,
+    fell_back_full_parse: bool,
+    viewport: Option<Range<usize>>,
+    viewport_spans: Option<Vec<HighlightSpan>>,
+}
+
+impl ReparseResult {
+    /// The newly parsed tree.
+    pub fn tree(&self) -> &SyntaxTree {
+        &self.tree
+    }
+
+    /// The source snapshot this tree was parsed from.
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// Buffer version of the source before the job's edit(s).
+    pub fn base_version(&self) -> u64 {
+        self.base_version
+    }
+
+    /// Buffer version of the source this result describes.
+    pub fn target_version(&self) -> u64 {
+        self.target_version
+    }
+
+    /// Byte ranges (new-source coordinates) to invalidate in the
+    /// highlight cache: the exact tree-to-tree changed ranges when
+    /// the job requested them, otherwise the whole source
+    /// (conservative). Cached spans inside them must not be shown.
+    pub fn changed_ranges(&self) -> &[Range<usize>] {
+        &self.changed_ranges
+    }
+
+    /// Whether the parse fell back to a full parse because there was
+    /// no reusable error-free old tree (issue #128).
+    pub fn fell_back_full_parse(&self) -> bool {
+        self.fell_back_full_parse
+    }
+
+    /// Highlight spans for the job's viewport, if one was requested.
+    pub fn viewport_spans(&self) -> Option<&[HighlightSpan]> {
+        self.viewport_spans.as_deref()
+    }
+}
+
+/// Whether [`IncrementalSession::commit`] accepted a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// The result was newer than the committed tree and is now the
+    /// displayed tree; cache invalidation was applied.
+    Applied,
+    /// The result was not newer than the committed tree (a later
+    /// version already committed, or the same version committed
+    /// twice) and was dropped without touching session state.
+    StaleDropped,
+}
+
+/// Per-document syntax state: committed tree + edited head tree +
+/// highlight cache, with version-tagged background reparses.
+///
+/// Create with [`new`](Self::new), seed with
+/// [`parse_initial`](Self::parse_initial) (small documents / first
+/// paint) or an initial job from [`initial_job`](Self::initial_job)
+/// (background), then drive the edit → job → commit loop described in
+/// the module docs. Not `Sync`: like [`Parser`], a session is used
+/// from the foreground thread; background work happens inside jobs.
+#[derive(Clone)]
+pub struct IncrementalSession {
+    highlighter: Arc<Highlighter>,
+    committed_tree: Option<SyntaxTree>,
+    committed_source: Option<Arc<[u8]>>,
+    committed_version: Option<u64>,
+    // Head = committed state with every issued edit's InputEdit
+    // applied (but not yet reparsed). Jobs chain onto it so rapid
+    // typing builds one cumulative edited tree.
+    head_tree: Option<SyntaxTree>,
+    head_source: Option<Arc<[u8]>>,
+    head_version: Option<u64>,
+    cache: HighlightCache,
+}
+
+impl IncrementalSession {
+    /// Creates an empty session for `definition`'s grammar, compiling
+    /// its highlight query.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError`] if the highlight query does not compile.
+    pub fn new(definition: LanguageDefinition) -> Result<Self, SyntaxError> {
+        Ok(Self {
+            highlighter: Arc::new(definition.highlighter()?),
+            committed_tree: None,
+            committed_source: None,
+            committed_version: None,
+            head_tree: None,
+            head_source: None,
+            head_version: None,
+            cache: HighlightCache::new(),
+        })
+    }
+
+    /// The compiled [`Highlighter`] this session highlights with.
+    pub fn highlighter(&self) -> &Highlighter {
+        &self.highlighter
+    }
+
+    /// The last committed tree: the one highlighting and display use.
+    pub fn committed_tree(&self) -> Option<&SyntaxTree> {
+        self.committed_tree.as_ref()
+    }
+
+    /// The source snapshot the committed tree was parsed from.
+    pub fn committed_source(&self) -> Option<&[u8]> {
+        self.committed_source.as_deref()
+    }
+
+    /// Buffer version of the committed tree, if any.
+    pub fn committed_version(&self) -> Option<u64> {
+        self.committed_version
+    }
+
+    /// Newest buffer version an edit has been issued for, if any.
+    pub fn latest_version(&self) -> Option<u64> {
+        self.head_version
+    }
+
+    /// The highlight cache (spans + coverage for the committed tree).
+    pub fn cache(&self) -> &HighlightCache {
+        &self.cache
+    }
+
+    /// Parses `source` in full on the caller's thread and commits it
+    /// as both the committed tree and the edit head. For opening a
+    /// document on the foreground path; large documents should use
+    /// [`initial_job`](Self::initial_job) on a background thread via
+    /// [`ReparseJob::spawn`] instead. Resets the highlight cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError::ParseFailed`] if tree-sitter produces no
+    /// tree (does not happen for a successfully built parser).
+    pub fn parse_initial(
+        &mut self,
+        parser: &mut Parser,
+        source: Arc<[u8]>,
+        version: u64,
+    ) -> Result<(), SyntaxError> {
+        let job = self.initial_job(source, version);
+        let token = CancellationToken::new();
+        let result = job
+            .run(parser, &self.highlighter, &token)
+            .ok_or(SyntaxError::ParseFailed)?;
+        self.committed_version = None;
+        self.cache.clear();
+        self.commit(result);
+        Ok(())
+    }
+
+    /// A full-parse job for opening a document (no old tree to reuse).
+    /// Records `source` as the edit head so edits issued before the
+    /// job commits still chain correctly. Commit its result like any
+    /// other job.
+    pub fn initial_job(&mut self, source: Arc<[u8]>, version: u64) -> ReparseJob {
+        self.head_source = Some(Arc::clone(&source));
+        self.head_version = Some(version);
+        ReparseJob {
+            old_tree: None,
+            source,
+            base_version: version,
+            target_version: version,
+            viewport: None,
+            timeout: None,
+            exact_changed_ranges: false,
+        }
+    }
+
+    /// Records one buffer edit and returns its background reparse job.
+    ///
+    /// `edit` is expressed against the source at
+    /// [`latest_version`](Self::latest_version) (chaining onto any
+    /// still-uncommitted jobs), `new_source` is the full source after
+    /// the edit at buffer version `new_version`, and `viewport` is the
+    /// byte range to highlight in the job (typically the visible
+    /// lines). The highlight cache is invalidated around the edit
+    /// immediately, so spans served before the reparse lands are never
+    /// styled from the pre-edit text at post-edit offsets.
+    ///
+    /// The caller guarantees `new_source ==
+    /// edit.apply_to(previous_source)`; checking that here would cost
+    /// an O(source) pass per keystroke.
+    pub fn apply_edit(
+        &mut self,
+        edit: ByteEdit,
+        new_source: Arc<[u8]>,
+        new_version: u64,
+        viewport: Option<Range<usize>>,
+    ) -> ReparseJob {
+        let old_tree = self.head_tree.clone();
+        let old_source: Arc<[u8]> = self
+            .head_source
+            .clone()
+            .unwrap_or_else(|| Arc::from(&[][..]));
+        let base_version = self.head_version.unwrap_or(new_version);
+        let old_len = old_source.len();
+        // Apply the edit to the head tree clone so the job's reparse
+        // can reuse everything outside the edit (unless the head tree
+        // is broken, in which case Parser::parse falls back).
+        let edited_tree = old_tree.map(|mut tree| {
+            let input_edit = edit.input_edit(&old_source);
+            tree.edit(&input_edit);
+            tree
+        });
+        self.cache
+            .invalidate_for_edit(edit.clamped_range(old_len), edit.inserted().len());
+        self.head_tree = edited_tree.clone();
+        self.head_source = Some(Arc::clone(&new_source));
+        self.head_version = Some(new_version);
+        ReparseJob {
+            old_tree: edited_tree,
+            source: new_source,
+            base_version,
+            target_version: new_version,
+            viewport,
+            timeout: None,
+            exact_changed_ranges: false,
+        }
+    }
+
+    /// Commits a finished reparse if it is newer than the committed
+    /// tree. Stale results (older than, or equal to, the committed
+    /// version) are dropped untouched. On commit, cached spans in the
+    /// result's changed ranges are invalidated and viewport spans from
+    /// the job replace whatever was cached there.
+    pub fn commit(&mut self, result: ReparseResult) -> CommitOutcome {
+        if let Some(committed) = self.committed_version {
+            if result.target_version <= committed {
+                return CommitOutcome::StaleDropped;
+            }
+        }
+        self.cache.invalidate_ranges(&result.changed_ranges);
+        if let (Some(viewport), Some(spans)) = (result.viewport, result.viewport_spans.as_deref()) {
+            self.cache.insert_spans(spans);
+            self.cache.add_coverage(viewport);
+        }
+        // If this result is the edit head, rebase the head onto the
+        // clean committed tree so the next edit chains from here.
+        if self.head_version == Some(result.target_version) {
+            self.head_tree = Some(result.tree.clone());
+            self.head_source = Some(Arc::clone(&result.source));
+        }
+        self.committed_tree = Some(result.tree);
+        self.committed_source = Some(result.source);
+        self.committed_version = Some(result.target_version);
+        CommitOutcome::Applied
+    }
+
+    /// Highlights `range` of the committed source, filling cache gaps
+    /// from the committed tree and serving the rest from the cache.
+    /// Returns clipped, sorted spans. Empty when nothing has been
+    /// committed yet. Ranges clamp to the committed source.
+    pub fn highlight_viewport(&mut self, range: Range<usize>) -> Vec<HighlightSpan> {
+        let (Some(tree), Some(source)) = (&self.committed_tree, &self.committed_source) else {
+            return Vec::new();
+        };
+        let start = range.start.min(source.len());
+        let end = range.end.min(source.len());
+        if start >= end {
+            return Vec::new();
+        }
+        let gaps = self.cache.uncovered(start..end);
+        for gap in gaps {
+            let spans = self.highlighter.highlight(tree, source, gap.clone());
+            self.cache.insert_spans(&spans);
+            self.cache.add_coverage(gap);
+        }
+        self.cache.spans_in(start..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::LanguageRegistry;
+    use crate::Language;
+
+    fn rust_definition() -> LanguageDefinition {
+        LanguageRegistry::builtin()
+            .get(Language::Rust)
+            .copied()
+            .unwrap()
+    }
+
+    fn fresh_parser() -> Parser {
+        rust_definition().parser().unwrap()
+    }
+
+    fn session_with(source: &str) -> (IncrementalSession, Parser) {
+        let mut session = IncrementalSession::new(rust_definition()).unwrap();
+        let mut parser = fresh_parser();
+        session
+            .parse_initial(&mut parser, Arc::from(source.as_bytes()), 0)
+            .unwrap();
+        (session, parser)
+    }
+
+    fn invariants(cache: &HighlightCache) {
+        let mut previous_end = 0usize;
+        for span in cache.all() {
+            assert!(
+                span.start_byte >= previous_end,
+                "overlap/unsorted: {span:?}"
+            );
+            assert!(span.start_byte < span.end_byte, "empty span: {span:?}");
+            previous_end = span.end_byte;
+        }
+        let mut previous_end = 0usize;
+        for interval in cache.covered_ranges() {
+            assert!(
+                interval.start >= previous_end,
+                "coverage overlap: {interval:?}"
+            );
+            assert!(
+                interval.start < interval.end,
+                "empty coverage: {interval:?}"
+            );
+            previous_end = interval.end;
+        }
+    }
+
+    #[test]
+    fn byte_edit_applies_and_builds_input_edit() {
+        // Single-line replacement ("1" is at byte 20).
+        let old = b"fn main() { let x = 1; }";
+        let edit = ByteEdit::new(20..21, b"2".to_vec());
+        assert_eq!(edit.apply_to(old), b"fn main() { let x = 2; }");
+        let input = edit.input_edit(old);
+        assert_eq!(input.start_byte, 20);
+        assert_eq!(input.old_end_byte, 21);
+        assert_eq!(input.new_end_byte, 21);
+        assert_eq!(input.start_position, tree_sitter::Point::new(0, 20));
+        assert_eq!(input.new_end_position, tree_sitter::Point::new(0, 21));
+
+        // Multi-line insertion: rows/columns track \n bytes.
+        let old = b"a\nb";
+        let edit = ByteEdit::new(2..2, b"x\ny".to_vec());
+        let input = edit.input_edit(old);
+        assert_eq!(input.start_position, tree_sitter::Point::new(1, 0));
+        assert_eq!(input.old_end_position, tree_sitter::Point::new(1, 0));
+        assert_eq!(input.new_end_position, tree_sitter::Point::new(2, 1));
+        assert_eq!(edit.new_range(old.len()), 2..5);
+        assert_eq!(edit.delta_len(old.len()), 3);
+
+        // Deletion and clamping past EOF (never panics).
+        let edit = ByteEdit::new(1..999, Vec::new());
+        assert_eq!(edit.apply_to(b"abc"), b"a");
+        assert_eq!(edit.clamped_range(3), 1..3);
+        assert_eq!(edit.delta_len(3), -2);
+    }
+
+    #[test]
+    fn byte_edit_from_char_edit_matches_buffer_edits() {
+        // Drive a real kestrel-buffer through the same edit the shell
+        // would, and check the char->byte translation agrees with the
+        // buffer's own index, including multi-byte characters.
+        let mut buffer = kestrel_buffer::Buffer::from_text("let café = 1;\nlet x = 2;");
+        let old_source = buffer.text();
+        let expected_byte_start = buffer.char_to_byte(9);
+        let edit = ByteEdit::from_char_edit(old_source.as_bytes(), 9..10, b"42");
+        buffer.replace(9..10, "42");
+        assert_eq!(
+            edit.apply_to(old_source.as_bytes()),
+            buffer.text().as_bytes()
+        );
+        assert_eq!(edit.range().start, expected_byte_start);
+    }
+
+    #[test]
+    fn cancellation_token_is_shared_and_idempotent() {
+        let token = CancellationToken::new();
+        let clone = token.clone();
+        assert!(!token.is_cancelled());
+        clone.cancel();
+        clone.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn apply_edit_then_run_matches_fresh_parse_and_highlight() {
+        let source = "fn main() { let x = 1; }";
+        let (mut session, mut parser) = session_with(source);
+        let edit = ByteEdit::new(20..21, b"2".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&new_source), 1, Some(0..new_source.len()));
+        let token = CancellationToken::new();
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert!(
+            !result.fell_back_full_parse(),
+            "clean old tree must stay incremental"
+        );
+        let fresh = parser.parse(&new_source, None).unwrap();
+        assert_eq!(result.tree().to_sexp(), fresh.to_sexp());
+        assert_eq!(session.commit(result), CommitOutcome::Applied);
+        assert_eq!(session.committed_version(), Some(1));
+        invariants(session.cache());
+        // Viewport spans committed by the job equal a fresh highlight.
+        let expected = session.highlighter().highlight_all(
+            session.committed_tree().unwrap(),
+            session.committed_source().unwrap(),
+        );
+        assert_eq!(session.cache().spans_in(0..new_source.len()), expected);
+    }
+
+    #[test]
+    fn broken_old_tree_falls_back_but_matches_fresh() {
+        // The #128 minimized case driven through a session.
+        let source = "\"\"[0[\"f]] (";
+        let (mut session, mut parser) = session_with(source);
+        assert!(session.committed_tree().unwrap().has_error());
+        let edit = ByteEdit::new(10..11, b"\"".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&new_source), 1, None);
+        let token = CancellationToken::new();
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert!(result.fell_back_full_parse());
+        let fresh = parser.parse(&new_source, None).unwrap();
+        assert_eq!(result.tree().to_sexp(), fresh.to_sexp());
+        assert_eq!(session.commit(result), CommitOutcome::Applied);
+        assert_eq!(session.committed_source().unwrap(), &new_source[..]);
+    }
+
+    #[test]
+    fn stale_results_are_dropped_newer_ones_applied() {
+        let source = "let a = 1;";
+        let (mut session, mut parser) = session_with(source);
+        // Two jobs in flight: v1 then v2 (chained edits).
+        let edit1 = ByteEdit::new(8..9, b"2".to_vec());
+        let src1: Arc<[u8]> = Arc::from(edit1.apply_to(source.as_bytes()).as_slice());
+        let job1 = session.apply_edit(edit1, Arc::clone(&src1), 1, None);
+        let edit2 = ByteEdit::new(8..9, b"3".to_vec());
+        let src2: Arc<[u8]> = Arc::from(edit2.apply_to(&src1).as_slice());
+        let job2 = session.apply_edit(edit2, Arc::clone(&src2), 2, None);
+        let token = CancellationToken::new();
+        let result2 = job2
+            .run(&mut parser, session.highlighter(), &token)
+            .unwrap();
+        let result1 = job1
+            .run(&mut parser, session.highlighter(), &token)
+            .unwrap();
+        // Newer commits first; the older result arriving later is stale.
+        assert_eq!(session.commit(result2), CommitOutcome::Applied);
+        assert_eq!(session.commit(result1), CommitOutcome::StaleDropped);
+        assert_eq!(session.committed_version(), Some(2));
+        assert_eq!(session.committed_source().unwrap(), &src2[..]);
+        let fresh = parser.parse(&src2, None).unwrap();
+        assert_eq!(session.committed_tree().unwrap().to_sexp(), fresh.to_sexp());
+    }
+
+    #[test]
+    fn exact_changed_ranges_are_opt_in_and_cover_the_edit() {
+        let source = "fn main() { let x = 1; }";
+        let (mut session, mut parser) = session_with(source);
+        // Structure-changing edit (literal -> call): exact changed
+        // ranges are structural, so a same-shape 1 -> 2 edit would
+        // legitimately report none.
+        let edit = ByteEdit::new(20..21, b"foo(2)".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let token = CancellationToken::new();
+        // Default: conservative whole-source invalidation.
+        let job = session.apply_edit(edit.clone(), Arc::clone(&new_source), 1, None);
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert_eq!(result.changed_ranges().len(), 1);
+        assert_eq!(result.changed_ranges()[0], 0..new_source.len());
+        // Opt-in exact ranges on a fresh session: non-empty, covering
+        // the edit, and not the whole source for this localized edit.
+        let (mut session, mut parser) = session_with(source);
+        let job = session
+            .apply_edit(edit, Arc::clone(&new_source), 1, None)
+            .with_exact_changed_ranges(true);
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert!(!result.changed_ranges().is_empty());
+        assert!(result
+            .changed_ranges()
+            .iter()
+            .any(|range| range.start <= 20 && 26 <= range.end));
+        assert!(
+            !(result.changed_ranges().len() == 1
+                && result.changed_ranges()[0] == (0..new_source.len()))
+        );
+    }
+
+    #[test]
+    fn cancelled_job_produces_no_result() {
+        let source = "let a = 1;";
+        let (mut session, mut parser) = session_with(source);
+        let edit = ByteEdit::new(8..9, b"2".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, new_source, 1, None);
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(job
+            .run(&mut parser, session.highlighter(), &token)
+            .is_none());
+        assert_eq!(session.committed_version(), Some(0), "nothing committed");
+    }
+
+    #[test]
+    fn spawn_runs_the_job_on_a_background_thread() {
+        let source = "fn f() { let x = 1; }";
+        let (mut session, mut parser) = session_with(source);
+        let edit = ByteEdit::new(17..18, b"2".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&new_source), 1, Some(0..5));
+        let handle = job.spawn(rust_definition(), CancellationToken::new());
+        let result = handle
+            .join()
+            .unwrap()
+            .expect("background reparse must succeed");
+        let fresh = parser.parse(&new_source, None).unwrap();
+        assert_eq!(result.tree().to_sexp(), fresh.to_sexp());
+        assert_eq!(session.commit(result), CommitOutcome::Applied);
+    }
+
+    #[test]
+    fn highlight_viewport_fills_gaps_and_survives_edits() {
+        let source = "fn main() { let x = 1; let y = \"s\"; }";
+        let (mut session, mut parser) = session_with(source);
+        let spans = session.highlight_viewport(0..source.len());
+        assert!(!spans.is_empty());
+        assert!(session.cache().covers(0..source.len()));
+        invariants(session.cache());
+
+        // Edit the literal 1 -> 42; cached spans before the edit stay,
+        // the edited span is invalidated and rehighlighted correctly.
+        let at = source.find("= 1").unwrap() + 2;
+        let edit = ByteEdit::new(at..at + 1, b"42".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&new_source), 1, None);
+        let token = CancellationToken::new();
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert_eq!(session.commit(result), CommitOutcome::Applied);
+        let spans = session.highlight_viewport(0..new_source.len());
+        let fresh_tree = parser.parse(&new_source, None).unwrap();
+        let expected = session
+            .highlighter()
+            .highlight_all(&fresh_tree, &new_source);
+        assert_eq!(spans, expected);
+        let number = spans
+            .iter()
+            .find(|span| {
+                span.contains_byte(new_source.windows(2).position(|w| w == b"42").unwrap())
+            })
+            .expect("edited number must be highlighted");
+        assert_eq!(number.scope, crate::Scope::Number);
+        invariants(session.cache());
+    }
+
+    #[test]
+    fn cache_edit_invalidation_shifts_and_drops() {
+        use crate::Scope;
+        let mut cache = HighlightCache::new();
+        cache.insert_spans(&[
+            HighlightSpan::new(0, 3, Scope::Keyword),
+            HighlightSpan::new(4, 5, Scope::Number),
+            HighlightSpan::new(10, 14, Scope::String),
+        ]);
+        cache.add_coverage(0..20);
+        // Replace byte 4..5 ("1") with "42": number span touching the
+        // edit drops, string span after it shifts by +1, keyword stays.
+        cache.invalidate_for_edit(4..5, 2);
+        let spans: Vec<(usize, usize, Scope)> = cache
+            .all()
+            .iter()
+            .map(|s| (s.start_byte, s.end_byte, s.scope))
+            .collect();
+        assert_eq!(spans, vec![(0, 3, Scope::Keyword), (11, 15, Scope::String)]);
+        // Coverage keeps [0,4) and the shifted tail [6,21).
+        assert_eq!(cache.covered_ranges(), &[0..4, 6..21]);
+        assert!(cache.covers(0..4));
+        assert!(!cache.covers(0..20));
+        assert_eq!(cache.uncovered(0..20), vec![4..6]);
+        invariants(&cache);
+    }
+
+    #[test]
+    fn cache_changed_range_invalidation_cuts_spans_and_coverage() {
+        use crate::Scope;
+        let mut cache = HighlightCache::new();
+        cache.insert_spans(&[
+            HighlightSpan::new(0, 3, Scope::Keyword),
+            HighlightSpan::new(4, 5, Scope::Number),
+            HighlightSpan::new(10, 14, Scope::String),
+        ]);
+        cache.add_coverage(0..20);
+        cache.invalidate_ranges(&std::iter::once(3..10).collect::<Vec<_>>());
+        // Keyword ends at the range start (touching) and drops; the
+        // string starts at the range end (touching) and drops too.
+        assert!(cache.is_empty());
+        assert_eq!(cache.covered_ranges(), &[0..3, 10..20]);
+        invariants(&cache);
+    }
+
+    #[test]
+    fn cache_insert_replaces_overlaps_and_coalesces() {
+        use crate::Scope;
+        let mut cache = HighlightCache::new();
+        cache.insert_spans(&[HighlightSpan::new(0, 10, Scope::String)]);
+        cache.insert_spans(&[HighlightSpan::new(3, 5, Scope::StringEscape)]);
+        let spans: Vec<(usize, usize, Scope)> = cache
+            .all()
+            .iter()
+            .map(|s| (s.start_byte, s.end_byte, s.scope))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (0, 3, Scope::String),
+                (3, 5, Scope::StringEscape),
+                (5, 10, Scope::String),
+            ]
+        );
+        // Adjacent same-scope spans coalesce.
+        cache.insert_spans(&[HighlightSpan::new(10, 12, Scope::String)]);
+        assert_eq!(cache.all().last().unwrap().end_byte, 12);
+        invariants(&cache);
+    }
+
+    mod proptest_cases {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn soup() -> impl Strategy<Value = Vec<u8>> {
+            prop::collection::vec(
+                prop::sample::select(vec![
+                    b'f', b'n', b'l', b'e', b't', b' ', b'(', b')', b'{', b'}', b';', b'"', b'0',
+                    b'1', b'\n', b'x', b'=', b'/', b'#', b'[', b']',
+                ]),
+                0..80,
+            )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            /// A sequence of edits driven through the session (each
+            /// job run and committed in version order) must end at
+            /// exactly the fresh-parse tree and highlighting of the
+            /// final text — the session-level form of the #128
+            /// invariant, including fallback behaviour.
+            #[test]
+            fn edit_sequence_matches_fresh(
+                seed_text in soup(),
+                edits in prop::collection::vec((0..40usize, 0..4usize, 0..10usize), 0..5),
+            ) {
+                let initial = String::from_utf8(seed_text).unwrap();
+                let (mut session, mut parser) = session_with(&initial);
+                let token = CancellationToken::new();
+                let mut current = initial.clone();
+                for (version, (start_seed, remove_len, ins_seed)) in
+                    edits.iter().enumerate()
+                {
+                    if current.is_empty() {
+                        break;
+                    }
+                    let start = start_seed % (current.len() + 1);
+                    let end = (start + (remove_len % 5)).min(current.len());
+                    if !current.is_char_boundary(start) || !current.is_char_boundary(end) {
+                        continue;
+                    }
+                    const INSERT_ALPHABET: &[u8] = b"fnletx01\"()[] \n";
+                    let inserted: Vec<u8> = (0..(ins_seed % 6))
+                        .map(|i| INSERT_ALPHABET[(ins_seed + i * 7) % INSERT_ALPHABET.len()])
+                        .collect();
+                    let edit = ByteEdit::new(start..end, inserted);
+                    let new_bytes = edit.apply_to(current.as_bytes());
+                    let new_source: Arc<[u8]> = Arc::from(new_bytes.as_slice());
+                    let job = session.apply_edit(
+                        edit,
+                        Arc::clone(&new_source),
+                        (version + 1) as u64,
+                        None,
+                    );
+                    let result = job
+                        .run(&mut parser, session.highlighter(), &token)
+                        .expect("reparse must succeed");
+                    prop_assert_eq!(session.commit(result), CommitOutcome::Applied);
+                    current = String::from_utf8(new_bytes).unwrap();
+                }
+                let fresh = parser.parse_str(&current, None).unwrap();
+                let committed = session.committed_tree().expect("initial parse commits");
+                prop_assert_eq!(committed.to_sexp(), fresh.to_sexp());
+                prop_assert_eq!(
+                    session.highlighter().highlight_all(committed, current.as_bytes()),
+                    session.highlighter().highlight_all(&fresh, current.as_bytes())
+                );
+                // Viewport highlighting through the cache agrees too.
+                let via_cache = session.highlight_viewport(0..current.len());
+                prop_assert_eq!(via_cache, session.highlighter().highlight_all(&fresh, current.as_bytes()));
+            }
+        }
+    }
+}

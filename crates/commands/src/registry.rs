@@ -202,7 +202,11 @@ impl CommandRegistry {
     /// Creates a registry pre-populated with Kestrel's built-in commands.
     ///
     /// These ids are the defaults the default keymap
-    /// ([`crate::Keymap::with_defaults`]) binds against.
+    /// ([`crate::Keymap::with_defaults`], asset
+    /// `assets/keymaps/default.json`) binds against — with one
+    /// exception: `vim.toNormalMode` is bound by the Vim layer
+    /// (asset `assets/keymaps/vim.json`), which only applies when
+    /// Vim mode is on.
     pub fn with_defaults() -> Self {
         let mut registry = Self::new();
         for command in [
@@ -219,6 +223,41 @@ impl CommandRegistry {
                 "editor",
             ),
             Command::new("workbench.toggleTerminal", "Toggle Terminal", "terminal"),
+            // Additions for the default keymap (issue #53): every command
+            // below has a binding in `assets/keymaps/default.json`, except
+            // `vim.toNormalMode`, which is bound by the Vim layer
+            // (`assets/keymaps/vim.json`). Raw text input (typing, cut /
+            // copy / paste) deliberately has no command here: UIKit and
+            // the Vim engine own those keys, and binding them at this
+            // layer would double-handle them.
+            Command::new("editor.findNext", "Find Next", "editor"),
+            Command::new("editor.findPrevious", "Find Previous", "editor"),
+            Command::new("editor.replace", "Find and Replace", "editor"),
+            Command::new("editor.goToLine", "Go to Line…", "editor"),
+            Command::new("editor.selectAll", "Select All", "editor"),
+            Command::new("editor.addCursorBelow", "Add Cursor Below", "editor"),
+            Command::new("editor.addCursorAbove", "Add Cursor Above", "editor"),
+            Command::new(
+                "editor.selectAllOccurrences",
+                "Select All Occurrences",
+                "editor",
+            )
+            .with_description("Select every occurrence of the current word"),
+            Command::new("editor.formatDocument", "Format Document", "editor"),
+            Command::new("editor.toggleLineComment", "Toggle Line Comment", "editor"),
+            Command::new("editor.saveAll", "Save All", "file"),
+            Command::new("file.new", "New File", "file"),
+            Command::new("workbench.closeTab", "Close Tab", "workbench"),
+            Command::new("workbench.nextTab", "Next Tab", "workbench"),
+            Command::new("workbench.previousTab", "Previous Tab", "workbench"),
+            Command::new("workbench.showSettings", "Show Settings", "workbench"),
+            Command::new("workbench.toggleWordWrap", "Toggle Word Wrap", "workbench"),
+            Command::new("tasks.run", "Run Current Task", "tasks")
+                .with_description("Build and run the current file's task"),
+            Command::new("vim.toggleMode", "Toggle Vim Mode", "vim")
+                .with_description("Toggle modal Vim editing"),
+            Command::new("vim.toNormalMode", "Vim: Enter Normal Mode", "vim")
+                .with_description("Leave insert, visual or replace mode for normal mode"),
         ] {
             registry
                 .register(command)

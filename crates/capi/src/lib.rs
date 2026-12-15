@@ -17,6 +17,8 @@
 //! - Handles are opaque pointers from [`kestrel_buffer_new`], released with
 //!   [`kestrel_buffer_free`]. Freeing null is a no-op returning `Ok` (the C
 //!   `free(NULL)` convention).
+//! - The editor surface (open / commands / marked text / frame / event
+//!   queue) lives in [`editor`]; its exports follow the same contract.
 //!
 //! # Example
 //!
@@ -41,6 +43,8 @@
 //! ```
 //!
 //! Every pointer-taking function below is `unsafe` and documents its contract.
+
+pub mod editor;
 
 use kestrel_buffer::Buffer;
 use std::ffi::{c_char, CStr};
@@ -69,12 +73,14 @@ pub enum KestrelStatus {
     /// An argument combination is invalid (e.g. a null out-pointer, or a
     /// forged string slice with a null pointer but non-zero length).
     InvalidArgument = 6,
+    /// The polled event queue was empty (see `kestrel_editor_next_event`).
+    NoEvent = 7,
 }
 
 impl KestrelStatus {
     /// All variants, in discriminant order. Useful for exhaustive mapping in
     /// the shell and for tests of ABI stability.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Ok,
         Self::NullHandle,
         Self::NullString,
@@ -82,6 +88,7 @@ impl KestrelStatus {
         Self::OutOfRange,
         Self::Panic,
         Self::InvalidArgument,
+        Self::NoEvent,
     ];
 
     /// Whether the call succeeded.
@@ -132,6 +139,7 @@ impl KestrelStatus {
             4 => Some(Self::OutOfRange),
             5 => Some(Self::Panic),
             6 => Some(Self::InvalidArgument),
+            7 => Some(Self::NoEvent),
             _ => None,
         }
     }
@@ -173,13 +181,13 @@ pub struct KestrelBuffer(Buffer);
 // ---------------------------------------------------------------------------
 
 /// Runs `f`, mapping a panic to [`KestrelStatus::Panic`].
-fn guard<T>(f: impl FnOnce() -> T) -> Result<T, KestrelStatus> {
+pub(crate) fn guard<T>(f: impl FnOnce() -> T) -> Result<T, KestrelStatus> {
     catch_unwind(AssertUnwindSafe(f)).map_err(|_| KestrelStatus::Panic)
 }
 
 /// Runs a status-returning body, mapping a panic to
 /// [`KestrelStatus::Panic`].
-fn guard_status(f: impl FnOnce() -> KestrelStatus) -> KestrelStatus {
+pub(crate) fn guard_status(f: impl FnOnce() -> KestrelStatus) -> KestrelStatus {
     guard(f).unwrap_or(KestrelStatus::Panic)
 }
 
@@ -204,7 +212,7 @@ fn insert_checked(buf: &mut Buffer, char_idx: usize, bytes: &[u8]) -> KestrelSta
 }
 
 /// Copies the whole buffer into a fresh core-owned allocation.
-fn text_checked(buf: &Buffer) -> KestrelString {
+pub(crate) fn text_checked(buf: &Buffer) -> KestrelString {
     let boxed: Box<[u8]> = buf.text().into_bytes().into_boxed_slice();
     let len = boxed.len();
     let ptr = boxed.as_ptr().cast::<c_char>();
@@ -327,7 +335,7 @@ fn buffer_text_impl(buf: *const KestrelBuffer, out: *mut KestrelString) -> Kestr
     KestrelStatus::Ok
 }
 
-fn string_free_impl(s: *const KestrelString) -> KestrelStatus {
+pub(crate) fn string_free_impl(s: *const KestrelString) -> KestrelStatus {
     if s.is_null() {
         // free(NULL) convention, mirroring kestrel_buffer_free.
         return KestrelStatus::Ok;
@@ -659,6 +667,7 @@ mod tests {
             (KestrelStatus::OutOfRange, 4),
             (KestrelStatus::Panic, 5),
             (KestrelStatus::InvalidArgument, 6),
+            (KestrelStatus::NoEvent, 7),
         ];
         assert_eq!(KestrelStatus::ALL.len(), expected.len());
         for (status, code) in expected {
@@ -667,7 +676,7 @@ mod tests {
             assert_eq!(status.is_ok(), code == 0);
         }
         assert_eq!(KestrelStatus::from_i32(-1), None);
-        assert_eq!(KestrelStatus::from_i32(7), None);
+        assert_eq!(KestrelStatus::from_i32(8), None);
         assert_eq!(KestrelStatus::from_i32(i32::MAX), None);
     }
 

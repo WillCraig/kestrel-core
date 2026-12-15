@@ -304,6 +304,15 @@ impl Parser {
     /// Parses `source`, reusing `old_tree` for an incremental reparse when
     /// given. A `None` old tree means a full parse.
     ///
+    /// If `old_tree` contains `ERROR` (or `MISSING`) nodes, it is not
+    /// reused: tree-sitter resumes error recovery from the old tree's
+    /// parse stack, which can produce a different tree from a fresh
+    /// parse of the same text (issue #128). Falling back to a full parse
+    /// in that case keeps the invariant that an incremental reparse
+    /// always produces exactly the tree a fresh parse produces, at the
+    /// cost of a full parse only while the document is in a broken
+    /// state. Error-free old trees are always reused.
+    ///
     /// `source` may be arbitrary bytes, including invalid UTF-8: untrusted
     /// file contents must never panic the engine. Syntactically invalid
     /// input still yields a tree (with `ERROR` nodes); inspect it with
@@ -329,9 +338,47 @@ impl Parser {
         source: &[u8],
         old_tree: Option<&SyntaxTree>,
     ) -> Result<SyntaxTree, SyntaxError> {
+        let reusable = reusable_tree(old_tree);
         let tree = self
             .inner
-            .parse(source, old_tree.map(|tree| tree.tree_sitter_tree()))
+            .parse(source, reusable.map(|tree| tree.tree_sitter_tree()))
+            .ok_or(SyntaxError::ParseFailed)?;
+        Ok(SyntaxTree { inner: tree })
+    }
+
+    /// Like [`Parser::parse`], but polls `should_continue` from
+    /// tree-sitter's parse-progress callback and abandons the parse
+    /// (returning [`SyntaxError::ParseFailed`]) as soon as it returns
+    /// `false`. Background reparses pass a cancellation-token check
+    /// (and optional deadline) here so superseded work stops instead
+    /// of running to completion (see `crate::incremental`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError::ParseFailed`] if tree-sitter produces no
+    /// tree, including when `should_continue` stops the parse.
+    pub fn parse_cancellable(
+        &mut self,
+        source: &[u8],
+        old_tree: Option<&SyntaxTree>,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) -> Result<SyntaxTree, SyntaxError> {
+        let reusable = reusable_tree(old_tree);
+        let mut input_callback = |byte_offset: usize, _position: tree_sitter::Point| -> &[u8] {
+            source.get(byte_offset..).unwrap_or(&[])
+        };
+        // tree-sitter 0.25's progress callback returns true to *stop*
+        // the parse, so invert `should_continue` here to keep this
+        // API's meaning natural.
+        let mut progress = |_state: &tree_sitter::ParseState| !should_continue();
+        let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+        let tree = self
+            .inner
+            .parse_with_options(
+                &mut input_callback,
+                reusable.map(|tree| tree.tree_sitter_tree()),
+                Some(options),
+            )
             .ok_or(SyntaxError::ParseFailed)?;
         Ok(SyntaxTree { inner: tree })
     }
@@ -346,13 +393,39 @@ impl Parser {
     }
 }
 
+/// The old tree to reuse for an incremental parse, if any. Issue
+/// #128: an old tree with `ERROR` (or `MISSING`) nodes must not be
+/// reused — tree-sitter would resume its error-recovery stack from
+/// that tree and can then produce a different tree than a fresh parse
+/// of the same text (same S-expression and highlighting are part of
+/// the contract callers rely on). A full parse is slower, but only
+/// broken documents pay it, and only until an edit makes the document
+/// parse cleanly again. Error-free trees are always reused.
+fn reusable_tree(old_tree: Option<&SyntaxTree>) -> Option<&SyntaxTree> {
+    old_tree.filter(|tree| !tree.has_error())
+}
+
 /// An owned parse tree.
 ///
 /// Keep the tree from the previous version of a document around, tell it
 /// about your edit with [`SyntaxTree::edit_for_replacement`], and pass it
 /// back to [`Parser::parse`] so tree-sitter can reuse unchanged subtrees.
+///
+/// Cloning is cheap (tree-sitter reference-counts the underlying tree),
+/// which lets callers fork an edited tree for a background reparse while
+/// keeping the committed tree for display.
+#[derive(Clone)]
 pub struct SyntaxTree {
     inner: tree_sitter::Tree,
+}
+
+impl fmt::Debug for SyntaxTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyntaxTree")
+            .field("len_bytes", &self.len_bytes())
+            .field("has_error", &self.has_error())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyntaxTree {
@@ -432,10 +505,28 @@ impl SyntaxTree {
     pub fn edit(&mut self, edit: &tree_sitter::InputEdit) {
         self.inner.edit(edit);
     }
+
+    /// Byte ranges of `other` (the newer tree) whose nodes differ from
+    /// this tree (the older tree), as reported by tree-sitter's changed
+    /// ranges. Ranges are in `other`'s source coordinates, sorted and
+    /// disjoint. This is the invalidation set for caches keyed by byte
+    /// range (highlight spans): anything outside these ranges rendered
+    /// identically in both trees.
+    ///
+    /// The edit(s) that produced `other` must have been applied to this
+    /// tree with [`SyntaxTree::edit`] or
+    /// [`SyntaxTree::edit_for_replacement`] before `other` was parsed
+    /// from it (the usual incremental flow).
+    pub fn changed_ranges(&self, other: &SyntaxTree) -> Vec<Range<usize>> {
+        self.inner
+            .changed_ranges(other.tree_sitter_tree())
+            .map(|range| range.start_byte..range.end_byte)
+            .collect()
+    }
 }
 
 /// Zero-based (row, byte-column) point at `byte` in `source`.
-fn point_at(source: &[u8], byte: usize) -> tree_sitter::Point {
+pub(crate) fn point_at(source: &[u8], byte: usize) -> tree_sitter::Point {
     let prefix = &source[..byte.min(source.len())];
     let row = prefix.iter().filter(|&&b| b == b'\n').count();
     let column = match prefix.iter().rposition(|&b| b == b'\n') {
@@ -447,7 +538,7 @@ fn point_at(source: &[u8], byte: usize) -> tree_sitter::Point {
 
 /// Advances `start` by the span of `inserted` (rows count `\n` bytes,
 /// columns are byte counts).
-fn advance_point(start: tree_sitter::Point, inserted: &[u8]) -> tree_sitter::Point {
+pub(crate) fn advance_point(start: tree_sitter::Point, inserted: &[u8]) -> tree_sitter::Point {
     let newlines = inserted.iter().filter(|&&b| b == b'\n').count();
     if newlines == 0 {
         tree_sitter::Point::new(start.row, start.column + inserted.len())
@@ -586,6 +677,86 @@ mod tests {
                 "highlight mismatch for {new_source:?}"
             );
         }
+    }
+
+    /// Regression tests for issue #128: edits applied to a tree that
+    /// already contains `ERROR` nodes used to produce a different tree
+    /// than a fresh parse (tree-sitter resumed the old error-recovery
+    /// stack and kept stale structure spanning the edit). The first
+    /// case is the minimized proptest failure from the issue: the
+    /// incremental tree kept nested `index_expression`s where a fresh
+    /// parse produces a flat `ERROR` of literals. The fallback in
+    /// [`Parser::parse`] must make every case match a fresh parse.
+    #[test]
+    fn incremental_reparse_after_error_matches_fresh_parse() {
+        let mut parser = rust_parser();
+        let highlighter = LanguageRegistry::builtin()
+            .highlighter(Language::Rust)
+            .unwrap();
+        let cases: &[(&str, Range<usize>, &str)] = &[
+            // Issue #128 minimized case: "(" replaced by '"' after an
+            // unterminated string/index expression.
+            ("\"\"[0[\"f]] (", 10..11, "\""),
+            // Insertion just past the end of the ERROR node (after
+            // trailing whitespace), still at the end of the old tree.
+            ("\"\"[0[\"f]]( ", 11..11, "\""),
+            // Edit inside the call wrapping the error, past the small
+            // inner ERROR node but before the MISSING node.
+            ("\"\"[0[\"f]]()", 10..10, "\""),
+            // Same family with an identifier base expression.
+            ("a[0[\"f]] (", 9..10, "\""),
+            // Edit that *fixes* the old error: the result must still be
+            // the fresh-parse tree (now error-free).
+            ("fn f() { let s = \"abc; }", 17..17, "\""),
+        ];
+        for (old_source, range, inserted) in cases {
+            let mut tree = parser.parse_str(old_source, None).unwrap();
+            assert!(
+                tree.has_error(),
+                "fixture must start broken: {old_source:?}"
+            );
+            tree.edit_for_replacement(old_source.as_bytes(), range.clone(), inserted.as_bytes());
+            let new_source = format!(
+                "{}{}{}",
+                &old_source[..range.start],
+                inserted,
+                &old_source[range.end..]
+            );
+            let incremental = parser.parse_str(&new_source, Some(&tree)).unwrap();
+            let fresh = parser.parse_str(&new_source, None).unwrap();
+            assert_eq!(
+                incremental.to_sexp(),
+                fresh.to_sexp(),
+                "old={old_source:?} range={range:?} inserted={inserted:?} new={new_source:?}"
+            );
+            assert_eq!(incremental.has_error(), fresh.has_error());
+            assert_eq!(
+                highlighter.highlight_all(&incremental, new_source.as_bytes()),
+                highlighter.highlight_all(&fresh, new_source.as_bytes()),
+                "highlight mismatch for {new_source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cancellable_matches_plain_parse_and_honours_stop() {
+        let mut parser = rust_parser();
+        // Error-recovery input exercised through the progress-callback
+        // path; parse_cancellable must produce the plain-parse tree.
+        let source = ")f#[]le xf1}(t= =1l)";
+        let mut always = || true;
+        let cancellable = parser
+            .parse_cancellable(source.as_bytes(), None, &mut always)
+            .unwrap();
+        let plain = parser.parse_str(source, None).unwrap();
+        assert_eq!(cancellable.to_sexp(), plain.to_sexp());
+
+        // A should_continue that refuses immediately stops a large
+        // parse instead of returning a tree.
+        let big = "fn f() { let x = compute(1, 2); }\n".repeat(20_000);
+        let mut never = || false;
+        let stopped = parser.parse_cancellable(big.as_bytes(), None, &mut never);
+        assert_eq!(stopped.map(|_| ()), Err(SyntaxError::ParseFailed));
     }
 
     // The inverted range below is the point of that assertion.

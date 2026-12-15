@@ -85,6 +85,15 @@ pub enum GitError {
     IndexWrite(String),
     /// Reading or writing a worktree file failed.
     Io(String),
+    /// A branch or reference name is not valid.
+    InvalidRefName(String),
+    /// The named branch or revision could not be found.
+    BranchNotFound(String),
+    /// A checkout would overwrite uncommitted changes at these
+    /// repository-relative paths.
+    CheckoutConflict(Vec<PathBuf>),
+    /// A reference transaction (create/delete/update) failed.
+    RefEdit(String),
 }
 
 impl fmt::Display for GitError {
@@ -117,6 +126,14 @@ impl fmt::Display for GitError {
             GitError::UnmergedEntries(m) => write!(f, "unmerged entries for: {m}"),
             GitError::IndexWrite(m) => write!(f, "failed to write index: {m}"),
             GitError::Io(m) => write!(f, "io error: {m}"),
+            GitError::InvalidRefName(m) => write!(f, "invalid branch or reference name: {m}"),
+            GitError::BranchNotFound(m) => write!(f, "branch or revision not found: {m}"),
+            GitError::CheckoutConflict(paths) => write!(
+                f,
+                "checkout would overwrite uncommitted changes in {} path(s)",
+                paths.len()
+            ),
+            GitError::RefEdit(m) => write!(f, "reference update failed: {m}"),
         }
     }
 }
@@ -145,6 +162,10 @@ impl std::error::Error for GitError {
             | GitError::UnmergedEntries(_)
             | GitError::IndexWrite(_)
             | GitError::Io(_) => None,
+            GitError::InvalidRefName(_)
+            | GitError::BranchNotFound(_)
+            | GitError::CheckoutConflict(_)
+            | GitError::RefEdit(_) => None,
         }
     }
 }
@@ -393,7 +414,7 @@ impl Repository {
 
     /// Count commits reachable from `tip`, optionally pruning the walk at
     /// (and excluding) `prune`.
-    fn count_commits(
+    pub(crate) fn count_commits(
         &self,
         tip: gix::hash::ObjectId,
         prune: Option<gix::hash::ObjectId>,

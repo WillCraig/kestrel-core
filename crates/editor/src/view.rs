@@ -631,7 +631,12 @@ impl Editor {
     pub(crate) fn collect_lines(&self, first: usize, end: usize) -> Vec<String> {
         let end = end.min(self.buffer.line_count());
         let first = first.min(end);
-        (first..end).map(|i| self.buffer.line(i)).collect()
+        // One streaming pass instead of a rope seek + allocation per
+        // line (the cold wrap-map build collects the whole buffer).
+        let mut lines = Vec::with_capacity(end.saturating_sub(first));
+        self.buffer
+            .for_each_line_in_range(first..end, |line| lines.push(line.to_owned()));
+        lines
     }
 
     /// (Re)builds the wrap map at `text_width` points (the viewport

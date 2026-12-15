@@ -393,7 +393,9 @@ pub enum Response {
     Exit {
         /// Id of the originating request/session.
         id: u64,
-        /// Process exit code (0 = success by convention).
+        /// Process exit code (0 = success by convention). A process
+        /// terminated by a signal reports the shell convention
+        /// `128 + signo` (e.g. 137 for SIGKILL).
         code: i32,
     },
     /// Terminal failure for any request.
