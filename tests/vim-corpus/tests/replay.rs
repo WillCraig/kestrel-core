@@ -748,6 +748,15 @@ fn replay_plugin_category(category: &str) -> usize {
 }
 
 #[test]
+fn commentary_live() {
+    let checked = replay_plugin_category("commentary");
+    assert!(
+        checked >= 10,
+        "expected the commentary cases to replay live, checked {checked}"
+    );
+}
+
+#[test]
 fn argtextobj_live() {
     let checked = replay_plugin_category("argtextobj");
     assert!(
