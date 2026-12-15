@@ -943,3 +943,189 @@ fn replace_enter_splits_line() {
     assert_eq!(s.text(), "abcd\nefgh\n", "plain <CR> is a motion");
     assert_eq!(s.cursor(), 5);
 }
+
+#[test]
+fn visual_replace_char_replaces_selection() {
+    // Regression (#725, Vim 9.1 oracle): visual `r{char}` replaces
+    // every selected character (newlines skipped), exits Visual,
+    // parks at the selection start, and dot-repeats.
+    let mut s = st("abcd\n");
+    s.feed("vllrX");
+    assert_eq!(s.text(), "XXXd\n");
+    assert_eq!(s.cursor(), 0);
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = st("abcd\n");
+    s.feed("VllrX");
+    assert_eq!(s.text(), "XXXX\n");
+    assert_eq!(s.cursor(), 0);
+
+    let mut s = st("aa\nbb\n");
+    s.feed("<C-v>jlrX");
+    assert_eq!(s.text(), "XX\nXX\n");
+    assert_eq!(s.cursor(), 0);
+
+    // A selection spanning lines never replaces the newline.
+    let mut s = st("ab\ncd\nef\n");
+    s.feed("vjrX");
+    assert_eq!(s.text(), "XX\nXd\nef\n");
+
+    // Dot-repeat replays the same-shaped selection on the next line.
+    let mut s = st("ab\ncd\nef\n");
+    s.feed("vllrXj.");
+    assert_eq!(s.text(), "XX\nXX\nef\n");
+    assert_eq!(s.cursor(), 3);
+
+    // One undo restores the whole replacement.
+    let mut s = st("abcd\n");
+    s.feed("vllrXu");
+    assert_eq!(s.text(), "abcd\n");
+
+    // Esc cancels the pending char and stays Visual (mirrors the
+    // visual-surround pending behaviour); the selection is still
+    // live for a later `r{char}`.
+    let mut s = st("abcd\n");
+    s.feed("vlr<Esc>");
+    assert_eq!(s.text(), "abcd\n");
+    assert_eq!(s.mode(), Mode::Visual);
+    s.feed("lrX");
+    assert_eq!(s.text(), "XXXd\n");
+
+    // Backward and multi-line charwise shapes dot-repeat from the
+    // selection start, like Vim's visual repeat.
+    let mut s = st("abcd\nefgh\nijkl\n");
+    s.feed("llvhhrXj.");
+    assert_eq!(s.text(), "XXXd\nXXXh\nijkl\n");
+
+    let mut s = st("ab\ncd\nef\ngh\n");
+    s.feed("vjrXj.");
+    assert_eq!(s.text(), "XX\nXX\nXf\ngh\n");
+
+    let mut s = st("abcd\nefgh\nijkl\nmnop\n");
+    s.feed("llvjhrXj.");
+    assert_eq!(s.text(), "abXX\nXXXX\nXXkl\nmnop\n");
+
+    let mut s = st("abcd\nefgh\nijkl\nmnop\n");
+    s.feed("vjllrXj.");
+    assert_eq!(s.text(), "XXXX\nXXXX\nXXXl\nmnop\n");
+
+    // Linewise dot-repeat repeats the same number of lines, in
+    // either direction.
+    let mut s = st("abcd\nefgh\nijkl\nmno\n");
+    s.feed("VjrXj.");
+    assert_eq!(s.text(), "XXXX\nXXXX\nXXXX\nmno\n");
+
+    let mut s = st("abcd\nefgh\nijkl\nmnop\n");
+    s.feed("jVkrXj.");
+    assert_eq!(s.text(), "XXXX\nXXXX\nXXXX\nmnop\n");
+
+    // Blockwise dot-repeat repeats rows x cols from any anchor
+    // corner, and a `$`-block repeats to end-of-line per row.
+    let mut s = st("abcd\nefgh\nijkl\nmnop\nqrst\n");
+    s.feed("ll<C-v>jjhhrXjj.");
+    assert_eq!(s.text(), "XXXd\nXXXh\nXXXl\nXXXp\nXXXt\n");
+
+    let mut s = st("abcd\nefgh\nij\nklmn\nopqrst\n");
+    s.feed("<C-v>j$rXjj.");
+    assert_eq!(s.text(), "XXXX\nXXXX\nXX\nXXXX\nopqrst\n");
+
+    // The repeat is recorded even when the replace changed
+    // nothing (same char, or an empty line).
+    let mut s = st("Xbc\nefg\nijk\n");
+    s.feed("vrXj.");
+    assert_eq!(s.text(), "Xbc\nXfg\nijk\n");
+
+    let mut s = st("ab\n\ncd\nef\n");
+    s.feed("jVrXj.");
+    assert_eq!(s.text(), "ab\n\nXX\nef\n");
+
+    let mut s = st("ab\n\ncd\nef\n");
+    s.feed("jvrXj.");
+    assert_eq!(s.text(), "ab\n\nXd\nef\n");
+
+    // Multibyte chars are replaced per scalar, in both directions.
+    let mut s = st("éééé\nabcd\n");
+    s.feed("vllrX");
+    assert_eq!(s.text(), "XXXé\nabcd\n");
+
+    let mut s = st("abcd\nefgh\nijkl\n");
+    s.feed("vllréj.");
+    assert_eq!(s.text(), "éééd\néééh\nijkl\n");
+
+    let mut s = st("a中b中\nabcd\n");
+    s.feed("vllrX");
+    assert_eq!(s.text(), "XXX中\nabcd\n");
+
+    // CRLF terminators are never replaced (#639).
+    let mut s = st("ab\r\ncd\r\n");
+    s.feed("VrX");
+    assert_eq!(s.text(), "XX\r\ncd\r\n");
+
+    let mut s = st("ab\r\ncd\r\nef\r\n");
+    s.feed("vjrX");
+    assert_eq!(s.text(), "XX\r\nXd\r\nef\r\n");
+
+    // A count or register prefix before visual `r` is dropped.
+    let mut s = st("abcd\nefgh\n");
+    s.feed("vll2rXj.");
+    assert_eq!(s.text(), "XXXd\nXXXh\n");
+
+    let mut s = st("abcd\nefgh\n");
+    s.feed("\"avllrXj.");
+    assert_eq!(s.text(), "XXXd\nXXXh\n");
+
+    // An arrow key is not a replacement char: it cancels the
+    // pending `r` (selection stays), mirroring Normal mode.
+    let mut s = st("abcd\n");
+    s.feed("vlr<Right>");
+    assert_eq!(s.text(), "abcd\n");
+    assert_eq!(s.mode(), Mode::Visual);
+    s.feed("rX");
+    assert_eq!(s.text(), "XXcd\n");
+}
+
+#[test]
+fn visual_replace_enter_cr() {
+    // Regression (#725, #726/#797): visual `r<CR>` is data, not
+    // the `<CR>` motion. Charwise/linewise each selected char
+    // becomes a literal `'\r'`; blockwise splits the line at the
+    // segment end per row (segment deleted). Both exit Visual,
+    // are one undo, and dot-repeat.
+    let mut s = st("abcd\nefgh\nijkl\n");
+    s.feed("vllr<CR>j.");
+    assert_eq!(s.text(), "\r\r\rd\n\r\r\rh\nijkl\n");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = st("ab\ncd\nef\n");
+    s.feed("Vr<CR>j.");
+    assert_eq!(s.text(), "\r\r\n\r\r\nef\n");
+
+    let mut s = st("abcd\nefgh\n");
+    s.feed("vllr<CR>u");
+    assert_eq!(s.text(), "abcd\nefgh\n");
+
+    let mut s = st("abcd\nefgh\n");
+    s.feed("<C-v>lr<CR>");
+    assert_eq!(s.text(), "\ncd\nefgh\n");
+    assert_eq!(s.cursor(), 0);
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = st("ab\ncd\nef\n");
+    s.feed("<C-v>jlr<CR>");
+    assert_eq!(s.text(), "\n\n\n\nef\n");
+
+    let mut s = st("ab\ncd\nef\n");
+    s.feed("<C-v>jlr<CR>u");
+    assert_eq!(s.text(), "ab\ncd\nef\n");
+
+    // Normal-mode `r<CR>` still splits exactly once (#797) and
+    // plain `<CR>` in Visual (no pending `r`) is still a motion.
+    let mut s = st("abcd\n");
+    s.feed("lr<CR>");
+    assert_eq!(s.text(), "a\ncd\n");
+
+    let mut s = st("abcd\nefgh\n");
+    s.feed("vl<CR>");
+    assert_eq!(s.text(), "abcd\nefgh\n");
+    assert_eq!(s.mode(), Mode::Visual);
+}

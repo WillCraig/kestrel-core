@@ -3047,6 +3047,7 @@ impl VimState {
                 && !self.pending_register_name
                 && !self.pending_g
                 && !self.pending_visual_surround
+                && !self.pending_replace
                 && !self.pending_gs_visual =>
             {
                 Self::arrow_motion_char(key)
@@ -6230,6 +6231,22 @@ impl VimState {
             }
             return;
         }
+        // Pending visual replace char (`r{char}` in Visual, #725):
+        // any character key is the replacement; `<CR>` is data
+        // (`r<CR>`), not the `<CR>` motion below — this check must
+        // stay ahead of that arm, mirroring the Normal-mode
+        // pending-replace dispatch order documented at #726/#797.
+        // Other keys just clear the pending state, staying in
+        // visual (mirrors the surround pending above).
+        if self.pending_replace {
+            self.pending_replace = false;
+            match key {
+                Key::Char(c) => self.do_visual_replace(c),
+                Key::Enter => self.do_visual_replace_enter(),
+                _ => {}
+            }
+            return;
+        }
         if self.pending_gs_visual {
             self.pending_gs_visual = false;
             if key == Key::Char('a') {
@@ -6593,6 +6610,15 @@ impl VimState {
                 // selection start — good enough for replay fidelity
                 // on the common yank-then-visual-paste idiom.
                 self.do_visual_put();
+            }
+            'r' => {
+                // Visual `r{char}` (#725): replace every selected
+                // character with the awaited char. A count or
+                // register prefix has no meaning here; drop both so
+                // they cannot leak into the next command.
+                self.count = None;
+                let _ = self.take_register();
+                self.pending_replace = true;
             }
             ':' => {
                 // Vim prefills the visual range and records the
@@ -8372,6 +8398,133 @@ impl VimState {
         self.clamp_cursor();
     }
 
+    /// Visual `r{char}` (#725, Vim 9.1 oracle): replace every
+    /// selected character with `c` (newlines in the selection are
+    /// skipped, never replaced), exit Visual, and park the cursor
+    /// at the selection start. Unlike visual operators, `r` is
+    /// dot-repeatable in Vim (`|visual-repeat|`: the same amount
+    /// of text from the cursor), so normalize the selection shape
+    /// into a replayable body from its start corner — the cursor
+    /// lands there, and a later `.` replays that shape. Vim
+    /// records the repeat even when nothing actually changed
+    /// (replacing a char with itself, or an empty line), so the
+    /// body is recorded unconditionally; a shape with no
+    /// replayable body clears `last_change` rather than letting
+    /// `.` repeat a stale earlier change.
+    fn do_visual_replace(&mut self, c: char) {
+        let Some(v) = self.visual else { return };
+        let sel = v.selection(&self.text, self.cursor);
+        self.note_last_visual(&v);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
+        let dot_body = visual_replace_dot_body(&sel, &notation_char(c), &self.text);
+        let mut chars = to_chars(&self.text);
+        let mut changed = false;
+        for range in &sel.ranges {
+            for i in range.start..range.end.min(chars.len()) {
+                if chars[i] != '\n' && chars[i] != '\r' && chars[i] != c {
+                    chars[i] = c;
+                    changed = true;
+                }
+            }
+        }
+        self.visual = None;
+        self.mode = crate::Mode::Normal;
+        if changed {
+            let new_text: String = chars.into_iter().collect();
+            self.assign_text(new_text);
+            self.bump_text_version();
+            self.modified = true;
+            self.push_undo_snapshot_taken(pre);
+        }
+        self.last_change = dot_body.map(|body| DotChange {
+            prefix: String::new(),
+            count: None,
+            body,
+            insert: String::new(),
+            enter_insert: false,
+        });
+        self.cursor = sel.ranges.first().map_or(0, |r| r.start);
+        // Park the goal column at the selection start too, even
+        // after a `$` motion set it to EndOfLine: Vim resets
+        // `curswant` to the operator's start position, so a
+        // following `j`/`k` (or the cursor a dot-repeat starts
+        // from) stays in the parked column.
+        self.clamp_cursor();
+        self.motion_ctx.goal_column = GoalColumn::Column(col_of_char(&self.text, self.cursor));
+    }
+
+    /// Visual `r<CR>` (#725 with #726/#797): the unquoted `<CR>`
+    /// key is not a literal replacement char the way `r<CR>` is
+    /// data in Normal mode (where it splits once). Vim's
+    /// `op_replace` treats an unquoted CR/NL in Visual block mode
+    /// as a line split per row (the segment is deleted and the
+    /// remainder of the line starts a new line), while in
+    /// charwise/linewise mode each selected character becomes a
+    /// literal `'\r'`. A quoted CR (`<C-V><CR>`, a literal
+    /// `Char('\r')` key here) stays literal in every mode via
+    /// [`Self::do_visual_replace`].
+    fn do_visual_replace_enter(&mut self) {
+        let Some(v) = self.visual else { return };
+        if v.kind != VisualKind::Block {
+            self.do_visual_replace('\r');
+            return;
+        }
+        let sel = v.selection(&self.text, self.cursor);
+        self.note_last_visual(&v);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
+        let dot_body = visual_replace_dot_body(&sel, "<CR>", &self.text);
+        let chars = to_chars(&self.text);
+        // Rebuild: for each non-empty block segment, keep the text
+        // before it and its own line terminator as the inserted
+        // break, then resume at the segment end (the remainder of
+        // that line, terminator included, follows). Empty segments
+        // (short lines) contribute nothing, as in Vim.
+        let mut out: Vec<char> = Vec::with_capacity(chars.len());
+        let mut pos = 0usize;
+        let mut changed = false;
+        for range in &sel.ranges {
+            let s = range.start.min(chars.len());
+            let e = range.end.min(chars.len()).max(s);
+            if e <= s {
+                continue;
+            }
+            out.extend_from_slice(&chars[pos..s]);
+            let le = line_end(&chars, s);
+            if le > 0 && le < chars.len() && chars[le - 1] == '\r' && chars[le] == '\n' {
+                out.extend_from_slice(&['\r', '\n']);
+            } else {
+                out.push('\n');
+            }
+            pos = e;
+            changed = true;
+        }
+        out.extend_from_slice(&chars[pos.min(chars.len())..]);
+        self.visual = None;
+        self.mode = crate::Mode::Normal;
+        if changed {
+            let new_text: String = out.into_iter().collect();
+            self.assign_text(new_text);
+            self.bump_text_version();
+            self.modified = true;
+            self.push_undo_snapshot_taken(pre);
+        }
+        self.last_change = dot_body.map(|body| DotChange {
+            prefix: String::new(),
+            count: None,
+            body,
+            insert: String::new(),
+            enter_insert: false,
+        });
+        self.cursor = sel.ranges.first().map_or(0, |r| r.start);
+        // Park the goal column at the selection start too, even
+        // after a `$` motion set it to EndOfLine: Vim resets
+        // `curswant` to the operator's start position, so a
+        // following `j`/`k` (or the cursor a dot-repeat starts
+        // from) stays in the parked column.
+        self.clamp_cursor();
+        self.motion_ctx.goal_column = GoalColumn::Column(col_of_char(&self.text, self.cursor));
+    }
+
     fn do_undo(&mut self) {
         if let Some((text, cursor, seq)) = self.undo_stack.pop_back() {
             self.redo_stack
@@ -10079,6 +10232,76 @@ fn delete_word_before_cursor(buf: &mut String) {
 fn is_error_message(e: &VimEffect) -> bool {
     matches!(e, VimEffect::Message(m)
         if m.starts_with('E') && m.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// The dot-repeat body for a Visual `r{char}` (#725), normalized
+/// to the selection's start corner — where the cursor parks after
+/// the replace, and where Vim's visual repeat (`|visual-repeat|`)
+/// starts the repeated selection. `nc` is the replacement char in
+/// key notation (`<CR>` for the unquoted-Enter path). Shapes:
+/// linewise repeats the same number of lines (`V` + `j`s);
+/// charwise repeats the same span (`v` + `j`s + `l`/`h`s to the
+/// end column — `l` stops at end-of-line, so a short target line
+/// clips the replay the way Vim's repeat clips); blockwise
+/// repeats rows x cols (`<C-V>` + `j`s + `l`s), or to end-of-line
+/// on every row for a `$`-stretched block (`<C-V>` + `j`s + `$`).
+fn visual_replace_dot_body(
+    sel: &crate::visual::VisualSelection,
+    nc: &str,
+    text: &str,
+) -> Option<String> {
+    let chars = to_chars(text);
+    let len = chars.len();
+    match sel.kind {
+        crate::visual::VisualKind::Line => {
+            let r = sel.ranges.first()?;
+            let first = line_of(&chars, r.start.min(len));
+            let last = line_of(&chars, r.end.min(len));
+            let lines = last.saturating_sub(first) + 1;
+            Some(format!("V{}r{nc}", "j".repeat(lines - 1)))
+        }
+        crate::visual::VisualKind::Char => {
+            let r = sel.ranges.first()?;
+            let start = r.start.min(len);
+            let end = r.end.min(len).max(start);
+            if end <= start {
+                return None;
+            }
+            let last_pos = end - 1;
+            let start_line = line_of(&chars, start);
+            let end_line = line_of(&chars, last_pos);
+            let dlines = end_line.saturating_sub(start_line);
+            if dlines == 0 {
+                return Some(format!("v{}r{nc}", "l".repeat(end - start - 1)));
+            }
+            let start_col = col_of(&chars, start);
+            let end_col = col_of(&chars, last_pos);
+            let mut body = format!("v{}", "j".repeat(dlines));
+            if end_col > start_col {
+                body.push_str(&"l".repeat(end_col - start_col));
+            } else if end_col < start_col {
+                body.push_str(&"h".repeat(start_col - end_col));
+            }
+            body.push_str(&format!("r{nc}"));
+            Some(body)
+        }
+        crate::visual::VisualKind::Block => {
+            if sel.ranges.is_empty() {
+                return None;
+            }
+            if sel.to_eol {
+                return Some(format!("<C-v>{}$r{nc}", "j".repeat(sel.ranges.len() - 1)));
+            }
+            let cols = (sel.block_right + 1).saturating_sub(sel.block_left);
+            if cols == 0 {
+                return None;
+            }
+            Some(format!(
+                "<C-v>{}r{nc}",
+                "j".repeat(sel.ranges.len() - 1) + &"l".repeat(cols - 1)
+            ))
+        }
+    }
 }
 
 fn motion_body_keys(motion: Motion) -> String {
