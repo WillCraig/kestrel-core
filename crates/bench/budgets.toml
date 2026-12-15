@@ -1,0 +1,15 @@
+# Benchmark budgets for GitHub-hosted runners (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). The CI gate reads this file once the perf
+# harness lands; until then it documents the intended ceilings.
+#
+# `max_ms` is a generous ceiling for a full run of the named benchmark
+# (all criterion samples are excluded: this bounds a single measured
+# iteration on a GitHub-hosted runner). Tune from observed CI numbers,
+# never by weakening a budget to make a regression pass silently.
+
+[[budget]]
+name = "terminal/ingest_10mb_cargo_output"
+# Ingesting 10 MB of cargo build output into the styled grid.
+# Observed locally (linux x86_64, release, criterion median): ~118 ms
+# (~81 MiB/s). Budget allows generous headroom for slower hosted runners.
+max_ms = 2000

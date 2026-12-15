@@ -1,0 +1,2 @@
+error --> src/main.rs:42:7: bad
+warning: crate/src/lib.rs:10:3 unused

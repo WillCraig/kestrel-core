@@ -1,4 +1,26 @@
-//! Terminal: streaming output buffer, ANSI handling, scrollback.
+//! Terminal: streaming output buffer, ANSI/VT parsing, styled scrollback.
+//!
+//! New code should use [`vt::Terminal`] (a `vte`-driven styled grid with
+//! capped scrollback, resize reflow, and clickable `file:line:col`
+//! detection — see [`grid`]). [`OutputBuffer`] remains as a minimal
+//! line-oriented buffer for simple plain-text consumers.
+//!
+//! ```
+//! use kestrel_terminal::vt::Terminal;
+//!
+//! let mut t = Terminal::new(80, 24);
+//! t.feed_str("\x1b[32mok\x1b[0m src/main.rs:1:1\n");
+//! assert_eq!(t.grid().all_links()[0].link.path, "src/main.rs");
+//! ```
+
+pub mod grid;
+pub mod vt;
+
+pub use grid::{
+    detect_links_in_text, Cell, Color, CursorPos, FileLink, Grid, LocatedLink, Row, Style,
+    Underline,
+};
+pub use vt::Terminal;
 
 use std::collections::VecDeque;
 
