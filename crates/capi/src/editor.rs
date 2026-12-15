@@ -66,6 +66,20 @@
 //! selection exports. While Vim is enabled, undo goes through Vim
 //! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
 //!
+//! # Files (bytes, issue #342)
+//!
+//! [`kestrel_editor_open_bytes`] loads raw file bytes through
+//! `Buffer::load` (BOM stripped and remembered, UTF-16 LE/BE
+//! detected, CRLF/mixed endings preserved, invalid bytes replaced);
+//! [`kestrel_editor_save_bytes`] returns `Buffer::to_bytes` — the
+//! original encoding and BOM — for save/save-as; and
+//! [`kestrel_editor_replace_bytes`] reseeds an open editor after an
+//! external edit changed the file on disk (selections clamped, undo
+//! reset, `BufferChanged` iff the text changed). Prefer these over
+//! the C-string [`kestrel_editor_open`] for file contents: a C string
+//! truncates at the first interior NUL and cannot represent a BOM
+//! apart from the text.
+//!
 //! # Syntax highlighting (issue #329)
 //!
 //! [`kestrel_editor_set_language`] installs tree-sitter highlighting
@@ -111,6 +125,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
+use std::io::Cursor;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -120,6 +135,7 @@ use kestrel_editor::{
     Editor, EditorCommand, HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
 };
 use kestrel_remote_proto::{Response, Stream};
+use kestrel_syntax::indent::IndentOptions;
 use kestrel_syntax::{Highlighter, Language, LanguageRegistry};
 use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
@@ -938,6 +954,10 @@ fn open_impl(text: *const c_char) -> *mut KestrelEditor {
         };
         Editor::from_text(text)
     };
+    editor_handle(editor)
+}
+
+fn editor_handle(editor: Editor) -> *mut KestrelEditor {
     Box::into_raw(Box::new(KestrelEditor {
         inner: EditorState {
             editor,
@@ -951,6 +971,37 @@ fn open_impl(text: *const c_char) -> *mut KestrelEditor {
             highlights_dirty: false,
         },
     }))
+}
+
+/// Reads a `(ptr, len)` byte slice: null is the empty slice when
+/// `len == 0`, an `InvalidArgument` otherwise.
+///
+/// # Safety
+/// `data` must point at `len` readable bytes when non-null.
+unsafe fn bytes_slice<'a>(data: *const u8, len: usize) -> Result<&'a [u8], KestrelStatus> {
+    if data.is_null() {
+        return if len == 0 {
+            Ok(&[])
+        } else {
+            Err(KestrelStatus::InvalidArgument)
+        };
+    }
+    // SAFETY: caller guarantees `len` readable bytes at `data`.
+    Ok(unsafe { std::slice::from_raw_parts(data, len) })
+}
+
+fn open_bytes_impl(data: *const u8, len: usize) -> *mut KestrelEditor {
+    // SAFETY: caller guarantees `len` readable bytes at `data` (or the
+    // null/zero-len empty case bytes_slice reports).
+    let Ok(bytes) = (unsafe { bytes_slice(data, len) }) else {
+        return std::ptr::null_mut();
+    };
+    // Buffer::load over an in-memory slice cannot fail on I/O; invalid
+    // content is replaced lossily by design, never an error.
+    let Ok(buffer) = Buffer::load(Cursor::new(bytes)) else {
+        return std::ptr::null_mut();
+    };
+    editor_handle(Editor::new(buffer))
 }
 
 fn close_impl(ed: *mut KestrelEditor) -> KestrelStatus {
@@ -1020,6 +1071,46 @@ fn insert_text_impl(ed: *mut KestrelEditor, text: *const c_char) -> KestrelStatu
         return KestrelStatus::InvalidUtf8;
     };
     apply_command(state, EditorCommand::InsertText(valid.to_owned()))
+}
+
+/// Length-prefixed insert/paste (issue #347): like
+/// [`insert_text_impl`] but the bytes may contain interior NULs the
+/// C-string entry points would truncate at. `data` null with
+/// non-zero `len` is `InvalidArgument`; null with `len == 0` is the
+/// empty text (inserting it replaces selections with nothing, like
+/// `InsertText("")`).
+fn insert_bytes_impl(
+    ed: *mut KestrelEditor,
+    data: *const u8,
+    len: usize,
+    paste: bool,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    if data.is_null() && len > 0 {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `len` readable bytes at `data` (or the
+    // null/zero-len empty case handled above).
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let owned = valid.to_owned();
+    apply_command(
+        state,
+        if paste {
+            EditorCommand::Paste(owned)
+        } else {
+            EditorCommand::InsertText(owned)
+        },
+    )
 }
 
 fn set_marked_impl(
@@ -1165,6 +1256,44 @@ fn text_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelStatus
     KestrelStatus::Ok
 }
 
+fn save_bytes_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let bytes = state.editor.buffer().to_bytes();
+    // SAFETY: `out` checked non-null above and writable per the contract.
+    unsafe { *out = owned_string(&bytes) };
+    KestrelStatus::Ok
+}
+
+fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `len` readable bytes at `data`.
+    let Ok(bytes) = (unsafe { bytes_slice(data, len) }) else {
+        return KestrelStatus::InvalidArgument;
+    };
+    let Ok(buffer) = Buffer::load(Cursor::new(bytes)) else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // A reseed ends any IME composition (its range belongs to the old
+    // text); the Vim bridge, if enabled, reseeds its snapshot from
+    // the editor on the next feed.
+    state.marked = None;
+    if state.editor.reseed(buffer) {
+        state.push_buffer_changed();
+    }
+    KestrelStatus::Ok
+}
+
 fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -1247,6 +1376,70 @@ fn vim_mode_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { *out = bridge.mode().as_i32() };
     KestrelStatus::Ok
+}
+
+/// Maps an indent-language code to a language: `-1` clears the
+/// language (`Some(None)`), `0..=8` select by the stable ABI table
+/// below, anything else is `None` (unknown code). The discriminants
+/// are frozen like [`KestrelCommand`]'s — append never, reorder never;
+/// they mirror `Language::ALL`'s order at the time of writing.
+fn indent_language_from_code(code: i32) -> Option<Option<Language>> {
+    Some(match code {
+        -1 => None,
+        0 => Some(Language::Swift),
+        1 => Some(Language::Blood),
+        2 => Some(Language::Rust),
+        3 => Some(Language::Cpp),
+        4 => Some(Language::C),
+        5 => Some(Language::Python),
+        6 => Some(Language::TypeScript),
+        7 => Some(Language::Tsx),
+        8 => Some(Language::Java),
+        _ => return None,
+    })
+}
+
+fn set_indent_language_impl(ed: *mut KestrelEditor, language_code: i32) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    match indent_language_from_code(language_code) {
+        Some(language) => {
+            state.editor.set_indent_language(language);
+            KestrelStatus::Ok
+        }
+        None => KestrelStatus::InvalidArgument,
+    }
+}
+
+fn set_indent_options_impl(
+    ed: *mut KestrelEditor,
+    language_code: i32,
+    use_tabs: i32,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    match indent_language_from_code(language_code) {
+        Some(Some(language)) => {
+            let options = if use_tabs != 0 {
+                IndentOptions::tabs()
+            } else {
+                IndentOptions::for_language(language)
+            };
+            state.editor.set_indent_options(language, options);
+            KestrelStatus::Ok
+        }
+        // `-1` clears, exactly like the language setter; `use_tabs`
+        // is then ignored.
+        Some(None) => {
+            state.editor.set_indent_language(None);
+            KestrelStatus::Ok
+        }
+        None => KestrelStatus::InvalidArgument,
+    }
 }
 
 fn vim_load_ideavimrc_impl(
@@ -1470,6 +1663,48 @@ pub unsafe extern "C" fn kestrel_editor_insert_text(
     guard_status(|| insert_text_impl(ed, text))
 }
 
+/// Replaces every selection with the `len` UTF-8 bytes at `data`
+/// (issue #347): the length-prefixed counterpart of
+/// [`kestrel_editor_insert_text`], for text that may contain
+/// interior NULs (a C string would truncate at the first one).
+/// Queueing and composition rules match `kestrel_editor_insert_text`.
+/// A null `data` with non-zero `len` reports
+/// [`KestrelStatus::InvalidArgument`]; null with `len == 0` inserts
+/// the empty text. Invalid UTF-8 reports
+/// [`KestrelStatus::InvalidUtf8`]; on any error the editor is
+/// untouched.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `data` must
+/// point at `len` readable bytes (or be null with `len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_insert_text_bytes(
+    ed: *mut KestrelEditor,
+    data: *const u8,
+    len: usize,
+) -> KestrelStatus {
+    guard_status(|| insert_bytes_impl(ed, data, len, false))
+}
+
+/// Pastes the `len` UTF-8 bytes at `data` (issue #347): the
+/// length-prefixed counterpart of the `Paste` command, for
+/// clipboard text that may contain interior NULs. Semantics match
+/// `Paste` through [`kestrel_editor_handle_command`] (line
+/// distribution across matching multi-cursors, own undo step);
+/// error rules match [`kestrel_editor_insert_text_bytes`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `data` must
+/// point at `len` readable bytes (or be null with `len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_paste_bytes(
+    ed: *mut KestrelEditor,
+    data: *const u8,
+    len: usize,
+) -> KestrelStatus {
+    guard_status(|| insert_bytes_impl(ed, data, len, true))
+}
+
 /// Sets or replaces IME marked (composing) text, mirroring
 /// `UITextInput.setMarkedText` at this layer.
 ///
@@ -1669,6 +1904,78 @@ pub unsafe extern "C" fn kestrel_editor_text(
     guard_status(|| text_impl(ed, out))
 }
 
+/// Opens an editor over raw file `bytes` (issue #342), decoding
+/// through `Buffer::load`: a BOM is stripped from the text and
+/// remembered, UTF-16 LE/BE (BOM or heuristic) is detected, line
+/// endings are preserved verbatim and classified, and invalid bytes
+/// become U+FFFD — content is never an error. `len == 0` (including
+/// a null `data`) opens an empty document. Returns null for a null
+/// `data` with non-zero `len`, or on panic. Free with
+/// [`kestrel_editor_close`].
+///
+/// Prefer this over [`kestrel_editor_open`] for file contents: the
+/// C-string open truncates at the first interior NUL and folds a BOM
+/// into the editable text.
+///
+/// # Safety
+/// `data` must point at `len` readable bytes, or be null with
+/// `len == 0`.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_open_bytes(
+    data: *const u8,
+    len: usize,
+) -> *mut KestrelEditor {
+    guard(|| open_bytes_impl(data, len)).unwrap_or(std::ptr::null_mut())
+}
+
+/// Writes the editor's contents as encoded file bytes to `out`
+/// (issue #342, the save/save-as path): the encoding and BOM the
+/// buffer was loaded (or last reseeded) with, and line endings
+/// verbatim. Same ownership and error rules as
+/// [`kestrel_editor_text`]: on entry `*out` is zeroed; on success the
+/// caller owns the bytes and frees them once with
+/// [`kestrel_string_free`]. The bytes are binary (UTF-16 included),
+/// not valid UTF-8 in general.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `KestrelString` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_save_bytes(
+    ed: *const KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| save_bytes_impl(ed, out))
+}
+
+/// Reseeds the editor from raw file `bytes` after the file changed
+/// on disk while open (issue #342; external edit, formatter,
+/// `git checkout`). Decoding matches [`kestrel_editor_open_bytes`].
+/// Selections carry over clamped into the new text, any IME
+/// composition ends, undo history resets, and a
+/// [`KestrelEventKind::BufferChanged`] event is queued iff the text
+/// changed (an encoding-only change with identical text still swaps
+/// the load metadata, so a later save uses the new encoding, but
+/// queues nothing). The indent language and Vim enablement survive;
+/// an enabled Vim bridge reseeds its snapshot on its next feed.
+///
+/// Reports [`KestrelStatus::InvalidArgument`] for a null `data` with
+/// non-zero `len` (editor unchanged), [`KestrelStatus::NullHandle`]
+/// for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `data` must
+/// point at `len` readable bytes (or be null with `len == 0`, which
+/// reseeds to an empty document).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_replace_bytes(
+    ed: *mut KestrelEditor,
+    data: *const u8,
+    len: usize,
+) -> KestrelStatus {
+    guard_status(|| replace_bytes_impl(ed, data, len))
+}
+
 /// Total UTF-16 code units in the document (`UITextInput` document
 /// length), or 0 for a null handle / on panic.
 ///
@@ -1758,6 +2065,47 @@ pub unsafe extern "C" fn kestrel_editor_vim_mode(
     out: *mut i32,
 ) -> KestrelStatus {
     guard_status(|| vim_mode_impl(ed, out))
+}
+
+/// Sets the language whose auto-indent [`KestrelCommand::InsertNewline`]
+/// follows (issue #343): newline then indents one level after an
+/// opener-ended line and dedents before a closer, using the
+/// language's default indent unit (see
+/// `kestrel_syntax::indent::IndentOptions::for_language`).
+///
+/// `language_code` is a stable ABI discriminant: `-1` clears the
+/// language (plain copy-the-line's-indent behaviour, the default);
+/// otherwise `0` Swift, `1` Blood, `2` Rust, `3` C++, `4` C,
+/// `5` Python, `6` TypeScript, `7` TSX, `8` Java. Any other code
+/// reports [`KestrelStatus::InvalidArgument`] and changes nothing.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_indent_language(
+    ed: *mut KestrelEditor,
+    language_code: i32,
+) -> KestrelStatus {
+    guard_status(|| set_indent_language_impl(ed, language_code))
+}
+
+/// Like [`kestrel_editor_set_indent_language`], with explicit indent
+/// units from the shell's tab settings: `use_tabs != 0` indents with
+/// one tab per level, `use_tabs == 0` uses the language default.
+/// `language_code == -1` clears the language (`use_tabs` ignored);
+/// unknown codes report [`KestrelStatus::InvalidArgument`] and change
+/// nothing. When the file's own indent style disagrees with the unit,
+/// the file's style wins for the added/removed level (issue #344).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_indent_options(
+    ed: *mut KestrelEditor,
+    language_code: i32,
+    use_tabs: i32,
+) -> KestrelStatus {
+    guard_status(|| set_indent_options_impl(ed, language_code, use_tabs))
 }
 
 /// Installs syntax highlighting for the editor's document (issue
@@ -1968,6 +2316,41 @@ mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
+    /// Reads the editor's encoded save bytes through the C ABI.
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn ffi_save_bytes(ed: *mut KestrelEditor) -> Vec<u8> {
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_editor_save_bytes(ed, &mut out) },
+            KestrelStatus::Ok
+        );
+        let bytes = if out.len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }.to_vec()
+        };
+        assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+        bytes
+    }
+
+    /// Encodes `text` as UTF-16 with an optional BOM, for fixtures.
+    fn utf16_fixture(text: &str, big_endian: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(if big_endian {
+            &[0xFE, 0xFF]
+        } else {
+            &[0xFF, 0xFE]
+        });
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            });
+        }
+        out
+    }
+
     /// Takes (reads + frees) a core-owned out-string.
     /// # Safety-caller: `out` must hold a live core string.
     unsafe fn take_ffi_string(out: &KestrelString) -> String {
@@ -2067,6 +2450,291 @@ mod tests {
                 kestrel_editor_close(std::ptr::null_mut()),
                 KestrelStatus::Ok
             );
+        }
+    }
+
+    #[test]
+    fn insert_and_paste_bytes_carry_interior_nuls() {
+        // Regression (#347): the C-string entry points truncated at
+        // the first NUL (probed: inserting "X\0Y" yielded "X").
+        unsafe {
+            let ed = kestrel_editor_open(c"seed".as_ptr());
+            assert!(!ed.is_null());
+            let with_nul: [u8; 3] = [b'X', 0, b'Y'];
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, with_nul.as_ptr(), with_nul.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "X\u{0}Yseed");
+
+            // Paste bytes likewise, at the cursor (now after "X\0Y").
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 3, 3),
+                KestrelStatus::Ok
+            );
+            let pasted: [u8; 5] = [b'p', 0, b'q', b'\r', b'\n'];
+            assert_eq!(
+                kestrel_editor_paste_bytes(ed, pasted.as_ptr(), pasted.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "X\u{0}Yp\u{0}q\r\nseed");
+            while ffi_next_event(ed).is_some() {}
+
+            // Errors leave the editor untouched.
+            let invalid: [u8; 2] = [0xFF, b'a'];
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, invalid.as_ptr(), invalid.len()),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_editor_paste_bytes(ed, invalid.as_ptr(), invalid.len()),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, std::ptr::null(), 3),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(std::ptr::null_mut(), with_nul.as_ptr(), 3),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(ffi_editor_text(ed), "X\u{0}Yp\u{0}q\r\nseed");
+
+            // Null data with len 0 inserts the empty text: at a
+            // cursor it is a no-op; over a selection it deletes the
+            // selection (InsertText("") semantics).
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, std::ptr::null(), 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "X\u{0}Yp\u{0}q\r\nseed");
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 0, 3),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, std::ptr::null(), 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "p\u{0}q\r\nseed");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn open_bytes_round_trips_utf16_and_bom_through_save_bytes() {
+        // Regression (#342): UTF-16/BOM files had no C-API path at
+        // all (the C-string open folds the BOM into the text and
+        // save always came back plain UTF-8).
+        for big_endian in [false, true] {
+            let text = "class Day01 {\r\n    int x;\r\n}\r\n";
+            let bytes = utf16_fixture(text, big_endian);
+            let ed = unsafe { kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len()) };
+            assert!(!ed.is_null(), "big_endian={big_endian}");
+            unsafe {
+                // Decoded text carries no BOM char; save bytes are the
+                // original file bytes, encoding included.
+                assert_eq!(ffi_editor_text(ed), text);
+                assert_eq!(ffi_save_bytes(ed), bytes);
+                // Edit at offset 0 (cursor starts there): the saved
+                // bytes stay UTF-16 with BOM.
+                assert_eq!(
+                    kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                    KestrelStatus::Ok
+                );
+                let expected = utf16_fixture(&format!("!{text}"), big_endian);
+                assert_eq!(ffi_save_bytes(ed), expected);
+                assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+            }
+        }
+
+        // UTF-8 BOM: stripped from the text (not an editable char —
+        // backspace at offset 1 deletes 'h', not the BOM), restored
+        // on save, and first-line UTF-16 columns don't count it.
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("héllo\n".as_bytes());
+        let ed = unsafe { kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(ffi_editor_text(ed), "héllo\n");
+            assert_eq!(kestrel_editor_len_utf16(ed), 6);
+            assert_eq!(ffi_save_bytes(ed), bytes);
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 1, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::Backspace.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "éllo\n");
+            let mut expected = vec![0xEF, 0xBB, 0xBF];
+            expected.extend_from_slice("éllo\n".as_bytes());
+            assert_eq!(ffi_save_bytes(ed), expected);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // Mixed endings survive open -> save byte-for-byte.
+        let bytes = b"a\r\nb\nc\rd\r\n".to_vec();
+        let ed = unsafe { kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len()) };
+        unsafe {
+            assert_eq!(ffi_save_bytes(ed), bytes);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn open_bytes_handles_nul_empty_invalid_and_large() {
+        // Interior NULs open whole (the C-string open truncates at
+        // the first NUL — probed: "a\0b\0c" became "a"). The pattern
+        // must not look like BOM-less UTF-16LE, whose heuristic
+        // reading (low-confidence, issue #113) Buffer::load keeps.
+        let bytes = b"ab\0cd\0ef\0gh".to_vec();
+        let ed = unsafe { kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(ffi_editor_text(ed), "ab\0cd\0ef\0gh");
+            assert_eq!(ffi_save_bytes(ed), bytes);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // Empty: null and non-null pointers with len 0 both open an
+        // empty document; null with a length is rejected (null).
+        let ed = unsafe { kestrel_editor_open_bytes(std::ptr::null(), 0) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(ffi_editor_text(ed), "");
+            assert_eq!(ffi_save_bytes(ed), Vec::<u8>::new());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let one = b"x".to_vec();
+        let ed = unsafe { kestrel_editor_open_bytes(one.as_ptr(), 0) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(ffi_editor_text(ed), "");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let ed = unsafe { kestrel_editor_open_bytes(std::ptr::null(), 3) };
+        assert!(ed.is_null());
+
+        // Invalid UTF-8 bytes are replaced lossily (Buffer::load
+        // semantics), never an open failure.
+        let bytes = [0xFF, b'a'];
+        let ed = unsafe { kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(ffi_editor_text(ed), "\u{FFFD}a");
+            assert_eq!(ffi_save_bytes(ed), "\u{FFFD}a".as_bytes());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // A multi-megabyte file opens, frames, and saves whole.
+        let big = "let x = 1;\n".repeat(200_000);
+        let ed = unsafe { kestrel_editor_open_bytes(big.as_ptr(), big.len()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut blob = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_frame(ed, 0, 60, 800.0, &mut blob),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_string_free(&blob), KestrelStatus::Ok);
+            assert_eq!(ffi_save_bytes(ed), big.as_bytes());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn replace_bytes_reseeds_external_edits() {
+        // Regression (#342): a file changed on disk while open had
+        // no reseed path short of close/reopen.
+        let ed = unsafe { kestrel_editor_open_bytes(b"hello world\n".as_ptr(), 12) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Local edit makes undo available; a selection sits near EOF.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 12, 12),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+
+            // External tool rewrites the file as UTF-16LE+BOM CRLF.
+            let external = utf16_fixture("hi\r\n", false);
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, external.as_ptr(), external.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hi\r\n");
+            // Encoding swapped with the text...
+            assert_eq!(ffi_save_bytes(ed), external);
+            // ...selection clamped to the new end (4 UTF-16 units)...
+            let (mut anchor, mut head) = (usize::MAX, usize::MAX);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (4, 4));
+            // ...exactly one BufferChanged queued...
+            assert_eq!(
+                ffi_next_event(ed).map(|ev| ev.0),
+                Some(KestrelEventKind::BufferChanged)
+            );
+            assert!(ffi_next_event(ed).is_none());
+            // ...and undo cannot cross the reseed boundary.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hi\r\n");
+            while ffi_next_event(ed).is_some() {}
+
+            // Identical text, different encoding: metadata swaps (the
+            // save now comes back UTF-8) but no event is queued.
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, b"hi\r\n".as_ptr(), 4),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_save_bytes(ed), b"hi\r\n".to_vec());
+            assert!(
+                ffi_next_event(ed).is_none(),
+                "encoding-only reseed queues nothing"
+            );
+
+            // Errors leave the editor untouched.
+            assert_eq!(
+                kestrel_editor_replace_bytes(std::ptr::null_mut(), b"x".as_ptr(), 1),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, std::ptr::null(), 3),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(ffi_editor_text(ed), "hi\r\n");
+
+            // Save-bytes error paths zero the out-param.
+            let sentinel = KestrelString {
+                ptr: b"stale!".as_ptr().cast(),
+                len: 99,
+            };
+            let mut out = sentinel;
+            assert_eq!(
+                kestrel_editor_save_bytes(std::ptr::null(), &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+            assert_eq!(
+                kestrel_editor_save_bytes(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
 
@@ -3452,6 +4120,148 @@ BUILD FAILED in 2s\n";
             assert_eq!(ffi_editor_text(ed), "jjone two");
             assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
             assert_eq!(mode, 1, "still Insert without the jj mapping");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn indent_language_through_c_abi_drives_newline() {
+        // Regression (#343): auto-indent was unreachable from the
+        // shell — InsertNewline only copied the line's indent.
+        unsafe {
+            // Java (code 8): Enter after `{` adds one 4-space level.
+            let ed = kestrel_editor_open(c"class Day01 {".as_ptr());
+            assert!(!ed.is_null());
+            assert_eq!(
+                kestrel_editor_set_indent_language(std::ptr::null_mut(), 8),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_set_indent_language(ed, 8), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 13, 13),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n    ");
+
+            // Unknown codes change nothing: Java auto-indent stays on.
+            for code in [9, -2, i32::MAX] {
+                assert_eq!(
+                    kestrel_editor_set_indent_language(ed, code),
+                    KestrelStatus::InvalidArgument,
+                    "code {code}"
+                );
+            }
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n    \n    ");
+
+            // -1 clears: Enter now only copies the current line's indent.
+            assert_eq!(
+                kestrel_editor_set_indent_language(ed, -1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n    \n    \n    ");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Rust (code 2): before a closer, Enter dedents to column 0.
+            let ed = kestrel_editor_open(c"fn main() {}".as_ptr());
+            assert_eq!(kestrel_editor_set_indent_language(ed, 2), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 11, 11),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "fn main() {\n}");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn indent_options_tabs_and_defaults_through_c_abi() {
+        unsafe {
+            // Tabs unit for Java.
+            let ed = kestrel_editor_open(c"class Day01 {".as_ptr());
+            assert_eq!(
+                kestrel_editor_set_indent_options(std::ptr::null_mut(), 8, 1),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_set_indent_options(ed, 8, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 13, 13),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n\t");
+
+            // use_tabs == 0 restores the language default (4 spaces).
+            assert_eq!(
+                kestrel_editor_set_indent_options(ed, 8, 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n\t\n    ");
+
+            // Unknown language code: error, previous setting kept
+            // (the next Enter still indents by the Java default).
+            assert_eq!(
+                kestrel_editor_set_indent_options(ed, 42, 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n\t\n    \n    ");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

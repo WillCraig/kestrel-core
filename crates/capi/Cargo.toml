@@ -15,6 +15,10 @@ kestrel-buffer = { path = "../buffer" }
 # Editor surface (issue #57): Editor, commands, Viewport and the frame
 # encoder, pulled in transitively by kestrel-editor.
 kestrel-editor = { path = "../editor" }
+# Indent-language surface (#343): the Language enum + IndentOptions the
+# editor's auto-indent exports map codes onto. Already in the tree via
+# kestrel-editor; direct so capi does not reach through it.
+kestrel-syntax = { path = "../syntax" }
 # Git panel surface: status/diff/stage/commit/branch/log over gitoxide.
 # kestrel-git's own tree (MIT/Apache-2.0 via gix); see LICENSING.md.
 kestrel-git = { path = "../git" }
@@ -35,7 +39,6 @@ kestrel-settings = { path = "../settings" }
 # Highlight install (issue #329): kestrel_editor_set_language parses and
 # highlights in core via the builtin registry; Theme resolves scopes to
 # the Kestrel Night palette Editor::set_syntax_highlights paints with.
-kestrel-syntax = { path = "../syntax" }
 kestrel-theme = { path = "../theme" }
 # JSON payloads for panel-shaped results (status, branches, log, diff):
 # serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
