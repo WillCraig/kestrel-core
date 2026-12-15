@@ -12,12 +12,14 @@
 //! notification. Requests before `initialize` completes (or after exit)
 //! fail fast instead of being sent to a server that would reject them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+
+use kestrel_buffer::Buffer;
 
 use lsp_types::{
     ChangeAnnotationWorkspaceEditClientCapabilities, ClientCapabilities, ClientInfo,
@@ -39,6 +41,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+use crate::diagnostics::{DiagnosticsStore, PUBLISH_DIAGNOSTICS_METHOD};
+use crate::registry::LaunchPlan;
 use crate::transport::{MessageReader, TransportError};
 
 /// Default timeout for `initialize` when the caller does not pick one.
@@ -175,6 +179,117 @@ pub trait LspHandler: Send + Sync + 'static {
 pub struct NullHandler;
 
 impl LspHandler for NullHandler {}
+
+/// Maximum notifications retained by [`SessionHandler`]'s log; the
+/// oldest are dropped first, so a chatty server cannot grow it
+/// without bound.
+pub const MAX_SESSION_NOTIFICATIONS: usize = 256;
+
+/// Supplies the live [`Buffer`] for a document URI (client view),
+/// used by [`SessionHandler`] to anchor incoming diagnostics. The
+/// shell backs this with its open editors and returns `None` for
+/// documents it does not hold (their diagnostics are skipped, not
+/// stored unanchored).
+pub type BufferProvider = dyn Fn(&str) -> Option<Buffer> + Send + Sync;
+
+/// The production session handler: everything a real remote server
+/// (jdtls in particular) needs from the client side of one session
+/// (issue #257).
+///
+/// * `workspace/configuration` requests are answered from the
+///   launch plan's configuration document via
+///   [`workspace_configuration_response`] — with [`NullHandler`] the
+///   server gets -32601 and silently falls back to its own defaults
+///   (for jdtls that means the interactive build-import prompt a
+///   remote iPad client cannot answer).
+/// * `window/workDoneProgress/create` and
+///   `client/registerCapability` are acked with `null` (success).
+/// * `textDocument/publishDiagnostics` notifications are routed
+///   into a [`DiagnosticsStore`] anchored against the buffer the
+///   [`BufferProvider`] returns for the diagnostic's URI; process
+///   notifications are skipped when no buffer is held.
+/// * Every notification is kept in a bounded recent log
+///   ([`notifications`](SessionHandler::notifications)) for shell
+///   debugging/presentation.
+/// * Anything else still gets method-not-found, like
+///   [`NullHandler`].
+pub struct SessionHandler {
+    configuration: Value,
+    buffers: Arc<BufferProvider>,
+    diagnostics: Arc<StdMutex<DiagnosticsStore>>,
+    notifications: StdMutex<VecDeque<Notification>>,
+}
+
+impl SessionHandler {
+    /// A handler answering `workspace/configuration` from
+    /// `configuration` (usually a launch plan's document) and
+    /// anchoring diagnostics against `buffers`.
+    pub fn new(configuration: Value, buffers: Arc<BufferProvider>) -> Self {
+        Self {
+            configuration,
+            buffers,
+            diagnostics: Arc::new(StdMutex::new(DiagnosticsStore::new())),
+            notifications: StdMutex::new(VecDeque::new()),
+        }
+    }
+
+    /// A handler for `plan`: configuration comes from
+    /// [`plan.configuration`](LaunchPlan::configuration).
+    pub fn from_plan(plan: &LaunchPlan, buffers: Arc<BufferProvider>) -> Self {
+        Self::new(plan.configuration.clone(), buffers)
+    }
+
+    /// The diagnostics store, shared: query it (with the live
+    /// buffer per URI) or discuss counts without the buffer.
+    pub fn diagnostics(&self) -> Arc<StdMutex<DiagnosticsStore>> {
+        Arc::clone(&self.diagnostics)
+    }
+
+    /// Applies one `publishDiagnostics` notification `params` value
+    /// to the store, resolving the buffer through the provider.
+    /// Returns `false` when no buffer is held for the URI or the
+    /// params do not parse — the notification is dropped either
+    /// way; [`on_notification`](LspHandler::on_notification) uses
+    /// this same path.
+    pub fn apply_diagnostics(&self, params: &Value) -> bool {
+        let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(buffer) = (self.buffers)(uri) else {
+            return false;
+        };
+        let mut store = self.diagnostics.lock().unwrap();
+        store.apply_publish_notification(params, &buffer).is_ok()
+    }
+
+    /// Snapshot of the retained recent notifications, oldest first.
+    pub fn notifications(&self) -> Vec<Notification> {
+        self.notifications.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+impl LspHandler for SessionHandler {
+    fn on_notification(&self, notification: &Notification) {
+        if notification.method == PUBLISH_DIAGNOSTICS_METHOD {
+            self.apply_diagnostics(&notification.params);
+        }
+        let mut log = self.notifications.lock().unwrap();
+        if log.len() >= MAX_SESSION_NOTIFICATIONS {
+            log.pop_front();
+        }
+        log.push_back(notification.clone());
+    }
+
+    fn on_server_request(&self, request: &ServerRequest) -> Result<Option<Value>, LspError> {
+        match request.method.as_str() {
+            "workspace/configuration" => {
+                workspace_configuration_response(&request.params, &self.configuration).map(Some)
+            }
+            "window/workDoneProgress/create" | "client/registerCapability" => Ok(Some(Value::Null)),
+            _ => Err(rpc_method_not_found(request.method.clone())),
+        }
+    }
+}
 
 /// Builds an `LspError` carrying JSON-RPC code -32601 (method not found).
 pub fn rpc_method_not_found(method: String) -> LspError {
@@ -1343,7 +1458,10 @@ pub fn any_document_selector() -> Vec<DocumentFilter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::ServerRegistry;
     use crate::transport::LspTransport;
+    use kestrel_syntax::Language;
+    use std::path::Path;
     use std::sync::Mutex as StdMutex;
     use tokio::io::{duplex, split, ReadHalf, WriteHalf};
 
@@ -2028,6 +2146,119 @@ mod tests {
         let caps = default_client_capabilities();
         let encodings = caps.general.unwrap().position_encodings.unwrap();
         assert_eq!(encodings, vec![PositionEncodingKind::UTF16]);
+    }
+
+    #[test]
+    fn session_handler_answers_configuration_and_acks_progress() {
+        // Issue #257: a Java plan's handler must serve jdtls's
+        // workspace/configuration (incl. the automatic build-import
+        // default) and ack dynamic-registration requests.
+        let plan = ServerRegistry::builtin()
+            .for_language(Language::Java)
+            .unwrap()
+            .build_launch(None, Some(Path::new("/ws/aoc")))
+            .unwrap();
+        let handler = SessionHandler::from_plan(&plan, Arc::new(|_| None));
+
+        let config_req = ServerRequest {
+            id: RequestKey::Number(7),
+            method: "workspace/configuration".to_string(),
+            params: json!({ "items": [
+                { "section": "java.configuration" },
+                { "section": "java.format" },
+            ] }),
+        };
+        let result = handler.on_server_request(&config_req).unwrap().unwrap();
+        assert_eq!(result[0]["updateBuildConfiguration"], "automatic");
+        assert_eq!(result[1]["enabled"], true);
+
+        for method in [
+            "window/workDoneProgress/create",
+            "client/registerCapability",
+        ] {
+            let req = ServerRequest {
+                id: RequestKey::Number(8),
+                method: method.to_string(),
+                params: json!({}),
+            };
+            assert_eq!(handler.on_server_request(&req).unwrap(), Some(Value::Null));
+        }
+
+        let unknown = ServerRequest {
+            id: RequestKey::Text("srv-1".to_string()),
+            method: "java/unknown".to_string(),
+            params: Value::Null,
+        };
+        assert_eq!(
+            handler.on_server_request(&unknown),
+            Err(rpc_method_not_found("java/unknown".to_string()))
+        );
+    }
+
+    #[test]
+    fn session_handler_routes_publish_diagnostics_into_store() {
+        let plan = ServerRegistry::builtin()
+            .for_language(Language::Java)
+            .unwrap()
+            .build_launch(None, Some(Path::new("/ws/aoc")))
+            .unwrap();
+        let uri = "file:///ws/aoc/Day01.java";
+        let buffers: Arc<BufferProvider> = Arc::new(move |u: &str| {
+            (u == uri).then(|| Buffer::from_text("class Day01 { int x }\n"))
+        });
+        let handler = SessionHandler::from_plan(&plan, buffers);
+
+        let params = json!({
+            "uri": uri,
+            "diagnostics": [{
+                "range": {
+                    "start": { "line": 0, "character": 20 },
+                    "end": { "line": 0, "character": 21 },
+                },
+                "severity": 1,
+                "message": "';' expected",
+            }],
+        });
+        assert!(handler.apply_diagnostics(&params));
+        let store = handler.diagnostics();
+        let guard = store.lock().unwrap();
+        let stored = guard.stored(uri);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].diagnostic.message, "';' expected");
+        assert_eq!(guard.counts_for(uri).errors, 1);
+        drop(guard);
+
+        // Unknown document / malformed params: dropped, not stored.
+        assert!(!handler.apply_diagnostics(&json!({
+            "uri": "file:///ws/aoc/Other.java",
+            "diagnostics": [],
+        })));
+        assert!(!handler.apply_diagnostics(&json!({})));
+
+        // The notification path does the same routing.
+        handler.on_notification(&Notification {
+            method: "textDocument/publishDiagnostics".to_string(),
+            params: json!({ "uri": uri, "diagnostics": [] }),
+        });
+        assert_eq!(handler.diagnostics().lock().unwrap().stored(uri).len(), 0);
+    }
+
+    #[test]
+    fn session_handler_notification_log_is_bounded() {
+        let handler = SessionHandler::new(json!({}), Arc::new(|_| None));
+        for i in 0..(MAX_SESSION_NOTIFICATIONS + 44) {
+            handler.on_notification(&Notification {
+                method: "window/logMessage".to_string(),
+                params: json!({ "n": i }),
+            });
+        }
+        let log = handler.notifications();
+        assert_eq!(log.len(), MAX_SESSION_NOTIFICATIONS);
+        assert_eq!(log[0].params["n"], 44);
+        assert_eq!(
+            log[log.len() - 1].params["n"],
+            MAX_SESSION_NOTIFICATIONS + 43
+        );
     }
 
     #[test]

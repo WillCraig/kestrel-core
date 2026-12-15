@@ -711,7 +711,13 @@ the starting directory (single-file mode); the existence probe is injected so th
 against the remote filesystem. A definition may carry strong root markers searched over the whole
 chain first (Java's `settings.gradle(.kts)`, issue #256): the nearest strong-marker ancestor wins
 even over a nearer weak marker, so a subproject `build.gradle.kts` never shadows the Gradle
-settings root jdtls must import. Launch plans take `kestrel-settings` per-language overrides: a
+settings root jdtls must import. Default launch paths may append a deterministic workspace-storage
+arg from a per-definition suffix (jdtls `-data <root>/.gradle/jdtls-workspace`, issue #257;
+configured commands stay verbatim). `LaunchPlan::initialize_params` turns a plan into wire
+`initialize` params (root URI/folders + initialization options), and the bundled
+`SessionHandler` answers `workspace/configuration` from the plan, acks progress-capability
+registration, and routes `publishDiagnostics` into `DiagnosticsStore` against buffers supplied
+by the shell — the production handler wiring for a remote jdtls session. Launch plans take `kestrel-settings` per-language overrides: a
 configured command takes its configured args verbatim, extra configured args append to the
 defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per

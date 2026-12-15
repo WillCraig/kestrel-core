@@ -12,7 +12,7 @@
 
 use std::io::Cursor;
 
-use kestrel_remote_proto::{decode, encode, Capabilities, Request, Response, PROTOCOL_VERSION};
+use kestrel_remote_proto::{decode, try_encode, Capabilities, Request, Response, PROTOCOL_VERSION};
 use russh::ChannelMsg;
 use serde::de::DeserializeOwned;
 
@@ -109,6 +109,15 @@ pub struct DaemonChannel {
     frames: FrameStream,
 }
 
+/// Frames one outgoing request, failing with [`Error::Encode`]
+/// instead of panicking when the encoding exceeds `MAX_FRAME`
+/// (the daemon side enforces the same bound via `try_encode`).
+/// Protocol v1 has no chunked writes, so an oversize request
+/// (e.g. a >16 MiB `FsWrite`) fails cleanly here.
+fn frame_request(req: &Request) -> Result<Vec<u8>> {
+    Ok(try_encode(req)?)
+}
+
 impl DaemonChannel {
     pub(crate) fn new(channel: russh::Channel<russh::client::Msg>) -> Self {
         DaemonChannel {
@@ -121,9 +130,11 @@ impl DaemonChannel {
     ///
     /// # Errors
     ///
+    /// [`Error::Encode`] if the request cannot be framed (its
+    /// encoding exceeds the protocol frame limit);
     /// [`Error::Russh`] if the SSH channel is closed.
     pub async fn send(&self, req: &Request) -> Result<()> {
-        let bytes = encode(req);
+        let bytes = frame_request(req)?;
         self.channel
             .data(Cursor::new(bytes))
             .await
@@ -318,6 +329,35 @@ mod tests {
         };
         assert!(!failed.success());
         assert_eq!(failed.stderr_str(), "boom");
+    }
+
+    #[test]
+    fn frame_request_rejects_oversize_instead_of_panicking() {
+        // Regression: send() used the panicking encode(), so a
+        // >MAX_FRAME request (e.g. a huge FsWrite) panicked the
+        // calling task. Framing must fail with a typed error.
+        let req = Request::FsWrite {
+            id: 1,
+            path: "big.txt".to_string(),
+            data: "x".repeat(17 << 20),
+            atomic: false,
+        };
+        let err = frame_request(&req).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Encode(kestrel_remote_proto::EncodeError::TooLarge(_))
+            ),
+            "expected Encode(TooLarge), got {err:?}"
+        );
+        // Small requests still frame fine.
+        let small = Request::FsWrite {
+            id: 2,
+            path: "small.txt".to_string(),
+            data: "hi".to_string(),
+            atomic: false,
+        };
+        assert!(frame_request(&small).is_ok());
     }
 
     mod prop_tests {
