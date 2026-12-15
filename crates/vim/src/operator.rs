@@ -982,6 +982,15 @@ fn paragraph_object(chars: &[char], cursor: usize, spec: TextObjectSpec) -> Opti
             }
         }
     }
+    // Vim quirk (probed): an outer paragraph that reaches the end of
+    // the buffer takes the preceding blank lines instead of following
+    // ones (there are none), so `dap` at EOF also deletes the blank
+    // separator above the paragraph.
+    if !spec.inner && !is_blank(li) && last + 1 >= lines.count() {
+        while first > 0 && is_blank(first - 1) {
+            first -= 1;
+        }
+    }
     // Counts extend over following blank-run + paragraph groups.
     for _ in 1..spec.count {
         let mut n = last + 1;

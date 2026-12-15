@@ -8,13 +8,16 @@
 //!   `kestrel-editor::movement` (`live_motions_replay`),
 //! - engine motion replay for `needs: "22"` cases against
 //!   `kestrel-vim::motion` (`vim_engine_motions_replay`; the `{n}|`
-//!   column cases remain ignored).
+//!   column cases remain ignored),
+//! - full-engine replay for `needs: "51"` cases against
+//!   `kestrel-vim::state::VimState` (`operators_51_live`: buffer,
+//!   cursor, mode, selection anchor and register contents).
 //!
-//! Everything else sits behind one `#[ignore = "needs #N"]` test per
-//! issue (#21 keymap layer, #22 motions, #51 operators/text-objects/
-//! registers, #52 visual/search/ex, #98 surround/commentary/mini-ai/
-//! argtextobj). As each issue lands, delete its ignore and wire
-//! `replay_full` to the real `kestrel-vim` engine; see README.md.
+//! The rest sits behind one `#[ignore = "needs #N"]` test per issue
+//! (#21 keymap layer, #52 visual/search/ex, #98
+//! surround/commentary/mini-ai/argtextobj). As each issue lands,
+//! delete its ignore and wire `replay_full` to the real
+//! `kestrel-vim` engine; see README.md.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,7 +27,8 @@ use kestrel_editor::movement::{
     prev_word_start, WordKind,
 };
 use kestrel_vim::motion::{apply_motion, parse_motion, GoalColumn, MotionContext, MotionSpec};
-use kestrel_vim::transition;
+use kestrel_vim::state::{Key, VimOptions, VimState};
+use kestrel_vim::{transition, Mode};
 use kestrel_vim_corpus::{
     char_to_lc, load_corpus, mode_of, valid_insert_cursor, valid_on_char_cursor, Case, Corpus,
     CATEGORY_ALLOWED_NEEDS, CATEGORY_MINIMUMS, MIN_TOTAL_CASES,
@@ -512,6 +516,120 @@ fn vim_engine_motions_replay() {
     );
 }
 
+/// Maps a corpus key token onto an engine [`Key`].
+fn corpus_key(case: &Case, token: &str) -> Key {
+    match token {
+        "<Esc>" => Key::Escape,
+        "<CR>" => Key::Enter,
+        "<BS>" => Key::Backspace,
+        "<Tab>" => Key::Tab,
+        "<Space>" => Key::Char(' '),
+        "<C-r>" => Key::Control('r'),
+        _ => {
+            let mut chars = token.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Key::Char(c),
+                _ => panic!("case {}: unsupported corpus token {token:?}", case.id),
+            }
+        }
+    }
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Normal => "normal",
+        Mode::Insert => "insert",
+        Mode::Visual => "visual",
+        Mode::VisualLine => "visual_line",
+        Mode::Replace => "replace",
+    }
+}
+
+/// Replays one `needs: "51"` case against `VimState` and returns the
+/// first mismatch found (empty string when the case passes).
+/// Options mirror the corpus assumptions (README): `shiftwidth=4`,
+/// `autoindent`, and the pointer-style unnamed register
+/// (`clipboard=unnamedplus` is Will's config default in the engine;
+/// the corpus asserts pointer-model register contents).
+fn replay_case_51(case: &Case) -> String {
+    let mut vim = VimState::with_options(
+        case.buffer.clone(),
+        case.cursor,
+        VimOptions {
+            indent_unit: "    ".to_string(),
+            autoindent: true,
+            unnamedplus: false,
+        },
+    );
+    for token in &case.keys {
+        vim.feed(corpus_key(case, token));
+    }
+    if vim.text() != case.expect_buffer {
+        return format!(
+            "buffer {:?}, expected {:?} (keys {:?})",
+            vim.text(),
+            case.expect_buffer,
+            case.keys
+        );
+    }
+    if vim.cursor() != case.expect_cursor {
+        return format!(
+            "cursor {}, expected {} (keys {:?})",
+            vim.cursor(),
+            case.expect_cursor,
+            case.keys
+        );
+    }
+    if mode_name(vim.mode()) != case.expect_mode {
+        return format!(
+            "mode {}, expected {} (keys {:?})",
+            mode_name(vim.mode()),
+            case.expect_mode,
+            case.keys
+        );
+    }
+    if vim.visual_anchor() != case.expect_sel_anchor {
+        return format!(
+            "anchor {:?}, expected {:?} (keys {:?})",
+            vim.visual_anchor(),
+            case.expect_sel_anchor,
+            case.keys
+        );
+    }
+    if let Some(registers) = &case.registers {
+        for (name, expect) in registers {
+            let reg = name.chars().next().expect("one-char register name");
+            let got = if reg == '"' {
+                vim.registers().read(None)
+            } else {
+                vim.registers().read(Some(reg))
+            };
+            match expect {
+                None => {
+                    if let Some(value) = got {
+                        if !value.text.is_empty() {
+                            return format!(
+                                "register {name:?} = {:?}, expected untouched (keys {:?})",
+                                value.text, case.keys
+                            );
+                        }
+                    }
+                }
+                Some(want) => {
+                    let got_text = got.map(|v| v.text.as_str()).unwrap_or("");
+                    if got_text != want.as_str() {
+                        return format!(
+                            "register {name:?} = {got_text:?}, expected {want:?} (keys {:?})",
+                            case.keys
+                        );
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// Full replay against the `kestrel-vim` engine. Wired up per issue as
 /// the engine lands; until then it fails loudly if an ignore is lifted
 /// early, instead of passing vacuously.
@@ -545,10 +663,33 @@ fn motions_needs_22() {
     }
 }
 
+/// Live replay of every `needs: "51"` case (operators, text objects,
+/// registers, insert entries, dot-repeat) against `VimState` (#51).
 #[test]
-#[ignore = "needs #51"]
-fn operators_needs_51() {
-    replay_needs(51);
+fn operators_51_live() {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    let mut failures: Vec<String> = Vec::new();
+    for case in &corpus.cases {
+        if case.needs_issue() != Some(51) {
+            continue;
+        }
+        checked += 1;
+        let problem = replay_case_51(case);
+        if !problem.is_empty() {
+            failures.push(format!("{}: {problem}", case.id));
+        }
+    }
+    assert!(
+        checked > 200,
+        "expected the #51 families to replay live, checked {checked}"
+    );
+    assert!(
+        failures.is_empty(),
+        "#51 replay mismatches ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]

@@ -3,6 +3,7 @@
 pub mod motion;
 pub mod operator;
 pub mod register;
+pub mod state;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
