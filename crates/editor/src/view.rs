@@ -1036,7 +1036,9 @@ mod tests {
             .apply_replace_range(50..60, "x", set.clone(), false)
             .is_err());
         let reversed = std::ops::Range { start: 3, end: 1 };
-        assert!(editor.apply_replace_range(reversed, "x", set, false).is_err());
+        assert!(editor
+            .apply_replace_range(reversed, "x", set, false)
+            .is_err());
         assert_eq!(editor.buffer().text(), "hello world");
     }
 

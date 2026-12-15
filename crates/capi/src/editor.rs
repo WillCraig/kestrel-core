@@ -1587,7 +1587,10 @@ mod tests {
             );
 
             // One feed = one undo transaction + one BufferChanged.
-            assert_eq!(kestrel_editor_vim_feed(ed, c"dw".as_ptr()), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
             assert_eq!(ffi_editor_text(ed), "world");
             assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
             assert_eq!(mode, 0, "normal mode");
@@ -1598,7 +1601,10 @@ mod tests {
             );
 
             // Visual feed: mode + head readable, Esc returns normal.
-            assert_eq!(kestrel_editor_vim_feed(ed, c"vll".as_ptr()), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"vll".as_ptr()),
+                KestrelStatus::Ok
+            );
             assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
             assert_eq!(mode, 2, "visual mode");
             let (mut anchor, mut head) = (9, 9);
@@ -1607,7 +1613,10 @@ mod tests {
                 KestrelStatus::Ok
             );
             assert_eq!((anchor, head), (0, 2));
-            assert_eq!(kestrel_editor_vim_feed(ed, c"<Esc>".as_ptr()), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<Esc>".as_ptr()),
+                KestrelStatus::Ok
+            );
             assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
             assert_eq!(mode, 0);
 
@@ -1615,7 +1624,10 @@ mod tests {
             // transaction, so two undos walk both feeds back.
             // Cursor sits at offset 2 after the visual feed, so the
             // insert lands mid-word.
-            assert_eq!(kestrel_editor_vim_feed(ed, c"iX<Esc>".as_ptr()), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"iX<Esc>".as_ptr()),
+                KestrelStatus::Ok
+            );
             assert_eq!(ffi_editor_text(ed), "woXrld");
             assert_eq!(
                 kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
