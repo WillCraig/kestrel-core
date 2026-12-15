@@ -175,6 +175,29 @@ impl Buffer {
         Anchor::at_version(offset.min(self.len_chars()), bias, self.version)
     }
 
+    /// Resolves many anchors in one batch, with results identical to
+    /// calling [`Anchor::resolve`] on each.
+    ///
+    /// This is the fast path when a frame touches many anchors at
+    /// once (diagnostics, folds, selections over a long edit
+    /// history): anchors are grouped by version and each large group
+    /// sweeps its edit slice once in `O(edits * sqrt(anchors))`
+    /// instead of replaying the full history per anchor. See the
+    /// `anchor` module docs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use kestrel_buffer::{Bias, Buffer};
+    /// let mut buffer = Buffer::from_text("hello world");
+    /// let anchors: Vec<_> = (0..=11).map(|o| buffer.anchor_at(o, Bias::Right)).collect();
+    /// buffer.insert(0, "say: ");
+    /// assert_eq!(buffer.resolve_anchors(&anchors)[6], 11);
+    /// ```
+    pub fn resolve_anchors(&self, anchors: &[Anchor]) -> Vec<usize> {
+        anchor::resolve_batch(self, anchors)
+    }
+
     /// Drops edit-log history that only anchors older than `before_version`
     /// could still need, bounding memory growth on long-lived buffers.
     ///
