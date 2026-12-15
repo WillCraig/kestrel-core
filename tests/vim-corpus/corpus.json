@@ -6094,12 +6094,13 @@
     "|"
    ],
    "expect_buffer": "hello world foo\nbar baz qux\nlast line here",
-   "expect_cursor": 5,
+   "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
-    5
+    4
    ],
-   "expect_mode": "normal"
+   "expect_mode": "normal",
+   "notes": "| goes to 1-based column {count} (Vim motion.txt), clamped to the last char; corrected 2026-12-15 parity audit: 5| is offset 4, not 5"
   },
   {
    "id": "motion-column-002",
@@ -6123,7 +6124,8 @@
     0,
     0
    ],
-   "expect_mode": "normal"
+   "expect_mode": "normal",
+   "notes": "| goes to 1-based column {count} (Vim motion.txt), clamped to the last char; corrected 2026-12-15 parity audit: 5| is offset 4, not 5"
   },
   {
    "id": "motion-column-003",
@@ -6148,7 +6150,8 @@
     0,
     14
    ],
-   "expect_mode": "normal"
+   "expect_mode": "normal",
+   "notes": "| goes to 1-based column {count} (Vim motion.txt), clamped to the last char; corrected 2026-12-15 parity audit: 5| is offset 4, not 5"
   },
   {
    "id": "op-dw-001",
