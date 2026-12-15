@@ -938,7 +938,11 @@ impl VimState {
         self.filename = Some(name);
         if !self.commentstring_explicit {
             let syn = plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
-            self.commentstring = if syn.suffix.is_empty() {
+            self.commentstring = if syn.prefix.is_empty() && syn.suffix.is_empty() {
+                // Comment-less language (JSON, #533): an empty
+                // commentstring parses inactive, so gcc no-ops.
+                String::new()
+            } else if syn.suffix.is_empty() {
                 format!("{} %s", syn.prefix)
             } else {
                 format!("{} %s {}", syn.prefix, syn.suffix)
