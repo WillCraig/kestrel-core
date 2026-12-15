@@ -233,6 +233,44 @@ fn mode_of(metadata: &std::fs::Metadata) -> u32 {
     metadata.permissions().mode() & 0o7777
 }
 
+/// Best-effort fsync of a directory (issue #648, mirroring
+/// `LocalFs`): makes a namespace change (created/removed/renamed
+/// entry) durable against power loss. Errors are ignored, exactly
+/// like `write_atomic`'s post-rename sync — the operation itself
+/// has already succeeded and durability must not flip it to a
+/// reported failure.
+#[cfg(unix)]
+fn sync_dir(path: &Path) {
+    if let Ok(dir) = std::fs::File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) {}
+
+/// Directories a `create_dir_all` of `path` would create, deepest
+/// first, plus the pre-existing ancestor that will name them
+/// (issue #648). Empty-ish (just `path` itself) when `path`
+/// already exists as a directory.
+fn created_dirs_to_sync(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        if cursor.is_dir() {
+            dirs.push(cursor);
+            return dirs;
+        }
+        match cursor.parent() {
+            Some(parent) => {
+                dirs.push(cursor.clone());
+                cursor = parent.to_path_buf();
+            }
+            None => return dirs,
+        }
+    }
+}
+
 /// Whether `path`'s final component is one of the daemon's own
 /// atomic-save temp files (see [`ATOMIC_TEMP_PREFIX`]).
 fn is_temp_name(path: &Path) -> bool {
@@ -873,7 +911,14 @@ impl DaemonFs {
         // existing destination, keeping its permissions; a read-only
         // destination fails with PermissionDenied for non-root users.
         match std::fs::copy(&from, &to) {
-            Ok(_) => Response::Ack { id },
+            Ok(_) => {
+                // Issue #648: sync the destination parent so a
+                // newly created entry is crash-durable.
+                if let Some(parent) = to.parent() {
+                    sync_dir(parent);
+                }
+                Response::Ack { id }
+            }
             Err(error) => io_error_response_v2(id, &error),
         }
     }
@@ -966,7 +1011,19 @@ impl DaemonFs {
             Err(error) => return io_error_response_v2(id, &error),
         }
         match std::fs::rename(&from, &to) {
-            Ok(()) => Response::Ack { id },
+            Ok(()) => {
+                // Issue #648: sync both parents so the move itself
+                // (both entries) is crash-durable.
+                if let Some(parent) = from.parent() {
+                    sync_dir(parent);
+                }
+                if let Some(parent) = to.parent() {
+                    if Some(parent) != from.parent() {
+                        sync_dir(parent);
+                    }
+                }
+                Response::Ack { id }
+            }
             Err(error) => io_error_response_v2(id, &error),
         }
     }
@@ -989,8 +1046,17 @@ impl DaemonFs {
                     format!("path is not a directory: {raw_path}"),
                 );
             }
+            let to_sync = created_dirs_to_sync(&resolved);
             return match std::fs::create_dir_all(&resolved) {
-                Ok(()) => Response::Ack { id },
+                Ok(()) => {
+                    // Issue #648: sync created dirs + their ancestor.
+                    if to_sync.len() > 1 || to_sync.first().is_some_and(|d| d != &resolved) {
+                        for dir in &to_sync {
+                            sync_dir(dir);
+                        }
+                    }
+                    Response::Ack { id }
+                }
                 Err(error) => io_error_response_v2(id, &error),
             };
         }
@@ -1005,7 +1071,12 @@ impl DaemonFs {
             return error;
         }
         match std::fs::create_dir(&resolved) {
-            Ok(()) => Response::Ack { id },
+            Ok(()) => {
+                if let Some(parent) = resolved.parent() {
+                    sync_dir(parent);
+                }
+                Response::Ack { id }
+            }
             Err(error) => io_error_response_v2(id, &error),
         }
     }
@@ -1044,7 +1115,14 @@ impl DaemonFs {
             std::fs::remove_file(&resolved)
         };
         match result {
-            Ok(()) => Response::Ack { id },
+            Ok(()) => {
+                // Issue #648: sync the parent so the removal is
+                // crash-durable and cannot resurrect.
+                if let Some(parent) = resolved.parent() {
+                    sync_dir(parent);
+                }
+                Response::Ack { id }
+            }
             Err(error) => io_error_response_v2(id, &error),
         }
     }
@@ -1533,10 +1611,7 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     })();
     match write_result {
         Ok(()) => {
-            #[cfg(unix)]
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+            sync_dir(parent);
             Ok(())
         }
         Err(error) => {

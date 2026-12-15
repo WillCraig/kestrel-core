@@ -1042,7 +1042,10 @@ enum KestrelStatus kestrel_editor_is_dirty(const struct KestrelEditor *ed, int32
  * (issue #450): call after durably writing [`kestrel_editor_save_bytes`]
  * output yourself. (Save-to-path does this for you.) Afterwards
  * [`kestrel_editor_is_dirty`] reports clean until the content
- * diverges again.
+ * diverges again. When a save capture is pending (issue #642), the
+ * mark only adopts while the live buffer still matches the captured
+ * content — an edit that landed while the shell wrote the captured
+ * bytes keeps the editor dirty instead of reading falsely clean.
  *
  * # Safety
  * `ed` must be a live handle (or null, reported).

@@ -145,7 +145,12 @@ sibling file (issue #587); paths that merely end at a dangling symlink keep
 the #507/#567 behaviour.
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
-API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+API). Namespace operations (`create_dir_all`, `remove`, `rename`, and the
+daemon's `FsCopy`/`FsRename`/`FsCreateDir`/`FsRemove`) fsync the affected
+parent directories after succeeding, so the directory entries themselves are
+crash-durable — a removed entry cannot resurrect after power loss (issue #648;
+sync errors are ignored, matching `write_atomic`, since the operation has
+already succeeded). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
 watch events) so every behaviour is testable without touching disk. The trait
 uses boxed futures and needs no async runtime; `block_on` drives it from
 synchronous callers.
@@ -548,7 +553,10 @@ advertised.
   `KestrelExternalChange` Unchanged / ExternalOnly (safe reload) / LocalOnly / Conflict
   (shell prompts; core never merges) / Deleted (null `disk_bytes`) — encoding/BOM
   agnostic.   `kestrel_editor_mark_saved` records the saved state after the shell writes
-  `save_bytes` output itself. Atomic save + load info (issue #452):
+  `save_bytes` output itself; while a capture is pending it only adopts when the live
+  buffer still matches the captured content, so an edit landing during the shell's
+  asynchronous write stays dirty instead of reading falsely clean (issue #642).
+  Atomic save + load info (issue #452):
   `kestrel_editor_save_to_path(ed, path)` serializes via `Buffer::to_bytes` and writes
   through `LocalFs::write_atomic` rooted at the parent directory (temp + fsync + rename,
   permissions preserved; a live final-component symlink is written through to its target,
