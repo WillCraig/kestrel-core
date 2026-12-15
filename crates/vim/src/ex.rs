@@ -668,9 +668,31 @@ fn split_command_name(rest: &str) -> (&str, &str) {
     (name, tail)
 }
 
+/// Skips ex-address blanks (space/tab), which Vim accepts around
+/// addresses, the range comma, and offset signs (issue #643).
+fn skip_blanks(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t'])
+}
+
+fn dot_line_expr() -> LineExpr {
+    LineExpr {
+        base: LineBase::Dot,
+        offset: 0,
+    }
+}
+
+/// Whether what follows can only be a command (or nothing), so a
+/// missing comma side may default to `.` (issue #643).
+fn command_follows(s: &str) -> bool {
+    s.chars().next().is_none_or(|c| c.is_ascii_alphabetic())
+}
+
 /// Parses an optional address (or `a,b` / `%`) prefix. Returns the
-/// range and the unconsumed remainder.
+/// range and the unconsumed remainder. Blanks around the comma are
+/// skipped, and a missing comma side defaults to `.` when a command
+/// (or the end) follows (issue #643).
 fn parse_address_range(s: &str) -> Result<(Option<AddressRange>, &str), String> {
+    let s = skip_blanks(s);
     if let Some(rest) = s.strip_prefix('%') {
         return Ok((
             Some(AddressRange {
@@ -686,20 +708,48 @@ fn parse_address_range(s: &str) -> Result<(Option<AddressRange>, &str), String> 
             rest,
         ));
     }
+    if let Some(after_comma) = s.strip_prefix(',') {
+        let after_comma = skip_blanks(after_comma);
+        return match parse_line_expr(after_comma)? {
+            (Some(end), rest) => Ok((
+                Some(AddressRange {
+                    start: dot_line_expr(),
+                    end,
+                }),
+                rest,
+            )),
+            (None, _) if command_follows(after_comma) => Ok((
+                Some(AddressRange {
+                    start: dot_line_expr(),
+                    end: dot_line_expr(),
+                }),
+                after_comma,
+            )),
+            (None, _) => Err("E16: Invalid address".into()),
+        };
+    }
     let (Some(first), rest1) = parse_line_expr(s)? else {
         return Ok((None, s));
     };
-    if let Some(rest2) = rest1.strip_prefix(',') {
-        let (Some(second), rest3) = parse_line_expr(rest2)? else {
-            return Err("E16: Invalid address".into());
+    if let Some(rest2) = skip_blanks(rest1).strip_prefix(',') {
+        let rest2 = skip_blanks(rest2);
+        return match parse_line_expr(rest2)? {
+            (Some(second), rest3) => Ok((
+                Some(AddressRange {
+                    start: first,
+                    end: second,
+                }),
+                rest3,
+            )),
+            (None, _) if command_follows(rest2) => Ok((
+                Some(AddressRange {
+                    start: first,
+                    end: dot_line_expr(),
+                }),
+                rest2,
+            )),
+            (None, _) => Err("E16: Invalid address".into()),
         };
-        return Ok((
-            Some(AddressRange {
-                start: first,
-                end: second,
-            }),
-            rest3,
-        ));
     }
     Ok((
         Some(AddressRange {
@@ -750,20 +800,28 @@ fn parse_line_expr(s: &str) -> Result<(Option<LineExpr>, &str), String> {
     };
     let mut offset: i64 = 0;
     loop {
-        let bytes = rest.as_bytes();
+        // Blanks may surround the offset sign and its digits
+        // (`:2 + 1d`, issue #643); they are only consumed when a
+        // sign actually follows.
+        let after_blanks = skip_blanks(rest);
+        let bytes = after_blanks.as_bytes();
         match bytes.first().copied() {
             Some(b'+') | Some(b'-') => {
                 let sign: i64 = if bytes[0] == b'-' { -1 } else { 1 };
-                let digits: usize = rest[1..].chars().take_while(|c| c.is_ascii_digit()).count();
+                let after_sign = skip_blanks(&after_blanks[1..]);
+                let digits: usize = after_sign
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .count();
                 let n: i64 = if digits == 0 {
                     1
                 } else {
-                    rest[1..1 + digits]
+                    after_sign[..digits]
                         .parse()
                         .map_err(|_| "E16: Invalid address".to_string())?
                 };
                 offset = offset.saturating_add(sign * n);
-                rest = &rest[1 + digits..];
+                rest = &after_sign[digits..];
             }
             _ => break,
         }
@@ -2835,6 +2893,76 @@ mod tests {
         let out = run("a\nb\nc", ":1,2y a");
         assert_eq!(out.yanked.unwrap().1, "a\nb");
         assert!(out.deleted.is_none());
+    }
+
+    #[test]
+    fn address_blanks_are_accepted() {
+        // Issue #643 (Vim 9.1): blanks may appear after the colon,
+        // around the range comma, and around offset signs/digits.
+        // The engine used to report E16/E492 for all of these.
+        assert_eq!(run("a\nb\nc\nd", ":1, 3d").text, "d");
+        assert_eq!(run("a\nb\nc\nd", ":1 ,3d").text, "d");
+        assert_eq!(run("a\nb\nc\nd", ":1 , 3d").text, "d");
+        assert_eq!(run("a\nb\nc\nd", ":1,\t2d").text, "c\nd");
+        assert_eq!(run("a\nb\nc\nd", ": 2d").text, "a\nc\nd");
+        assert_eq!(run("a\nb\nc\nd", ":2 +1d").text, "a\nb\nd");
+        assert_eq!(run("a\nb\nc\nd", ":2+ 1d").text, "a\nb\nd");
+        assert_eq!(run("a\nb\nc\nd", ":2 + 1d").text, "a\nb\nd");
+        // Destination addresses in :move/:copy take blanks too.
+        assert_eq!(run("a\nb\nc\nd", ":1m3 -1").text, "b\na\nc\nd");
+        assert_eq!(run("a\nb\nc\nd", ":1m 3").text, "b\nc\na\nd");
+
+        // A missing side of the comma defaults to the cursor line
+        // (.): leading `,2` starts at `.`, trailing `2,` ends at `.`.
+        assert!(matches!(
+            parse_ex(":,2d").unwrap(),
+            ExCommand::Delete {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Dot,
+                        offset: 0
+                    },
+                    end: LineExpr {
+                        base: LineBase::Absolute(2),
+                        ..
+                    },
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_ex(":2,d").unwrap(),
+            ExCommand::Delete {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Absolute(2),
+                        ..
+                    },
+                    end: LineExpr {
+                        base: LineBase::Dot,
+                        offset: 0
+                    },
+                }),
+                ..
+            }
+        ));
+        // Cursor on line 3 (char 4): `,2d` deletes lines 2..3,
+        // `1,d` deletes lines 1..3.
+        let (out, _) = run_search("a\nb\nc\nd", ":,2d", 4, SearchOptions::default(), None);
+        assert_eq!(out.text, "a\nd");
+        let (out, _) = run_search("a\nb\nc\nd", ":1,d", 4, SearchOptions::default(), None);
+        assert_eq!(out.text, "d");
+
+        // A missing side followed by neither a command letter nor
+        // the end of the line is still E16, not a silent default.
+        assert_eq!(
+            parse_ex(":1,!").err().as_deref(),
+            Some("E16: Invalid address")
+        );
+        assert_eq!(
+            parse_ex(":,!").err().as_deref(),
+            Some("E16: Invalid address")
+        );
     }
 
     #[test]
