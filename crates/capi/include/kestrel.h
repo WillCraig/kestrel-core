@@ -736,8 +736,9 @@ int32_t kestrel_editor_vim_enabled(const struct KestrelEditor *ed);
  * text change is applied as one undo transaction per feed
  * (insert-mode typing fed key by key groups like typed input),
  * selections follow the Vim cursor/visual segments, and a
- * [`KestrelEventKind::BufferChanged`] event is queued iff the text
- * changed. Feeding ends any IME composition (its text stays).
+ * [`KestrelEventKind::BufferChanged`] event is queued iff the
+ * editor buffer text changed during the feed. Feeding ends any
+ * IME composition (its text stays).
  *
  * Engine effects (`:w`, messages, shell commands) are not surfaced
  * through the event queue yet; the shell reads mode/cursor through
@@ -1008,7 +1009,9 @@ enum KestrelStatus kestrel_git_file_history(struct KestrelGit *git,
 
 /**
  * Writes the diff JSON for one repository-relative `path` to `out`
- * (see the module docs for the shape).
+ * (see the module docs for the shape). Paths that are absolute,
+ * contain `..`, are empty, or point into `.git/` are rejected with
+ * [`KestrelStatus::InvalidPath`] before anything is read.
  *
  * With `staged` non-zero the diff is HEAD → index. Otherwise it is
  * index → worktree, where the new side is `live_text` when non-null
@@ -1147,6 +1150,166 @@ enum KestrelStatus kestrel_git_push(struct KestrelGit *git,
  * `transport_out` must be writable for one `u32` (or null, reported).
  */
 enum KestrelStatus kestrel_git_transport_for_url(const char *url, uint32_t *transport_out);
+
+/**
+ * Builds an `initialize` request params document from launch-plan
+ * JSON (the output of
+ * [`kestrel_lsp_launch_plan`](crate::remote::kestrel_lsp_launch_plan)
+ * / `kestrel_lsp_launch_plan_with_settings`): `root_path` becomes
+ * `rootUri` + one workspace folder, `initialization_options` is
+ * forwarded when non-null. `capabilities_json` (nullable) supplies
+ * caller `ClientCapabilities` JSON; null/empty uses the engine
+ * defaults ([`default_client_capabilities`]). Malformed inputs
+ * report [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * # Safety
+ * `plan_json` must be a valid NUL-terminated string or null
+ * (reported); `capabilities_json` likewise or null; `out` must be
+ * writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_initialize_params_json(const char *plan_json,
+                                                      const char *capabilities_json,
+                                                      struct KestrelString *out);
+
+/**
+ * Builds `CompletionParams` JSON for `uri` at (`line`,
+ * `character`). `trigger_kind`: 1 = manual, 2 = trigger character
+ * (`trigger_character` required, non-empty), 3 = incomplete-list
+ * refresh; any other value reports
+ * [`KestrelStatus::InvalidArgument`]. An unparsable `uri` likewise.
+ *
+ * # Safety
+ * `uri`/`trigger_character` must be valid NUL-terminated strings
+ * or null (`trigger_character` only; reported when required);
+ * `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_completion_params_json(const char *uri,
+                                                      uint32_t line,
+                                                      uint32_t character,
+                                                      int32_t trigger_kind,
+                                                      const char *trigger_character,
+                                                      struct KestrelString *out);
+
+/**
+ * Builds `TextDocumentPositionParams` JSON — the shared params
+ * shape for hover, definition, references, and signature help.
+ *
+ * # Safety
+ * `uri` must be a valid NUL-terminated string or null (reported);
+ * `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_position_params_json(const char *uri,
+                                                    uint32_t line,
+                                                    uint32_t character,
+                                                    struct KestrelString *out);
+
+/**
+ * Normalizes a `Hover` result JSON document to display markdown
+ * written to `out` as a plain (non-JSON) string: `MarkupContent`
+ * verbatim, `MarkedString` language blocks fenced, arrays joined.
+ * JSON `null` (no hover) yields an empty string with
+ * [`KestrelStatus::Ok`]. Malformed JSON or a non-Hover document
+ * reports [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * # Safety
+ * `response_json` must be a valid NUL-terminated string or null
+ * (reported); `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_normalize_hover_json(const char *response_json,
+                                                    struct KestrelString *out);
+
+/**
+ * Normalizes any `GotoDefinitionResponse` JSON variant (scalar
+ * `Location`, array, or `LocationLink` array) to a flat JSON array
+ * of `{uri, target_range, target_selection_range,
+ * origin_selection_range|null}`. JSON `null` yields `"[]"` with
+ * [`KestrelStatus::Ok`]. Malformed JSON or a non-conforming
+ * document reports [`KestrelStatus::InvalidArgument`] with `out`
+ * zeroed.
+ *
+ * # Safety
+ * `response_json` must be a valid NUL-terminated string or null
+ * (reported); `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_normalize_goto_json(const char *response_json,
+                                                   struct KestrelString *out);
+
+/**
+ * Builds `DidOpenTextDocumentParams` JSON for a newly opened
+ * buffer, ready to wrap as a `textDocument/didOpen` notification.
+ *
+ * # Safety
+ * `uri`/`language_id`/`text` must be valid NUL-terminated strings
+ * or null (reported); `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_did_open_params_json(const char *uri,
+                                                    const char *language_id,
+                                                    int32_t version,
+                                                    const char *text,
+                                                    struct KestrelString *out);
+
+/**
+ * Builds `DidChangeTextDocumentParams` JSON carrying one
+ * full-document content change (the whole buffer `text`, no
+ * `range`), matching full-sync (`textDocumentSyncKind` 1)
+ * declarations. Incremental range sync remains the shell's own
+ * construction when it negotiates it.
+ *
+ * # Safety
+ * `uri`/`text` must be valid NUL-terminated strings or null
+ * (reported); `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_did_change_params_json(const char *uri,
+                                                      int32_t version,
+                                                      const char *text,
+                                                      struct KestrelString *out);
+
+/**
+ * Builds `DidCloseTextDocumentParams` JSON (`textDocument/didClose`).
+ *
+ * # Safety
+ * `uri` must be a valid NUL-terminated string or null (reported);
+ * `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_did_close_params_json(const char *uri, struct KestrelString *out);
+
+/**
+ * Builds `DidSaveTextDocumentParams` JSON (`textDocument/didSave`).
+ * `text_or_null` is included as the `text` field only when
+ * non-null (servers that did not negotiate save-text omit it).
+ *
+ * # Safety
+ * `uri`/`text_or_null` must be valid NUL-terminated strings or
+ * null (`text_or_null` only; reported); `out` must be writable or
+ * null (reported).
+ */
+enum KestrelStatus kestrel_lsp_did_save_params_json(const char *uri,
+                                                    const char *text_or_null,
+                                                    struct KestrelString *out);
+
+/**
+ * Normalizes a `WorkspaceEdit` result (rename, code actions that
+ * return edits) into a flat operations JSON array the shell can
+ * apply: each operation is `{kind:"text_edits", uri,
+ * expected_version, edits:[{range, new_text, annotation_id}]}` or
+ * `{kind:"create_file"|"rename_file"|"delete_file", ...flags}` in
+ * the validated plan order — text edits within a document are in
+ * descending range order, safe to apply sequentially. JSON `null`
+ * yields `"[]"` with [`KestrelStatus::Ok`]. Malformed documents and
+ * edits that fail plan validation (overlapping ranges, reversed
+ * ranges, undefined annotation ids) report
+ * [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * The matching request params are
+ * [`kestrel_lsp_position_params_json`] plus a `newText` field the
+ * shell adds.
+ *
+ * # Safety
+ * `response_json` must be a valid NUL-terminated string or null
+ * (reported); `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_normalize_workspace_edit_json(const char *response_json,
+                                                             struct KestrelString *out);
 
 /**
  * Creates a remote-workspace handle (no requests pending).

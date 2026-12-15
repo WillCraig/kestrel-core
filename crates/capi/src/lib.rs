@@ -46,6 +46,7 @@
 
 pub mod editor;
 pub mod git;
+pub mod lsp;
 pub mod remote;
 pub mod tasks;
 pub mod vim;

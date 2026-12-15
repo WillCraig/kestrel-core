@@ -35,6 +35,10 @@ kestrel-settings = { path = "../settings" }
 # JSON payloads for panel-shaped results (status, branches, log, diff):
 # serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
 serde_json = { workspace = true }
+# LSP params/normalizers (issue #260): wire types for Hover,
+# GotoDefinitionResponse, TextDocumentPositionParams; already in the
+# workspace lockfile via kestrel-lsp.
+lsp-types = { workspace = true }
 
 [dev-dependencies]
 # Property tests for the FFI error/round-trip invariants (MIT/Apache-2.0).

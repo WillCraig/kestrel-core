@@ -44,7 +44,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -403,31 +403,63 @@ impl DaemonFs {
                 format!("path is a directory: {raw_path}"),
             );
         }
-        let bytes = match std::fs::read(&resolved) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return error_response(id, io_error_code(&error), error.to_string());
-            }
-        };
-        let start = usize::try_from(offset.unwrap_or(0))
+        // Serve only the requested slice (seek + read_exact) rather
+        // than loading the whole file to slice it — and check the
+        // slice bound BEFORE allocating. Edges are then moved to
+        // UTF-8 char boundaries: protocol v1 carries text only, and
+        // a chunk edge landing mid-character would make the slice
+        // undecodable even for a valid UTF-8 file. Shrinking the
+        // end is safe for chunked readers (their next offset is
+        // start + data.len(), the boundary just served); a leading
+        // partial char is skipped over its continuation bytes.
+        let file_len = metadata.len() as usize;
+        let requested_start = usize::try_from(offset.unwrap_or(0))
             .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let end = match max_bytes {
-            Some(max) => start.saturating_add(max).min(bytes.len()),
-            None => bytes.len(),
+            .min(file_len);
+        let requested_end = match max_bytes {
+            Some(max) => requested_start.saturating_add(max).min(file_len),
+            None => file_len,
         };
-        if end - start > MAX_READ_SLICE {
+        if requested_end - requested_start > MAX_READ_SLICE {
             return error_response(
                 id,
                 ErrorCode::InvalidInput,
                 format!(
                     "read slice of {} bytes is too large; chunk with offset/max_bytes",
-                    end - start
+                    requested_end - requested_start
                 ),
             );
         }
-        let data = match String::from_utf8(bytes[start..end].to_vec()) {
-            Ok(data) => data,
+        let mut file = match std::fs::File::open(&resolved) {
+            Ok(file) => file,
+            Err(error) => {
+                return error_response(id, io_error_code(&error), error.to_string());
+            }
+        };
+        let mut bytes = vec![0u8; requested_end - requested_start];
+        if !bytes.is_empty() {
+            if let Err(error) = file.seek(SeekFrom::Start(requested_start as u64)) {
+                return error_response(id, io_error_code(&error), error.to_string());
+            }
+            if let Err(error) = file.read_exact(&mut bytes) {
+                return error_response(id, io_error_code(&error), error.to_string());
+            }
+        }
+        // Skip a leading partial character (requested offset landed
+        // mid-char): continuation bytes have no leading bits set
+        // pattern 10xx_xxxx.
+        let leading_skip = bytes.iter().take_while(|b| **b & 0xC0 == 0x80).count();
+        let slice = &bytes[leading_skip..];
+        let data = match std::str::from_utf8(slice) {
+            Ok(text) => text.to_string(),
+            Err(error) if error.error_len().is_none() => {
+                // Incomplete trailing char (chunk edge cut it):
+                // serve up to the last complete char; the next
+                // chunk starts at its first byte.
+                std::str::from_utf8(&slice[..error.valid_up_to()])
+                    .expect("valid_up_to is a char boundary")
+                    .to_string()
+            }
             Err(_) => {
                 return error_response(
                     id,
@@ -436,10 +468,23 @@ impl DaemonFs {
                 );
             }
         };
+        let served_end = requested_start + leading_skip + data.len();
+        if data.is_empty() && served_end < file_len {
+            // The whole window was one partial character (tiny
+            // max_bytes mid-char): report it instead of looping a
+            // chunked reader on empty non-EOF reads.
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!(
+                    "read window at offset {requested_start} contains no complete character; increase max_bytes: {raw_path}"
+                ),
+            );
+        }
         Response::FsReadResult {
             id,
             path: raw_path.to_string(),
-            eof: end == bytes.len(),
+            eof: served_end == file_len,
             data,
         }
     }
@@ -2371,6 +2416,89 @@ mod tests {
             frames.last().is_some_and(Response::is_terminal)
         });
         assert_eq!(error_parts(frames.last().unwrap()).0, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn daemon_read_slice_edges_land_on_char_boundaries() {
+        // Bytes: a a a é(0xC3 0xA9) b b b — chunk edges at offsets
+        // 4 (mid-é) and 4-as-start (mid-é) must not make a valid
+        // UTF-8 file unreadable.
+        let root = TempRoot::new();
+        root.write("u.txt", "aaaébbb".as_bytes());
+        let fs = daemon(&root);
+        let (tx, rx) = collector();
+        let path = format!("{}/u.txt", root.path_string());
+        let read = |id: u64, offset: u64, max_bytes: usize| {
+            assert!(fs.handle(
+                &Request::FsRead {
+                    id,
+                    path: path.clone(),
+                    offset: Some(offset),
+                    max_bytes: Some(max_bytes),
+                },
+                &tx
+            ));
+            match next_response(&rx) {
+                Response::FsReadResult { data, eof, .. } => (data, eof),
+                other => panic!("expected FsReadResult, got {other:?}"),
+            }
+        };
+        // Window [0,4) ends inside é: serve the complete prefix.
+        let (data, eof) = read(1, 0, 4);
+        assert_eq!((data.as_str(), eof), ("aaa", false));
+        // Starting exactly at é reads it whole.
+        let (data, eof) = read(2, 3, 2);
+        assert_eq!((data.as_str(), eof), ("é", false));
+        // Starting mid-é skips the partial char's continuation byte.
+        let (data, eof) = read(3, 4, 4);
+        assert_eq!((data.as_str(), eof), ("bbb", true));
+        // At EOF: empty, eof.
+        let (data, eof) = read(4, 8, 4);
+        assert_eq!((data.as_str(), eof), ("", true));
+    }
+
+    #[test]
+    fn daemon_read_serves_offset_slice_of_large_file() {
+        let root = TempRoot::new();
+        let mut content = Vec::with_capacity(2 * 1024 * 1024);
+        while content.len() < 2 * 1024 * 1024 {
+            content.extend_from_slice(b"0123456789");
+        }
+        root.write("big.txt", &content);
+        let fs = daemon(&root);
+        let (tx, rx) = collector();
+        let offset: usize = 1024 * 1024 + 3;
+        assert!(fs.handle(
+            &Request::FsRead {
+                id: 9,
+                path: format!("{}/big.txt", root.path_string()),
+                offset: Some(offset as u64),
+                max_bytes: Some(10),
+            },
+            &tx
+        ));
+        match next_response(&rx) {
+            Response::FsReadResult { data, eof, .. } => {
+                assert_eq!(data.as_bytes(), &content[offset..offset + 10]);
+                assert!(!eof);
+            }
+            other => panic!("expected FsReadResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_read_spans_chunk_boundary_inside_character() {
+        // The 1 MiB client chunk edge lands inside é's two bytes:
+        // the daemon must shrink the first slice to the boundary
+        // so the second read starts at é's first byte.
+        let root = TempRoot::new();
+        let mut content = vec![b'a'; READ_CHUNK - 1];
+        content.extend_from_slice("é".as_bytes());
+        content.extend_from_slice(b"tail");
+        root.write("big.txt", &content);
+        let fs = remote(&root);
+        let read = block_on(fs.read(Path::new("big.txt"))).unwrap();
+        assert_eq!(read, content);
     }
 
     #[test]
