@@ -67,12 +67,23 @@ pub fn handle_with_roots(req: &Request, roots: Option<&RootSet>) -> Vec<Response
             capabilities,
             ..
         } => match negotiate_protocol(*protocol) {
-            Ok(negotiated) => vec![Response::Pong {
-                id: *id,
-                protocol: negotiated,
-                version: VERSION.to_string(),
-                capabilities: negotiate_capabilities(capabilities, &Capabilities::all()),
-            }],
+            Ok(negotiated) => {
+                let mut caps = negotiate_capabilities(capabilities, &Capabilities::all());
+                // The v2 mutations are not part of a protocol-1
+                // session: never advertise `FsMutate` there, even if
+                // both peers' builds support it. The Pong must only
+                // promise what the negotiated major can carry (the
+                // binary also refuses the frames themselves).
+                if negotiated < 2 {
+                    caps.fs_mutate = false;
+                }
+                vec![Response::Pong {
+                    id: *id,
+                    protocol: negotiated,
+                    version: VERSION.to_string(),
+                    capabilities: caps,
+                }]
+            }
             Err(e) => vec![Response::Error {
                 id: *id,
                 code: e.error_code(),
@@ -93,6 +104,10 @@ pub fn handle_with_roots(req: &Request, roots: Option<&RootSet>) -> Vec<Response
         | Request::FsList { id, .. }
         | Request::FsStat { id, .. }
         | Request::FsWatch { id, .. }
+        | Request::FsCopy { id, .. }
+        | Request::FsRename { id, .. }
+        | Request::FsCreateDir { id, .. }
+        | Request::FsRemove { id, .. }
         | Request::Search { id, .. } => vec![Response::Error {
             id: *id,
             code: ErrorCode::NotImplemented,
@@ -117,23 +132,38 @@ pub fn forbidden_response(req: &Request, roots: &RootSet) -> Option<Response> {
 }
 
 /// The root-containment check for one request: `Some(forbidden)` when
-/// the request names a path (or cwd) that resolves outside `roots`.
+/// the request names a path (or cwd) that resolves outside `roots`. The
+/// two-path v2 mutations (`FsCopy`/`FsRename`) check both ends.
 /// Requests without a path, and a missing cwd (the first root), are
 /// never forbidden here.
 fn gated_path_forbidden(req: &Request, roots: &RootSet) -> Option<ForbiddenPath> {
-    let path: Option<&str> = match req {
+    // Every path the request would touch: the two-path v2 mutations
+    // (`FsCopy`/`FsRename`) gate BOTH ends, so neither side of a copy
+    // or rename can escape the roots.
+    let mut paths: Vec<&str> = Vec::new();
+    match req {
         Request::FsRead { path, .. }
         | Request::FsWrite { path, .. }
         | Request::FsList { path, .. }
         | Request::FsStat { path, .. }
-        | Request::FsWatch { path, .. } => Some(path.as_str()),
-        Request::Search { root, .. } => Some(root.as_str()),
+        | Request::FsWatch { path, .. }
+        | Request::FsCreateDir { path, .. }
+        | Request::FsRemove { path, .. } => paths.push(path.as_str()),
+        Request::FsCopy { path, to, .. } | Request::FsRename { path, to, .. } => {
+            paths.push(path.as_str());
+            paths.push(to.as_str());
+        }
+        Request::Search { root, .. } => paths.push(root.as_str()),
         Request::Exec { cwd, .. }
         | Request::PtyOpen { cwd, .. }
-        | Request::LspSpawn { cwd, .. } => cwd.as_deref(),
-        _ => None,
-    };
-    path.and_then(|path| roots.resolve(path).err())
+        | Request::LspSpawn { cwd, .. } => {
+            if let Some(cwd) = cwd.as_deref() {
+                paths.push(cwd);
+            }
+        }
+        _ => {}
+    }
+    paths.into_iter().find_map(|path| roots.resolve(path).err())
 }
 
 #[cfg(test)]
@@ -314,5 +344,135 @@ mod tests {
             }]
         ));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v2_mutations_gate_both_paths_and_fall_back_to_not_implemented() {
+        // The stateless fallback does not implement the protocol-v2
+        // mutations (DaemonFs does), but the roots gate must still
+        // refuse either end outside the roots before that answer.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "kestrel-remote-lib-v2-{unique}-{}",
+            std::process::id()
+        ));
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let roots = RootSet::new([root.clone()]).unwrap();
+        let inside = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+
+        // Both ends inside: the scaffold's NotImplemented stands.
+        let copy_inside = Request::FsCopy {
+            id: 20,
+            path: inside("src/Day14.java"),
+            to: inside("src/Day15.java"),
+            overwrite: false,
+        };
+        assert!(matches!(
+            &handle_with_roots(&copy_inside, Some(&roots))[..],
+            [Response::Error {
+                id: 20,
+                code: ErrorCode::NotImplemented,
+                ..
+            }]
+        ));
+
+        // Either end outside: Forbidden (destination, then source).
+        for req in [
+            Request::FsCopy {
+                id: 21,
+                path: inside("src/Day14.java"),
+                to: "/etc/Day15.java".into(),
+                overwrite: false,
+            },
+            Request::FsRename {
+                id: 22,
+                path: "/etc/passwd".into(),
+                to: inside("src/x.txt"),
+                overwrite: false,
+            },
+            Request::FsRename {
+                id: 23,
+                path: inside("src/x.txt"),
+                to: "../escape.txt".into(),
+                overwrite: false,
+            },
+            Request::FsCreateDir {
+                id: 24,
+                path: "/tmp/kestrel-escape-dir".into(),
+                all: true,
+            },
+            Request::FsRemove {
+                id: 25,
+                path: "/etc/passwd".into(),
+            },
+        ] {
+            let id = req.id();
+            assert!(
+                matches!(
+                    &handle_with_roots(&req, Some(&roots))[..],
+                    [Response::Error {
+                        id: got,
+                        code: ErrorCode::Forbidden,
+                        ..
+                    }] if *got == id
+                ),
+                "{req:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hello_v1_client_negotiates_protocol_1_without_fs_mutate() {
+        // Version negotiation compat (issue #515): a protocol-v1
+        // client's Hello (its speaks-1 major, capabilities without
+        // `fs_mutate`) is accepted and negotiated at major 1, with the
+        // v2 capability off — the session then carries only v1 frames.
+        // Even a client advertising every capability (including the
+        // v2-only fs_mutate) is negotiated down to a v1-usable set.
+        let req = Request::Hello {
+            id: 30,
+            protocol: 1,
+            version: "v1-client".into(),
+            capabilities: Capabilities::all(),
+        };
+        let out = handle(&req);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            Response::Pong {
+                id,
+                protocol,
+                capabilities,
+                ..
+            } => {
+                assert_eq!(*id, 30);
+                assert_eq!(*protocol, 1);
+                assert!(capabilities.exec && capabilities.fs_read);
+                assert!(!capabilities.fs_mutate);
+            }
+            other => panic!("expected Pong, got {other:?}"),
+        }
+        // And a major-2 Hello negotiates 2 with FsMutate available.
+        let req2 = Request::Hello {
+            id: 31,
+            protocol: 2,
+            version: "v2-client".into(),
+            capabilities: Capabilities::all(),
+        };
+        match &handle(&req2)[0] {
+            Response::Pong {
+                protocol,
+                capabilities,
+                ..
+            } => {
+                assert_eq!(*protocol, 2);
+                assert!(capabilities.fs_mutate);
+            }
+            other => panic!("expected Pong, got {other:?}"),
+        }
     }
 }

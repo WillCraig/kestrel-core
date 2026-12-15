@@ -15,7 +15,14 @@
 //!   [`Buffer::to_bytes`] output (the exact bytes a save writes, in
 //!   the buffer's original encoding) — and compared against the saved
 //!   fingerprint. The result is cached keyed by buffer version, so
-//!   repeated polls without edits stay O(1).
+//!   repeated polls without edits stay O(1). **Large files skip this
+//!   fallback in `is_dirty`** (issue #570): one edit would otherwise
+//!   re-hash the whole serialized buffer (measured ~42 ms debug for
+//!   10 MB) on the per-keystroke dirty poll. They read dirty by
+//!   version alone — false-dirty until the next save when edits land
+//!   back on the exact saved bytes — while explicit classification
+//!   ([`Editor::check_external_change`](crate::Editor::check_external_change))
+//!   still hashes in full, off the frame path.
 //!
 //! The hash is a change detector, not a security primitive: it exists
 //! to answer "same bytes as at save time?" for tab dirty dots, close
@@ -374,6 +381,46 @@ mod tests {
         assert_ne!(a, b, "version still distinguishes the captures");
         let longer = SavedFingerprint { byte_len: 4, ..b };
         assert!(!a.matches_content(&longer));
+    }
+
+    /// Regression (issue #570): a large file's `is_dirty` must not
+    /// re-hash the whole serialized buffer after every edit (the
+    /// per-keystroke poll). It reads dirty by version alone —
+    /// including after undo back to the exact saved bytes — while
+    /// `current_fingerprint` / `check_external_change` keep full
+    /// hashing for explicit classification. Small-buffer semantics
+    /// are unchanged (see `undo_back_to_saved_reads_clean_via_hash`).
+    #[test]
+    fn large_buffer_is_dirty_skips_hash_fallback() {
+        // ~9.9 MB, over the 8 MiB large-file threshold.
+        let text = "let x = 1;\n".repeat(900_000);
+        let mut editor = Editor::from_text(&text);
+        assert!(editor.buffer().is_large_file());
+        assert!(!editor.is_dirty());
+        let saved_bytes = editor.buffer().to_bytes();
+
+        paste(&mut editor, "!");
+        assert!(editor.is_dirty());
+
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().to_bytes(), saved_bytes);
+        assert!(
+            editor.is_dirty(),
+            "large files read dirty by version alone (no O(n) hash per poll)"
+        );
+        assert!(
+            editor
+                .current_fingerprint()
+                .matches_content(&editor.saved_fingerprint()),
+            "full hashing still agrees the content is back at the saved bytes"
+        );
+        assert_eq!(
+            editor.check_external_change(Some(&saved_bytes)),
+            ExternalChange::Unchanged
+        );
+
+        editor.mark_saved();
+        assert!(!editor.is_dirty());
     }
 
     #[test]

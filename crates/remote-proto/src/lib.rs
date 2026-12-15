@@ -26,19 +26,38 @@
 //! The rules within a protocol major are:
 //!
 //! 1. **Major-only negotiation.** Both sides exchange whole majors. This
-//!    implementation speaks major 1
-//!    ([`MIN_SUPPORTED_PROTOCOL`]..=[`MAX_SUPPORTED_PROTOCOL`]).
+//!    implementation speaks major 2 by default and accepts majors 1 and 2
+//!    ([`MIN_SUPPORTED_PROTOCOL`]..=[`MAX_SUPPORTED_PROTOCOL`]), so a
+//!    protocol-v1 client keeps working against a protocol-v2 daemon: the
+//!    handshake negotiates its major (1) and the session carries only
+//!    protocol-v1 messages.
 //! 2. **No silent downgrade or upgrade.** A client major inside the daemon's
 //!    range is used as-is; outside it, the handshake fails loudly.
 //! 3. **Additive evolution.** New fields are optional on decode
 //!    (`#[serde(default)]`), unknown fields are ignored, and a missing
-//!    additive field reads as its default — so a major-1 minor revision
-//!    never breaks a peer that predates it.
+//!    additive field reads as its default — so a minor revision within a
+//!    major never breaks a peer that predates it.
 //! 4. **Closed variant sets.** New message/event variants are *not* additive
 //!    (an older peer cannot decode them), so they arrive only gated behind a
 //!    capability the older peer never advertises, or with the next major.
 //! 5. **Capabilities gate features.** New operations ship as new
 //!    capabilities, negotiated in the handshake before first use.
+//!
+//! # Protocol v2 (issue #515)
+//!
+//! Protocol v2 adds the remote filesystem mutation operations that v1
+//! could not express within its closed variant set: server-side `FsCopy`
+//! (duplicate a file on the host without shipping its bytes to the
+//! client and back), `FsRename`, `FsCreateDir` and `FsRemove`. They are
+//! gated twice over: the negotiated major must be at least 2
+//! ([`Request::minimum_protocol`]) *and* the [`Capability::FsMutate`]
+//! capability must be in the negotiated set. A v1-negotiated session
+//! therefore never carries one of these frames, and a v1-only peer never
+//! has to decode them (nor the v2-only [`ErrorCode::AlreadyExists`] /
+//! [`ErrorCode::PermissionDenied`] codes the new operations report),
+//! while v2 peers negotiate the capability in `Hello`/`Pong` exactly
+//! like every other feature. `PROTOCOL_VERSION` is the major this build
+//! asks for; the daemon accepts any major in the supported range.
 //!
 //! # Ids, streaming and cancellation
 //!
@@ -75,12 +94,16 @@ pub use v1::{
 
 use serde::{de::DeserializeOwned, Serialize};
 
-/// Current wire protocol major spoken by this build.
-pub const PROTOCOL_VERSION: u32 = 1;
-/// Lowest protocol major this build accepts in the handshake.
+/// Current wire protocol major spoken by this build: the major its
+/// `Hello` asks for, and the highest major it accepts.
+pub const PROTOCOL_VERSION: u32 = 2;
+/// Lowest protocol major this build accepts in the handshake. Major 1
+/// stays accepted so protocol-v1 clients keep working against a v2
+/// daemon (negotiated major 1 = v1 message set only; see the crate
+/// docs).
 pub const MIN_SUPPORTED_PROTOCOL: u32 = 1;
 /// Highest protocol major this build accepts in the handshake.
-pub const MAX_SUPPORTED_PROTOCOL: u32 = 1;
+pub const MAX_SUPPORTED_PROTOCOL: u32 = 2;
 /// Frames larger than this are rejected.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 

@@ -77,6 +77,11 @@ pub struct VimBridge {
     /// either, so motion-only feeds install selections only and
     /// never materialize the editor document.
     synced_text_version: u64,
+    /// `Editor::buffer_epoch` at that same sync (issue #565): a
+    /// reseeded buffer restarts its version at 0, so version
+    /// equality across a reseed is coincidence, not proof of
+    /// unchanged text. The fast paths require an epoch match too.
+    synced_epoch: u64,
 }
 
 impl VimBridge {
@@ -91,6 +96,7 @@ impl VimBridge {
             vim,
             synced_version: editor.buffer().version(),
             synced_text_version,
+            synced_epoch: editor.buffer_epoch(),
         }
     }
 
@@ -106,6 +112,7 @@ impl VimBridge {
             vim,
             synced_version: u64::MAX,
             synced_text_version: u64::MAX,
+            synced_epoch: u64::MAX,
         }
     }
 
@@ -154,10 +161,14 @@ impl VimBridge {
     /// edit must not silently revert the editor to Vim defaults.
     pub fn sync_from_editor(&mut self, editor: &Editor) {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
-        if editor.buffer().version() == self.synced_version {
+        if editor.buffer().version() == self.synced_version
+            && editor.buffer_epoch() == self.synced_epoch
+        {
             // Fast path (#326): the buffer version bumps on every
             // mutation, so the editor text is exactly what it was
             // at the last sync — only a cursor move can be new.
+            // The epoch check (#565) keeps a reseed — whose fresh
+            // buffer restarts the version at 0 — off this path.
             // A Vim-side divergence built through
             // [`vim_mut`](Self::vim_mut) is preserved for
             // `sync_to_editor`, not reseeded away.
@@ -210,6 +221,7 @@ impl VimBridge {
         // Both slow-path branches leave editor text == Vim text.
         self.synced_version = editor.buffer().version();
         self.synced_text_version = self.vim.text_version();
+        self.synced_epoch = editor.buffer_epoch();
     }
 
     /// Adopts an external cursor move (touch tap, IME caret move)
@@ -273,6 +285,7 @@ impl VimBridge {
         // takes the fast path below without touching the text.
         self.sync_display_options(editor);
         if editor.buffer().version() == self.synced_version
+            && editor.buffer_epoch() == self.synced_epoch
             && self.vim.text_version() == self.synced_text_version
         {
             let _ = editor.handle(EditorCommand::SetSelections(selections_for(&self.vim)));
@@ -281,6 +294,7 @@ impl VimBridge {
         let changed = apply_vim_to_editor(editor, &self.vim);
         self.synced_version = editor.buffer().version();
         self.synced_text_version = self.vim.text_version();
+        self.synced_epoch = editor.buffer_epoch();
         changed
     }
 
@@ -654,6 +668,27 @@ mod tests {
         // cleanly on top of it.
         bridge.feed(&mut editor, "D");
         assert_eq!(editor.buffer().text(), "world");
+    }
+
+    #[test]
+    fn reseed_to_same_version_buffer_reseeds_bridge() {
+        // Regression (#565): a fresh Buffer restarts at version 0 —
+        // the same version the pre-reseed editor had — so the
+        // bridge's version-equality fast path must not skip the
+        // reseed, or the next text-changing feed diffs the stale
+        // Vim text over the external edit and destroys it.
+        let mut editor = Editor::from_text("hello world");
+        let mut bridge = VimBridge::new(&editor);
+        assert_eq!(editor.buffer().version(), 0);
+        assert!(editor.reseed(kestrel_editor::Buffer::from_text("brave new world")));
+        assert_eq!(
+            editor.buffer().version(),
+            0,
+            "fresh buffer restarts the version counter"
+        );
+        bridge.feed(&mut editor, "dw");
+        assert_eq!(editor.buffer().text(), "new world");
+        assert_eq!(bridge.vim().text(), "new world");
     }
 
     #[test]

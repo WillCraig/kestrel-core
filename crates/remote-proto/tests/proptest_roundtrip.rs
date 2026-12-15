@@ -28,9 +28,10 @@ fn caps() -> impl Strategy<Value = Capabilities> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
     )
         .prop_map(
-            |(exec, pty, lsp, fs_read, fs_write, fs_watch, search)| Capabilities {
+            |(exec, pty, lsp, fs_read, fs_write, fs_watch, search, fs_mutate)| Capabilities {
                 exec,
                 pty,
                 lsp,
@@ -38,6 +39,7 @@ fn caps() -> impl Strategy<Value = Capabilities> {
                 fs_write,
                 fs_watch,
                 search,
+                fs_mutate,
             },
         )
 }
@@ -114,6 +116,8 @@ fn error_code() -> impl Strategy<Value = ErrorCode> {
         Just(ErrorCode::Io),
         Just(ErrorCode::Internal),
         Just(ErrorCode::NotImplemented),
+        Just(ErrorCode::AlreadyExists),
+        Just(ErrorCode::PermissionDenied),
     ]
 }
 
@@ -222,6 +226,29 @@ fn arb_request() -> impl Strategy<Value = Request> {
             path,
             recursive,
         }),
+        // Protocol v2 filesystem mutations (issue #515).
+        (any::<u64>(), text(), text(), any::<bool>()).prop_map(|(id, path, to, overwrite)| {
+            Request::FsCopy {
+                id,
+                path,
+                to,
+                overwrite,
+            }
+        }),
+        (any::<u64>(), text(), text(), any::<bool>()).prop_map(|(id, path, to, overwrite)| {
+            Request::FsRename {
+                id,
+                path,
+                to,
+                overwrite,
+            }
+        }),
+        (any::<u64>(), text(), any::<bool>()).prop_map(|(id, path, all)| Request::FsCreateDir {
+            id,
+            path,
+            all,
+        }),
+        (any::<u64>(), text()).prop_map(|(id, path)| Request::FsRemove { id, path }),
         (
             any::<u64>(),
             text(),
