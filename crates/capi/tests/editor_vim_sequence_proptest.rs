@@ -14,8 +14,8 @@
 //! - the primary selection read back is inside the document;
 //! - a frame encodes successfully.
 //!
-//! `.`/`@` vim notation is excluded for the same reason as in the
-//! bridge harness: known stack-overflow bug #382.
+//! `@` vim notation is excluded for the same reason as in the
+//! bridge harness; dot-repeat is included (depth-capped, #391).
 
 use std::ffi::CString;
 
@@ -57,6 +57,8 @@ fn feed_strategy() -> impl Strategy<Value = &'static str> {
         "iZZ<Esc>",
         "u",
         "<C-R>",
+        ".",
+        "3.",
         "gcc",
         "k",
         "j",

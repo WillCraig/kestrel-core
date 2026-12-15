@@ -15,10 +15,9 @@
 //! recorded as editor transaction(s), vim-mode undo (`u`) included
 //! (it arrives as its own diff transaction).
 //!
-//! `.` (dot-repeat) and `@` (macro playback) are excluded from the
-//! sampler: unbounded dot-repeat nesting is a known, already-filed
-//! stack-overflow bug (#382) — including it here would abort the
-//! test process rather than fail an assertion.
+//! `@` (macro playback) is excluded from the sampler. Dot-repeat
+//! is included: its nesting depth is capped since #391 (the
+//! unbounded recursion was #382).
 
 use kestrel_editor::{Editor, EditorCommand};
 use kestrel_vim::bridge::VimBridge;
@@ -124,9 +123,12 @@ fn feed_strategy() -> impl Strategy<Value = &'static str> {
         "oNew line<Esc>",
         "cwZ<Esc>",
         "é",
-        // Undo/redo (vim-side).
+        // Undo/redo (vim-side) and dot-repeat (depth-capped, #391).
         "u",
         "<C-R>",
+        ".",
+        "3.",
+        "dw.",
         // Search and substitute.
         "/foo<CR>",
         "?bar<CR>",
@@ -254,8 +256,8 @@ proptest! {
     /// Arbitrary notation strings assembled from a Vim key alphabet:
     /// pending operators, counts, visual toggles and partial
     /// sequences left open across feeds must still keep the bridge
-    /// in sync and in bounds. `.` and `@` are excluded (see the
-    /// module docs, #382).
+    /// in sync and in bounds. `@` is excluded (see the module
+    /// docs).
     #[test]
     fn random_notation_strings_keep_bridge_invariants(
         doc in doc_strategy(),
@@ -263,7 +265,8 @@ proptest! {
             prop::collection::vec(
                 prop::sample::select(vec![
                     'd', 'c', 'y', 'w', 'b', 'e', 'i', 'v', 'V', 'x', 'u', 'p', '2', '0', 'G', 'g',
-                    'j', 'k', '$', '%', '"', '\'', '(', ')', '<', '>', '~', ':', '/', ' ',
+                    'j', 'k', '$', '%', '"', '\'', '(', ')', '<', '>', '~', ':', '/', ' ', '.',
+                    '3',
                 ]),
                 0..6,
             ).prop_map(|cs| cs.into_iter().collect::<String>()),
