@@ -522,8 +522,17 @@ advertised.
   disk_bytes, len, out)` classifies on-disk bytes against saved + live fingerprints —
   `KestrelExternalChange` Unchanged / ExternalOnly (safe reload) / LocalOnly / Conflict
   (shell prompts; core never merges) / Deleted (null `disk_bytes`) — encoding/BOM
-  agnostic. `kestrel_editor_mark_saved` records the saved state after the shell writes
-  `save_bytes` output itself.
+  agnostic.   `kestrel_editor_mark_saved` records the saved state after the shell writes
+  `save_bytes` output itself. Atomic save + load info (issue #452):
+  `kestrel_editor_save_to_path(ed, path)` serializes via `Buffer::to_bytes` and writes
+  through `LocalFs::write_atomic` rooted at the parent directory (temp + fsync + rename,
+  permissions preserved, symlink replaced not followed), then marks saved; failures are
+  the append-only `KestrelStatus::IoError` (12, after recovery's `Corrupt` 11) and leave
+  the dirty state unchanged.
+  `kestrel_editor_load_info(ed, out_json)` exports `LoadMetadata` as JSON (`encoding`
+  utf8/utf16le/utf16be, `had_bom`, `replacement_count`, `encoding_low_confidence`,
+  live-text `line_ending`, `source_bytes`, `is_large_file`) so the shell can warn when a
+  save would bake in lossy decoding.
   Syntax highlighting crosses the same boundary (issue #329):
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
   display name for any builtin-registry grammar (Java first; JSON/Markdown/
