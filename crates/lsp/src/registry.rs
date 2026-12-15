@@ -121,6 +121,11 @@ pub struct ServerDefinition {
     /// `workspace/configuration` settings live in the document handed
     /// to [`crate::workspace_configuration_response`].
     pub configuration_section: &'static str,
+    /// JSON object text seeding this server's configuration section
+    /// (its inner keys, without the section wrapper); empty means
+    /// no defaults. `extra` values merge over these key by key —
+    /// see [`ServerDefinition::configuration`].
+    pub default_configuration_json: &'static str,
     /// Whether a server exists for this language yet.
     pub availability: ServerAvailability,
 }
@@ -183,7 +188,8 @@ impl ServerDefinition {
     /// `extra` may be the whole configuration document (its
     /// `<configuration_section>` object is picked out) or the section
     /// value itself. Objects merge key by key with `extra` winning;
-    /// a non-object `extra` section replaces the defaults wholesale.
+    /// a non-object `extra` section replaces the defaults wholesale,
+    /// while a `null` extra means no overrides (defaults stand).
     ///
     /// ```
     /// use kestrel_lsp::registry::ServerRegistry;
@@ -197,7 +203,22 @@ impl ServerDefinition {
     /// ```
     pub fn configuration(&self, extra: &Value) -> Value {
         let section_extra = extra.get(self.configuration_section).unwrap_or(extra);
-        let merged = merge_json(&json!({}), section_extra);
+        let defaults = if self.default_configuration_json.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(self.default_configuration_json).unwrap_or_else(|_| json!({}))
+        };
+        // A null extra means "no overrides" (the plain `build_launch`
+        // path), not "replace the section with null": seeding from
+        // the defaults must survive it.
+        let overlay;
+        let overlay = if section_extra.is_null() {
+            overlay = json!({});
+            &overlay
+        } else {
+            section_extra
+        };
+        let merged = merge_json(&defaults, overlay);
         json!({ self.configuration_section: merged })
     }
 
@@ -408,6 +429,7 @@ impl ServerRegistry {
                     root_markers: &["Package.swift"],
                     initialization_options_json: "",
                     configuration_section: "sourcekit-lsp",
+                    default_configuration_json: "",
                     availability: ServerAvailability::Ready,
                 },
                 ServerDefinition {
@@ -421,6 +443,7 @@ impl ServerRegistry {
                     root_markers: &[],
                     initialization_options_json: "",
                     configuration_section: "blood",
+                    default_configuration_json: "",
                     availability: ServerAvailability::AwaitingUpstream,
                 },
                 ServerDefinition {
@@ -432,6 +455,7 @@ impl ServerRegistry {
                     root_markers: &["Cargo.toml", "rust-toolchain.toml", "rust-toolchain"],
                     initialization_options_json: "",
                     configuration_section: "rust-analyzer",
+                    default_configuration_json: "",
                     availability: ServerAvailability::Ready,
                 },
                 ServerDefinition {
@@ -443,6 +467,7 @@ impl ServerRegistry {
                     root_markers: CLANGD_ROOT_MARKERS,
                     initialization_options_json: r#"{"clangdFileStatus":true}"#,
                     configuration_section: "clangd",
+                    default_configuration_json: "",
                     availability: ServerAvailability::Ready,
                 },
                 ServerDefinition {
@@ -454,6 +479,7 @@ impl ServerRegistry {
                     root_markers: CLANGD_ROOT_MARKERS,
                     initialization_options_json: r#"{"clangdFileStatus":true}"#,
                     configuration_section: "clangd",
+                    default_configuration_json: "",
                     availability: ServerAvailability::Ready,
                 },
                 ServerDefinition {
@@ -470,6 +496,7 @@ impl ServerRegistry {
                     ],
                     initialization_options_json: "",
                     configuration_section: "pyright",
+                    default_configuration_json: "",
                     availability: ServerAvailability::Ready,
                 },
                 ServerDefinition {
@@ -481,6 +508,7 @@ impl ServerRegistry {
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
                     initialization_options_json: "",
                     configuration_section: "typescript",
+                    default_configuration_json: "",
                     availability: ServerAvailability::Ready,
                 },
                 // TSX is its own Language variant in kestrel-syntax
@@ -495,13 +523,22 @@ impl ServerRegistry {
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
                     initialization_options_json: "",
                     configuration_section: "typescript",
+                    default_configuration_json: "",
                     availability: ServerAvailability::Ready,
                 },
                 // Java via Eclipse JDT LS on the remote host. The
                 // `jdtls` launcher script is the conventional entry
                 // point; projects that manage the server differently
                 // override `lsp.command` in settings. Root markers are
-                // the Gradle build files (issue #103).
+                // the Gradle build files plus `pom.xml` for Maven
+                // layouts (issues #103/#196). `initializationOptions`
+                // stays empty (jdtls needs none for a standard
+                // launcher); the defaults below ride
+                // `workspace/configuration` instead — notably
+                // `updateBuildConfiguration: automatic`, since the
+                // stock `interactive` default prompts on the remote
+                // host where an iPad client cannot answer, and no
+                // silent import-organising on save.
                 ServerDefinition {
                     id: "jdtls",
                     language: Language::Java,
@@ -513,10 +550,12 @@ impl ServerRegistry {
                         "build.gradle.kts",
                         "settings.gradle",
                         "settings.gradle.kts",
+                        "pom.xml",
                         "gradlew",
                     ],
                     initialization_options_json: "",
                     configuration_section: "java",
+                    default_configuration_json: r#"{"format":{"enabled":true},"completion":{"enabled":true},"signatureHelp":{"enabled":true},"configuration":{"updateBuildConfiguration":"automatic"},"saveActions":{"organizeImports":false}}"#,
                     availability: ServerAvailability::Ready,
                 },
             ],
@@ -1160,6 +1199,77 @@ mod tests {
             .build_launch_with_configuration(None, None, &json!({ "check": 1 }))
             .unwrap();
         assert_eq!(plan.configuration["rust-analyzer"]["check"], 1);
+    }
+
+    #[test]
+    fn jdtls_defaults_pom_root_and_configuration() {
+        let registry = ServerRegistry::builtin();
+        let java = registry.for_language(Language::Java).unwrap();
+        assert_eq!(java.id, "jdtls");
+        assert_eq!(java.command_candidates, ["jdtls"]);
+        assert_eq!(java.language_ids, ["java"]);
+        assert!(java.root_markers.contains(&"pom.xml"));
+        assert!(java.root_markers.contains(&"build.gradle"));
+        assert!(java.root_markers.contains(&"build.gradle.kts"));
+        assert!(java.root_markers.contains(&"settings.gradle"));
+        assert!(java.initialization_options().is_null());
+
+        // Maven layout: pom.xml at the repo root, source deep below.
+        let exists = exists_from(&["/ws/pom.xml"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            PathBuf::from("/ws")
+        );
+        // Gradle layout still resolves to the build root.
+        let exists = exists_from(&["/ws/build.gradle.kts", "/ws/settings.gradle.kts"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            PathBuf::from("/ws")
+        );
+
+        // Launch plan: jdtls command, pom root, seeded configuration.
+        let settings = kestrel_settings::Settings::default();
+        let exists = exists_from(&["/ws/pom.xml"]);
+        let plan = registry
+            .launch_for_path(
+                Path::new("/ws/src/main/java/Day01.java"),
+                &settings,
+                &exists,
+            )
+            .unwrap();
+        assert_eq!(plan.server_id, "jdtls");
+        assert_eq!(plan.command, "jdtls");
+        assert_eq!(plan.root_path.as_deref(), Some(Path::new("/ws")));
+        assert_eq!(plan.language_ids, ["java"]);
+        assert_eq!(plan.configuration["java"]["format"]["enabled"], true);
+        assert_eq!(plan.configuration["java"]["completion"]["enabled"], true);
+        assert_eq!(plan.configuration["java"]["signatureHelp"]["enabled"], true);
+        assert_eq!(
+            plan.configuration["java"]["configuration"]["updateBuildConfiguration"],
+            "automatic"
+        );
+        assert_eq!(
+            plan.configuration["java"]["saveActions"]["organizeImports"],
+            false
+        );
+
+        // Extra configuration merges over the defaults; siblings stay.
+        let plan = java
+            .build_launch_with_configuration(
+                None,
+                None,
+                &json!({ "java": { "format": { "enabled": false } } }),
+            )
+            .unwrap();
+        assert_eq!(plan.configuration["java"]["format"]["enabled"], false);
+        assert_eq!(
+            plan.configuration["java"]["configuration"]["updateBuildConfiguration"],
+            "automatic"
+        );
+        // null deletes a defaulted key (settings-layer semantics).
+        let config = java.configuration(&json!({ "java": { "format": null } }));
+        assert!(config["java"].get("format").is_none(), "{config}");
+        assert_eq!(config["java"]["completion"]["enabled"], true);
     }
 
     #[test]
