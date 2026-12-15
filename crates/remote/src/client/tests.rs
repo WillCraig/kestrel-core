@@ -43,6 +43,10 @@ struct FakeState {
     /// When true, `uname -sm` is accepted but never answered, like a
     /// wedged host that completes auth then stalls.
     hang_uname: bool,
+    /// When set, the `--stdio` channel immediately reports this
+    /// (stderr, exit status) and closes, like a daemon that failed
+    /// startup validation (e.g. a bad `--root`).
+    daemon_startup_failure: Option<(String, u32)>,
     uploaded: Arc<Mutex<Vec<u8>>>,
     commands: Arc<Mutex<Vec<String>>>,
 }
@@ -56,6 +60,7 @@ fn test_state() -> FakeState {
         protocol: PROTOCOL_VERSION,
         daemon_version: "0.2.0".to_string(),
         hang_uname: false,
+        daemon_startup_failure: None,
         uploaded: Arc::new(Mutex::new(Vec::new())),
         commands: Arc::new(Mutex::new(Vec::new())),
     }
@@ -147,7 +152,14 @@ impl server::Handler for FakeHandler {
                 None => reply_and_close(session, channel, None, 127),
             }
         } else if cmd.contains("--stdio") {
-            self.modes.insert(channel, Mode::Daemon);
+            if let Some((stderr, status)) = &self.state.daemon_startup_failure {
+                let _ = session.extended_data(channel, 1, stderr.clone().into_bytes());
+                let _ = session.exit_status_request(channel, *status);
+                let _ = session.eof(channel);
+                let _ = session.close(channel);
+            } else {
+                self.modes.insert(channel, Mode::Daemon);
+            }
         } else if cmd.contains("cat >") {
             self.modes.insert(channel, Mode::Upload);
         } else {
@@ -686,6 +698,40 @@ async fn ensure_daemon_times_out_when_host_stalls() {
 }
 
 #[tokio::test]
+async fn ensure_daemon_surfaces_daemon_startup_stderr() {
+    // A daemon that exits at startup (here: a bad --root, exit 2)
+    // must fail bootstrap with its own diagnostic, not a bare Closed.
+    let mut state = test_state();
+    state.installed_version = Some("0.2.0".to_string());
+    state.daemon_startup_failure = Some((
+        "kestrel-remote: --root /definitely/not/a/root: no such directory\n".to_string(),
+        2,
+    ));
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let binaries = [linux_binary()];
+    match ensure_daemon(&conn, &binaries, &BootstrapConfig::default()).await {
+        Err(Error::RemoteCommand { status, stderr, .. }) => {
+            assert_eq!(status, Some(2));
+            assert!(
+                stderr.contains("no such directory"),
+                "daemon stderr surfaced: {stderr:?}"
+            );
+        }
+        Err(e) => panic!("expected RemoteCommand with daemon stderr, got {e:?}"),
+        Ok(_) => panic!("expected startup failure, bootstrapped"),
+    }
+    conn.disconnect().await;
+}
+
+#[tokio::test]
 async fn ensure_daemon_reports_no_matching_binary() {
     let mut state = test_state();
     state.uname = "Darwin arm64\n".to_string();
@@ -764,6 +810,74 @@ async fn connect_with_backoff_succeeds_on_first_attempt() {
         .await
         .unwrap();
     conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn connect_with_backoff_fails_fast_on_auth_rejection() {
+    // A rejected key is permanent: with a slow policy, retrying to
+    // max_attempts would sleep 400ms + 800ms + 1600ms first. Fail-fast
+    // returns AuthFailed well under the first backoff interval sum.
+    let mut state = test_state();
+    state.accept_auth = false;
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let config = config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    );
+    let slow = BackoffPolicy {
+        initial: Duration::from_millis(400),
+        max: Duration::from_secs(30),
+        multiplier: 2.0,
+        jitter: 0.0,
+    };
+    let started = Instant::now();
+    let result = connect_with_backoff(&config, &slow, 4).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(Error::AuthFailed)),
+        "expected AuthFailed, got {result:?}",
+        result = result.map(|_| "connected")
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "auth rejection was retried (elapsed {elapsed:?}); expected fail-fast"
+    );
+}
+
+#[tokio::test]
+async fn connect_with_backoff_fails_fast_on_changed_host_key() {
+    let (addr, _state, host_pub) = start_fake_server(test_state()).await;
+    let tmp = TempDir::new();
+    let path = tmp.known_hosts();
+    // Pre-seed known_hosts with a *different* key for this host:port.
+    let other = Identity::generate_ed25519().unwrap().public_key();
+    russh::keys::known_hosts::learn_known_hosts_path("127.0.0.1", addr.port(), &other, &path)
+        .unwrap();
+    let _ = host_pub;
+    let config = config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        Arc::new(KnownHostsVerifier::strict(path)),
+    );
+    let slow = BackoffPolicy {
+        initial: Duration::from_millis(400),
+        max: Duration::from_secs(30),
+        multiplier: 2.0,
+        jitter: 0.0,
+    };
+    let started = Instant::now();
+    let result = connect_with_backoff(&config, &slow, 4).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(Error::HostKeyChanged { .. })),
+        "expected HostKeyChanged, got {result:?}",
+        result = result.map(|_| "connected")
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "changed host key was retried (elapsed {elapsed:?}); expected fail-fast"
+    );
 }
 
 #[tokio::test]
