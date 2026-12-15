@@ -481,6 +481,16 @@ advertised.
   when supplied), maps Error/Warning/Note → 1/2/3, and queues location-less
   problems at line/col 0; `push_response`/`push_run_summary` stream daemon
   `Output` chunks and the exit notification as `TaskOutput` events.
+  Syntax highlighting crosses the same boundary (issue #329):
+  `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
+  display name for any builtin-registry grammar (Java first; JSON/Markdown/
+  Blood have no grammar and report `InvalidArgument` with prior highlights
+  untouched), parses + highlights in core against Kestrel Night on install
+  and after buffer-changing edits, and enables language-aware newline
+  indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
+  byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
+  chars in core; empty/reversed/stale spans dropped). Either install
+  replaces the other; `kestrel_frame` glyph runs then carry the colours.
 
 ## Remote protocol
 

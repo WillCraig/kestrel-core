@@ -2716,6 +2716,7 @@ dependencies = [
  "kestrel-settings",
  "kestrel-syntax",
  "kestrel-tasks",
+ "kestrel-theme",
  "kestrel-vim",
  "lsp-types",
  "proptest",

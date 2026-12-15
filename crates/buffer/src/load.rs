@@ -360,6 +360,11 @@ impl LoadOptions {
 /// itself (UTF-8, no BOM, detected line endings); for loaded buffers it
 /// describes the source file. All fields are plain data: the shell reads
 /// them to pick encodings on save and feature policy on open.
+///
+/// Most fields are load-time facts about the source (`encoding`,
+/// `had_bom`, `source_bytes`, …) and do not change as the buffer is
+/// edited; `line_ending_counts` is the exception — it always describes
+/// the buffer's *current* text, maintained incrementally by every edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadMetadata {
     /// Encoding the source was decoded from.
@@ -373,7 +378,8 @@ pub struct LoadMetadata {
     /// detections, plain UTF-8, and `from_text` buffers. The shell can
     /// warn and offer a retry as UTF-8 when this is set.
     pub encoding_low_confidence: bool,
-    /// Line ending counts over the decoded text.
+    /// Line ending counts over the buffer's current text (live: every
+    /// edit adjusts them, see the struct docs).
     pub line_ending_counts: LineEndingCounts,
     /// U+FFFD substitutions made for invalid input bytes.
     pub replacement_count: usize,
@@ -525,7 +531,7 @@ impl LineCounter {
     }
 }
 
-fn count_line_endings(text: &str) -> LineEndingCounts {
+pub(crate) fn count_line_endings(text: &str) -> LineEndingCounts {
     let mut counter = LineCounter::default();
     counter.observe(text);
     counter.finish()
@@ -854,7 +860,9 @@ impl Buffer {
         self.meta.encoding
     }
 
-    /// Line ending style detected when this buffer was loaded.
+    /// Line ending style of the buffer's current text. Counts are
+    /// detected at load and maintained live by every edit, so this
+    /// reflects pasted/inserted breaks too, not only the source file's.
     pub fn line_ending(&self) -> LineEnding {
         self.meta.line_ending()
     }
