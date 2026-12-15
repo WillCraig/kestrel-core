@@ -171,7 +171,9 @@ entry's target, save time, size and whether the payload differs from the
 target's current bytes (best-effort through the store's own backend; entries
 whose target is unreadable there report `differs_from_target: true`, and
 `prune_clean(target_path, target_bytes)` drops entries the shell has verified
-against bytes it read itself). Corrupt or truncated entry files are skipped
+against bytes it read itself). Pruning claims each victim by rename and
+re-verifies it against the scan snapshot before deleting, so a concurrent
+re-save is never deleted (issue #647). Corrupt or truncated entry files are skipped
 by `list()` and surface as a typed `RecoveryError::Corrupt` from `restore()`
 — never a panic — and caps (entry count and total payload bytes, oldest
 first by per-store save sequence, not wall-clock, issue #649) are enforced on every save without ever pruning the entry just saved.
