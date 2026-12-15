@@ -1,45 +1,74 @@
-# Per-benchmark time ceilings for GitHub-hosted runners.
+# Absolute per-benchmark budgets for the CI bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
+# the backlog; until it lands in CI, this file is the declarative record
+# of the cap each bench must stay under on GitHub-hosted runners. PRs
+# that add a hot-path bench add an entry here and quote measured numbers
+# in the PR.
 #
-# Schema (consumed by the CI bench gate, issue #29; documented in
-# crates/bench/README.md): one [[bench]] table per benchmark with
-#   name       - exact criterion benchmark name
-#   max_ms     - ceiling on the mean iteration time, milliseconds
-#   frame_path - true for frame-path benches (also regression-gated at 5%)
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
 #
-# The consts in src/workloads.rs (WORKLOAD_BUDGETS) are the source of truth
-# for the workloads bench; a unit test fails if this file drifts from them.
-# Values are ceilings for slow, shared CI runners, set at roughly 10-50x
-# the means measured when the workloads landed (see the #30 PR) — loose
-# enough to never flake on runner noise, tight enough to catch an
-# order-of-magnitude regression. Tighten from recorded gate baselines,
-# never by guessing.
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Tighten as
+# runner numbers accumulate; overriding a budget needs a written
+# justification in the PR and Will's approval (ARCHITECTURE.md).
+#
+# The workloads/* entries (added by #30) follow the same schema; their
+# source of truth is the BenchBudget consts in src/workloads.rs, and a
+# unit test there fails if those consts and this file drift apart.
+# Their budgets are ~10-50x the measured means from the #30 PR, sized
+# as ceilings for shared GitHub-hosted runners.
+
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_after_1k_edits"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_no_edits"
+max_ns_per_iter = 5000000
 
 [[bench]]
 name = "workloads/typing_replay_1000_keystrokes"
-max_ms = 5
-frame_path = true
+max_ns_per_iter = 5000000 # measured 107µs
 
 [[bench]]
 name = "workloads/scroll_sweep_100k_lines"
-max_ms = 500
-frame_path = true
+max_ns_per_iter = 500000000 # measured 57.3ms
 
 [[bench]]
 name = "workloads/open_100mb_log_chunked"
-max_ms = 1000
-frame_path = false
+max_ns_per_iter = 1000000000 # measured 56.2ms
 
 [[bench]]
 name = "workloads/multi_cursor_edit_1000_cursors"
-max_ms = 25
-frame_path = true
+max_ns_per_iter = 25000000 # measured 950µs
 
 [[bench]]
 name = "workloads/fuzzy_search_50k_paths"
-max_ms = 100
-frame_path = true
+max_ns_per_iter = 100000000 # measured 9.37ms
 
 [[bench]]
 name = "workloads/log_search_10mb"
-max_ms = 50
-frame_path = false
+max_ns_per_iter = 50000000 # measured 2.00ms

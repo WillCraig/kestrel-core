@@ -33,56 +33,48 @@ pub const RECORDED_SESSION_KEYSTROKES: usize = 1_000;
 /// Seed of the canonical recorded session returned by [`recorded_session`].
 const RECORDED_SESSION_SEED: u64 = 0x4b45_5354_5245_4c31; // "KESTREL1"
 
-/// One benchmark's CI budget: a ceiling on its mean time on GitHub-hosted
-/// runners, mirrored in `crates/bench/budgets.toml` (issue #29's gate reads
-/// that file; a test here fails if the two drift apart).
+/// One benchmark's CI budget, in `budgets.toml`'s landed schema: a ceiling
+/// on one criterion iteration's wall time on GitHub-hosted runners. A test
+/// here fails if these consts and `budgets.toml` drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BenchBudget {
     /// Criterion benchmark name, e.g. `workloads/typing_replay_1000_keystrokes`.
     pub name: &'static str,
-    /// Ceiling on the mean iteration time, in milliseconds, for shared
-    /// GitHub-hosted runners (deliberately loose vs a developer machine).
-    pub max_ms: u32,
-    /// Whether the bench is on the frame path (edit/layout/search), so the
-    /// #29 gate also regression-checks it against `main` within 5%.
-    pub frame_path: bool,
+    /// Ceiling on one iteration, in nanoseconds, for shared GitHub-hosted
+    /// runners (deliberately loose vs a developer machine).
+    pub max_ns_per_iter: u64,
 }
 
-/// Typing replay of [`RECORDED_SESSION_KEYSTROKES`] keystrokes.
+/// Typing replay of [`RECORDED_SESSION_KEYSTROKES`] keystrokes (frame path).
 pub const TYPING_REPLAY_BUDGET: BenchBudget = BenchBudget {
     name: "workloads/typing_replay_1000_keystrokes",
-    max_ms: 5,
-    frame_path: true,
+    max_ns_per_iter: 5_000_000,
 };
-/// Scroll sweep over a 100k-line file at a 48-line viewport.
+/// Scroll sweep over a 100k-line file at a 48-line viewport (frame path).
 pub const SCROLL_SWEEP_BUDGET: BenchBudget = BenchBudget {
     name: "workloads/scroll_sweep_100k_lines",
-    max_ms: 500,
-    frame_path: true,
+    max_ns_per_iter: 500_000_000,
 };
 /// Chunked open of the 100 MB log fixture (the large-file path).
 pub const OPEN_LOG_BUDGET: BenchBudget = BenchBudget {
     name: "workloads/open_100mb_log_chunked",
-    max_ms: 1_000,
-    frame_path: false,
+    max_ns_per_iter: 1_000_000_000,
 };
-/// One simultaneous insert at 1,000 cursors in a 100k-line file.
+/// One simultaneous insert at 1,000 cursors in a 100k-line file (frame path).
 pub const MULTI_CURSOR_BUDGET: BenchBudget = BenchBudget {
     name: "workloads/multi_cursor_edit_1000_cursors",
-    max_ms: 25,
-    frame_path: true,
+    max_ns_per_iter: 25_000_000,
 };
-/// Fuzzy file-finder query over the 50k-file tree, ignoring build dirs.
+/// Fuzzy file-finder query over the 50k-file tree, ignoring build dirs
+/// (frame path).
 pub const FUZZY_SEARCH_BUDGET: BenchBudget = BenchBudget {
     name: "workloads/fuzzy_search_50k_paths",
-    max_ms: 100,
-    frame_path: true,
+    max_ns_per_iter: 100_000_000,
 };
 /// Line-oriented text search over a 10 MB slice of the log fixture.
 pub const LOG_SEARCH_BUDGET: BenchBudget = BenchBudget {
     name: "workloads/log_search_10mb",
-    max_ms: 50,
-    frame_path: false,
+    max_ns_per_iter: 50_000_000,
 };
 
 /// Every workload budget, in bench-definition order. The benches in
@@ -738,13 +730,8 @@ mod tests {
                 .find(|block| block.contains(&format!("name = \"{}\"", budget.name)))
                 .unwrap_or_else(|| panic!("budgets.toml is missing {}", budget.name));
             assert!(
-                entry.contains(&format!("max_ms = {}", budget.max_ms)),
-                "{}: budgets.toml max_ms drifted from the const",
-                budget.name
-            );
-            assert!(
-                entry.contains(&format!("frame_path = {}", budget.frame_path)),
-                "{}: budgets.toml frame_path drifted from the const",
+                entry.contains(&format!("max_ns_per_iter = {}", budget.max_ns_per_iter)),
+                "{}: budgets.toml max_ns_per_iter drifted from the const",
                 budget.name
             );
         }

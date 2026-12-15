@@ -35,15 +35,19 @@ the timed region is the edit transaction itself.
 
 ## Budgets
 
-`budgets.toml` (landed with #30, consumed by the CI bench gate in #29)
-lists one `[[bench]]` table per workload:
+`budgets.toml` (consumed by the CI bench gate in #29) lists one
+`[[bench]]` table per benchmark, using the schema already established by
+the `index/*` and `buffer/*` entries:
 
 ```toml
 [[bench]]
 name = "workloads/typing_replay_1000_keystrokes"  # exact criterion name
-max_ms = 5                                        # mean-time ceiling, GitHub runners
-frame_path = true                                 # also 5%-regression-gated vs main
+max_ns_per_iter = 5000000                         # ceiling per iteration, GitHub runners
 ```
+
+Which benches count as frame-path for the gate's 5% regression rule is
+the table's "Frame path" column above; the toml schema itself carries
+only the absolute ceiling.
 
 Rules:
 
