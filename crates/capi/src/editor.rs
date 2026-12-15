@@ -323,8 +323,12 @@ struct EditorState {
     /// [`kestrel_editor_mark_saved`]; the mark only adopts the live
     /// buffer as saved while it still matches this capture, so an
     /// edit landing between capture and mark is never falsely
-    /// clean. Cleared when a mark adopts, on reseed, and after a
-    /// successful `save_to_path`; `None` until the first capture.
+    /// clean. Cleared when a mark adopts and after a successful
+    /// `save_to_path`; `None` until the first capture. Deliberately
+    /// NOT cleared on reseed (issue #723): adoption is content-keyed,
+    /// so a stale mark after a reseed either matches the captured
+    /// bytes the shell wrote or stays dirty — clearing it would let
+    /// that stale mark adopt a post-reseed edit unconditionally.
     pending_save: Option<SavedFingerprint>,
 }
 
@@ -2243,10 +2247,13 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     };
     // A reseed ends any IME composition (its range belongs to the old
     // text); the Vim bridge, if enabled, reseeds its snapshot from
-    // the editor on the next feed. A pending save capture belongs to
-    // the old text too (issue #642) and must not gate later marks.
+    // the editor on the next feed. The pending save capture is
+    // deliberately retained across the reseed (issue #723): adoption
+    // in `mark_saved` is content-keyed, so the shell's stale mark
+    // for the captured bytes either matches them (correct — those
+    // are what it wrote) or mismatches a post-reseed edit and stays
+    // dirty. Clearing it here would reopen the #642 false-clean race.
     state.marked = None;
-    state.pending_save = None;
     if state.editor.reseed(buffer) {
         state.push_buffer_changed();
     }
@@ -5317,6 +5324,57 @@ mod tests {
             );
             assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
             assert_eq!(dirty(ed), 0, "undo back to the capture cleans");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn mark_saved_after_replace_bytes_reseed_stays_dirty_on_post_reseed_edit() {
+        // Issue #723: replace_bytes used to clear the pending-save
+        // capture, reopening the #642 race. Interleaving:
+        // save_bytes captures A (shell writing A) -> replace_bytes
+        // reseeds with external C (clean vs C) -> user types B ->
+        // the shell's stale mark_saved for A must NOT adopt CB...,
+        // because disk holds A, not the live buffer.
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            fn dirty(ed: *mut KestrelEditor) -> i32 {
+                let mut value: i32 = 99;
+                assert_eq!(
+                    unsafe { kestrel_editor_is_dirty(ed, &mut value) },
+                    KestrelStatus::Ok
+                );
+                value
+            }
+
+            // Capture A = "abc"; the shell is writing it out.
+            assert_eq!(ffi_save_bytes(ed), b"abc".to_vec());
+            // External change reseeds the buffer to "xyz" (clean).
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, b"xyz".as_ptr(), 3),
+                KestrelStatus::Ok
+            );
+            assert_eq!(dirty(ed), 0, "reseed is clean against its content");
+            // A post-reseed edit dirties.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(dirty(ed), 1);
+            // The shell's stale mark (for the captured "abc" it
+            // wrote... disk now holds "abc" from that write, or the
+            // reseed source) must not falsely clean "!xyz".
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(
+                dirty(ed),
+                1,
+                "stale mark_saved after reseed+edit must stay dirty (#723)"
+            );
+            // A fresh capture of the live buffer marks clean.
+            assert_eq!(ffi_save_bytes(ed), b"!xyz".to_vec());
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(dirty(ed), 0, "mark_saved after recapture cleans");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
