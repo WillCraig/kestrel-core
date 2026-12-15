@@ -35,7 +35,11 @@
 //! previous substitution's flags under any flags typed after it.
 //! Replacement: `&`/`\0` whole match, `\1`–`\9` groups,
 //! `\u`/`\l` next-char case, `\U`/`\L`…`\E` region case, `\r` newline,
-//! `\n` NUL (as in Vim), `\&` literal `&`, `\\` literal backslash.
+//! `\n` NUL (as in Vim), `\&` literal `&`, `\\` literal backslash,
+//! `~` the previous replacement (spliced in as template text; in
+//! the pattern it matches that text literally, magic-dependent
+//! and never inside `[...]`; `\~` is a literal tilde in magic
+//! mode).
 //! An empty pattern reuses the last search pattern; bare `:s` repeats
 //! the last substitution (the caller keeps it in
 //! [`ExContext::last_substitute`]). A side effect matches Vim: `:s`
@@ -2513,14 +2517,21 @@ fn execute_substitute(
             }
         }
     } else {
+        let previous = ctx
+            .last_substitute
+            .and_then(parse_substitute_body)
+            .map(|(_, r, _)| r)
+            .unwrap_or_default();
+        // `~` (issue #736): in the replacement it splices the
+        // previous replacement template in as template text; in
+        // the pattern it matches that text literally. Resolving
+        // both before storing makes the remembered body carry the
+        // resolved strings, like Vim.
+        let pattern = resolve_pattern_tilde(pattern, &previous);
+        let replacement = resolve_replacement_tilde(replacement, &previous);
         let flags = merge_reused_flags(flags, ctx.last_substitute.and_then(parse_substitute_body));
-        let remember = body_to_string(pattern, replacement, &flags);
-        (
-            pattern.to_string(),
-            replacement.to_string(),
-            flags,
-            remember,
-        )
+        let remember = body_to_string(&pattern, &replacement, &flags);
+        (pattern, replacement, flags, remember)
     };
     // The range resolves BEFORE an empty :s pattern is filled from
     // @/: a pattern-address range (`:/foo/s//bar/`) sets @/ while
@@ -2745,6 +2756,163 @@ fn merge_reused_flags(flags: SubFlags, last: Option<(String, String, SubFlags)>)
         flags.case_sensitive = last.case_sensitive;
     }
     flags
+}
+
+/// Resolves unescaped `~` in a `:s` replacement template to the
+/// previous replacement template (Vim `:help :s`): the inserted
+/// text is itself template language (backrefs and case operators
+/// in it act on the current match), `\~` stays escaped (expands
+/// to a literal `~`), and backslash pairs pass through untouched
+/// so `\\~` is a literal backslash followed by a substituted
+/// `~`. With no previous substitute the expansion is empty.
+/// Unlike the pattern side this is not governed by `\v`/`\V`/
+/// `\m`/`\M` in the pattern (Vim-probed): it follows the global
+/// `magic` option, which this engine only ever runs on, so the
+/// magic-mode reading above is unconditional here.
+fn resolve_replacement_tilde(template: &str, previous: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                if let Some(d) = chars.next() {
+                    out.push(d);
+                }
+            }
+            '~' => out.push_str(previous),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Resolves `~` in a `:s` pattern to the previous replacement as
+/// literal text (Vim-probed: the stored `b.r` matches `b.r`, not
+/// `bxr`). Magic-dependent, like the translator (Vim-probed with
+/// `nomagic`): bare `~` expands in magic/very-magic modes and is a
+/// literal tilde in no-magic/very-no-magic; `\~` is the inverse.
+/// A `~` inside a `[...]` class is a literal class member in
+/// every mode (Vim-probed: `[~]` matches `~`). Mode switches
+/// (`\v` `\V` `\m` `\M`) are tracked exactly as the translator
+/// tracks them, and the inserted text is escaped for the mode at
+/// the insertion point so it re-reads as literal characters
+/// (`/` needs no escape: `body_to_string` escapes it when the
+/// resolved pattern is remembered, and the translator reads it
+/// literally).
+fn resolve_pattern_tilde(pattern: &str, previous: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Magic,
+        VeryMagic,
+        NoMagic,
+        VeryNoMagic,
+    }
+    fn literal_previous(previous: &str, mode: Mode) -> String {
+        let mut out = String::new();
+        for c in previous.chars() {
+            let escape = match mode {
+                // `(` `)` `|` `+` `?` `{` `}` are already literal
+                // unescaped in magic; `\` quotes the rest literally.
+                Mode::Magic => matches!(c, '.' | '*' | '[' | ']' | '^' | '$' | '~' | '\\'),
+                Mode::VeryMagic => {
+                    matches!(
+                        c,
+                        '.' | '*'
+                            | '['
+                            | ']'
+                            | '^'
+                            | '$'
+                            | '~'
+                            | '\\'
+                            | '('
+                            | ')'
+                            | '|'
+                            | '+'
+                            | '?'
+                            | '{'
+                            | '}'
+                    )
+                }
+                // In no-magic `.` and `()`|+?{}` are bare literals;
+                // only `*`, classes and anchors stay special.
+                Mode::NoMagic => matches!(c, '*' | '[' | ']' | '^' | '$' | '\\'),
+                Mode::VeryNoMagic => c == '\\',
+            };
+            if escape {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    }
+    let mut mode = Mode::Magic;
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    // Inside a `[...]` class `~` never expands. `first` mirrors
+    // the translator: a `]` right after `[`/`[^` is a member.
+    let mut in_class = false;
+    let mut class_first = false;
+    while let Some(c) = chars.next() {
+        if in_class {
+            out.push(c);
+            if c == '\\' {
+                if let Some(d) = chars.next() {
+                    out.push(d);
+                }
+            } else if c == ']' && !class_first {
+                in_class = false;
+            }
+            class_first = false;
+            continue;
+        }
+        match c {
+            '\\' => match chars.next() {
+                Some('v') => {
+                    mode = Mode::VeryMagic;
+                    out.push_str("\\v");
+                }
+                Some('V') => {
+                    mode = Mode::VeryNoMagic;
+                    out.push_str("\\V");
+                }
+                Some('m') => {
+                    mode = Mode::Magic;
+                    out.push_str("\\m");
+                }
+                Some('M') => {
+                    mode = Mode::NoMagic;
+                    out.push_str("\\M");
+                }
+                Some('~') => {
+                    if matches!(mode, Mode::NoMagic | Mode::VeryNoMagic) {
+                        out.push_str(&literal_previous(previous, mode));
+                    } else {
+                        out.push('~');
+                    }
+                }
+                Some(d) => {
+                    out.push('\\');
+                    out.push(d);
+                }
+                None => out.push('\\'),
+            },
+            '[' if mode != Mode::VeryNoMagic => {
+                in_class = true;
+                class_first = true;
+                out.push(c);
+                if chars.peek() == Some(&'^') {
+                    out.push('^');
+                    chars.next();
+                }
+            }
+            '~' if matches!(mode, Mode::Magic | Mode::VeryMagic) => {
+                out.push_str(&literal_previous(previous, mode));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn body_to_string(pattern: &str, replacement: &str, flags: &SubFlags) -> String {
@@ -4126,6 +4294,194 @@ mod tests {
             }]
             .as_slice()
         );
+    }
+
+    #[test]
+    fn substitute_tilde_uses_previous_replacement() {
+        // Vim-probed: `:s/foo/bar/` then `:s/foo/~/` reuses "bar",
+        // and the remembered body stores the resolved replacement.
+        let first = run("foo foo", ":s/foo/bar/");
+        assert_eq!(first.text, "bar foo");
+        let out = run_with_last(&first.text, ":s/foo/~/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "bar bar");
+        assert_eq!(out.last_substitute.as_deref(), Some("/foo/bar/"));
+    }
+
+    #[test]
+    fn substitute_tilde_chain_stays_resolved() {
+        // Vim-probed: after `:s/baz/~/` the previous replacement is
+        // the resolved "baz", so a second `~` still yields "baz".
+        let first = run("foo bar", ":s/foo/baz/");
+        let second = run_with_last(&first.text, ":s/baz/~/", first.last_substitute.as_deref());
+        assert_eq!(second.text, "baz bar");
+        let out = run_with_last(&second.text, ":s/bar/~/", second.last_substitute.as_deref());
+        assert_eq!(out.text, "baz baz");
+    }
+
+    #[test]
+    fn substitute_tilde_without_previous_is_empty() {
+        let out = run("foo", ":s/foo/~/");
+        assert_eq!(out.text, "");
+    }
+
+    #[test]
+    fn substitute_tilde_honours_case_operators() {
+        let first = run("foo", ":s/foo/bar/");
+        let out = run_with_last(
+            &first.text,
+            ":s/bar/\\U~/",
+            first.last_substitute.as_deref(),
+        );
+        assert_eq!(out.text, "BAR");
+    }
+
+    #[test]
+    fn substitute_escaped_tilde_is_literal() {
+        // A failed substitute still stores its replacement (Vim).
+        let first = run("foo", ":s/zz/baz/");
+        assert_eq!(first.text, "foo");
+        let out = run_with_last(&first.text, ":s/foo/\\~/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "~");
+    }
+
+    #[test]
+    fn substitute_tilde_reexpands_previous_template() {
+        // Vim-probed: the previous replacement is spliced in as
+        // template text — `\1` and `&` in it act on the new match.
+        let first = run("fx", ":s/(f)oo/\\1x/");
+        let out = run_with_last(&first.text, ":s/fx/~/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "x");
+        // Vim-probed identically: `(a)` is literal parens in magic
+        // mode, so this stores "&-&" via the failed substitute;
+        // the next `~` expands `&` against the "cd" match.
+        let first = run("ab cd", ":s/(a)b/&-&/");
+        assert_eq!(first.text, "ab cd");
+        let out = run_with_last(&first.text, ":s/cd/~/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "ab cd-cd");
+    }
+
+    #[test]
+    fn substitute_pattern_tilde_matches_previous_replacement_literally() {
+        // Vim-probed: pattern `~` is the previous replacement as
+        // literal text — "b.r" does not match "bxr".
+        let first = run("b.r bxr", ":s/foo/b.r/");
+        let out = run_with_last(&first.text, ":s/~/x/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "x bxr");
+    }
+
+    #[test]
+    fn substitute_double_backslash_then_tilde() {
+        let first = run("foo", ":s/zz/baz/");
+        let out = run_with_last(
+            &first.text,
+            ":s/foo/\\\\~/",
+            first.last_substitute.as_deref(),
+        );
+        assert_eq!(out.text, "\\baz");
+    }
+
+    #[test]
+    fn substitute_pattern_tilde_inside_class_is_literal() {
+        // Vim-probed: `[~]` is a class matching `~`, so the
+        // previous replacement ("bar") must not be spliced in.
+        let first = run("a ~ b bar", ":s/foo/bar/");
+        let out = run_with_last(&first.text, ":s/[~]/Y/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "a Y b bar");
+        // Negated class and multi-member class behave the same.
+        let out = run_with_last("~ x", ":s/[^~]/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "~Yx");
+        let out = run_with_last("a ~ b", ":s/[a~]/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "Y ~ b");
+        // `]` as the first class member is literal, `~` stays in.
+        let out = run_with_last("a ~ b ]", ":s/[]~]/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "a Y b ]");
+    }
+
+    #[test]
+    fn substitute_pattern_escaped_tilde_is_literal_in_magic() {
+        let out = run_with_last("~ bar", ":s/\\~/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "Y bar");
+        // The remembered pattern carries the literal tilde.
+        assert_eq!(out.last_substitute.as_deref(), Some("/~/Y/"));
+    }
+
+    #[test]
+    fn substitute_pattern_tilde_is_magic_dependent() {
+        // Vim-probed under `nomagic` and via `\M`/`\V` prefixes:
+        // bare `~` is literal there and `\~` expands instead.
+        let out = run_with_last("~ bar", ":s/\\M~/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "Y bar");
+        let out = run_with_last("~ bar", ":s/\\M\\~/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "~ Y");
+        let out = run_with_last("~ bar", ":s/\\V~/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "Y bar");
+        let out = run_with_last("bar ~", ":s/\\V\\~/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "Y ~");
+        // Very magic expands bare `~` (and `[` still opens a class).
+        let out = run_with_last("foo bar", ":s/\\v~/x/", Some("/foo/bar/"));
+        assert_eq!(out.text, "foo x");
+        let out = run_with_last("a ~ b", ":s/\\v[~]/Y/", Some("/foo/bar/"));
+        assert_eq!(out.text, "a Y b");
+    }
+
+    #[test]
+    fn substitute_pattern_tilde_escapes_previous_per_mode() {
+        // Very magic: a literal `(` in the previous replacement
+        // must not open a group.
+        let out = run_with_last("a(b aab", ":s/\\v~/x/", Some("/zz/a(b/"));
+        assert_eq!(out.text, "x aab");
+        // Magic: the previous `\1` is literal text, not a backref
+        // (and not a pattern error).
+        let out = run_with_last("a\\1 ax", ":s/~/x/", Some("/zz/a\\1/"));
+        assert_eq!(out.text, "x ax");
+    }
+
+    #[test]
+    fn substitute_tilde_previous_containing_delimiter_survives() {
+        // Previous replacement holds a literal `/` (typed `a\/b`):
+        // both splice sides survive the remembered-body round trip.
+        let first = run("foo", ":s/zz/a\\/b/");
+        let out = run_with_last(&first.text, ":s/foo/~/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "a/b");
+        assert_eq!(out.last_substitute.as_deref(), Some("/foo/a\\/b/"));
+        // Pattern side matches the literal `a/b`, and the stored
+        // body re-parses to the same pattern for a bare `:s`.
+        let first = run("a/b axb", ":s/zz/a\\/b/");
+        let out = run_with_last(&first.text, ":s/~/x/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "x axb");
+        assert_eq!(out.last_substitute.as_deref(), Some("/a\\/b/x/"));
+        let out = run_with_last("a/b", ":s", out.last_substitute.as_deref());
+        assert_eq!(out.text, "x");
+    }
+
+    #[test]
+    fn substitute_tilde_previous_containing_tilde() {
+        // Previous replacement is an escaped (literal) tilde: the
+        // splice inserts `\~`, which expands to a literal `~`
+        // and is stored resolved for the next chain step.
+        let first = run("foo", ":s/zz/\\~/");
+        let out = run_with_last(&first.text, ":s/foo/~/", first.last_substitute.as_deref());
+        assert_eq!(out.text, "~");
+        assert_eq!(out.last_substitute.as_deref(), Some("/foo/\\~/"));
+    }
+
+    #[test]
+    fn substitute_tilde_replacement_ignores_pattern_magic_prefix() {
+        // Vim-probed: `\V`/`\M` in the pattern do not change the
+        // replacement reading — `~` still expands, `\~` is literal.
+        let out = run_with_last("foo", ":s/\\Vfoo/~/", Some("/zz/bar/"));
+        assert_eq!(out.text, "bar");
+        let out = run_with_last("foo", ":s/\\Mfoo/\\~/", Some("/zz/bar/"));
+        assert_eq!(out.text, "~");
+    }
+
+    #[test]
+    fn substitute_tilde_keeps_crlf_line_endings() {
+        // #786 interplay: planning strips the CR, splices the
+        // resolved replacement, and restores the CR per line.
+        let first = run("foo\r\nfoo\r\n", ":s/zz/bar/");
+        let out = run_with_last(&first.text, ":%s/foo/~/g", first.last_substitute.as_deref());
+        assert_eq!(out.text, "bar\r\nbar\r\n");
     }
 
     #[test]
