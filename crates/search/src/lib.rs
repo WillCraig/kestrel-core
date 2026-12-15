@@ -21,4 +21,12 @@ pub mod project;
 
 pub mod fuzzy;
 
-pub use fuzzy::{fuzzy_match, fuzzy_score, fuzzy_top_k, FuzzyMatch, ScoredCandidate};
+/// Incremental file-finder index (the Cmd-P list): paths fed by the
+/// worktree scanner, kept current by add/remove/rename events, ranked by
+/// fuzzy score plus recency and open-buffer boosts.
+pub mod finder;
+
+pub use finder::{FinderConfig, FinderEntry, FinderEvent, FinderHit, FinderIndex, SyncReport};
+pub use fuzzy::{
+    fuzzy_batch_scores, fuzzy_match, fuzzy_score, fuzzy_top_k, FuzzyMatch, ScoredCandidate,
+};

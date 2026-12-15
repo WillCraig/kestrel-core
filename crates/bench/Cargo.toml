@@ -26,6 +26,7 @@ proptest = { workspace = true }
 kestrel-syntax = { path = "../syntax" }
 kestrel-lsp = { path = "../lsp" }
 kestrel-git = { path = "../git" }
+kestrel-vim = { path = "../vim" }
 
 [[bench]]
 name = "core"

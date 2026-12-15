@@ -1,5 +1,7 @@
 //! Vim mode: modes, motions, operators, registers and dot-repeat.
 
+pub mod motion;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
