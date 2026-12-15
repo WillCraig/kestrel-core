@@ -616,10 +616,10 @@ fn walkthrough_probes_e_newfile_unicode_and_empties() {
     // the caret char column and the UTF-16 column diverge by one.
     unsafe {
         let text = "class Day15 {\n    String s = \"\u{1f600}\"; totl\n}\n";
-        let javac = "/aoc/src/main/java/Day15.java:2: error: ';' expected\n    String s = \"\u{1f600}\"; totl\n                     ^\n1 error\n".to_string();
+        let javac = "/aoc/src/main/java/Day15.java:2: error: ';' expected\n    String s = \"\u{1f600}\"; totl\n                     ^\n1 error\n";
         let mut out = KestrelString::EMPTY;
         assert_eq!(
-            kestrel_tasks_parse_problems(cs(&javac).as_ptr(), &mut out),
+            kestrel_tasks_parse_problems(cs(javac).as_ptr(), &mut out),
             KestrelStatus::Ok
         );
         let problems: serde_json::Value = serde_json::from_str(&take(&out)).unwrap();
