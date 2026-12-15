@@ -488,6 +488,45 @@ pub(crate) fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     }
 }
 
+/// Refuses when any ancestor of `abs` strictly below `work_dir`
+/// is a symlink (issue #718): worktree reads/writes go through
+/// `work_dir.join(rel)` verbatim, so a symlinked parent directory
+/// would silently read from — or temp+rename over — a file
+/// outside the worktree (staging the outsider's bytes into the
+/// index, or discarding hunks onto the outsider's file). The
+/// final component is deliberately not checked: staging a
+/// symlink itself is legitimate, and the discard path refuses
+/// final-component symlinks separately. Missing ancestors are
+/// not an error here — downstream reads report them.
+pub(crate) fn ensure_no_symlink_parent(work_dir: &Path, abs: &Path) -> Result<(), GitError> {
+    let Ok(rel) = abs.strip_prefix(work_dir) else {
+        return Err(GitError::InvalidPath(format!(
+            "worktree path {} is outside {}",
+            abs.display(),
+            work_dir.display()
+        )));
+    };
+    let parts: Vec<_> = rel.components().collect();
+    let mut cur = work_dir.to_path_buf();
+    for component in &parts[..parts.len().saturating_sub(1)] {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        cur.push(name);
+        if std::fs::symlink_metadata(&cur)
+            .map(|md| md.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(GitError::InvalidPath(format!(
+                "refusing to follow symlinked parent directory {} in worktree path {}",
+                cur.display(),
+                abs.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Counter making [`write_atomic`]'s sibling temp names unique within
 /// the process (the pid component covers cross-process collisions).
 static WRITE_ATOMIC_COUNTER: AtomicU64 = AtomicU64::new(0);

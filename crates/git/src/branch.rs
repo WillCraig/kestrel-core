@@ -29,7 +29,9 @@ use std::sync::atomic::AtomicBool;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit};
 use gix::refs::{FullName, Target};
 
-use crate::repo::{bytes_to_path, write_atomic, AheadBehind, GitError, Repository};
+use crate::repo::{
+    bytes_to_path, ensure_no_symlink_parent, write_atomic, AheadBehind, GitError, Repository,
+};
 use crate::status::{CancelToken, FileWorktreeStatus, StatusOptions, UntrackedFiles};
 
 /// Upstream tracking details for a local branch (internal helper).
@@ -494,10 +496,13 @@ impl Repository {
                 FileWorktreeStatus::Modified
                 | FileWorktreeStatus::TypeChanged
                 | FileWorktreeStatus::Deleted => {
-                    snapshots.push((
-                        entry.path.clone(),
-                        WorktreeSnapshot::of(&work_dir.join(&entry.path))?,
-                    ));
+                    let abs = work_dir.join(&entry.path);
+                    // Capture must not read through a symlinked
+                    // parent either (issue #718): the restore
+                    // would write the outsider's bytes back out
+                    // through the same link.
+                    ensure_no_symlink_parent(&work_dir, &abs)?;
+                    snapshots.push((entry.path.clone(), WorktreeSnapshot::of(&abs)?));
                 }
                 _ => {}
             }

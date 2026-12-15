@@ -601,3 +601,60 @@ fn empty_hunk_selection_is_a_noop() {
     assert_eq!(entry.index_status, FileIndexStatus::Unmodified);
     assert_eq!(entry.worktree_status, FileWorktreeStatus::Modified);
 }
+
+/// Regression (issue #718): staging must not read through a
+/// symlinked parent directory — pre-fix it silently staged the
+/// outside file's bytes into the index.
+#[cfg(unix)]
+#[test]
+fn stage_through_symlinked_parent_refuses() {
+    let repo = TestRepo::new();
+    repo.write("linkdir/file.txt", "index\n");
+    repo.commit_all("seed");
+    let outside = temp_dir("outside-stage");
+    fs::write(outside.join("file.txt"), b"outside\n").unwrap();
+    fs::remove_dir_all(repo.path().join("linkdir")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.path().join("linkdir")).unwrap();
+
+    let handle = repo.open();
+    assert!(matches!(
+        handle.stage_file("linkdir/file.txt"),
+        Err(GitError::InvalidPath(_))
+    ));
+    assert_eq!(repo.index_content("linkdir/file.txt"), "index");
+    // Hunk staging reads the same worktree text — same refusal.
+    let hunks = diff_texts("index\n", "outside\n");
+    assert!(matches!(
+        handle.stage_hunk("linkdir/file.txt", &hunks[0]),
+        Err(GitError::InvalidPath(_))
+    ));
+    assert_eq!(repo.index_content("linkdir/file.txt"), "index");
+    let _ = fs::remove_dir_all(&outside);
+}
+
+/// Regression (issue #718): discarding hunks must not rewrite
+/// the file a symlinked parent directory points at.
+#[cfg(unix)]
+#[test]
+fn discard_through_symlinked_parent_refuses_and_outside_file_untouched() {
+    let repo = TestRepo::new();
+    repo.write("linkdir/file.txt", "index\n");
+    repo.commit_all("seed");
+    let outside = temp_dir("outside-discard");
+    fs::write(outside.join("file.txt"), b"one\ntwo\n").unwrap();
+    fs::remove_dir_all(repo.path().join("linkdir")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.path().join("linkdir")).unwrap();
+
+    let hunks = diff_texts("index\n", "one\ntwo\n");
+    let handle = repo.open();
+    assert!(matches!(
+        handle.discard_hunks("linkdir/file.txt", &hunks, true),
+        Err(GitError::InvalidPath(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(outside.join("file.txt")).unwrap(),
+        "one\ntwo\n",
+        "the outside file must be byte-identical"
+    );
+    let _ = fs::remove_dir_all(&outside);
+}

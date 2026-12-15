@@ -41,7 +41,10 @@
 //! * Paths are repository-relative. Absolute paths, `..` components and
 //!   paths under `.git/` are rejected. Staging a *directory* is
 //!   rejected — stage its files individually (the status API already
-//!   enumerates untracked files in `Files` mode).
+//!   enumerates untracked files in `Files` mode). Worktree reads and
+//!   writes also refuse a path with a symlinked parent directory
+//!   below the worktree root, so they can never follow a planted
+//!   link outside the worktree (issue #718).
 //! * [`Repository::discard_hunks`] rewrites the worktree file with the
 //!   hunks reverted and never touches the index. It requires an
 //!   explicit confirmation flag because the discarded edits are not
@@ -54,7 +57,7 @@ use gix::bstr::BStr;
 use gix::objs::tree::EntryMode;
 
 use crate::diff::{split_lines, Hunk};
-use crate::repo::{bytes_to_path, write_atomic, GitError, Repository};
+use crate::repo::{bytes_to_path, ensure_no_symlink_parent, write_atomic, GitError, Repository};
 
 /// Splices the selected `hunks` from `new_text` into `old_text` and
 /// returns the resulting text.
@@ -209,6 +212,7 @@ impl Repository {
         let mut state = self.load_index_state()?;
         for rel in &rels {
             let abs = work_dir.join(bytes_to_path(rel));
+            ensure_no_symlink_parent(&work_dir, &abs)?;
             match stage_one_worktree_file(self.inner(), &abs, rel)? {
                 Staged::Blob { oid, mode } => upsert_entry(&mut state, rel, oid, mode),
                 Staged::Deleted => remove_path_entries(&mut state, rel),
@@ -275,7 +279,7 @@ impl Repository {
         let mut state = self.load_index_state()?;
         reject_conflicted(&state, &rel)?;
         let index_text = self.index_text(&state, &rel)?;
-        let worktree_text = worktree_text(&abs, &rel)?;
+        let worktree_text = worktree_text(&work_dir, &abs, &rel)?;
         let new_text = apply_hunks_to(&index_text, &worktree_text, hunks)?;
         let oid = self.write_blob(new_text.as_bytes())?;
         let mode = index_mode(&state, &rel)
@@ -376,7 +380,7 @@ impl Repository {
         let state = self.load_index_state()?;
         reject_conflicted(&state, &rel)?;
         let index_text = self.index_text(&state, &rel)?;
-        let worktree_text = worktree_text(&abs, &rel)?;
+        let worktree_text = worktree_text(&work_dir, &abs, &rel)?;
         let new_text = discard_hunk_text(&index_text, &worktree_text, hunks)?;
         match abs.symlink_metadata() {
             Ok(_) => write_atomic(&abs, new_text.as_bytes())
@@ -488,7 +492,11 @@ fn worktree_index_mode(abs: &Path) -> Option<gix::index::entry::Mode> {
 /// Worktree content as text for hunk operations: a missing file is the
 /// empty text, a symlink contributes its target, anything else must be
 /// valid UTF-8.
-fn worktree_text(abs: &Path, rel: &[u8]) -> Result<String, GitError> {
+fn worktree_text(work_dir: &Path, abs: &Path, rel: &[u8]) -> Result<String, GitError> {
+    // Refuse symlinked parents before anything reads through
+    // them (issue #718) — this also covers discard's
+    // create-parent-and-write branch for a missing file.
+    ensure_no_symlink_parent(work_dir, abs)?;
     let md = match abs.symlink_metadata() {
         Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
