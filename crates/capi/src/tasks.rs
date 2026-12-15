@@ -33,7 +33,12 @@
 //!    are also queued as events (see below).
 //! 4. Cancel with [`kestrel_task_runner_cancel`]; re-run the last task
 //!    with [`kestrel_task_runner_rerun_last`]. Both return a frame to
-//!    send, or an empty frame when idle / nothing has run.
+//!    send, or an empty frame when idle / nothing has run. When the
+//!    connection itself dies (socket drop, iPad sleep), call
+//!    [`kestrel_task_runner_connection_lost`] instead: it finishes
+//!    the in-flight run locally with a `failed`/`io` summary and the
+//!    usual `finished` event, so nothing wedges waiting for a
+//!    terminal frame that will never arrive.
 //!
 //! # Events
 //!
@@ -703,6 +708,66 @@ pub unsafe extern "C" fn kestrel_task_runner_cancel(
                 KestrelStatus::Ok
             }
         }
+    })
+}
+
+/// Reports that the connection to the daemon is gone (socket drop,
+/// iPad sleep, daemon death) and finishes any in-flight run without
+/// waiting for a terminal frame that will never arrive (issue
+/// #401). Writes the effects JSON `{"outcome":"finished",
+/// "summary":{…}}` when a run was active — and queues the same
+/// `finished` event [`kestrel_task_runner_feed_frame`] queues for a
+/// daemon terminal frame, so pollers and callback shells see one
+/// path — or `{"outcome":"idle","summary":null}` when no run was
+/// active. The finished run's outcome is `failed` with code `io`
+/// and `message` (null/empty uses a built-in message naming the
+/// drop); problems matched so far are preserved and the run can be
+/// re-issued with [`kestrel_task_runner_rerun_last`].
+///
+/// # Safety
+/// Same handle/out contract as [`kestrel_task_runner_start_task`];
+/// `message` must be valid NUL-terminated UTF-8 or null; the shell
+/// must have already sent / given up on any `Cancel` frame for the
+/// dead connection (frames fed afterwards for the old id are
+/// `ignored`).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_task_runner_connection_lost(
+    runner: *mut KestrelTaskRunner,
+    message: *const c_char,
+    now_ms: u64,
+    effects_out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if effects_out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `effects_out` writable.
+        unsafe { zero_out(effects_out) };
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(runner) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `message` is a valid string or null.
+        let message = match unsafe { optional_string(message) } {
+            Ok(message) => message.unwrap_or_default(),
+            Err(status) => {
+                return fail(state, status, "message is not UTF-8");
+            }
+        };
+        let problems_before = state.runner.problems().len();
+        let finished = state.runner.connection_lost(now_ms, message);
+        state.last_error.clear();
+        let effects = match finished {
+            Some(summary) => {
+                push_new_problem_events(state, problems_before);
+                let value = summary_value(&summary);
+                push_event(state, json!({"kind": "finished", "summary": value.clone()}));
+                json!({"outcome": "finished", "summary": value})
+            }
+            None => json!({"outcome": "idle", "summary": Value::Null}),
+        };
+        // SAFETY: `effects_out` checked non-null above.
+        unsafe { json_out(effects_out, &effects) }
     })
 }
 
@@ -1592,6 +1657,150 @@ mod tests {
         let (req, _): (Request, usize) = decode(bytes).unwrap().unwrap();
         assert!(matches!(req, Request::Exec { .. }));
         free(&frame);
+        assert_eq!(
+            unsafe { kestrel_task_runner_close(runner) },
+            KestrelStatus::Ok
+        );
+    }
+
+    #[test]
+    fn connection_lost_finishes_run_queues_finished_and_unblocks_rerun() {
+        // #401: the shell reports a dead socket (iPad sleep) instead
+        // of waiting for a terminal frame that will never arrive.
+        let (runner, exec_id) = start_echo();
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_connection_lost(
+                    runner,
+                    c("socket closed after sleep").as_ptr(),
+                    5_000,
+                    &mut effects,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let parsed = read_json(&effects);
+        free(&effects);
+        let effects = parsed;
+        assert_eq!(effects["outcome"], "finished");
+        assert_eq!(effects["summary"]["outcome"]["kind"], "failed");
+        assert_eq!(effects["summary"]["outcome"]["code"], "io");
+        assert_eq!(
+            effects["summary"]["outcome"]["message"],
+            "socket closed after sleep"
+        );
+        assert_eq!(effects["summary"]["exit_code"], Value::Null);
+        assert_eq!(effects["summary"]["elapsed_ms"], 4_000);
+
+        // The finished event is queued like a daemon terminal frame.
+        let events = drain_kinds(runner);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "finished");
+        assert_eq!(events[0]["summary"]["outcome"]["code"], "io");
+
+        // Idle now: a second report is a no-op with idle effects,
+        // and rerun is unblocked (previously: AlreadyRunning forever).
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_connection_lost(runner, std::ptr::null(), 6_000, &mut effects)
+            },
+            KestrelStatus::Ok
+        );
+        let parsed = read_json(&effects);
+        free(&effects);
+        let effects = parsed;
+        assert_eq!(effects["outcome"], "idle");
+        assert_eq!(effects["summary"], Value::Null);
+        assert!(drain_kinds(runner).is_empty());
+
+        let mut frame = KestrelString::EMPTY;
+        let mut new_id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_task_runner_rerun_last(runner, 7_000, &mut frame, &mut new_id) },
+            KestrelStatus::Ok
+        );
+        assert!(new_id > exec_id);
+        free(&frame);
+        assert_eq!(
+            unsafe { kestrel_task_runner_close(runner) },
+            KestrelStatus::Ok
+        );
+    }
+
+    #[test]
+    fn connection_lost_validation_and_default_message() {
+        let runner = new_runner();
+        // Null effects out: InvalidArgument, nothing consumed.
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_connection_lost(
+                    runner,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        // Null handle with a valid out: NullHandle, out zeroed.
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_connection_lost(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut effects,
+                )
+            },
+            KestrelStatus::NullHandle
+        );
+        assert_eq!(effects.len, 0);
+
+        // Null message on an idle runner: idle effects, no events.
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_connection_lost(runner, std::ptr::null(), 0, &mut effects)
+            },
+            KestrelStatus::Ok
+        );
+        free(&effects);
+
+        // Null message on a running runner: clear built-in default.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_start_task(
+                    runner,
+                    c(r#"{"label":"Echo","command":"echo"}"#).as_ptr(),
+                    c("/w").as_ptr(),
+                    std::ptr::null(),
+                    -1,
+                    100,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_connection_lost(runner, std::ptr::null(), 200, &mut effects)
+            },
+            KestrelStatus::Ok
+        );
+        let parsed = read_json(&effects);
+        free(&effects);
+        let effects = parsed;
+        let message = effects["summary"]["outcome"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("connection") && message.contains("lost"),
+            "default message names the drop: {message:?}"
+        );
         assert_eq!(
             unsafe { kestrel_task_runner_close(runner) },
             KestrelStatus::Ok
