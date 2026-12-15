@@ -587,6 +587,20 @@ const TOP_LEVEL_KEYS: &[&str] = &[
 const LANGUAGE_KEYS: &[&str] = &["tab_width", "formatter", "lsp"];
 const LSP_KEYS: &[&str] = &["enabled", "command", "args"];
 
+/// Defence-in-depth for the decode matches below: `check_unknown` has
+/// already rejected unknown keys, but if the allow-lists and the match
+/// arms ever diverge, user config must surface as an error naming the
+/// key — never a panic.
+fn unknown_key_error(member: &MergedMember, path: &str) -> SettingsError {
+    SettingsError::new(
+        SettingsErrorKind::UnknownKey,
+        member.key_layer.clone(),
+        path.to_string(),
+        Some(member.key_span),
+        format!("unknown setting `{}`", member.key),
+    )
+}
+
 fn decode_root(root: &MergedNode, defaults: &Settings) -> Result<Settings, SettingsError> {
     let members = expect_object(root, "$")?;
     check_unknown(members, TOP_LEVEL_KEYS, "")?;
@@ -622,7 +636,7 @@ fn decode_root(root: &MergedNode, defaults: &Settings) -> Result<Settings, Setti
             "languages" => {
                 decode_languages(&member.value, path, &mut out)?;
             }
-            _ => unreachable!("unknown keys rejected by check_unknown"),
+            _ => return Err(unknown_key_error(member, path)),
         }
     }
     Ok(out)
@@ -804,7 +818,7 @@ fn decode_lsp_settings(
                 )?);
             }
             "args" => out.args = decode_string_list(&member.value, &member_path)?,
-            _ => unreachable!("unknown keys rejected by check_unknown"),
+            _ => return Err(unknown_key_error(member, &member_path)),
         }
     }
     Ok(out)
@@ -828,7 +842,7 @@ fn decode_lsp_override(node: &MergedNode, path: &str) -> Result<LspOverride, Set
             "args" => {
                 out.args = Some(decode_string_list(&member.value, &member_path)?);
             }
-            _ => unreachable!("unknown keys rejected by check_unknown"),
+            _ => return Err(unknown_key_error(member, &member_path)),
         }
     }
     Ok(out)
@@ -874,7 +888,7 @@ fn decode_languages(
                 "lsp" => {
                     language.lsp = Some(decode_lsp_override(&lm.value, &member_path)?);
                 }
-                _ => unreachable!("unknown keys rejected by check_unknown"),
+                _ => return Err(unknown_key_error(lm, &member_path)),
             }
         }
         out.languages.insert(member.key.clone(), language);
