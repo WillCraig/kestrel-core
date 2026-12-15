@@ -1,0 +1,16 @@
+[package]
+name = "kestrel-git-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+description = "cargo-fuzz targets for kestrel-git. Run with `cargo fuzz run status-open` (requires a nightly toolchain); see crates/git/src/status.rs."
+
+[dependencies]
+kestrel-git = { path = "../crates/git" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "status-open"
+path = "fuzz_targets/status_open.rs"
+
+[workspace]

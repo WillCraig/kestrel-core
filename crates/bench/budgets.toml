@@ -1,0 +1,32 @@
+# Absolute per-iteration time budgets (milliseconds) for the criterion
+# benches in benches/core.rs. Referenced by ARCHITECTURE.md ("Benchmark
+# gate in CI"): CI fails if any bench exceeds its budget. The gate that
+# enforces this file is tracked separately; until it lands, these values
+# are the recorded budgets targets are measured against.
+#
+# Each `max_ms` below is ~10x the value measured locally (2026-12-15,
+# Linux x86_64 VM, criterion --sample-size 20) to absorb GitHub-hosted
+# runner variance. Local measurements are noted per entry; tighten when
+# the gate lands and runner numbers are available.
+
+[[bench]]
+name = "buffer/insert_middle_100k_lines"
+# Local: ~0.12 µs mean.
+max_ms = 0.01
+
+[[bench]]
+name = "buffer/load_100k_lines"
+# Local: ~2.99 ms mean.
+max_ms = 30.0
+
+[[bench]]
+name = "search/fuzzy_10k_paths"
+# Local: ~1.01 ms mean.
+max_ms = 10.0
+
+[[bench]]
+name = "git/status_10k_files"
+# Local: ~60 ms mean for status() with default options on a clean
+# 10,000-file repository (HEAD-tree walk + index scan + gix worktree
+# stat checks). Runs off the main thread in the editor.
+max_ms = 600.0
