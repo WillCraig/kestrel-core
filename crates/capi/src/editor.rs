@@ -75,7 +75,9 @@ use std::ops::Range;
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{Editor, EditorCommand, Selection, SelectionSet, Viewport};
 
-use crate::{guard, guard_status, string_free_impl, text_checked, KestrelStatus, KestrelString};
+use crate::{
+    guard, guard_status, owned_string, string_free_impl, text_checked, KestrelStatus, KestrelString,
+};
 
 /// Maximum queued events; pushing past the cap drops the oldest event.
 pub const MAX_PENDING_EVENTS: usize = 1024;
@@ -348,17 +350,6 @@ impl KestrelEvent {
 // ---------------------------------------------------------------------------
 // Inner state helpers (crate-side producers + command application).
 // ---------------------------------------------------------------------------
-
-/// Copies `bytes` into a fresh core-owned allocation (the event-message
-/// twin of `text_checked`).
-fn owned_string(bytes: &[u8]) -> KestrelString {
-    let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
-    let len = boxed.len();
-    let ptr = boxed.as_ptr().cast::<c_char>();
-    // Intentionally leak: ownership passes to the consumer / closer.
-    let _ = Box::into_raw(boxed);
-    KestrelString { ptr, len }
-}
 
 impl EditorState {
     fn push_event(&mut self, event: KestrelEvent) {

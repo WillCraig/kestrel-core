@@ -45,6 +45,7 @@
 //! Every pointer-taking function below is `unsafe` and documents its contract.
 
 pub mod editor;
+pub mod git;
 
 use kestrel_buffer::Buffer;
 use std::ffi::{c_char, CStr};
@@ -75,12 +76,18 @@ pub enum KestrelStatus {
     InvalidArgument = 6,
     /// The polled event queue was empty (see `kestrel_editor_next_event`).
     NoEvent = 7,
+    /// The named path, branch or revision does not exist (git surface).
+    /// Appended in the git-panel FFI; discriminants 0–7 are unchanged.
+    NotFound = 8,
+    /// A repository-relative path was invalid (absolute, `..`, empty, or
+    /// into `.git/`). Appended in the git-panel FFI.
+    InvalidPath = 9,
 }
 
 impl KestrelStatus {
     /// All variants, in discriminant order. Useful for exhaustive mapping in
     /// the shell and for tests of ABI stability.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Ok,
         Self::NullHandle,
         Self::NullString,
@@ -89,6 +96,8 @@ impl KestrelStatus {
         Self::Panic,
         Self::InvalidArgument,
         Self::NoEvent,
+        Self::NotFound,
+        Self::InvalidPath,
     ];
 
     /// Whether the call succeeded.
@@ -140,6 +149,8 @@ impl KestrelStatus {
             5 => Some(Self::Panic),
             6 => Some(Self::InvalidArgument),
             7 => Some(Self::NoEvent),
+            8 => Some(Self::NotFound),
+            9 => Some(Self::InvalidPath),
             _ => None,
         }
     }
@@ -189,6 +200,89 @@ pub(crate) fn guard<T>(f: impl FnOnce() -> T) -> Result<T, KestrelStatus> {
 /// [`KestrelStatus::Panic`].
 pub(crate) fn guard_status(f: impl FnOnce() -> KestrelStatus) -> KestrelStatus {
     guard(f).unwrap_or(KestrelStatus::Panic)
+}
+
+/// Copies `bytes` into a fresh core-owned allocation handed to the
+/// caller (see the module contract for [`KestrelString`]).
+pub(crate) fn owned_string(bytes: &[u8]) -> KestrelString {
+    let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+    let len = boxed.len();
+    let ptr = boxed.as_ptr().cast::<c_char>();
+    // Intentionally leak: ownership passes to the consumer / closer.
+    let _ = Box::into_raw(boxed);
+    KestrelString { ptr, len }
+}
+
+/// Reads a NUL-terminated C string as bytes, reporting a null input.
+///
+/// # Safety
+/// `text` must be a valid NUL-terminated string or null.
+pub(crate) unsafe fn c_str_bytes<'a>(text: *const c_char) -> Result<&'a [u8], KestrelStatus> {
+    if text.is_null() {
+        return Err(KestrelStatus::NullString);
+    }
+    Ok(unsafe { CStr::from_ptr(text) }.to_bytes())
+}
+
+/// Validates UTF-8 bytes from the C boundary.
+pub(crate) fn utf8_str(bytes: &[u8]) -> Result<&str, KestrelStatus> {
+    std::str::from_utf8(bytes).map_err(|_| KestrelStatus::InvalidUtf8)
+}
+
+/// Reads a required NUL-terminated UTF-8 string argument into an owned
+/// `String`.
+///
+/// # Safety
+/// `text` must be a valid NUL-terminated string or null.
+pub(crate) unsafe fn required_string(text: *const c_char) -> Result<String, KestrelStatus> {
+    let bytes = unsafe { c_str_bytes(text) }?;
+    Ok(utf8_str(bytes)?.to_owned())
+}
+
+/// Reads an optional NUL-terminated UTF-8 string argument: null maps to
+/// `None`, anything else is validated and owned.
+///
+/// # Safety
+/// `text` must be a valid NUL-terminated string or null.
+pub(crate) unsafe fn optional_string(text: *const c_char) -> Result<Option<String>, KestrelStatus> {
+    if text.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(unsafe { required_string(text) }?))
+}
+
+/// Writes `bytes` as a core-owned [`KestrelString`] to `out`, zeroing the
+/// out-parameter first so every error leaves [`KestrelString::EMPTY`].
+///
+/// # Safety
+/// `out` must be writable for one `KestrelString` or null (reported).
+pub(crate) unsafe fn string_out(out: *mut KestrelString, bytes: &[u8]) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` writable per the export contract.
+    unsafe { *out = owned_string(bytes) };
+    KestrelStatus::Ok
+}
+
+/// Serializes `value` to JSON text and writes it via [`string_out`].
+///
+/// # Safety
+/// `out` must be writable for one `KestrelString` or null (reported).
+pub(crate) unsafe fn json_out(out: *mut KestrelString, value: &serde_json::Value) -> KestrelStatus {
+    // Serializing a `Value` built from owned data cannot fail in
+    // practice; surface the impossible case as InvalidArgument rather
+    // than panicking across the boundary.
+    match serde_json::to_string(value) {
+        Ok(text) => unsafe { string_out(out, text.as_bytes()) },
+        Err(_) => {
+            if !out.is_null() {
+                // SAFETY: `out` checked non-null and writable per contract.
+                unsafe { *out = KestrelString::EMPTY };
+            }
+            KestrelStatus::InvalidArgument
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -668,6 +762,8 @@ mod tests {
             (KestrelStatus::Panic, 5),
             (KestrelStatus::InvalidArgument, 6),
             (KestrelStatus::NoEvent, 7),
+            (KestrelStatus::NotFound, 8),
+            (KestrelStatus::InvalidPath, 9),
         ];
         assert_eq!(KestrelStatus::ALL.len(), expected.len());
         for (status, code) in expected {
@@ -676,7 +772,7 @@ mod tests {
             assert_eq!(status.is_ok(), code == 0);
         }
         assert_eq!(KestrelStatus::from_i32(-1), None);
-        assert_eq!(KestrelStatus::from_i32(8), None);
+        assert_eq!(KestrelStatus::from_i32(10), None);
         assert_eq!(KestrelStatus::from_i32(i32::MAX), None);
     }
 

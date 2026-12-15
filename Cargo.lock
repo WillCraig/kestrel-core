@@ -2291,8 +2291,10 @@ version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
  "kestrel-editor",
+ "kestrel-git",
  "kestrel-render",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
