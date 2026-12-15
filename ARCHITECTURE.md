@@ -144,6 +144,28 @@ watch events) so every behaviour is testable without touching disk. The trait
 uses boxed futures and needs no async runtime; `block_on` drives it from
 synchronous callers.
 
+### Crash recovery (`kestrel-project::recovery`, issue #451)
+
+`RecoveryStore` is the durable swap store that keeps a crash, jetsam kill or
+dead battery from losing unsaved edits: one atomic file per buffer under a
+recovery directory (`<id>.kestrel-recovery`, written via `Fs::write_atomic`),
+holding a JSON header line (version, key, target path, saved-at time, payload
+length + FNV-1a hash, caller fingerprint of the target file) followed by the
+raw payload bytes — typically `Buffer::to_bytes()` output, so a restore is a
+plain `Buffer::load`. Ids derive from the caller's key (`id_for_key`), so
+re-saving a buffer overwrites its entry in place. `list()` reports each
+entry's target, save time, size and whether the payload differs from the
+target's current bytes (best-effort through the store's own backend; entries
+whose target is unreadable there report `differs_from_target: true`, and
+`prune_clean(target_path, target_bytes)` drops entries the shell has verified
+against bytes it read itself). Corrupt or truncated entry files are skipped
+by `list()` and surface as a typed `RecoveryError::Corrupt` from `restore()`
+— never a panic — and caps (entry count and total payload bytes, oldest
+first) are enforced on every save without ever pruning the entry just saved.
+The shell owns the autosave trigger (debounced after buffer-changed events
+while dirty) and the restore prompt; the C API surface is
+`kestrel_recovery_save/list/restore/discard` in `kestrel-capi`.
+
 ### Project search (`kestrel-search::project`)
 
 The ripgrep-class engine behind project search (issue #20), built on the

@@ -250,6 +250,14 @@ pub enum VimEffect {
     /// built-in Insert Ctrl keys (`<C-H>`/`<C-W>`/`<C-U>`/`<C-C>`)
     /// never produce this effect.
     UnconsumedKey(Key),
+    /// A completed yank under `set highlightedyank` (#459): the
+    /// shell flashes these char ranges briefly. Only emitted when
+    /// the option is on; ranges are `[start, end)` char offsets in
+    /// the (unchanged) buffer, one per visual segment.
+    YankHighlight {
+        /// Yanked char ranges.
+        ranges: Vec<(usize, usize)>,
+    },
 }
 
 impl From<&ExEffect> for VimEffect {
@@ -4840,6 +4848,14 @@ impl VimState {
         self.sync_goal();
     }
 
+    /// Emits the yank-highlight effect when `set highlightedyank`
+    /// is on (#459); empty ranges are dropped.
+    fn emit_yank_highlight(&mut self, ranges: Vec<(usize, usize)>) {
+        if self.options.highlightedyank && ranges.iter().any(|(s, e)| e > s) {
+            self.effects.push(VimEffect::YankHighlight { ranges });
+        }
+    }
+
     fn execute_operator(
         &mut self,
         op: Operator,
@@ -4878,6 +4894,9 @@ impl VimState {
                 }
             }
             _ => {}
+        }
+        if op == Operator::Yank {
+            self.emit_yank_highlight(vec![(range.start, range.end)]);
         }
         if op.modifies_text() && changed {
             if let Some(pre) = pre {
@@ -5752,6 +5771,10 @@ impl VimState {
             if matches!(op, Operator::Delete | Operator::Change | Operator::Yank) {
                 self.registers.store(register, content, action, large);
             }
+        }
+        if op == Operator::Yank {
+            let ranges: Vec<(usize, usize)> = sel.ranges.iter().map(|r| (r.start, r.end)).collect();
+            self.emit_yank_highlight(ranges);
         }
         if changed && op.modifies_text() {
             self.modified = true;
