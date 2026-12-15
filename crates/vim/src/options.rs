@@ -51,13 +51,20 @@ pub struct VimOptions {
     pub ideajoin: bool,
     /// `idearefactormode` — accepted, IDEA-only, stored verbatim.
     pub idearefactormode: String,
-    /// `commentary` — bundled comment plugin (`gcc`/`gc{motion}`).
+    /// `commentary` — bundled comment plugin (`gcc`/`gc{motion}`/
+    /// visual `gc`); gates dispatch, off by default (#351).
     pub commentary: bool,
-    /// `surround` — bundled surround plugin (`ys`/`cs`/`ds`/`S`).
+    /// `surround` — bundled surround plugin (`ys`/`cs`/`ds`/`S` and
+    /// the `gsa`/`gsd`/`gsr` aliases); gates dispatch, off by
+    /// default (#351).
     pub surround: bool,
-    /// `mini-ai` — any-quote/any-bracket text objects (`iq`/`ib`…).
+    /// `mini-ai` — any-quote/any-bracket text objects (`iq`/`ib`…);
+    /// gates dispatch, off by default (#351). Off: `iq`/`aq` do not
+    /// exist and `ib`/`ab` are the classic paren-only objects.
     pub mini_ai: bool,
-    /// `argtextobj` — argument text object (`ia`/`aa`).
+    /// `argtextobj` — argument text object (`ia`/`aa`). Recorded
+    /// only: `ia`/`aa` are core engine text objects since #182 and
+    /// stay available regardless of this option.
     pub argtextobj: bool,
     /// `NERDTree` — accepted; the file explorer is Kestrel's own.
     pub nerdtree: bool,

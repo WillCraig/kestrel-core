@@ -10,6 +10,17 @@ use kestrel_vim::bridge::VimBridge;
 use kestrel_vim::state::VimState;
 use kestrel_vim_corpus::load_corpus;
 
+/// Commentary/surround/mini-ai are gated on their `set` options
+/// since #351 (off by default); enable them on both sides so the
+/// plugin corpus cases exercise the real bridged paths.
+fn enable_plugins(vim: &mut VimState) {
+    let mut options = vim.options().clone();
+    options.commentary = true;
+    options.surround = true;
+    options.mini_ai = true;
+    vim.set_options(options);
+}
+
 #[test]
 fn bridged_replay_matches_vim_state_alone() {
     let corpus = load_corpus();
@@ -22,6 +33,7 @@ fn bridged_replay_matches_vim_state_alone() {
         // `search-dn-001` pin was removed when #229 landed).
         let reference = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut vim = VimState::new(&case.buffer);
+            enable_plugins(&mut vim);
             vim.set_cursor(case.cursor);
             for key in &case.keys {
                 vim.feed(key);
@@ -46,6 +58,7 @@ fn bridged_replay_matches_vim_state_alone() {
             .handle(EditorCommand::SetSelections(set))
             .expect("seed cursor");
         let mut bridge = VimBridge::new(&editor);
+        enable_plugins(bridge.vim_mut());
         // Mirror the reference's set_cursor clamp on the seed.
         bridge.vim_mut().set_cursor(case.cursor);
         for key in &case.keys {
