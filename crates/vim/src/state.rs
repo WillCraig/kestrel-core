@@ -8329,7 +8329,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_gp_gP_put_with_cursor_after_text() {
+    fn replay_gp_g_p_put_with_cursor_after_text() {
         // #695 (probed against Vim 9.1): `gp` pastes after the
         // cursor, `gP` before it, and both leave the cursor after
         // the pasted text instead of on its last char.
