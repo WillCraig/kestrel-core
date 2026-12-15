@@ -927,13 +927,83 @@ fn ex_undo_redo_and_empty_messages() {
     let fx = s.feed(":undo foo<CR>");
     assert_eq!(messages(&fx), vec!["E488: Trailing characters: foo"]);
     assert_eq!(s.text(), "abc");
+
+    // `:u`/`:un` are the short `:undo` abbreviations.
+    s.feed(":red<CR>");
+    assert_eq!(s.text(), "bc");
+    s.feed(":u<CR>");
+    assert_eq!(s.text(), "abc");
+    let fx = s.feed(":un<CR>");
+    assert_eq!(messages(&fx), vec!["Already at oldest change"]);
+
+    // `:undo {N}` jumps to the state after change N in either
+    // direction — it is not a repeat count. A bare number before
+    // the command is the same argument (`2undo`), and an
+    // explicit trailing number wins over the prefix. Unknown
+    // numbers are E830, non-numeric arguments E488, and a
+    // non-numeric range before `:undo` is ignored (one step).
+    let mut s = shipped("abc");
+    s.feed("x");
+    s.feed("x");
+    assert_eq!(s.text(), "c");
+    s.feed(":undo 1<CR>");
+    assert_eq!(s.text(), "bc");
+    s.feed(":undo 2<CR>");
+    assert_eq!(s.text(), "c");
+    s.feed(":undo 0<CR>");
+    assert_eq!(s.text(), "abc");
+    let fx = s.feed(":undo 99<CR>");
+    assert_eq!(messages(&fx), vec!["E830: Undo number 99 not found"]);
+    assert_eq!(s.text(), "abc");
+    s.feed(":2undo<CR>");
+    assert_eq!(s.text(), "c");
+    s.feed(":undo 1<CR>");
+    assert_eq!(s.text(), "bc");
+    let fx = s.feed(":2undo 3<CR>");
+    assert_eq!(messages(&fx), vec!["E830: Undo number 3 not found"]);
+    assert_eq!(s.text(), "bc");
+    let fx = s.feed(":undo -1<CR>");
+    assert_eq!(messages(&fx), vec!["E488: Trailing characters: -1"]);
+    s.feed(":undo 2<CR>");
+    assert_eq!(s.text(), "c");
+    s.feed(":%undo<CR>");
+    assert_eq!(s.text(), "bc");
+    s.feed(":1,2undo<CR>");
+    assert_eq!(s.text(), "abc");
+
+    // A new change after an undo takes a fresh number; the
+    // abandoned branch's number is gone (E830) while the states
+    // on the current branch stay reachable.
+    s.feed(":undo 1<CR>");
+    assert_eq!(s.text(), "bc");
+    s.feed("x");
+    assert_eq!(s.text(), "c");
+    let fx = s.feed(":undo 2<CR>");
+    assert_eq!(messages(&fx), vec!["E830: Undo number 2 not found"]);
+    assert_eq!(s.text(), "c");
+    s.feed(":undo 1<CR>");
+    assert_eq!(s.text(), "bc");
+    s.feed(":undo 0<CR>");
+    assert_eq!(s.text(), "abc");
+
+    // Ranges/counts before `:redo`/`:echo` are E481, and `!` is
+    // E477 on both (Vim-probed).
+    let fx = s.feed(":2redo<CR>");
+    assert_eq!(messages(&fx), vec!["E481: No range allowed: 2redo"]);
+    let fx = s.feed(":2echo 1<CR>");
+    assert_eq!(messages(&fx), vec!["E481: No range allowed: 2echo 1"]);
+    let fx = s.feed(":redo!<CR>");
+    assert_eq!(messages(&fx), vec!["E477: No ! allowed: redo!"]);
+    let fx = s.feed(":echo! 1<CR>");
+    assert_eq!(messages(&fx), vec!["E477: No ! allowed: echo!"]);
+    assert_eq!(s.text(), "abc");
 }
 
 #[test]
 fn ex_echo_evaluates_expressions() {
     // Issue #737: `:echo` values probed against Vim 9.1.
     let mut s = shipped("x");
-    let cases: [(&str, &str); 18] = [
+    let cases = [
         (":echo 'hi there'<CR>", "hi there"),
         (":ech \"a\" . 'b'<CR>", "ab"),
         (":echo 1 + 2<CR>", "3"),
@@ -952,6 +1022,32 @@ fn ex_echo_evaluates_expressions() {
         (":echo hello<CR>", "E121: Undefined variable: hello"),
         (":echo 1 +<CR>", "E15: Invalid expression: \"1 +\""),
         (":echo<CR>", ""),
+        // `+`/`-`/`.` share one precedence level (Vim-probed).
+        (":echo 'x' . 1 + 2<CR>", "2"),
+        (":echo 1 . 'x' + 2<CR>", "3"),
+        (":echo 1 .. 2<CR>", "12"),
+        // Vim number literals and string→number coercion.
+        (":echo 017<CR>", "15"),
+        (":echo 019<CR>", "19"),
+        (":echo 0x10<CR>", "16"),
+        (":echo 0b101<CR>", "5"),
+        (":echo 0o17<CR>", "15"),
+        (":echo -0x10<CR>", "-16"),
+        (":echo '0100' + 0<CR>", "64"),
+        (":echo '0x10' + 0<CR>", "16"),
+        (":echo '0b102' + 0<CR>", "2"),
+        (":echo '+8' + 0<CR>", "0"),
+        (":echo ' 12' + 0<CR>", "0"),
+        (":echo !0<CR>", "1"),
+        (":echo !'foo'<CR>", "1"),
+        (":echo 0o18<CR>", "E15: Invalid expression: \"0o18\""),
+        (":echo 1e3<CR>", "E15: Invalid expression: \"1e3\""),
+        // Variable/option scope: option abbreviations resolve,
+        // bare names read the config globals, other scopes are
+        // undefined (E121 with the full scoped name).
+        (":echo &nu<CR>", "1"),
+        (":echo lazyvim_which_key<CR>", "1"),
+        (":echo l:nope<CR>", "E121: Undefined variable: l:nope"),
     ];
     for (keys, want) in cases {
         let fx = s.feed(keys);

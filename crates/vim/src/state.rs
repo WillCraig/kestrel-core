@@ -485,13 +485,17 @@ struct DotChange {
     enter_insert: bool,
 }
 
+/// One undo-history state: `(text, cursor, undo sequence number of
+/// that state)` — see `VimState::undo_seq` (issue #737).
+type UndoSnapshot = (String, usize, i64);
+
 /// An in-flight insert session (for dot-repeat and count repetition).
 #[derive(Debug, Clone)]
 struct InsertSession {
     /// Dot builder (None for visual-origin inserts we do not repeat).
     dot: Option<DotChange>,
     /// Text snapshot at session start (one undo unit per session).
-    undo_snapshot: (String, usize),
+    undo_snapshot: UndoSnapshot,
     /// Char offset where typed text begins (for `3i` repetition).
     insert_start: usize,
     /// Typed-count repetition (`3i` types the text three times).
@@ -802,8 +806,18 @@ pub struct VimState {
     commentstring: String,
     commentstring_explicit: bool,
     modified: bool,
-    undo_stack: VecDeque<(String, usize)>,
-    redo_stack: VecDeque<(String, usize)>,
+    undo_stack: VecDeque<UndoSnapshot>,
+    redo_stack: VecDeque<UndoSnapshot>,
+    /// Undo sequence number of the current text state (issue
+    /// #737): 0 is the initial state and each recorded change
+    /// takes the next number; undone states keep their numbers
+    /// on the redo stack, so `:undo {N}` can jump either
+    /// direction within the retained branch. Advisory only —
+    /// `u`/`<C-R>` run off the stacks themselves.
+    undo_seq: i64,
+    /// Highest undo sequence number ever assigned (monotonic,
+    /// never reused after a branch).
+    undo_seq_high: i64,
     recording: Option<char>,
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
@@ -944,8 +958,8 @@ impl EchoValue {
         }
     }
 
-    /// Vim coercion to number: strings parse a leading signed
-    /// integer (no leading digits → 0), bools are 1/0.
+    /// Vim coercion to number: strings parse a leading Vim
+    /// integer (see [`echo_str_to_number`]), bools are 1/0.
     fn to_number(&self) -> i64 {
         match self {
             EchoValue::Number(n) => *n,
@@ -955,17 +969,48 @@ impl EchoValue {
     }
 }
 
+/// Saturating value of a digit run in `radix` (run must already
+/// contain only digits valid for the radix).
+fn radix_run_value(run: &str, radix: i64) -> i64 {
+    let mut value: i64 = 0;
+    for c in run.chars() {
+        let digit = c.to_digit(radix as u32).unwrap_or(0) as i64;
+        value = value.saturating_mul(radix).saturating_add(digit);
+    }
+    value
+}
+
+/// Value of a bare decimal digit run under Vim's literal rules:
+/// a leading `0` reads as octal, unless the run contains `8`/`9`,
+/// in which case it falls back to decimal (`019` → 19, probed).
+fn bare_number_value(run: &str) -> i64 {
+    if run.len() > 1 && run.starts_with('0') && run.chars().all(|c| ('0'..='7').contains(&c)) {
+        radix_run_value(run, 8)
+    } else {
+        radix_run_value(run, 10)
+    }
+}
+
+/// Vim string→number conversion (eval.txt, probed): no leading
+/// whitespace is skipped (`' 12' + 0` → 0) and a leading `+` is
+/// not a sign (`'+8' + 0` → 0); `-` negates. `0x`/`0o`/`0b`
+/// prefixes and the leading-`0` octal rule apply, parsing stops
+/// at the first invalid digit (`'0b102' + 0` → 2).
 fn echo_str_to_number(s: &str) -> i64 {
-    let s = s.trim_start();
     let (negative, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
+        None => (false, s),
     };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return 0;
-    }
-    let magnitude = digits.parse::<i64>().unwrap_or(i64::MAX);
+    let magnitude = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        radix_run_value(radix_prefix(hex, 16), 16)
+    } else if let Some(oct) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+        radix_run_value(radix_prefix(oct, 8), 8)
+    } else if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+        radix_run_value(radix_prefix(bin, 2), 2)
+    } else {
+        let run: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        bare_number_value(&run)
+    };
     if negative {
         magnitude.wrapping_neg()
     } else {
@@ -973,11 +1018,37 @@ fn echo_str_to_number(s: &str) -> i64 {
     }
 }
 
+/// Whether `s` is a non-empty run of ASCII digits (a Vim `{N}`
+/// undo argument is exactly this; `-1`/`+1` are E488, probed).
+fn ex_all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses a digit run, saturating to `i64::MAX` on overflow
+/// (Vim clamps its undo number the same way, probed).
+fn ex_parse_clamped(s: &str) -> i64 {
+    s.parse::<i64>().unwrap_or(i64::MAX)
+}
+
+/// Leading slice of `s` containing only digits valid for `radix`.
+fn radix_prefix(s: &str, radix: u32) -> &str {
+    let end = s
+        .char_indices()
+        .take_while(|(_, c)| c.is_digit(radix))
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    &s[..end]
+}
+
 /// Recursive-descent parser for the `:echo` expression subset
-/// (issue #737), probed against Vim 9.1: string/number literals,
-/// `g:name` and bare `name` variables, `&option`, unary `-`/`+`,
-/// `*` `/` `%`, `+` `-`, and `.` concatenation (lowest
-/// precedence: `1 + 2 . 3` is `3 . 3` → `"33"`). Multiple
+/// (issue #737), probed against Vim 9.1: string/number literals
+/// (decimal, leading-`0` octal with the `8`/`9` decimal fallback,
+/// `0x`/`0o`/`0b`), `g:name` and bare `name` variables, `&option`,
+/// unary `-`/`+`/`!`, `*` `/` `%`, and `+` `-` `.`/`..`
+/// concatenation — the last three share one left-associative
+/// precedence level in Vim (probed: `1 + 2 . 3` is `(1+2).3` →
+/// `"33"`, but `'x' . 1 + 2` is `('x'.1)+2` → `2`). Multiple
 /// space-separated expressions evaluate left to right and join
 /// with single spaces, like Vim. Division by zero yields
 /// ±`i64::MAX` by dividend sign and modulo by zero yields 0
@@ -1024,36 +1095,33 @@ impl<'a> EchoParser<'a> {
         self.pos >= self.chars.len()
     }
 
-    /// One top-level expression: concatenation level.
+    /// One top-level expression: `+`, `-` and `.`/`..`
+    /// concatenation share one left-associative level.
     fn parse_expr(&mut self) -> Result<EchoValue, String> {
-        let mut lhs = self.parse_arith()?;
-        loop {
-            self.skip_ws();
-            if self.peek() != Some('.') {
-                return Ok(lhs);
-            }
-            self.bump();
-            let rhs = self.parse_arith()?;
-            lhs = EchoValue::Text(format!("{}{}", lhs.display(), rhs.display()));
-        }
-    }
-
-    fn parse_arith(&mut self) -> Result<EchoValue, String> {
         let mut lhs = self.parse_term()?;
         loop {
             self.skip_ws();
-            let op = match self.peek() {
-                Some(op @ ('+' | '-')) => op,
+            match self.peek() {
+                Some(op @ ('+' | '-')) => {
+                    self.bump();
+                    let rhs = self.parse_term()?.to_number();
+                    let l = lhs.to_number();
+                    lhs = EchoValue::Number(if op == '+' {
+                        l.wrapping_add(rhs)
+                    } else {
+                        l.wrapping_sub(rhs)
+                    });
+                }
+                Some('.') => {
+                    self.bump();
+                    if self.peek() == Some('.') {
+                        self.bump(); // `..` is the same operator
+                    }
+                    let rhs = self.parse_term()?;
+                    lhs = EchoValue::Text(format!("{}{}", lhs.display(), rhs.display()));
+                }
                 _ => return Ok(lhs),
-            };
-            self.bump();
-            let rhs = self.parse_term()?.to_number();
-            let l = lhs.to_number();
-            lhs = EchoValue::Number(if op == '+' {
-                l.wrapping_add(rhs)
-            } else {
-                l.wrapping_sub(rhs)
-            });
+            }
         }
     }
 
@@ -1105,6 +1173,16 @@ impl<'a> EchoParser<'a> {
                 self.bump();
                 Ok(EchoValue::Number(self.parse_factor()?.to_number()))
             }
+            Some('!') => {
+                self.bump();
+                Ok(EchoValue::Number(
+                    if self.parse_factor()?.to_number() == 0 {
+                        1
+                    } else {
+                        0
+                    },
+                ))
+            }
             _ => self.parse_primary(),
         }
     }
@@ -1123,19 +1201,7 @@ impl<'a> EchoParser<'a> {
             }
             Some('"') => Ok(EchoValue::Text(self.parse_double_quoted()?)),
             Some('\'') => Ok(EchoValue::Text(self.parse_single_quoted()?)),
-            Some(c) if c.is_ascii_digit() => {
-                let mut n: i64 = 0;
-                while let Some(c) = self.peek() {
-                    if !c.is_ascii_digit() {
-                        break;
-                    }
-                    self.bump();
-                    n = n
-                        .saturating_mul(10)
-                        .saturating_add(i64::from(c as u8 - b'0'));
-                }
-                Ok(EchoValue::Number(n))
-            }
+            Some(c) if c.is_ascii_digit() => self.parse_number_literal(),
             Some('&') => {
                 self.bump();
                 let name = self.take_ident(false);
@@ -1150,6 +1216,57 @@ impl<'a> EchoParser<'a> {
             }
             _ => Err(self.invalid()),
         }
+    }
+
+    /// A Vim number literal (probed): `0x` hex, `0o` octal, `0b`
+    /// binary, else a decimal run with the leading-`0` octal rule
+    /// ([`bare_number_value`]). A radix prefix with no digits, or
+    /// a letter/digit glued to the run (`0o18`, `1e3`), is E15 —
+    /// unlike string conversion, literals do not stop early.
+    fn parse_number_literal(&mut self) -> Result<EchoValue, String> {
+        let radix: Option<i64> = if self.peek() == Some('0') {
+            match self.chars.get(self.pos + 1) {
+                Some('x' | 'X') => Some(16),
+                Some('o' | 'O') => Some(8),
+                Some('b' | 'B') => Some(2),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let value = match radix {
+            Some(radix) => {
+                self.bump(); // leading `0`
+                self.bump(); // radix letter
+                let mut run = String::new();
+                while let Some(c) = self.peek() {
+                    if !c.is_digit(radix as u32) {
+                        break;
+                    }
+                    run.push(c);
+                    self.bump();
+                }
+                if run.is_empty() {
+                    return Err(self.invalid());
+                }
+                radix_run_value(&run, radix)
+            }
+            None => {
+                let mut run = String::new();
+                while let Some(c) = self.peek() {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    run.push(c);
+                    self.bump();
+                }
+                bare_number_value(&run)
+            }
+        };
+        if matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
+            return Err(self.invalid());
+        }
+        Ok(EchoValue::Number(value))
     }
 
     fn take_ident(&mut self, colons: bool) -> String {
@@ -1316,6 +1433,8 @@ impl VimState {
             modified: false,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
+            undo_seq: 0,
+            undo_seq_high: 0,
             recording: None,
             macros: HashMap::new(),
             last_macro: None,
@@ -3199,17 +3318,102 @@ impl VimState {
         }
     }
 
+    /// Range/count-prefixed `:undo`/`:redo`/`:echo` (issue #737,
+    /// Vim-probed): a bare number before `undo` is its `{N}`
+    /// change argument (`2undo` ≡ `undo 2`), and an explicit
+    /// trailing number wins over the prefix (`2undo 3` ≡
+    /// `undo 3`); any other range before `undo` is ignored (one
+    /// step back, `%undo` ≡ `undo`); any range or count before
+    /// `redo`/`echo` is E481. Returns false for everything else
+    /// so the `ex.rs` layer keeps owning ranges.
+    fn run_ex_prefixed_undo_redo_echo(&mut self, trimmed: &str) -> bool {
+        let Some(name_start) = trimmed.find(|c: char| c.is_alphabetic()) else {
+            return false;
+        };
+        let prefix = &trimmed[..name_start];
+        if prefix.is_empty()
+            || !prefix
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '%' | '$' | '.' | ',' | '+' | '-'))
+        {
+            return false;
+        }
+        let rest = &trimmed[name_start..];
+        let (name_part, after) = match rest.find(char::is_whitespace) {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest.trim_end(), ""),
+        };
+        let name = name_part.strip_suffix('!').unwrap_or(name_part);
+        let args = after.trim();
+        match name {
+            "u" | "un" | "und" | "undo" => {
+                let jump = if ex_all_digits(prefix) {
+                    Some(ex_parse_clamped(prefix))
+                } else {
+                    None
+                };
+                self.exec_ex_undo(args, jump);
+                true
+            }
+            "redo" | "red" | "echo" | "ech" => {
+                self.effects.push(VimEffect::Message(format!(
+                    "E481: No range allowed: {trimmed}"
+                )));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Shared `:undo` execution (issue #737): a numeric argument
+    /// jumps to that change number (either direction, E830 when
+    /// unknown), else `jump` from a numeric prefix applies, else
+    /// one step back. Non-numeric trailing text is E488.
+    fn exec_ex_undo(&mut self, args: &str, jump: Option<i64>) {
+        if !args.is_empty() && !ex_all_digits(args) {
+            self.effects.push(VimEffect::Message(format!(
+                "E488: Trailing characters: {args}"
+            )));
+        } else if ex_all_digits(args) || jump.is_some() {
+            let target = if ex_all_digits(args) {
+                ex_parse_clamped(args)
+            } else {
+                jump.unwrap_or_default()
+            };
+            if !self.undo_to_seq(target) {
+                self.effects.push(VimEffect::Message(format!(
+                    "E830: Undo number {target} not found"
+                )));
+            }
+        } else if self.undo_stack.is_empty() {
+            self.effects
+                .push(VimEffect::Message("Already at oldest change".into()));
+        } else {
+            self.do_undo();
+        }
+    }
+
     /// Config-layer ex commands handled here (`:set`,
-    /// `:history`, `:registers`, `:jumps`, `:marks`, `:nmap`).
+    /// `:history`, `:registers`, `:jumps`, `:marks`, `:nmap`,
+    /// `:undo`/`:redo`/`:echo`).
     /// `:bd[elete]` is *not* handled here since #532: it parses in
     /// `ex.rs` (leading buffer-number address + optional name/`!`)
     /// and surfaces as [`VimEffect::BufferDelete`].
     /// Returns true when the command was fully handled.
     fn run_ex_config_command(&mut self, input: &str) -> bool {
         let trimmed = input.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '%' | '$' | '.'))
-        {
+        if trimmed.is_empty() {
+            return false;
+        }
+        // A leading range/count before `:undo`/`:redo`/`:echo`
+        // never reaches the match below (the digit bail), so it
+        // is resolved first — still only in this layer, so
+        // `ex.rs` ranges (`:2s…`, #811 buffer commands) are
+        // untouched and no command has two arms.
+        if self.run_ex_prefixed_undo_redo_echo(trimmed) {
+            return true;
+        }
+        if trimmed.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '%' | '$' | '.')) {
             return false;
         }
         let first_ws = input.find(char::is_whitespace);
@@ -3217,7 +3421,7 @@ impl VimState {
             Some(i) => (&input[..i], &input[i..]),
             None => (input.trim_end(), ""),
         };
-        let (name, _) = match name_part.strip_suffix('!') {
+        let (name, force) = match name_part.strip_suffix('!') {
             Some(n) => (n, true),
             None => (name_part, false),
         };
@@ -3301,25 +3505,23 @@ impl VimState {
                 self.effects.push(VimEffect::Command(id.to_string()));
                 true
             }
-            // `:undo`/`:und` and `:redo`/`:red` run the snapshot
-            // stacks directly (issue #737); Vim reports the
+            // `:u[ndo]`/`:red[o]` run the snapshot stacks
+            // directly (issue #737); Vim reports the
             // oldest/newest-change message instead of silently
             // doing nothing when there is nothing to undo/redo.
-            "undo" | "und" => {
-                if !args.is_empty() {
-                    self.effects.push(VimEffect::Message(format!(
-                        "E488: Trailing characters: {args}"
-                    )));
-                } else if self.undo_stack.is_empty() {
-                    self.effects
-                        .push(VimEffect::Message("Already at oldest change".into()));
-                } else {
-                    self.do_undo();
-                }
+            // `:undo {N}` jumps to change `N` (see `undo_to_seq`);
+            // `:undo!`'s forget-history form is out of scope and
+            // behaves as a plain undo here.
+            "u" | "un" | "und" | "undo" => {
+                self.exec_ex_undo(args, None);
                 true
             }
             "redo" | "red" => {
-                if !args.is_empty() {
+                if force {
+                    self.effects.push(VimEffect::Message(format!(
+                        "E477: No ! allowed: {name_part}"
+                    )));
+                } else if !args.is_empty() {
                     self.effects.push(VimEffect::Message(format!(
                         "E488: Trailing characters: {args}"
                     )));
@@ -3336,7 +3538,11 @@ impl VimState {
             // arithmetic, `.` concatenation) and show the result;
             // bare `:echo` shows an empty line, as in Vim.
             "echo" | "ech" => {
-                if args.is_empty() {
+                if force {
+                    self.effects.push(VimEffect::Message(format!(
+                        "E477: No ! allowed: {name_part}"
+                    )));
+                } else if args.is_empty() {
                     self.effects.push(VimEffect::Message(String::new()));
                 } else {
                     match self.eval_echo(args) {
@@ -3615,7 +3821,7 @@ impl VimState {
     /// commands through `run_ex` or the key replay, one undo
     /// snapshot for the whole range.
     fn run_ex_global_normal(&mut self, cmd: &ExCommand) {
-        let pre = (self.text.clone(), self.cursor);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
         self.undo_suppress += 1;
         match cmd {
             ExCommand::Normal { range, keys } => {
@@ -3826,7 +4032,7 @@ impl VimState {
     fn execute_commentary(&mut self, range: OpRange, dot_body: String, dot_count: Option<usize>) {
         let chars = to_chars(&self.text);
         let (first, last) = range.lines(&chars);
-        let pre = (self.text.clone(), self.cursor);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
         let cs = CommentString::parse(&self.commentstring);
         let out = toggle_comment(&self.text, self.cursor, first, last, &cs);
         if out.changed {
@@ -3857,7 +4063,7 @@ impl VimState {
         let last_seg_end = sel.ranges[sel.ranges.len() - 1].end;
         let last_line = line_of(&chars, last_seg_end.saturating_sub(1).min(chars.len()));
         self.note_last_visual(&v);
-        let pre = (self.text.clone(), self.cursor);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
         let cs = CommentString::parse(&self.commentstring);
         let out = toggle_comment(&self.text, self.cursor, first_line, last_line, &cs);
         self.visual = None;
@@ -5021,7 +5227,7 @@ impl VimState {
     }
 
     fn start_insert_session(&mut self, dot: Option<DotChange>, insert_start: usize, repeat: usize) {
-        let snapshot = (self.text.clone(), self.cursor);
+        let snapshot = (self.text.clone(), self.cursor, self.undo_seq);
         self.start_insert_session_with(dot, insert_start, repeat, snapshot);
     }
 
@@ -5034,7 +5240,7 @@ impl VimState {
         dot: Option<DotChange>,
         insert_start: usize,
         repeat: usize,
-        undo_snapshot: (String, usize),
+        undo_snapshot: UndoSnapshot,
     ) {
         self.insert_session = Some(InsertSession {
             dot,
@@ -6472,7 +6678,7 @@ impl VimState {
     fn select_type(&mut self, typed: Option<char>, key: Key) {
         let Some(v) = self.visual else { return };
         let sel = v.selection(&self.text, self.cursor);
-        let pre = (self.text.clone(), self.cursor);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
         if sel.ranges.iter().all(|r| r.is_empty()) && typed.is_none() {
             // Nothing selected to delete and nothing typed (empty
             // block segments + <BS>): still enter Insert, as Vim does.
@@ -7273,7 +7479,7 @@ impl VimState {
         body: String,
     ) {
         let changed = new_text != self.text;
-        let pre = (self.text.clone(), self.cursor);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
         self.assign_text(new_text);
         self.bump_text_version();
         self.cursor = new_cursor;
@@ -7296,7 +7502,7 @@ impl VimState {
         let Some(v) = self.visual else { return };
         let sel = v.selection(&self.text, self.cursor);
         self.note_last_visual(&v);
-        let pre = (self.text.clone(), self.cursor);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
         let (new_text, new_cursor) = match v.kind {
             VisualKind::Char => {
                 let r = &sel.ranges[0];
@@ -7390,7 +7596,9 @@ impl VimState {
         // operators that actually change something (a yank clones
         // nothing); the borrow of the snapshot ends before the
         // in-place apply below.
-        let pre = op.modifies_text().then(|| (self.text.clone(), self.cursor));
+        let pre = op
+            .modifies_text()
+            .then(|| (self.text.clone(), self.cursor, self.undo_seq));
         let out = apply_operator_in_place(&mut self.text, self.cursor, op, range, self.shiftwidth);
         // `out.changed` already covers "text differs": every branch
         // that alters the text sets it, and the delete/change branch
@@ -7402,7 +7610,7 @@ impl VimState {
             // Marks track the text through the in-place edit
             // (#575): diff the pre-edit snapshot against the
             // mutated text and move every mark accordingly.
-            if let Some((pre_text, _)) = &pre {
+            if let Some((pre_text, _, _)) = &pre {
                 Self::adjust_marks_between(&mut self.motion_ctx.marks, pre_text, &self.text);
             }
         }
@@ -8153,8 +8361,10 @@ impl VimState {
     }
 
     fn do_undo(&mut self) {
-        if let Some((text, cursor)) = self.undo_stack.pop_back() {
-            self.redo_stack.push_back((self.text.clone(), self.cursor));
+        if let Some((text, cursor, seq)) = self.undo_stack.pop_back() {
+            self.redo_stack
+                .push_back((self.text.clone(), self.cursor, self.undo_seq));
+            self.undo_seq = seq;
             self.assign_text(text);
             self.bump_text_version();
             self.cursor = cursor;
@@ -8165,8 +8375,10 @@ impl VimState {
     }
 
     fn do_redo(&mut self) {
-        if let Some((text, cursor)) = self.redo_stack.pop_back() {
-            self.undo_stack.push_back((self.text.clone(), self.cursor));
+        if let Some((text, cursor, seq)) = self.redo_stack.pop_back() {
+            self.undo_stack
+                .push_back((self.text.clone(), self.cursor, self.undo_seq));
+            self.undo_seq = seq;
             self.assign_text(text);
             self.bump_text_version();
             self.cursor = cursor;
@@ -8174,6 +8386,40 @@ impl VimState {
             self.sync_goal();
             self.clamp_cursor();
         }
+    }
+
+    /// `:undo {N}` (issue #737): jump to the state after change
+    /// number `target`, either direction within the retained
+    /// branch. Returns false (Vim's E830) when no retained state
+    /// carries that number. Bounded by the stack sizes so a
+    /// drifted sequence assignment can never spin.
+    fn undo_to_seq(&mut self, target: i64) -> bool {
+        if target == self.undo_seq {
+            return true;
+        }
+        let budget = self.undo_stack.len() + self.redo_stack.len() + 1;
+        if target < self.undo_seq {
+            if !self.undo_stack.iter().any(|snap| snap.2 == target) {
+                return false;
+            }
+            for _ in 0..budget {
+                if self.undo_seq == target {
+                    break;
+                }
+                self.do_undo();
+            }
+        } else {
+            if !self.redo_stack.iter().any(|snap| snap.2 == target) {
+                return false;
+            }
+            for _ in 0..budget {
+                if self.undo_seq == target {
+                    break;
+                }
+                self.do_redo();
+            }
+        }
+        self.undo_seq == target
     }
 
     /// `U` (issue #742): undo all latest changes on one line — the
@@ -8894,7 +9140,7 @@ impl VimState {
         let sel = v.selection(&self.text, self.cursor);
         let (_, register) = self.take_register();
         self.note_last_visual(&v);
-        let pre = (self.text.clone(), self.cursor);
+        let pre = (self.text.clone(), self.cursor, self.undo_seq);
         let out = apply_visual_operator(&self.text, &sel, op, self.shiftwidth);
         let changed = out.changed || out.text != self.text;
         self.assign_text(out.text);
@@ -8988,7 +9234,7 @@ impl VimState {
         self.note_last_visual(&v);
         let mut session = InsertSession {
             dot: None,
-            undo_snapshot: (self.text.clone(), self.cursor),
+            undo_snapshot: (self.text.clone(), self.cursor, self.undo_seq),
             insert_start: self.cursor,
             repeat: 1,
             block: Some(BlockInsert {
@@ -9128,7 +9374,7 @@ impl VimState {
         let undo_entry = self
             .undo_stack
             .pop_back()
-            .unwrap_or_else(|| (self.text.clone(), self.cursor));
+            .unwrap_or_else(|| (self.text.clone(), self.cursor, self.undo_seq));
         self.insert_session = Some(InsertSession {
             dot: Some(dot),
             undo_snapshot: undo_entry,
@@ -9235,16 +9481,25 @@ impl VimState {
     }
 
     fn push_undo(&mut self) {
-        self.push_undo_snapshot_taken((self.text.clone(), self.cursor));
+        self.push_undo_snapshot_taken((self.text.clone(), self.cursor, self.undo_seq));
     }
 
     fn push_undo_snapshot(&mut self, text: String, cursor: usize) {
-        self.push_undo_snapshot_taken((text, cursor));
+        self.push_undo_snapshot_taken((text, cursor, self.undo_seq));
     }
 
-    fn push_undo_snapshot_taken(&mut self, snap: (String, usize)) {
+    fn push_undo_snapshot_taken(&mut self, snap: UndoSnapshot) {
         if self.undo_suppress > 0 {
             return;
+        }
+        // A snapshot of the current state records a change: the
+        // changed state takes the next sequence number. A
+        // re-pushed insert-session snapshot (`o`/`O` entry pops
+        // its entry into the session) already took its number
+        // at entry, so it is stored as-is (issue #737).
+        if snap.2 == self.undo_seq {
+            self.undo_seq_high += 1;
+            self.undo_seq = self.undo_seq_high;
         }
         self.undo_stack.push_back(snap);
         if self.undo_stack.len() > 1000 {
