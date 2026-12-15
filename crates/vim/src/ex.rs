@@ -1717,7 +1717,13 @@ fn execute_delete(
     let (mut start, mut end) = (ranges[first].0, ranges[last].1);
     if last == ranges.len() - 1 {
         if first > 0 {
-            start -= 1; // eat the preceding newline
+            // Eat the preceding break: a CRLF pair goes as one
+            // (#639, from #766), or its '\r' would strand at EOF.
+            if start >= 2 && chars[start - 1] == '\n' && chars[start - 2] == '\r' {
+                start -= 2;
+            } else {
+                start -= 1;
+            }
         }
     } else {
         end += 1; // eat the last deleted line's newline

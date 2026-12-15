@@ -4085,15 +4085,27 @@ impl VimState {
             // (#326): byte span via the prev char boundary,
             // no whole-document Vec<char> rebuild.
             let end = byte_of_char(&self.text, self.cursor);
-            let start = self.text[..end]
+            let (prev_start, prev_len) = self.text[..end]
                 .char_indices()
                 .next_back()
-                .map_or(0, |(byte, _)| byte);
-            let mapped = self.mapped_marks_for_edit(self.cursor - 1, 1, 0);
+                .map_or((0, 0), |(byte, ch)| (byte, ch.len_utf8()));
+            // At the start of a line after a CRLF break the pair
+            // deletes as one (#639, from #766) — deleting only '\n'
+            // would strand the '\r' mid-line.
+            let (start, delete_chars) = if prev_len == 1
+                && self.text.as_bytes().get(prev_start) == Some(&b'\n')
+                && prev_start >= 1
+                && self.text.as_bytes().get(prev_start - 1) == Some(&b'\r')
+            {
+                (prev_start - 1, 2)
+            } else {
+                (prev_start, 1)
+            };
+            let mapped = self.mapped_marks_for_edit(self.cursor - delete_chars, delete_chars, 0);
             self.text.drain(start..end);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
-            self.cursor -= 1;
+            self.cursor -= delete_chars;
         }
         self.note_insert_key(key);
     }
@@ -4268,8 +4280,29 @@ impl VimState {
             return;
         }
         self.cursor = match key {
-            Key::Left => self.cursor.saturating_sub(1),
-            Key::Right => (self.cursor + 1).min(char_len(&self.text)),
+            // Arrow keys step over a CRLF pair as one break (#639,
+            // from #766): there is no insert position between '\r'
+            // and '\n' to land on (landing there splits the pair
+            // when typing).
+            Key::Left => {
+                if self.cursor >= 2
+                    && char_at(&self.text, self.cursor - 1) == Some('\n')
+                    && char_at(&self.text, self.cursor - 2) == Some('\r')
+                {
+                    self.cursor - 2
+                } else {
+                    self.cursor.saturating_sub(1)
+                }
+            }
+            Key::Right => {
+                if char_at(&self.text, self.cursor) == Some('\r')
+                    && char_at(&self.text, self.cursor + 1) == Some('\n')
+                {
+                    (self.cursor + 2).min(char_len(&self.text))
+                } else {
+                    (self.cursor + 1).min(char_len(&self.text))
+                }
+            }
             Key::Home => line_start_char(&self.text, self.cursor),
             Key::End => line_end_char_content(&self.text, self.cursor),
             Key::Up | Key::Down => {
@@ -4302,7 +4335,8 @@ impl VimState {
     /// accumulate the typed text). The break takes the current
     /// line's terminator style on the smart path (CRLF lines open
     /// a CRLF line, as `o`/`O` do, #639); the legacy path inserts
-    /// a bare `'\n'` as before.
+    /// a bare `'\n'` on LF lines and a `"\r\n"` pair on CRLF lines
+    /// (#639, from #766), never a lone `'\n'` into a CRLF file.
     fn insert_newline(&mut self, key: Key) {
         let is_block = self
             .insert_session
@@ -4315,7 +4349,22 @@ impl VimState {
         }
         let byte = byte_of_char(&self.text, self.cursor);
         let Some(indent) = self.suggested_newline_indent(byte) else {
-            self.insert_char('\n', key);
+            // No detected language: plain break with no indent, but
+            // a CRLF line still opens a CRLF line (#639, from #766)
+            // — the key is noted once, so dot-repeat re-derives the
+            // terminator at the new cursor.
+            let le = line_end_char(&self.text, self.cursor);
+            if line_end_char_content(&self.text, self.cursor) < le {
+                let at = byte_of_char(&self.text, self.cursor);
+                let mapped = self.mapped_marks_for_edit(self.cursor, 0, 2);
+                self.text.insert_str(at, "\r\n");
+                self.bump_text_version();
+                self.install_marks_for_edit(mapped);
+                self.cursor += 2;
+                self.note_insert_key(key);
+            } else {
+                self.insert_char('\n', key);
+            }
             return;
         };
         let le = line_end_char(&self.text, self.cursor);
@@ -6808,9 +6857,11 @@ impl VimState {
             self.mode = crate::Mode::VisualLine;
             self.cursor = clamp_normal_cursor_str(&self.text, range.end.saturating_sub(1));
             // Head on the last line of the paragraph: park at its end.
+            // Clamped (#639): parks on the last real char, before
+            // any CRLF '\r'.
             let le = line_end_char(&self.text, self.cursor);
             if le > line_start_char(&self.text, self.cursor) {
-                self.cursor = le - 1;
+                self.cursor = clamp_normal_cursor_str(&self.text, le - 1);
             }
         } else {
             if let Some(v) = &mut self.visual {
@@ -8050,7 +8101,12 @@ impl VimState {
         self.count = None;
         let chars = to_chars(&self.text);
         let pos = pos.min(chars.len());
-        self.cursor = pos.min(line_end(&chars, pos.min(chars.len().saturating_sub(1))));
+        // Content end (#639): `gi` resumes before a CRLF '\r', never
+        // splitting the pair when the resumed insert types.
+        self.cursor = pos.min(line_end_content(
+            &chars,
+            pos.min(chars.len().saturating_sub(1)),
+        ));
         let dot = None;
         self.start_insert_session(dot, self.cursor, 1);
     }
@@ -8451,23 +8507,23 @@ impl VimState {
                         .collect(),
                 };
                 let mut out = chars.clone();
-                // CRLF line: the new line opens after the existing
-                // "\r\n" with its own "\r\n", never split between
-                // the '\r' and '\n' (issue #639).
-                let (at, term): (usize, &[char]) = if content_end(&chars, le) < le {
-                    (le + 1, &['\r', '\n'])
-                } else {
-                    (le, &['\n'])
-                };
+                // Insert the new break at the content end (#639):
+                // the current line's own terminator (CRLF included)
+                // moves down intact to terminate the new line, and
+                // the cursor lands on the new line — before its
+                // '\r' on CRLF lines — so typed text never splits a
+                // pair or lands on the following line.
+                let ce = content_end(&chars, le);
+                let term: &[char] = if ce < le { &['\r', '\n'] } else { &['\n'] };
                 for (i, ch) in term.iter().enumerate() {
-                    out.insert(at + i, *ch);
+                    out.insert(ce + i, *ch);
                 }
                 for (i, ch) in indent.iter().enumerate() {
-                    out.insert(at + term.len() + i, *ch);
+                    out.insert(ce + term.len() + i, *ch);
                 }
                 self.assign_text(out.iter().collect());
                 self.bump_text_version();
-                self.cursor = at + term.len() + indent.len();
+                self.cursor = ce + term.len() + indent.len();
                 (self.cursor, ())
             }
             InsertEntry::NewLineAbove => {

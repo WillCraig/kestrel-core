@@ -1268,6 +1268,26 @@ mod tests {
     }
 
     #[test]
+    fn crlf_buffer_edits_at_eol_preserve_pairs() {
+        // Regression (#639, from #766): the bridge feeds byte-exact
+        // buffer text (CRLF preserved) into the Vim engine; EOL
+        // edits must not split `'\r\n'` pairs, and `dd` on the last
+        // line drops the dangling CRLF pair whole on save round-trip.
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "A!<Esc>");
+        assert_eq!(editor.buffer().text(), "ab!\r\ncd\r\n");
+        assert_eq!(editor.buffer().to_bytes(), b"ab!\r\ncd\r\n");
+        bridge.feed(&mut editor, "jdd");
+        assert_eq!(
+            editor.buffer().text(),
+            "ab!",
+            "dd on the last line drops the dangling CRLF pair whole"
+        );
+        assert_eq!(editor.buffer().text(), bridge.vim().text());
+    }
+
+    #[test]
     fn bridge_over_dirty_editor_seeds_modified() {
         // Regression (#729): a bridge created over an editor that
         // is already dirty must know it — :q E37s instead of

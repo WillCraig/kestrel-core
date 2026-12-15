@@ -99,3 +99,76 @@ fn crlf_r_on_empty_line_noop() {
 fn crlf_tilde_at_eol() {
     assert_eq!(run("ab\r\ncd\r\n", "$~").text(), "aB\r\ncd\r\n");
 }
+
+// Residuals beyond the #770 core landed on main, consolidated here
+// from #792 (remainder) and #766 (same-purpose #639 edges main
+// lacked): every case below failed on main before this change.
+#[test]
+fn crlf_o_typing_lands_on_the_new_line() {
+    // `o` must leave the insert cursor on the line it opened, not
+    // on the following line's first character.
+    assert_eq!(run("ab\r\ncd\r\n", "oX<Esc>").text(), "ab\r\nX\r\ncd\r\n");
+    assert_eq!(run("ab\r\ncd\r\n", "OX<Esc>").text(), "X\r\nab\r\ncd\r\n");
+}
+#[test]
+fn crlf_word_object_on_empty_line_is_noop() {
+    // The '\r' of an empty CRLF line is a break, not a punctuation
+    // word: diw/daw must not eat it (#792 remainder).
+    assert_eq!(run("\r\nab\r\n", "diw").text(), "\r\nab\r\n");
+    assert_eq!(run("\r\nab\r\n", "daw").text(), "\r\nab\r\n");
+}
+#[test]
+fn crlf_vip_parks_on_last_content_char() {
+    assert_eq!(run("ab\r\ncd\r\n", "vip").cursor(), 5);
+}
+#[test]
+fn crlf_insert_cr_opens_crlf_line() {
+    // From #766: insert-mode <CR> on a CRLF line inserts a CRLF
+    // break even without a detected language (no smart indent).
+    assert_eq!(
+        run("ab\r\ncd\r\n", "li<CR>X<Esc>").text(),
+        "a\r\nXb\r\ncd\r\n"
+    );
+}
+#[test]
+fn crlf_insert_bs_at_line_start_deletes_pair() {
+    // From #766: <BS> at the start of a CRLF line deletes the pair
+    // whole instead of stranding the '\r' mid-line.
+    assert_eq!(run("ab\r\ncd\r\n", "ji<BS>X<Esc>").text(), "abXcd\r\n");
+}
+#[test]
+fn crlf_insert_arrows_step_over_pair() {
+    // From #766: insert-mode Left/Right cross a CRLF break in one
+    // step; there is no insert position between '\r' and '\n'.
+    let mut s = VimState::new("ab\r\ncd\r\n");
+    s.set_cursor(4);
+    s.feed("i<Left>X<Esc>");
+    assert_eq!(s.text(), "abX\r\ncd\r\n");
+    let mut s = VimState::new("ab\r\ncd\r\n");
+    s.set_cursor(1);
+    s.feed("a<Right>X<Esc>");
+    assert_eq!(s.text(), "ab\r\nXcd\r\n");
+}
+#[test]
+fn crlf_dd_last_line_drops_pair_whole() {
+    // From #766: dd on the last line must not strand a lone '\r'.
+    assert_eq!(run("ab\r\ncd\r\n", "jdd").text(), "ab");
+}
+#[test]
+fn crlf_cc_keeps_crlf_empty_line() {
+    // From #766: linewise change retains a CRLF empty line.
+    assert_eq!(run("ab\r\ncd\r\n", "cc!<Esc>").text(), "!\r\ncd\r\n");
+}
+#[test]
+fn crlf_ex_delete_last_line_eats_pair() {
+    // From #766: ex :d of the last line eats the preceding CRLF
+    // pair whole instead of stranding the '\r' at EOF.
+    assert_eq!(run("ab\r\ncd", ":2d<CR>").text(), "ab");
+}
+#[test]
+fn lone_cr_at_eof_stays_content() {
+    // Boundary (#792/#770 agree): a '\r' with no following '\n' is
+    // content, so CR-only text keeps its pre-CRLF semantics.
+    assert_eq!(run("ab\r", "$").cursor(), 2);
+    assert_eq!(run("ab\r", "A!<Esc>").text(), "ab\r!");
+}
