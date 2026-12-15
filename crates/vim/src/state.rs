@@ -511,6 +511,14 @@ pub struct VimState {
     pending_register_name: bool,
     pending_macro: Option<MacroKind>,
     pending_replace: bool,
+    /// Insert `<C-r>` typed, awaiting the register-name key (#518).
+    pending_insert_register: bool,
+    /// Insert `<C-o>` typed: the next Normal command runs, then
+    /// Insert resumes (#518).
+    insert_normal_once: bool,
+    /// Set on the `<C-o>` key itself so the resume check cannot fire
+    /// before any Normal command has run (#518).
+    ctrl_o_fresh: bool,
     insert_session: Option<InsertSession>,
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
@@ -668,6 +676,9 @@ impl VimState {
             pending_register_name: false,
             pending_macro: None,
             pending_replace: false,
+            pending_insert_register: false,
+            insert_normal_once: false,
+            ctrl_o_fresh: false,
             insert_session: None,
             last_change: None,
             last_substitute: None,
@@ -1239,6 +1250,52 @@ impl VimState {
         std::mem::take(&mut self.effects)
     }
 
+    /// Insert `<C-o>` (#518): once the single Normal command it
+    /// started has completed (nothing pending, still Normal mode), resume
+    /// Insert. A command that itself entered Insert/Visual consumes
+    /// the `<C-o>` instead. Runs at the end of each top-level key
+    /// (`feed_keys` batches bypass `feed_key`), but not while a
+    /// mapping/macro/dot expansion is replaying keys recursively,
+    /// so an expansion cannot resume Insert mid-sequence.
+    fn maybe_resume_insert_after_ctrl_o(&mut self) {
+        if !self.insert_normal_once
+            || self.mapping_depth > 0
+            || self.macro_depth > 0
+            || self.dot_depth > 0
+        {
+            return;
+        }
+        if self.ctrl_o_fresh {
+            self.ctrl_o_fresh = false;
+            return;
+        }
+        if self.mode != crate::Mode::Normal {
+            self.insert_normal_once = false;
+            return;
+        }
+        let busy = self.pending_operator.is_some()
+            || self.pending_plugin_op.is_some()
+            || self.pending_surround.is_some()
+            || self.pending_sneak.is_some()
+            || self.pending_replace
+            || self.pending_ctrl_w
+            || self.pending_z
+            || self.pending_gs
+            || self.pending_g
+            || self.pending_register_name
+            || self.pending_macro.is_some()
+            || self.pending_find.is_some()
+            || self.pending_textobj.is_some()
+            || self.pending_search.is_some()
+            || self.pending_ex.is_some()
+            || self.count.is_some()
+            || !self.mapping_buffer.is_empty();
+        if !busy {
+            self.insert_normal_once = false;
+            self.mode = crate::Mode::Insert;
+        }
+    }
+
     /// Feeds one key as of `at_ms` on the fake clock.
     pub fn feed_key_at(&mut self, key: Key, at_ms: u64) -> Vec<VimEffect> {
         self.now_ms = at_ms;
@@ -1279,6 +1336,7 @@ impl VimState {
             }
         }
         self.feed_mapped(key);
+        self.maybe_resume_insert_after_ctrl_o();
     }
 
     /// Whether mappings must not intercept this key: data-entry
@@ -1299,6 +1357,7 @@ impl VimState {
             || self.pending_ctrl_w
             || self.pending_z
             || self.pending_gs
+            || self.pending_insert_register
             || self
                 .insert_session
                 .as_ref()
@@ -2888,6 +2947,22 @@ impl VimState {
     // -- insert / replace ------------------------------------------------
 
     fn dispatch_insert(&mut self, key: Key) {
+        // `<C-r>{reg}` (#518): the key after `<C-r>` names the register
+        // literally (mappings bypassed, see `mapping_bypass`).
+        if self.pending_insert_register {
+            self.pending_insert_register = false;
+            match key {
+                Key::Char(c) => {
+                    self.insert_register_text(c);
+                    return;
+                }
+                Key::Esc | Key::Ctrl('c') => {
+                    self.leave_insert();
+                    return;
+                }
+                _ => return,
+            }
+        }
         match key {
             Key::Esc | Key::Ctrl('c') => self.leave_insert(),
             Key::Enter => {
@@ -2904,6 +2979,24 @@ impl VimState {
             Key::Ctrl('h') => self.insert_backspace(key),
             Key::Ctrl('w') => self.insert_delete_word_before(key),
             Key::Ctrl('u') => self.insert_delete_to_line_start(key),
+            // `<C-r>{reg}` (#518): insert a register's contents.
+            Key::Ctrl('r') => {
+                self.pending_insert_register = true;
+            }
+            // `<C-o>` (#518): run one Normal command, then resume
+            // Insert (see `maybe_resume_insert_after_ctrl_o`). Block
+            // insert sessions keep the #352 unconsumed behaviour.
+            Key::Ctrl('o')
+                if self.mode == crate::Mode::Insert
+                    && !self
+                        .insert_session
+                        .as_ref()
+                        .is_some_and(|s| s.block.is_some()) =>
+            {
+                self.insert_normal_once = true;
+                self.ctrl_o_fresh = true;
+                self.mode = crate::Mode::Normal;
+            }
             Key::Ctrl(c) => {
                 // Not core-inserted (completion keys the shell owns,
                 // `<C-^>`, …): surface the key instead of silently
@@ -3009,6 +3102,32 @@ impl VimState {
             self.cursor = start;
         }
         self.note_insert_key(key);
+    }
+
+    /// `<C-r>{reg}` in Insert (#518): insert the named register's
+    /// contents at the cursor. Linewise contents gain their trailing
+    /// newline (Vim inserts the stored lines verbatim); blockwise
+    /// rows insert verbatim separated by newlines. Unknown register
+    /// names and empty registers insert nothing. The inserted text
+    /// flows through `insert_char`, so block-insert sessions collect
+    /// it and dot-repeat replays the inserted text.
+    fn insert_register_text(&mut self, name: char) {
+        let Some(reg) = RegisterName::from_char(name) else {
+            return;
+        };
+        let Some(content) = self.registers.get(reg) else {
+            return;
+        };
+        let mut text = content.text.clone();
+        if content.kind == crate::register::RegisterKind::Linewise
+            && !text.is_empty()
+            && !text.ends_with('\n')
+        {
+            text.push('\n');
+        }
+        for ch in text.chars() {
+            self.insert_char(ch, Key::Char(ch));
+        }
     }
 
     /// Arrow/Home/End cursor movement in Insert/Replace: moves the
