@@ -201,13 +201,36 @@ pub fn surround_lines(
     (new_text, clamp_normal_cursor(&new_chars, cursor))
 }
 
+/// Clamps a caller-supplied pair to `len` chars, or `None` when it
+/// cannot name two distinct delimiter positions (reversed, empty
+/// span, past the end, or fewer than two chars). Pairs from
+/// [`surround_pair`] always survive unchanged; the clamp only
+/// guards direct callers with stale offsets (#269).
+fn sanitize_pair(len: usize, pair: SurroundPair) -> Option<SurroundPair> {
+    if len < 2 || pair.open >= pair.close {
+        return None;
+    }
+    let close = pair.close.min(len - 1);
+    if pair.open >= close {
+        return None;
+    }
+    Some(SurroundPair {
+        open: pair.open,
+        close,
+    })
+}
+
 /// `ds`: removes the pair's delimiter characters. The cursor
 /// tracks its character (shifted left by each removed delimiter
 /// at or before it; a cursor on the opener lands on the first
-/// content character).
+/// content character). An invalid pair (see `sanitize_pair`)
+/// leaves the text unchanged.
 pub fn delete_surround(text: &str, cursor: usize, pair: SurroundPair) -> (String, usize) {
     let chars = to_chars(text);
     let cursor = clamp_normal_cursor(&chars, cursor);
+    let Some(pair) = sanitize_pair(chars.len(), pair) else {
+        return (text.to_string(), cursor);
+    };
     let new_text = apply_edits(
         &chars,
         &[
@@ -224,7 +247,8 @@ pub fn delete_surround(text: &str, cursor: usize, pair: SurroundPair) -> (String
 /// `cs`: replaces the pair's delimiters with `new_target`'s
 /// (padding per the new target). The cursor tracks its character
 /// through the opener replacement, and additionally through the
-/// closer replacement when it sat beyond the old closer.
+/// closer replacement when it sat beyond the old closer. An
+/// invalid pair (see `sanitize_pair`) leaves the text unchanged.
 pub fn change_surround(
     text: &str,
     cursor: usize,
@@ -233,6 +257,9 @@ pub fn change_surround(
 ) -> (String, usize) {
     let chars = to_chars(text);
     let cursor = clamp_normal_cursor(&chars, cursor);
+    let Some(pair) = sanitize_pair(chars.len(), pair) else {
+        return (text.to_string(), cursor);
+    };
     let (open_text, close_text) = delimiters(new_target);
     let open_delta = open_text.chars().count() as isize - 1;
     let close_delta = close_text.chars().count() as isize - 1;
@@ -348,5 +375,45 @@ mod tests {
             surround_lines("one\n\ntwo", 0, 2, '"'),
             ("\"one\"\n\n\"two\"".into(), 0)
         );
+    }
+
+    #[test]
+    fn invalid_pairs_never_panic() {
+        // Regression (#269): past-end pairs clamp the closer to the
+        // last char instead of panicking in apply_edits' drain.
+        assert_eq!(
+            delete_surround(
+                "say \"hello\" there",
+                5,
+                SurroundPair {
+                    open: 4,
+                    close: 999
+                }
+            ),
+            ("say hello\" ther".into(), 4)
+        );
+        assert_eq!(
+            change_surround("abc", 0, SurroundPair { open: 0, close: 99 }, '"'),
+            ("\"b\"".into(), 0)
+        );
+        // Reversed, empty-span, and too-short texts are no-ops.
+        for (text, pair) in [
+            ("abc", SurroundPair { open: 2, close: 1 }),
+            ("abc", SurroundPair { open: 1, close: 1 }),
+            ("ab", SurroundPair { open: 1, close: 99 }),
+            ("a", SurroundPair { open: 0, close: 0 }),
+            ("", SurroundPair { open: 0, close: 1 }),
+        ] {
+            assert_eq!(
+                delete_surround(text, 0, pair),
+                (text.to_string(), 0),
+                "delete {text:?} {pair:?}"
+            );
+            assert_eq!(
+                change_surround(text, 0, pair, '('),
+                (text.to_string(), 0),
+                "change {text:?} {pair:?}"
+            );
+        }
     }
 }
