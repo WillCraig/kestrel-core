@@ -45,3 +45,9 @@ path = "fuzz_targets/jsonc_parse.rs"
 [[bin]]
 name = "settings_layers"
 path = "fuzz_targets/settings_layers.rs"
+
+[[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
