@@ -214,6 +214,13 @@ pub struct Editor {
     /// computing it is O(document), so a dirty verdict reuses it
     /// until the next edit (issue #450).
     current_fingerprint_cache: RefCell<Option<SavedFingerprint>>,
+    /// Monotonic counter bumped on every [`Editor::reseed`] (issue
+    /// #565): a fresh buffer restarts its version at 0, so version
+    /// equality alone cannot distinguish "same buffer, unedited"
+    /// from "swapped buffer, coincidentally also at version 0".
+    /// Consumers that key fast paths on buffer version (the Vim
+    /// bridge's sync) pair it with this epoch.
+    buffer_epoch: u64,
     goal_column: Option<usize>,
     moved_since_edit: bool,
     started: Instant,
@@ -256,6 +263,7 @@ impl Editor {
             text_cache: None,
             saved_fingerprint,
             current_fingerprint_cache: RefCell::new(None),
+            buffer_epoch: 0,
             goal_column: None,
             moved_since_edit: false,
             started: Instant::now(),
@@ -278,6 +286,16 @@ impl Editor {
     /// The buffer being edited.
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+
+    /// How many times the buffer has been swapped wholesale by
+    /// [`Editor::reseed`] (issue #565). Pair with
+    /// [`Buffer::version`](crate::Buffer::version) when keying a
+    /// fast path on "the editor text is unchanged since I last
+    /// looked": a fresh buffer restarts its version at 0, so a
+    /// version match across a reseed proves nothing.
+    pub fn buffer_epoch(&self) -> u64 {
+        self.buffer_epoch
     }
 
     /// The current (sorted, merged) selection set. Never empty unless
@@ -372,6 +390,13 @@ impl Editor {
     pub fn reseed(&mut self, buffer: Buffer) -> bool {
         let changed = self.buffer.text() != buffer.text();
         self.buffer = buffer;
+        // The fresh buffer restarts its version counter at 0, which
+        // may equal the pre-reseed version: bump the epoch so
+        // version-keyed consumers (the Vim bridge) can tell the
+        // swap apart from "unedited", and drop caches keyed by the
+        // old buffer's version (#565).
+        self.buffer_epoch = self.buffer_epoch.wrapping_add(1);
+        self.text_cache = None;
         // The reseeded content *is* the on-disk content, so the editor
         // is clean from here on (issue #450).
         self.capture_saved_fingerprint();
@@ -1701,6 +1726,41 @@ mod tests {
         editor.set_indent_language(Some(Language::Java));
         editor.handle(EditorCommand::InsertNewline).unwrap();
         assert_eq!(editor.buffer().text(), "class A {\n\n\n\n    ");
+    }
+
+    #[test]
+    fn move_after_same_version_reseed_uses_new_text() {
+        // Regression (#565): a fresh Buffer restarts at version 0, so
+        // the motion text cache keyed by version must not survive a
+        // reseed — motions after it run on the new text.
+        let mut editor = Editor::from_text("aaa bbb");
+        editor
+            .handle(EditorCommand::Move(Motion::GraphemeRight))
+            .unwrap();
+        assert_eq!(cursors(&editor), vec![1]);
+        assert!(editor.reseed(Buffer::from_text("xyzzy plugh")));
+        assert_eq!(
+            editor.buffer().version(),
+            0,
+            "fresh buffer restarts version"
+        );
+
+        let mut expected = Editor::from_text("xyzzy plugh");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(1));
+        expected.handle(EditorCommand::SetSelections(set)).unwrap();
+        expected
+            .handle(EditorCommand::Move(Motion::WordForward(
+                crate::movement::WordKind::Word,
+            )))
+            .unwrap();
+
+        editor
+            .handle(EditorCommand::Move(Motion::WordForward(
+                crate::movement::WordKind::Word,
+            )))
+            .unwrap();
+        assert_eq!(cursors(&editor), cursors(&expected));
     }
 
     #[test]
