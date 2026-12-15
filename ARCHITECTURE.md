@@ -256,6 +256,26 @@ settings file.
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
 
+### Incremental syntax contract (`kestrel-syntax::incremental`)
+
+Typing edits flow buffer (char ranges) → `ByteEdit` (byte ranges) →
+`IncrementalSession::apply_edit` (foreground: apply the tree-sitter
+`InputEdit` to a clone of the head tree, invalidate the highlight cache
+around the edit, emit a `ReparseJob`) → background `ReparseJob::run` /
+`spawn` (own `Parser` per thread; `CancellationToken` polled via
+tree-sitter's parse-progress callback plus an optional deadline;
+viewport highlighted in-job) → `commit` (accepted only when newer than
+the committed buffer version, stale results dropped; cache invalidated
+over the reported ranges). Jobs chain onto the head tree, so rapid
+typing coalesces into one cumulative edited tree. If the previous tree
+contains `ERROR` nodes the reparse falls back to a full parse
+(issue #128), so results always equal a fresh parse; error-free trees
+always take the incremental path. Highlight invalidation is conservative
+by default (whole source; the viewport refills on demand in well under
+a millisecond) with exact tree-to-tree changed ranges available opt-in
+(`with_exact_changed_ranges`) at O(tree) cost. `HighlightCache` keeps
+sorted spans plus coverage intervals; edits drop spans touching the
+edit and shift later spans by the length delta.
 Terminal contract (`kestrel-terminal`): streamed PTY/exec bytes are parsed by the
 `vte` state machine into a styled cell grid (SGR 16/256/truecolor, cursor motion,
 erasure, scroll regions, alternate screen) with capped scrollback. Rows track
@@ -391,8 +411,9 @@ advertised.
 - No panics cross the boundary: every exported function catches unwinds and returns a `KestrelStatus`
   error code (`Ok`/`NullHandle`/`NullString`/`InvalidUtf8`/`OutOfRange`/`Panic`/`InvalidArgument`,
   frozen discriminants). On any error an out-parameter is zeroed and the target is left unmutated.
-- Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
-  with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
+- Frames: the shell calls `kestrel_frame(editor, first_row, row_count, width_points, out)` and
+  receives a display-list blob it walks with Metal. Glyph rasterization uses CoreText on iOS
+  behind a shaping trait in `kestrel-text`.
 - Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
   packed little-endian layout the shell walks with zero parsing allocations. A 24-byte header
   (`KDL1` magic, version `u16`, flags, primitive/damage/glyph counts, total length) is followed by
@@ -405,6 +426,21 @@ advertised.
   (`crates/bench/budgets.toml`).
 - Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
   event queue once per frame — no Swift closures called from background Rust threads.
+- Editor surface (`crates/capi/src/editor.rs`, issue #57): `kestrel_editor_open`/`close` own an
+  `Editor` on the shell's thread; `kestrel_editor_handle_command` takes a `KestrelCommand`
+  discriminant as `i32` (unknown codes report `InvalidArgument`, never UB) plus the text argument
+  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. IME composition is
+  `kestrel_editor_set_marked_text` (UTF-16 location/length; an active composition is replaced
+  wholesale, empty text clears it) + `kestrel_editor_commit_marked_text`; any explicit command,
+  selection set, or close ends a composition with its text kept. Selections cross as single
+  UTF-16 anchor/head pairs (`kestrel_editor_set_selection_utf16` / `..._selection_utf16`).
+  `kestrel_frame(editor, first_row, row_count, width_points, out)` returns the KDL1 blob above as
+  a core-owned byte string via the editor's reused encode buffer (one copy out). The event queue
+  is polled with `kestrel_editor_next_event` (`NoEvent` = drained): buffer-changed events are
+  queued by the editor on any text change, and the `Diagnostic` / `TaskOutput` / `GitStatus`
+  kinds carry per-kind `value`/`code`/`line`/`column_utf16` fields plus a core-owned `message`
+  (severity / stream+exit code / status code + path) from crate-side producer helpers. The queue
+  caps at 1024 events (oldest dropped) and closing an editor frees unconsumed messages.
 
 ## Remote protocol
 
@@ -424,6 +460,12 @@ a host running **`kestrel-remote`** (macOS or Linux).
   `LspData`, watch/search events) reference the opening request's id and end with exactly one terminal
   `Exit` or `Error` for that id. Cancellation via `Cancel { id, target }` (acked under its own id; the
   target stream ends `Error { code: cancelled }`).
+- **Exec semantics:** `Exec` carries `program`, `args`, optional `cwd`, and `env` entries layered
+  over the daemon's inherited environment. Output streams as tagged `Output` frames (byte order
+  preserved per stream), ending with `Exit { code }` — a child killed by a signal reports
+  `128 + signo` — or `Error` (`io` when the program cannot be started, `cancelled` when aborted via
+  `Cancel`). Execs run concurrently and never block each other; when the client's pipe closes (EOF)
+  the daemon kills all running children before exiting.
 - **Capabilities:** `Exec` (run/build/test), `Pty` (interactive terminal), `Lsp` (spawn and pipe a
   language server; LSP JSON flows inside frames), `Fs` (read/write/list/stat/watch for remote projects),
   `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures

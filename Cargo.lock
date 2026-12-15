@@ -2241,6 +2241,8 @@ name = "kestrel-capi"
 version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
+ "kestrel-editor",
+ "kestrel-render",
  "proptest",
 ]
 
@@ -2354,6 +2356,7 @@ dependencies = [
 name = "kestrel-syntax"
 version = "0.1.0"
 dependencies = [
+ "kestrel-buffer",
  "proptest",
  "streaming-iterator",
  "tree-sitter",
