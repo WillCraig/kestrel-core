@@ -232,7 +232,9 @@ pub enum SurroundTarget {
 
 /// The `(open, close, pad)` triple for a bracket/quote char.
 /// Opening bracket forms pad one space inside; closing forms and
-/// quotes do not (vim-surround's rule).
+/// quotes do not (vim-surround's rule). The documented aliases
+/// `b`/`B`/`r`/`a` name the closing forms `)`/`}`/`]`/`>` (issue
+/// #458), so they never pad.
 fn pair_for_char(c: char) -> Option<(String, String, bool)> {
     Some(match c {
         '"' => ("\"".into(), "\"".into(), false),
@@ -246,6 +248,10 @@ fn pair_for_char(c: char) -> Option<(String, String, bool)> {
         '}' => ("{".into(), "}".into(), false),
         '<' => ("<".into(), ">".into(), true),
         '>' => ("<".into(), ">".into(), false),
+        'b' => ("(".into(), ")".into(), false),
+        'B' => ("{".into(), "}".into(), false),
+        'r' => ("[".into(), "]".into(), false),
+        'a' => ("<".into(), ">".into(), false),
         _ => return None,
     })
 }
@@ -311,10 +317,10 @@ pub struct Surrounding {
 
 fn canonical_bracket(open: char) -> (char, char) {
     match open {
-        '(' | ')' => ('(', ')'),
-        '[' | ']' => ('[', ']'),
-        '{' | '}' => ('{', '}'),
-        '<' | '>' => ('<', '>'),
+        '(' | ')' | 'b' => ('(', ')'),
+        '[' | ']' | 'r' => ('[', ']'),
+        '{' | '}' | 'B' => ('{', '}'),
+        '<' | '>' | 'a' => ('<', '>'),
         _ => ('(', ')'),
     }
 }
@@ -642,5 +648,50 @@ mod tests {
             "<span>hi</span>"
         );
         assert!(delete_surrounding("no quotes", 1, &SurroundTarget::Single('"')).is_none());
+    }
+
+    #[test]
+    fn surround_bbra_aliases() {
+        // Issue #458: b/B/r/a alias ), }, ], > (no padding) as
+        // replacements and as ds/cs targets.
+        let text = "hello world";
+        for (alias, expected) in [
+            ('b', "(hello) world"),
+            ('B', "{hello} world"),
+            ('r', "[hello] world"),
+            ('a', "<hello> world"),
+        ] {
+            assert_eq!(
+                wrap_range(text, 0, 5, &SurroundTarget::Single(alias)).unwrap(),
+                expected,
+                "wrap alias {alias}"
+            );
+        }
+        assert_eq!(
+            delete_surrounding("(hi) ok", 1, &SurroundTarget::Single('b')).unwrap(),
+            "hi ok"
+        );
+        assert_eq!(
+            delete_surrounding("{hi} ok", 1, &SurroundTarget::Single('B')).unwrap(),
+            "hi ok"
+        );
+        assert_eq!(
+            delete_surrounding("[hi] ok", 1, &SurroundTarget::Single('r')).unwrap(),
+            "hi ok"
+        );
+        assert_eq!(
+            delete_surrounding("<hi> ok", 1, &SurroundTarget::Single('a')).unwrap(),
+            "hi ok"
+        );
+        assert_eq!(
+            change_surrounding(
+                "\"hi\" ok",
+                1,
+                &SurroundTarget::Single('"'),
+                &SurroundTarget::Single('b')
+            )
+            .unwrap(),
+            "(hi) ok"
+        );
     }
 }
