@@ -83,3 +83,27 @@ max_ns_per_iter = 100000000
 [[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
 max_ns_per_iter = 5000000
+
+[[bench]]
+name = "text/layout_viewport_60_cold"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "text/layout_viewport_60_warm"
+max_ns_per_iter = 250000
+
+[[bench]]
+name = "text/layout_viewport_60_cold_no_cache"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "text/hit_test_column_for_x"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "text/rewrap_100k_lines"
+max_ns_per_iter = 1000000000
+
+[[bench]]
+name = "text/incremental_edit_100k_lines"
+max_ns_per_iter = 100000000

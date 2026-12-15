@@ -1,7 +1,11 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
-use kestrel_bench::sample_text;
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
+use kestrel_bench::{mixed_width_lines, sample_text};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
+use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
+use kestrel_editor::{insert_text, Selection, SelectionSet};
 use kestrel_search::fuzzy_score;
+use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
+use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 
 fn buffer_benches(c: &mut Criterion) {
     let text = sample_text(100_000);
@@ -192,11 +196,252 @@ fn anchor_benches(c: &mut Criterion) {
     });
 }
 
+fn text_benches(c: &mut Criterion) {
+    let lines = mixed_width_lines(100_000);
+    c.bench_function("text/display_columns_100k_mixed_lines", |b| {
+        b.iter(|| {
+            lines
+                .iter()
+                .map(|line| display_columns(black_box(line), 4))
+                .sum::<usize>()
+        })
+    });
+
+    // One long mixed line (~2k chars); caret mapping scans from line start,
+    // so probe near the end of the line.
+    let long_line = mixed_width_lines(40).join("");
+    let probe_char = long_line.chars().count() * 9 / 10;
+    c.bench_function("text/column_mapping_mixed_line", |b| {
+        b.iter(|| {
+            let col = char_offset_to_column(black_box(&long_line), probe_char, 4);
+            column_to_char_offset(black_box(&long_line), col, 4)
+        })
+    });
+}
+
+fn layout_benches(c: &mut Criterion) {
+    // A 60-line viewport of code-like text, the frame-path unit from
+    // ARCHITECTURE.md (120 Hz scrolling, <8ms keystroke-to-pixel budget).
+    let owned: Vec<String> = sample_text(60).lines().map(str::to_owned).collect();
+    let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let shaper = MonospaceShaper::new();
+    let font = FontKey::monospace();
+
+    c.bench_function("text/layout_viewport_60_cold", |b| {
+        b.iter_batched(
+            || LayoutCache::with_capacity(512),
+            |mut cache| {
+                black_box(cache.layout_lines(
+                    black_box(&lines),
+                    black_box(&font),
+                    black_box(14.0),
+                    &shaper,
+                ))
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    c.bench_function("text/layout_viewport_60_warm", |b| {
+        let mut cache = LayoutCache::with_capacity(512);
+        cache.layout_lines(&lines, &font, 14.0, &shaper);
+        b.iter(|| {
+            black_box(cache.layout_lines(
+                black_box(&lines),
+                black_box(&font),
+                black_box(14.0),
+                &shaper,
+            ))
+        })
+    });
+
+    c.bench_function("text/layout_viewport_60_cold_no_cache", |b| {
+        b.iter(|| {
+            let laid: Vec<_> = lines
+                .iter()
+                .map(|line| shaper.shape(black_box(line), &font, 14.0))
+                .collect();
+            black_box(laid)
+        })
+    });
+
+    c.bench_function("text/hit_test_column_for_x", |b| {
+        let text = sample_text(1);
+        let laid = shaper.shape(text.trim_end(), &font, 14.0);
+        b.iter(|| {
+            let mut col = 0usize;
+            let mut x = 0.0f32;
+            while x < laid.width() {
+                col = black_box(laid.column_for_x(black_box(x)));
+                x += 7.3;
+            }
+            black_box(col)
+        })
+    });
+}
+
+fn editor_benches(c: &mut Criterion) {
+    let text = sample_text(100_000);
+    // One cursor every 100 lines (1,000 cursors), just after the indent.
+    let mut selections = SelectionSet::default();
+    let mut line_start = 0usize;
+    for (line, piece) in text.split_inclusive('\n').enumerate() {
+        if line % 100 == 0 {
+            selections.add(Selection::cursor(line_start + 4));
+        }
+        line_start += piece.chars().count();
+    }
+    assert_eq!(selections.len(), 1_000);
+
+    c.bench_function("editor/type_char_1000_cursors_100k_lines", |b| {
+        b.iter_batched(
+            || Buffer::from_text(&text),
+            |mut buffer| {
+                black_box(insert_text(&mut buffer, &selections, black_box("x")).unwrap());
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+#[derive(Clone, Debug)]
+enum BenchEdit {
+    Insert { pos: usize },
+    Delete { pos: usize },
+}
+
+impl Edit for BenchEdit {
+    fn invert(&self) -> Self {
+        match *self {
+            BenchEdit::Insert { pos } => BenchEdit::Delete { pos },
+            BenchEdit::Delete { pos } => BenchEdit::Insert { pos },
+        }
+    }
+}
+
+fn undo_tree_with_typing_burst(edits: usize) -> UndoTree<BenchEdit, usize> {
+    let mut tree = UndoTree::new(0usize);
+    for i in 0..edits {
+        tree.record(
+            BenchEdit::Insert { pos: i },
+            i,
+            i + 1,
+            (i as u64) * 10,
+            RecordOptions::typing(),
+        )
+        .unwrap();
+    }
+    tree.flush_pending();
+    tree
+}
+
+fn undo_tree_chain(nodes: usize, config: UndoConfig) -> UndoTree<BenchEdit, usize> {
+    let mut tree = UndoTree::with_config(0usize, config);
+    for i in 0..nodes {
+        tree.record(
+            BenchEdit::Insert { pos: i },
+            i,
+            i + 1,
+            (i as u64) * 1000,
+            RecordOptions::standalone(),
+        )
+        .unwrap();
+    }
+    tree
+}
+
+fn undo_benches(c: &mut Criterion) {
+    c.bench_function("editor/undo_record_typing_100", |b| {
+        b.iter_batched(
+            || UndoTree::<BenchEdit, usize>::new(0),
+            |mut tree| {
+                for i in 0..100usize {
+                    tree.record(
+                        BenchEdit::Insert { pos: i },
+                        i,
+                        i + 1,
+                        (i as u64) * 10,
+                        RecordOptions::typing(),
+                    )
+                    .unwrap();
+                }
+                tree.flush_pending();
+                black_box(tree.current_node())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("editor/undo_record_standalone_100", |b| {
+        b.iter_batched(
+            || UndoTree::<BenchEdit, usize>::new(0),
+            |mut tree| {
+                for i in 0..100usize {
+                    tree.record(
+                        BenchEdit::Insert { pos: i },
+                        i,
+                        i + 1,
+                        (i as u64) * 1000,
+                        RecordOptions::standalone(),
+                    )
+                    .unwrap();
+                }
+                black_box(tree.current_node())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("editor/undo_undo_redo_burst_100", |b| {
+        b.iter_batched(
+            || undo_tree_with_typing_burst(100),
+            |mut tree| {
+                let undo = tree.undo().unwrap();
+                black_box(undo.edits.len());
+                let redo = tree.redo().unwrap();
+                black_box(redo.edits.len())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("editor/undo_jump_to_root_100_nodes", |b| {
+        b.iter_batched(
+            || undo_tree_chain(100, UndoConfig::default()),
+            |mut tree| {
+                let step = tree.jump_to(0).unwrap();
+                black_box(step.edits.len())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("editor/undo_record_with_pruning_200", |b| {
+        b.iter_batched(
+            || UndoTree::<BenchEdit, usize>::with_config(0, UndoConfig::new(64, 1024, 300)),
+            |mut tree| {
+                for i in 0..200usize {
+                    tree.record(
+                        BenchEdit::Insert { pos: i },
+                        i,
+                        i + 1,
+                        (i as u64) * 1000,
+                        RecordOptions::standalone(),
+                    )
+                    .unwrap();
+                }
+                black_box(tree.transaction_count())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
     index_benches,
     search_benches,
-    anchor_benches
+    anchor_benches,
+    text_benches,
+    layout_benches,
+    editor_benches,
+    undo_benches
 );
 criterion_main!(benches);

@@ -1,14 +1,26 @@
 [package]
 name = "kestrel-fuzz"
 version = "0.0.0"
-edition = "2021"
 publish = false
 license = "MIT"
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+# `width` target derives `Arbitrary`; ensure the derive feature is enabled
+# under fresh lockfile resolution (it was previously only implicit).
+arbitrary = { version = "1", features = ["derive"] }
+unicode-segmentation = "1"
 kestrel-remote = { path = "../crates/remote" }
 kestrel-remote-proto = { path = "../crates/remote-proto" }
+kestrel-text = { path = "../crates/text" }
+
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
+[workspace]
 
 [[bin]]
 name = "frame_stream"
@@ -18,5 +30,14 @@ path = "fuzz_targets/frame_stream.rs"
 name = "host_info"
 path = "fuzz_targets/host_info.rs"
 
-# Keep this crate out of the parent workspace (cargo-fuzz convention).
-[workspace]
+[[bin]]
+name = "width"
+path = "fuzz_targets/width.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
