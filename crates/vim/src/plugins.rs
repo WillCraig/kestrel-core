@@ -52,6 +52,13 @@ pub fn comment_syntax_for_extension(ext: &str) -> CommentSyntax {
             prefix: "/*",
             suffix: "*/",
         },
+        // JSON has no comments (strict JSON, and IDEA's JSON):
+        // an empty prefix derives an inactive commentstring so
+        // `gcc` is a no-op instead of inserting `//` (#533).
+        "json" | "jsonl" | "ndjson" => CommentSyntax {
+            prefix: "",
+            suffix: "",
+        },
         // Swift, Blood, Rust, C, C++, TypeScript/JavaScript and the
         // rest of the `//` family (also the default).
         _ => CommentSyntax {
@@ -561,6 +568,12 @@ mod tests {
         assert_eq!(comment_syntax_for_path("a.py").prefix, "#");
         assert_eq!(comment_syntax_for_language("python").prefix, "#");
         assert_eq!(comment_syntax_for_language("rust").prefix, "//");
+        // JSON has no comment syntax (#533): empty prefix/suffix.
+        for path in ["data.json", "data.JSON", "events.jsonl", "events.ndjson"] {
+            let syn = comment_syntax_for_path(path);
+            assert_eq!(syn.prefix, "", "{path}");
+            assert_eq!(syn.suffix, "", "{path}");
+        }
     }
 
     #[test]

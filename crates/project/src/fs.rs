@@ -611,10 +611,12 @@ pub trait Fs: Send + Sync {
     /// Parent directories of both paths must exist; they are not created
     /// implicitly. Moving a directory into its own subtree fails with
     /// [`FsErrorKind::InvalidPath`]. Content and permissions travel with
-    /// the moved node.
+    /// the moved node. A symlink on either side is moved/replaced
+    /// itself, never followed to its target (issue #567).
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> FsFuture<'a, Result<(), FsError>>;
 
-    /// Removes the file, or empty directory, at `path`.
+    /// Removes the file, or empty directory, at `path`. A symlink at
+    /// `path` is removed itself; its target is untouched (issue #567).
     ///
     /// Fails with [`FsErrorKind::DirectoryNotEmpty`] for a non-empty
     /// directory, [`FsErrorKind::NotFound`] when missing, and
@@ -644,27 +646,6 @@ pub trait Fs: Send + Sync {
 // ---------------------------------------------------------------------------
 // Shared path helpers
 // ---------------------------------------------------------------------------
-
-/// Lexically normalises an absolute path: `.` dropped, `..` pops one
-/// component (clamped at the filesystem root).
-fn normalize_absolute(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => out.push("/"),
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(name) => out.push(name),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push("/");
-    }
-    out
-}
 
 /// Splits `path` into components under a virtual root, resolving `.` and
 /// `..` lexically. A `..` that would escape the root is
@@ -1262,10 +1243,12 @@ impl Fs for FakeFs {
 ///
 /// The root is canonicalised at construction and must already exist as a
 /// directory. Relative paths resolve under it; absolute paths must fall
-/// under it. Resolution is lexical first, then the longest existing
-/// ancestor is canonicalised and required to stay under the canonical
-/// root, so a symlink planted inside the root cannot smuggle reads or
-/// writes outside it.
+/// under it. Resolution walks components left to right,
+/// canonicalising each existing prefix (so `..` after a symlink
+/// component pops the real parent, matching OS semantics — issue
+/// #511), and the result must stay under the canonical root, so a
+/// symlink planted inside the root cannot smuggle reads or writes
+/// outside it.
 ///
 /// Atomic saves write a uniquely named sibling temp file
 /// (`.kestrel-tmp-<pid>-<counter>-<name>`), fsync it, copy the existing
@@ -1306,57 +1289,66 @@ impl LocalFs {
         } else {
             self.root.join(path)
         };
-        let normalized = normalize_absolute(&joined);
-        // Containment is decided on the canonicalised path, NOT by a
-        // lexical `starts_with` against the root: the root was
-        // canonicalised at construction, but a caller's absolute path may
-        // reach it through an alias (`/var/...` for `/private/var/...` on
-        // macOS/iPadOS, or any symlinked prefix). Canonicalising the
-        // longest existing ancestor maps such aliases back under the
-        // canonical root, while genuine escapes — lexical `..` past the
-        // root, absolute paths elsewhere, symlinks pointing out — still
-        // land outside it and are rejected below.
-        let mut ancestor = normalized.clone();
-        let mut suffix: Vec<OsString> = Vec::new();
-        loop {
-            match ancestor.canonicalize() {
-                Ok(canonical) => {
-                    if !canonical.starts_with(&self.root) {
-                        return Err(FsError::new(
-                            FsErrorKind::OutsideRoot,
-                            path,
-                            "path escapes the filesystem root",
-                        ));
-                    }
-                    let mut resolved = canonical;
-                    for part in suffix.iter().rev() {
-                        resolved.push(part);
-                    }
-                    if !resolved.starts_with(&self.root) {
-                        return Err(FsError::new(
-                            FsErrorKind::OutsideRoot,
-                            path,
-                            "path escapes the filesystem root",
-                        ));
-                    }
-                    return Ok(resolved);
+        // Walk components left to right, canonicalising each
+        // existing prefix as we go (issue #511). Lexically
+        // normalising first (the previous approach) pops `..`
+        // against the *spelled* component before it, but the OS
+        // pops against the symlink *target's* parent:
+        // `sub/linkout/../secret` with linkout -> root/outside
+        // resolves to root/secret, not root/sub/secret — a
+        // different file than every other program sees. Eager
+        // canonicalisation also maps aliases (`/var/...` for
+        // `/private/var/...` on macOS/iPadOS, any symlinked
+        // prefix) back under the canonical root, so containment
+        // is a plain prefix check once the walk finishes.
+        // Nonexistent tail components stay lexical: the OS would
+        // ENOENT on a `..` through them, and the lexical sibling
+        // is the lenient, write-friendly reading.
+        let mut cur = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                Component::RootDir => cur.push("/"),
+                Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    cur.pop();
                 }
-                Err(_) => {
-                    let Some(name) = ancestor.file_name() else {
-                        return Err(FsError::new(
-                            FsErrorKind::OutsideRoot,
-                            path,
-                            "path escapes the filesystem root",
-                        ));
-                    };
-                    suffix.push(name.to_os_string());
-                    ancestor = ancestor
-                        .parent()
-                        .expect("a named path has a parent")
-                        .to_path_buf();
+                Component::Normal(name) => {
+                    cur.push(name);
+                    if let Ok(canonical) = cur.canonicalize() {
+                        cur = canonical;
+                    }
                 }
             }
         }
+        if cur.as_os_str().is_empty() {
+            cur.push("/");
+        }
+        if !cur.starts_with(&self.root) {
+            return Err(FsError::new(
+                FsErrorKind::OutsideRoot,
+                path,
+                "path escapes the filesystem root",
+            ));
+        }
+        Ok(cur)
+    }
+
+    /// Like [`Self::resolve`], but a symlink in the final component
+    /// is **not** followed: the parent resolves canonically (so
+    /// containment and `..` handling are identical) and the final
+    /// name is appended lexically. `remove`/`rename` use this so
+    /// they act on the link itself, like POSIX `unlink`/`rename` —
+    /// with plain `resolve` they deleted/moved the link's target
+    /// and left the link dangling (issue #567). Paths with no final
+    /// file name (the root, trailing `..`) fall back to `resolve`;
+    /// the root guards in the callers reject those.
+    fn resolve_no_follow_final(&self, path: &Path) -> Result<PathBuf, FsError> {
+        let Some(file_name) = path.file_name() else {
+            return self.resolve(path);
+        };
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        Ok(self.resolve(parent)?.join(file_name))
     }
 
     fn read_inner(&self, path: &Path) -> Result<Vec<u8>, FsError> {
@@ -1388,6 +1380,21 @@ impl LocalFs {
             }
             Err(e) => return Err(FsError::with_path(e, path)),
         }
+        // A dangling symlink at the target (issue #507): resolve()
+        // canonicalises existing targets away, so the resolved path
+        // can only still *be* a symlink when its target is missing.
+        // Renaming over it would destroy the link and leave the
+        // target nonexistent; refuse and let the shell offer
+        // Save-As elsewhere instead.
+        if let Ok(md) = std::fs::symlink_metadata(&resolved) {
+            if md.file_type().is_symlink() {
+                return Err(FsError::new(
+                    FsErrorKind::InvalidPath,
+                    path,
+                    "path is a dangling symlink",
+                ));
+            }
+        }
         let existing_mode = match std::fs::metadata(&resolved) {
             Ok(md) if md.is_dir() => {
                 return Err(FsError::new(
@@ -1415,28 +1422,25 @@ impl LocalFs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(FsError::with_path(e, path)),
         };
-        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         let file_name = resolved
             .file_name()
             .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-        let temp_name = format!(
-            "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-            file_name.to_string_lossy()
-        );
-        let temp = parent.join(temp_name);
+        let temp = parent.join(atomic_temp_name(&file_name));
         let write_result: Result<(), std::io::Error> = (|| {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp)?;
-            file.write_all(data)?;
-            file.sync_all()?;
+            // Apply the preserved permissions *before* writing any
+            // content (issue #506): chmodding after write+fsync left
+            // the new contents of a possibly 0o600 file sitting
+            // world-readable (default umask mode) in between.
             #[cfg(unix)]
             if let Some(mode) = existing_mode {
                 file.set_permissions(std::fs::Permissions::from_mode(mode))?;
             }
+            file.write_all(data)?;
+            file.sync_all()?;
             drop(file);
             std::fs::rename(&temp, &resolved)?;
             Ok(())
@@ -1484,8 +1488,11 @@ impl LocalFs {
     }
 
     fn rename_inner(&self, from: &Path, to: &Path) -> Result<(), FsError> {
-        let from_resolved = self.resolve(from)?;
-        let to_resolved = self.resolve(to)?;
+        // Final components stay lexical (issue #567): renaming a
+        // symlink moves the link, and renaming onto a symlink
+        // replaces the link — never the target on either side.
+        let from_resolved = self.resolve_no_follow_final(from)?;
+        let to_resolved = self.resolve_no_follow_final(to)?;
         if from_resolved == self.root || to_resolved == self.root {
             return Err(FsError::new(
                 FsErrorKind::InvalidPath,
@@ -1494,13 +1501,19 @@ impl LocalFs {
             ));
         }
         if from_resolved == to_resolved {
-            return self.metadata_inner(from).map(|_| ());
+            // Existence check without following the final link, so
+            // renaming a dangling symlink onto itself is a no-op.
+            return std::fs::symlink_metadata(&from_resolved)
+                .map(|_| ())
+                .map_err(|e| FsError::with_path(e, from));
         }
         std::fs::rename(&from_resolved, &to_resolved).map_err(|e| FsError::with_path(e, from))
     }
 
     fn remove_inner(&self, path: &Path) -> Result<(), FsError> {
-        let resolved = self.resolve(path)?;
+        // Final component stays lexical (issue #567): removing a
+        // symlink removes the link, not its target.
+        let resolved = self.resolve_no_follow_final(path)?;
         if resolved == self.root {
             return Err(FsError::new(
                 FsErrorKind::InvalidPath,
@@ -1596,6 +1609,32 @@ const ATOMIC_TEMP_PREFIX: &str = ".kestrel-tmp-";
 
 fn own_temp_prefix() -> String {
     format!("{ATOMIC_TEMP_PREFIX}{}-", std::process::id())
+}
+
+/// Builds a unique sibling temp file name for an atomic save:
+/// `{prefix}<pid>-<counter>-<name>`, with the filename component
+/// truncated so the whole name stays within 200 bytes (issue #505).
+/// Appending pid+counter+name verbatim pushed a 240-char filename
+/// past the 255-byte `NAME_MAX`, making such files unsavable
+/// (`ENAMETOOLONG` on every save). The name component is purely
+/// diagnostic — uniqueness comes from pid+counter — so truncation
+/// loses nothing.
+fn atomic_temp_name(file_name: &std::ffi::OsStr) -> String {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut name = format!(
+        "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        file_name.to_string_lossy()
+    );
+    if name.len() > 200 {
+        let mut end = 200;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
 }
 
 /// Snapshots `root` keyed by path *relative* to it. The root directory
@@ -2125,6 +2164,186 @@ mod tests {
             std::fs::read(outside.path().join("secret.txt")).unwrap(),
             b"secret"
         );
+    }
+
+    /// Regression (issue #511): `..` following a symlink component
+    /// must pop the symlink *target's* parent (OS semantics), not
+    /// the spelled component's — the lexical walk used to read and
+    /// write a different file than the OS path denotes.
+    #[cfg(unix)]
+    #[test]
+    fn localfs_dotdot_after_symlink_uses_os_semantics() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        block_on(fs.create_dir_all(Path::new("sub"))).unwrap();
+        block_on(fs.create_dir_all(Path::new("outside"))).unwrap();
+        std::fs::write(temp.path().join("secret.txt"), b"ROOT-SECRET").unwrap();
+        std::fs::write(temp.path().join("sub/secret.txt"), b"SUB-SECRET").unwrap();
+        symlink(temp.path().join("outside"), temp.path().join("sub/linkout")).unwrap();
+
+        // OS: sub/linkout/../secret.txt == root/secret.txt.
+        assert_eq!(
+            block_on(fs.read(Path::new("sub/linkout/../secret.txt"))).unwrap(),
+            b"ROOT-SECRET"
+        );
+        // Writes land on the same file, not the lexical sibling.
+        block_on(fs.write_atomic(Path::new("sub/linkout/../written.txt"), b"w")).unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join("written.txt")).unwrap(),
+            b"w"
+        );
+        assert!(!temp.path().join("sub/written.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_dotdot_after_escaping_symlink_is_outside_root() {
+        // The same walk must still refuse escapes: linkout points
+        // outside the root, so linkout/../secret.txt really lands
+        // beside the root and is rejected.
+        let temp = TempDir::new();
+        let outside = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        block_on(fs.create_dir_all(Path::new("sub"))).unwrap();
+        symlink(outside.path(), temp.path().join("sub/linkout")).unwrap();
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(Path::new("sub/linkout/../secret.txt"))),
+                "dotdot after escaping symlink"
+            ),
+            FsErrorKind::OutsideRoot
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("sub/linkout/../secret.txt"), b"x")),
+                "write dotdot after escaping symlink"
+            ),
+            FsErrorKind::OutsideRoot
+        );
+    }
+
+    #[test]
+    fn localfs_save_long_filename_at_name_max() {
+        // Regression (issue #505): the temp name used to append the
+        // full filename past NAME_MAX, so a 255-byte filename could
+        // never be saved. The temp name is now truncated to fit.
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let name = format!("{}.txt", "a".repeat(251));
+        assert_eq!(name.len(), 255);
+        block_on(fs.write_atomic(Path::new(&name), b"data")).unwrap();
+        assert_eq!(block_on(fs.read(Path::new(&name))).unwrap(), b"data");
+        // Shorter overwrite replaces exactly; no temp litter remains.
+        block_on(fs.write_atomic(Path::new(&name), b"x")).unwrap();
+        assert_eq!(block_on(fs.read(Path::new(&name))).unwrap(), b"x");
+        let names = entry_names(&fs, Path::new("."));
+        assert_eq!(names, [name]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_save_dangling_symlink_refuses_and_preserves_link() {
+        // Regression (issue #507): saving through a dangling symlink
+        // used to replace the link itself with a regular file.
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        std::os::unix::fs::symlink("missing-target.txt", temp.path().join("link.txt")).unwrap();
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link.txt"), b"data")),
+                "save through dangling symlink"
+            ),
+            FsErrorKind::InvalidPath
+        );
+        let md = std::fs::symlink_metadata(temp.path().join("link.txt")).unwrap();
+        assert!(
+            md.file_type().is_symlink(),
+            "link must survive the refused save"
+        );
+        assert!(
+            !temp.path().join("missing-target.txt").exists(),
+            "no target file may be created"
+        );
+        assert_eq!(entry_names(&fs, Path::new(".")), ["link.txt"]);
+    }
+
+    /// Regression (issue #567): `remove`/`rename` resolve that follows
+    /// the final symlink used to delete/move the link's *target* and
+    /// leave the link dangling. They now act on the link itself, like
+    /// POSIX `unlink`/`rename`, on both sides of a rename.
+    #[cfg(unix)]
+    #[test]
+    fn localfs_remove_and_rename_act_on_symlink_itself() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("real.txt"), b"real").unwrap();
+        symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
+        std::fs::create_dir(root.join("realdir")).unwrap();
+        symlink(root.join("realdir"), root.join("linkdir")).unwrap();
+        symlink("missing.txt", root.join("dangling.txt")).unwrap();
+
+        // Renaming a symlink moves the link; the target stays put.
+        block_on(fs.rename(Path::new("link.txt"), Path::new("moved.txt"))).unwrap();
+        assert_eq!(std::fs::read(root.join("real.txt")).unwrap(), b"real");
+        assert!(
+            root.join("moved.txt")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the moved node is still the link"
+        );
+        assert!(root.join("link.txt").symlink_metadata().is_err());
+
+        // Renaming onto a symlink replaces the link, not the target.
+        std::fs::write(root.join("src.txt"), b"src-data").unwrap();
+        symlink(root.join("real.txt"), root.join("dest.txt")).unwrap();
+        block_on(fs.rename(Path::new("src.txt"), Path::new("dest.txt"))).unwrap();
+        assert_eq!(std::fs::read(root.join("real.txt")).unwrap(), b"real");
+        assert_eq!(std::fs::read(root.join("dest.txt")).unwrap(), b"src-data");
+        assert!(
+            !root
+                .join("dest.txt")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "destination link was replaced by the moved file"
+        );
+
+        // Removing a symlink-to-directory removes the link; the
+        // (empty) target directory survives.
+        block_on(fs.remove(Path::new("linkdir"))).unwrap();
+        assert!(root.join("realdir").is_dir());
+        assert!(root.join("linkdir").symlink_metadata().is_err());
+
+        // Removing a dangling symlink removes the link.
+        block_on(fs.remove(Path::new("dangling.txt"))).unwrap();
+        assert!(root.join("dangling.txt").symlink_metadata().is_err());
+        assert!(!root.join("missing.txt").exists());
+
+        // Renaming a dangling symlink onto itself is a no-op.
+        symlink("missing.txt", root.join("self.txt")).unwrap();
+        block_on(fs.rename(Path::new("self.txt"), Path::new("self.txt"))).unwrap();
+        assert!(root
+            .join("self.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Removing a symlink that points *outside* the root removes
+        // only the link; the outside file is untouched.
+        let outside = TempDir::new();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        symlink(outside.path().join("secret.txt"), root.join("outlink.txt")).unwrap();
+        block_on(fs.remove(Path::new("outlink.txt"))).unwrap();
+        assert_eq!(
+            std::fs::read(outside.path().join("secret.txt")).unwrap(),
+            b"secret"
+        );
+        assert!(root.join("outlink.txt").symlink_metadata().is_err());
     }
 
     #[test]

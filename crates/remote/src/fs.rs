@@ -97,6 +97,30 @@ const ATOMIC_TEMP_PREFIX: &str = ".kestrel-tmp-";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Builds a unique sibling temp file name for the daemon's atomic
+/// writes, truncated so the whole name stays within 200 bytes
+/// (issue #505, mirroring `LocalFs`): appending a long filename
+/// verbatim pushed past the 255-byte `NAME_MAX` and made such files
+/// unwritable. Uniqueness comes from pid+counter; the filename
+/// component is diagnostic (and watch translation keys on the
+/// prefix, which truncation never touches).
+fn atomic_temp_name(file_name: &OsString) -> String {
+    let mut name = format!(
+        "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        file_name.to_string_lossy()
+    );
+    if name.len() > 200 {
+        let mut end = 200;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
+}
+
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
@@ -1226,24 +1250,21 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     let file_name = resolved
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-    let temp_name = format!(
-        "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        file_name.to_string_lossy()
-    );
-    let temp = parent.join(temp_name);
+    let temp = parent.join(atomic_temp_name(&file_name));
     let write_result: io::Result<()> = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
+        // Apply preserved permissions before writing content
+        // (issue #506), like `LocalFs`: chmodding after write+fsync
+        // briefly left the new contents at the default umask mode.
         #[cfg(unix)]
         if let Some(mode) = existing_mode {
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
+        file.write_all(data)?;
+        file.sync_all()?;
         drop(file);
         std::fs::rename(&temp, resolved)?;
         Ok(())
@@ -2314,6 +2335,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn write_atomic_long_filename_at_name_max() {
+        // Regression (issue #505): temp-name overflow made 255-byte
+        // filenames unwritable through the daemon writer; the temp
+        // name is truncated to fit.
+        let root = TempRoot::new();
+        let name = format!("{}.txt", "a".repeat(251));
+        assert_eq!(name.len(), 255);
+        let file = root.0.join(&name);
+        write_atomic(&file, b"data").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+        write_atomic(&file, b"x").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        let names: Vec<String> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [name]);
     }
 
     fn daemon(root: &TempRoot) -> Arc<DaemonFs> {

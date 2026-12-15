@@ -566,6 +566,14 @@ pub struct VimState {
     /// Set on the `<C-o>` key itself so the resume check cannot fire
     /// before any Normal command has run (#518).
     ctrl_o_fresh: bool,
+    /// Jump list positions (char offsets) + navigation index
+    /// (`<C-o>`/`<C-i>`, issue #520); `None` index = at present.
+    jump_list: Vec<usize>,
+    jump_index: Option<usize>,
+    /// Change list positions + navigation index (`g;`/`g,`,
+    /// issue #520); `None` index = at present.
+    change_list: Vec<usize>,
+    change_index: Option<usize>,
     insert_session: Option<InsertSession>,
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
@@ -736,6 +744,10 @@ impl VimState {
             pending_insert_register: false,
             insert_normal_once: false,
             ctrl_o_fresh: false,
+            jump_list: Vec::new(),
+            jump_index: None,
+            change_list: Vec::new(),
+            change_index: None,
             insert_session: None,
             last_change: None,
             last_substitute: None,
@@ -938,7 +950,11 @@ impl VimState {
         self.filename = Some(name);
         if !self.commentstring_explicit {
             let syn = plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
-            self.commentstring = if syn.suffix.is_empty() {
+            self.commentstring = if syn.prefix.is_empty() && syn.suffix.is_empty() {
+                // Comment-less language (JSON, #533): an empty
+                // commentstring parses inactive, so gcc no-ops.
+                String::new()
+            } else if syn.suffix.is_empty() {
                 format!("{} %s", syn.prefix)
             } else {
                 format!("{} %s {}", syn.prefix, syn.suffix)
@@ -1606,6 +1622,15 @@ impl VimState {
             return;
         }
         self.key_budget -= 1;
+        // Change-list watch (#520): at the outermost key only, note
+        // the pre-key version/cursor so a text-changing key records
+        // one entry at its starting position. Insert-session typing
+        // is recorded by `leave_insert` instead (one entry per
+        // session, at its start), not per typed character.
+        let change_watch = (self.mapping_depth == 0
+            && self.macro_depth == 0
+            && self.dot_depth == 0)
+            .then_some((self.text_version, self.cursor, self.mode));
         // Per-key unconsumed signal (#352): reset before dispatch so
         // `last_unconsumed_key()` after a feed describes its final
         // key. Mapping expansions drive this recursively; their last
@@ -1636,6 +1661,14 @@ impl VimState {
         }
         self.feed_mapped(key);
         self.maybe_resume_insert_after_ctrl_o();
+        if let Some((ver, cur, start_mode)) = change_watch {
+            if start_mode != crate::Mode::Insert
+                && start_mode != crate::Mode::Replace
+                && self.text_version != ver
+            {
+                self.record_change(cur);
+            }
+        }
     }
 
     /// Whether mappings must not intercept this key: data-entry
@@ -2073,6 +2106,7 @@ impl VimState {
                 if pat.is_empty() {
                     // Empty pattern: reuse the previous one (Vim).
                     if let Some(m) = self.search.next_dir(&self.text, input.origin, dir, count) {
+                        self.record_jump(input.origin);
                         self.set_context_mark_at(input.origin);
                         self.cursor = m.0;
                     }
@@ -2091,6 +2125,7 @@ impl VimState {
                             });
                             match found {
                                 Some((start, _)) => {
+                                    self.record_jump(input.origin);
                                     self.set_context_mark_at(input.origin);
                                     self.cursor = start;
                                     self.sync_goal();
@@ -2624,20 +2659,47 @@ impl VimState {
     // -- config-layer commands (window keys, gs aliases) -----------------
 
     fn handle_ctrl_w(&mut self, key: Key) {
-        let Key::Char(c) = key else { return };
-        let id = match c {
-            'h' => "window.focusLeft",
-            'j' => "window.focusDown",
-            'k' => "window.focusUp",
-            'l' => "window.focusRight",
-            'c' => "window.close",
-            's' => "window.splitBelow",
-            'v' => "window.splitRight",
-            'w' => "window.cycleFocus",
+        // `<C-w><C-h>` and friends are the same subcommands as
+        // `<C-w>h` in Vim.
+        let c = match key {
+            Key::Char(c) | Key::Ctrl(c) => c,
             _ => return,
         };
+        let id = match c {
+            'h' => Some("window.focusLeft"),
+            'j' => Some("window.focusDown"),
+            'k' => Some("window.focusUp"),
+            'l' => Some("window.focusRight"),
+            'c' => Some("window.close"),
+            's' => Some("window.splitBelow"),
+            'v' => Some("window.splitRight"),
+            'w' => Some("window.cycleFocus"),
+            'p' => Some("window.focusPrevious"),
+            'o' => Some("window.closeOthers"),
+            '=' => Some("window.equalizeSizes"),
+            _ => None,
+        };
         self.cancel_pending();
-        self.effects.push(VimEffect::Command(id.to_string()));
+        if let Some(id) = id {
+            self.effects.push(VimEffect::Command(id.to_string()));
+            return;
+        }
+        // Move/rotate/swap/resize subcommands have no iPad meaning
+        // yet (issue #521): say so instead of silently swallowing
+        // the key. Unrecognized chars (count digits etc.) stay
+        // silent, as before.
+        let stub = match c {
+            'H' | 'J' | 'K' | 'L' => Some("Move Split"),
+            'r' => Some("Rotate Splits"),
+            'x' => Some("Exchange Splits"),
+            't' => Some("Open Tab"),
+            '+' | '-' | '<' | '>' | '_' | '|' => Some("Resize Split"),
+            _ => None,
+        };
+        if let Some(title) = stub {
+            self.effects
+                .push(VimEffect::Message(format!("Not available yet: {title}")));
+        }
     }
 
     fn handle_gs_alias(&mut self, key: Key) {
@@ -3562,6 +3624,7 @@ impl VimState {
             let changed = self.text.len() != session.undo_snapshot.0.len()
                 || self.text != session.undo_snapshot.0;
             if changed {
+                self.record_change(session.undo_snapshot.1);
                 self.push_undo_snapshot_taken(session.undo_snapshot);
                 self.modified = true;
             }
@@ -3609,6 +3672,7 @@ impl VimState {
         let changed = self.text.len() != session.undo_snapshot.0.len()
             || self.text != session.undo_snapshot.0;
         if changed {
+            self.record_change(session.undo_snapshot.1);
             // Move (not clone) the session snapshot into the undo
             // stack: it is the only copy the level needs (#375).
             self.push_undo_snapshot_taken(session.undo_snapshot);
@@ -3879,6 +3943,8 @@ impl VimState {
             }
             Key::Ctrl('a') => self.do_add_subtract(1),
             Key::Ctrl('x') => self.do_add_subtract(-1),
+            Key::Ctrl('o') => self.do_jump_list(-1),
+            Key::Ctrl('i') | Key::Tab => self.do_jump_list(1),
             Key::Ctrl('d') => self.do_page(true),
             Key::Ctrl('u') => self.do_page(false),
             Key::Ctrl('f') => self.do_page_full(true),
@@ -4120,6 +4186,12 @@ impl VimState {
                     count: self.count.take().and_then(NonZeroUsize::new),
                 };
                 self.complete_motion(spec);
+            }
+            ';' => {
+                self.do_change_list(true);
+            }
+            ',' => {
+                self.do_change_list(false);
             }
             'e' | 'E' => {
                 let motion = if c == 'e' {
@@ -4534,6 +4606,8 @@ impl VimState {
             }
             Key::Ctrl('a') => self.do_add_subtract(1),
             Key::Ctrl('x') => self.do_add_subtract(-1),
+            Key::Ctrl('o') => self.do_jump_list(-1),
+            Key::Ctrl('i') | Key::Tab => self.do_jump_list(1),
             Key::Alt(c) => self.do_move_line_key(c),
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
@@ -5118,6 +5192,7 @@ impl VimState {
                     | Motion::MarkToLine(_)
                     | Motion::MarkToExact(_)
             ) {
+                self.record_jump(self.cursor);
                 self.set_context_mark();
             }
             self.cursor = target;
@@ -5871,6 +5946,14 @@ impl VimState {
                     }
                     t
                 };
+                // `set ideajoin` (Will's config): IDEA's join lines
+                // strips trailing blanks before joining instead of
+                // keeping them the way Vim's J does (issue #527).
+                if self.options.ideajoin {
+                    while matches!(joined.last(), Some(c) if is_blank(*c)) {
+                        joined.pop();
+                    }
+                }
                 let join_pos = joined.len();
                 if !no_space
                     && !joined.is_empty()
@@ -6116,6 +6199,7 @@ impl VimState {
         let pat = self.search.pattern().to_string();
         match self.search.next_dir(&self.text, self.cursor, dir, count) {
             Some((start, _)) => {
+                self.record_jump(self.cursor);
                 self.set_context_mark();
                 self.cursor = start;
                 // Re-highlight (n/N after :noh highlights again) while
@@ -6195,6 +6279,7 @@ impl VimState {
         self.search.set_word_pattern(pat.clone(), dir);
         self.registers.set_search_text(pat);
         if let Some((start, _)) = self.search.next_dir(&self.text, self.cursor, dir, count) {
+            self.record_jump(self.cursor);
             self.set_context_mark();
             self.cursor = start;
             self.sync_goal();
@@ -6347,6 +6432,72 @@ impl VimState {
         let pos = (line_of_char(&self.text, at), col_of_char(&self.text, at));
         self.motion_ctx.marks.insert('\'', pos);
         self.motion_ctx.marks.insert('`', pos);
+    }
+
+    /// Jump list entry for the shell's `:jumps` panel (char offsets,
+    /// oldest first; issue #520).
+    pub fn jump_positions(&self) -> &[usize] {
+        &self.jump_list
+    }
+
+    /// Change list positions (char offsets, oldest first).
+    pub fn change_positions(&self) -> &[usize] {
+        &self.change_list
+    }
+
+    /// Records `pos` on the jump list (the origin of a jump motion
+    /// or search landing; issue #520). A new jump after navigating
+    /// backwards truncates the forward entries, as in Vim.
+    fn record_jump(&mut self, pos: usize) {
+        record_position(&mut self.jump_list, &mut self.jump_index, pos);
+    }
+
+    /// Records `pos` on the change list (the starting cursor of a
+    /// text-changing command; issue #520).
+    fn record_change(&mut self, pos: usize) {
+        record_position(&mut self.change_list, &mut self.change_index, pos);
+    }
+
+    /// `<C-o>` (backward) / `<C-i>`+Tab (forward) through the jump
+    /// list. Like other jump motions, navigation sets the context
+    /// mark to the origin first.
+    fn do_jump_list(&mut self, step: i32) {
+        let count = self.count.take().unwrap_or(1);
+        for _ in 0..count {
+            let before = self.cursor;
+            if step_position(
+                &mut self.jump_list,
+                &mut self.jump_index,
+                &mut self.cursor,
+                step < 0,
+                char_len(&self.text),
+            ) {
+                self.set_context_mark_at(before);
+            }
+        }
+        self.clamp_cursor();
+        self.sync_goal();
+    }
+
+    /// `g;` (backward) / `g,` (forward) through the change list.
+    /// Normal-mode only (no operator form yet).
+    fn do_change_list(&mut self, backward: bool) {
+        if self.pending_operator.is_some() {
+            self.cancel_pending();
+            return;
+        }
+        let count = self.count.take().unwrap_or(1);
+        for _ in 0..count {
+            step_position(
+                &mut self.change_list,
+                &mut self.change_index,
+                &mut self.cursor,
+                backward,
+                char_len(&self.text),
+            );
+        }
+        self.clamp_cursor();
+        self.sync_goal();
     }
 
     fn exit_visual(&mut self) {
@@ -6822,6 +6973,71 @@ fn format_radix(value: u128, radix: u32, width: usize) -> String {
         out.insert(0, '0');
     }
     out
+}
+
+/// Appends `pos` to a jump/change list (issue #520): a new entry
+/// after navigating backwards truncates the forward entries (the
+/// entry the cursor sits on is kept, and re-recording it is a
+/// no-op); consecutive duplicates are collapsed. Lists cap at 100
+/// entries (oldest dropped).
+fn record_position(list: &mut Vec<usize>, index: &mut Option<usize>, pos: usize) {
+    if let Some(idx) = *index {
+        if list.len() > idx + 1 {
+            list.truncate(idx + 1);
+        }
+        *index = None;
+        if list.get(idx) == Some(&pos) {
+            return;
+        }
+    }
+    if list.last() != Some(&pos) {
+        list.push(pos);
+        if list.len() > 100 {
+            list.remove(0);
+        }
+    }
+}
+
+/// Steps `*cursor` one entry backward/forward in a jump/change
+/// list (issue #520). Backward from the present first pushes the
+/// cursor as the newest entry, so forward returns to it. Returns
+/// whether the cursor moved to a (possibly identical) entry.
+fn step_position(
+    list: &mut Vec<usize>,
+    index: &mut Option<usize>,
+    cursor: &mut usize,
+    backward: bool,
+    text_len: usize,
+) -> bool {
+    if backward {
+        if list.is_empty() {
+            return false;
+        }
+        if index.is_none() {
+            list.push(*cursor);
+            if list.len() > 100 {
+                list.remove(0);
+            }
+        }
+        let idx = index.unwrap_or(list.len() - 1);
+        if idx == 0 {
+            *index = Some(0);
+            return false;
+        }
+        *index = Some(idx - 1);
+        *cursor = list[idx - 1].min(text_len);
+        true
+    } else {
+        let Some(idx) = *index else {
+            return false;
+        };
+        if idx + 1 >= list.len() {
+            return false;
+        }
+        *index = Some(idx + 1);
+        *cursor = list[idx + 1].min(text_len);
+        true
+    }
 }
 
 fn line_col_of(text: &str, pos: usize) -> (usize, usize) {

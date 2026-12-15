@@ -283,6 +283,10 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
         "show_mode": state.show_mode(),
         "show_cmd": state.show_cmd(),
         "sneak_enabled": state.sneak_enabled(),
+        // Jump/change lists (#520, additive): char offsets, oldest
+        // first, for the shell's :jumps panel and status display.
+        "jumps": state.jump_positions(),
+        "changes": state.change_positions(),
         // Easymotion label overlay (#473, additive): whether the
         // overlay is opted in, and the labels the shell should draw
         // at their char offsets while a session is pending.
