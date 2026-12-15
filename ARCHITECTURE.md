@@ -105,7 +105,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
 | `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
 | `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
-| `kestrel-theme` | Theme model and the default "Kestrel Night" (Dracula Colorful-inspired) | — |
+| `kestrel-theme` | Theme model (UI colors + scope→style JSON in `assets/themes/`) and built-ins: "Kestrel Night", its WCAG-AA high-contrast variant, and light "Kestrel Day" | serde |
 | `kestrel-render` | GPU-agnostic display list: rects, glyph runs, carets, quads | text, theme |
 | `kestrel-tasks` | Run/build task definitions and execution (local stub, remote real) | remote-proto |
 | `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | — |

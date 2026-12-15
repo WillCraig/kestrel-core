@@ -13,6 +13,7 @@ kestrel-buffer = { path = "../buffer" }
 [dev-dependencies]
 criterion = { workspace = true }
 kestrel-search = { path = "../search" }
+kestrel-theme = { path = "../theme" }
 
 [[bench]]
 name = "core"

@@ -1,0 +1,31 @@
+# cargo-fuzz targets. This crate is intentionally detached from the
+# workspace above ([workspace] with no members) so `cargo test --workspace`
+# on stable never tries to build it: libfuzzer-sys needs nightly via
+# `cargo fuzz run <target>`. Run with: cargo fuzz run theme_json
+[workspace]
+
+[package]
+name = "kestrel-fuzz"
+description = "cargo-fuzz targets for Kestrel parsers of untrusted input"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kestrel-theme = { path = "../crates/theme" }
+
+[[bin]]
+name = "theme_json"
+path = "fuzz_targets/theme_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_hex"
+path = "fuzz_targets/parse_hex.rs"
+test = false
+doc = false
+bench = false

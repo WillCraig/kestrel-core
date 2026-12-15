@@ -1,0 +1,17 @@
+# Absolute benchmark budgets (see ARCHITECTURE.md, "Benchmark gate in CI").
+# CI fails if any named criterion bench exceeds its budget on GitHub-hosted
+# runners. Values here are deliberately generous (an order of magnitude over
+# local M-series-class timings) to absorb shared-runner noise; the PR
+# regression gate (same-job main-vs-head comparison) catches small skids.
+# Entries are added by the issue that owns each bench.
+
+[theme]
+# Representative highlight-path resolution: 1,000 scope lookups against
+# Kestrel Night (~0.46 ms measured locally on a CI-class VM, 2026-12-15).
+# Runs per visible screenful of highlighted tokens, so it must stay well
+# under a frame (8.3 ms at 120 Hz); budget leaves ~20x headroom over local.
+"style_for_1k_scopes" = 10.0 # ms
+# Parsing + validating the embedded Kestrel Night JSON (~5 us locally).
+"load_kestrel_night_json" = 5.0 # ms
+# Full WCAG audit of the high-contrast theme (~10 us locally).
+"contrast_audit_high_contrast" = 2.0 # ms
