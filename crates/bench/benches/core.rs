@@ -1261,6 +1261,32 @@ fn git_benches(c: &mut Criterion) {
     c.bench_function("git/status_10k_files", |b| {
         b.iter(|| black_box(repo.status().unwrap().len()));
     });
+
+    // Live gutter after one edit in a 50k-line buffer (issue #47):
+    // base loaded once, each iteration applies a single-line edit
+    // (alternating) through the incremental rediff path.
+    let mut base = String::with_capacity(50_000 * 12);
+    for i in 0..50_000 {
+        base.push_str(&format!("line {i}\n"));
+    }
+    let edited = base.replacen("line 25000\n", "line 25000 EDITED\n", 1);
+    let mut edited_version = 1u64;
+    let mut gutter =
+        kestrel_git::BufferGutter::new("big.txt", kestrel_git::BaseSource::Index, &base)
+            .with_debounce(std::time::Duration::ZERO);
+    gutter.update_immediate(&edited, edited_version);
+    c.bench_function("git/gutter_rediff_50k_lines_1_edit", |b| {
+        b.iter(|| {
+            edited_version += 1;
+            let text = if edited_version & 1 == 0 {
+                &base
+            } else {
+                &edited
+            };
+            gutter.update_immediate(black_box(text), edited_version);
+            black_box(gutter.hunks().len())
+        });
+    });
 }
 
 criterion_group!(

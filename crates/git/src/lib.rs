@@ -10,6 +10,7 @@
 pub mod branch;
 pub mod commit;
 pub mod diff;
+pub mod gutter;
 pub mod log;
 pub mod repo;
 pub mod stage;
@@ -20,6 +21,7 @@ pub use commit::{
     clean_commit_message, default_commit_template, CommitDetails, CommitOptions, Identity,
 };
 pub use diff::{diff_lines, diff_texts, diff_window, EditWindow, Hunk, LineDiffer};
+pub use gutter::{BaseSource, BufferGutter, GutterTask, GutterUpdate, HunkPreview};
 pub use log::{CommitInfo, LogOptions};
 pub use repo::{AheadBehind, GitError, Repository};
 pub use stage::{apply_hunks_to, discard_hunk_text, stage_hunk_text, unstage_hunk_text};

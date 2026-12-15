@@ -83,6 +83,7 @@ pub fn fold_query_for(language: Language) -> Option<&'static str> {
         Language::Python => include_str!("../queries/python/folds.scm"),
         Language::TypeScript => include_str!("../queries/typescript/folds.scm"),
         Language::Tsx => include_str!("../queries/tsx/folds.scm"),
+        Language::Java => include_str!("../queries/java/folds.scm"),
         Language::Blood => return None,
     })
 }

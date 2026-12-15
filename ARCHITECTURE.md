@@ -10,7 +10,7 @@ over a C ABI.
 1. **Speed first.** Every feature ships with a budget and a benchmark.
 2. **Real development on an iPad.** Edit locally; build, run, test and host language servers on a
    remote Mac or Linux box through `kestrel-remote`.
-3. **Seven languages at launch:** Swift, Blood, Rust, C++, C, Python, TypeScript.
+3. **Seven languages at launch, plus Java:** Swift, Blood, Rust, C++, C, Python, TypeScript, and Java (added for Will's Gradle-based Advent of Code repo, issue #103).
 4. **Git built in:** status, diff gutter, stage, commit, branch, push/pull (SSH and HTTPS).
 5. **Keyboard-first** with hardware keyboard support and an optional Vim mode; touch and Pencil friendly.
 6. **MIT, App Store-shippable.** See LICENSING.md.
@@ -527,6 +527,28 @@ a host running **`kestrel-remote`** (macOS or Linux).
 - **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
   features multiplex over the one framed `DaemonChannel`.
 
+### Language servers over the remote protocol (`kestrel-remote::lsp`, `kestrel-lsp::remote`)
+
+- **Daemon (`LspManager`):** `LspSpawn` starts the server process on the host (`LspSpawned`, or a
+  terminal `Error`); its stdout streams back as `LspData` frames per read (no batching window —
+  every hover pays no coalescing delay) and the stream ends with exactly one `Exit` (signal deaths
+  as `128 + signo`) or `Error{cancelled}` for `Cancel`. `LspClose`/shutdown closes the server's
+  stdin first and escalates to kill after a grace period. Every hop is a bounded queue, so a slow
+  client backpressures the server itself; server stderr is drained and discarded (protocol v1 has
+  no channel for it). The daemon never parses the LSP inside the pipe.
+- **Client (`RemoteLspTransport`):** an `AsyncRead` + `AsyncWrite` byte pipe over the
+  `RemoteLspChannel` seam (per-session demux adapter in production, in-memory in tests), so
+  `kestrel-lsp`'s `LspClient` runs unchanged over a remote server. `connect` performs the
+  `LspSpawn`/`LspSpawned` handshake; a pump task moves `LspData` both ways; dropping the transport
+  drains queued writes, then sends `LspClose`. Because protocol v1 `LspData` is a JSON string, the
+  writer holds incomplete UTF-8 characters across chunks (`Utf8ChunkEncoder`) instead of mangling
+  split characters.
+- **Path/URI mapping (`UriMapping`):** optional, inside the transport. Outbound frames are
+  re-framed with URIs under the client root rewritten to the remote root (and `rootPath` paths),
+  inbound frames rewritten back, so the editor keeps its own view of the workspace while the server
+  operates on host paths. Malformed frames pass through
+  untouched (fail-open); with no mapping configured the pipe is byte-transparent.
+
 ## Language support matrix
 
 | Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |
@@ -538,6 +560,7 @@ a host running **`kestrel-remote`** (macOS or Linux).
 | C | tree-sitter-c 0.24 (MIT) — wired, hand-written query | clangd | make / custom |
 | Python | tree-sitter-python 0.25 (MIT) — wired, hand-written query | pyright or basedpyright / pylsp | `python` / `pytest` |
 | TypeScript | tree-sitter-typescript 0.23 (MIT) — wired for `.ts` and TSX (`.tsx`) with hand-written queries | typescript-language-server | `node` / `bun` / `npm run` |
+| Java | tree-sitter-java 0.23 (MIT) — wired, hand-written query | Eclipse JDT LS (`jdtls`) | Gradle (`./gradlew build/run/test`) |
 
 Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
 an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.

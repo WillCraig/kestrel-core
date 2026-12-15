@@ -24,6 +24,7 @@ const CASES: &[(&str, Language)] = &[
     ("python", Language::Python),
     ("typescript", Language::TypeScript),
     ("tsx", Language::Tsx),
+    ("java", Language::Java),
     ("blood", Language::Blood),
 ];
 
