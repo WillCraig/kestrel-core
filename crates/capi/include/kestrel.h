@@ -338,6 +338,28 @@ typedef struct KestrelEvent {
 } KestrelEvent;
 
 /**
+ * One manual highlight span for [`kestrel_editor_set_highlights`]
+ * (issue #329): a byte range in the buffer text plus a packed
+ * `0xRRGGBBAA` colour. Byte ranges are converted to buffer char
+ * offsets in core (mirroring `Editor::set_syntax_highlights`);
+ * empty, reversed, and stale (past-end) spans are dropped.
+ */
+typedef struct KestrelHighlightSpan {
+  /**
+   * Inclusive start byte offset in the buffer text.
+   */
+  size_t start_byte;
+  /**
+   * Exclusive end byte offset in the buffer text.
+   */
+  size_t end_byte;
+  /**
+   * Fill colour packed `0xRRGGBBAA`.
+   */
+  uint32_t rgba;
+} KestrelHighlightSpan;
+
+/**
  * Supplies HTTPS credentials. Called on the fetch/pull/push thread
  * when the remote asks for authentication: return non-zero and fill
  * `username_out` / `password_out` with core-owned strings (allocate
@@ -468,6 +490,31 @@ enum KestrelStatus kestrel_buffer_insert(struct KestrelBuffer *buf,
                                          const char *text);
 
 /**
+ * Inserts the `len` UTF-8 bytes at `data` at `char_idx` (issue
+ * #347): the length-prefixed counterpart of
+ * [`kestrel_buffer_insert`], for text that may contain interior
+ * NULs (a C string would truncate at the first one).
+ *
+ * Returns [`KestrelStatus::Ok`] on success;
+ * [`KestrelStatus::NullHandle`] for a null `buf`;
+ * [`KestrelStatus::InvalidArgument`] for a null `data` with
+ * non-zero `len` (null with `len == 0` inserts nothing);
+ * [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes;
+ * [`KestrelStatus::OutOfRange`] for `char_idx` past the end; and
+ * [`KestrelStatus::Panic`] if core code panicked. On any error the
+ * buffer is unchanged.
+ *
+ * # Safety
+ * `buf` must be a live handle from `kestrel_buffer_new` (or null,
+ * reported), and `data` must point at `len` readable bytes (or be
+ * null with `len == 0`).
+ */
+enum KestrelStatus kestrel_buffer_insert_bytes(struct KestrelBuffer *buf,
+                                               size_t char_idx,
+                                               const uint8_t *data,
+                                               size_t len);
+
+/**
  * Number of chars (Unicode scalar values) in the buffer, or 0 for a null
  * handle or on panic.
  *
@@ -579,6 +626,42 @@ enum KestrelStatus kestrel_editor_handle_command(struct KestrelEditor *ed,
  * NUL-terminated string (or null, likewise reported).
  */
 enum KestrelStatus kestrel_editor_insert_text(struct KestrelEditor *ed, const char *text);
+
+/**
+ * Replaces every selection with the `len` UTF-8 bytes at `data`
+ * (issue #347): the length-prefixed counterpart of
+ * [`kestrel_editor_insert_text`], for text that may contain
+ * interior NULs (a C string would truncate at the first one).
+ * Queueing and composition rules match `kestrel_editor_insert_text`.
+ * A null `data` with non-zero `len` reports
+ * [`KestrelStatus::InvalidArgument`]; null with `len == 0` inserts
+ * the empty text. Invalid UTF-8 reports
+ * [`KestrelStatus::InvalidUtf8`]; on any error the editor is
+ * untouched.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`).
+ */
+enum KestrelStatus kestrel_editor_insert_text_bytes(struct KestrelEditor *ed,
+                                                    const uint8_t *data,
+                                                    size_t len);
+
+/**
+ * Pastes the `len` UTF-8 bytes at `data` (issue #347): the
+ * length-prefixed counterpart of the `Paste` command, for
+ * clipboard text that may contain interior NULs. Semantics match
+ * `Paste` through [`kestrel_editor_handle_command`] (line
+ * distribution across matching multi-cursors, own undo step);
+ * error rules match [`kestrel_editor_insert_text_bytes`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`).
+ */
+enum KestrelStatus kestrel_editor_paste_bytes(struct KestrelEditor *ed,
+                                              const uint8_t *data,
+                                              size_t len);
 
 /**
  * Sets or replaces IME marked (composing) text, mirroring
@@ -701,6 +784,68 @@ enum KestrelStatus kestrel_editor_selection_utf16(const struct KestrelEditor *ed
 enum KestrelStatus kestrel_editor_text(const struct KestrelEditor *ed, struct KestrelString *out);
 
 /**
+ * Opens an editor over raw file `bytes` (issue #342), decoding
+ * through `Buffer::load`: a BOM is stripped from the text and
+ * remembered, UTF-16 LE/BE (BOM or heuristic) is detected, line
+ * endings are preserved verbatim and classified, and invalid bytes
+ * become U+FFFD — content is never an error. `len == 0` (including
+ * a null `data`) opens an empty document. Returns null for a null
+ * `data` with non-zero `len`, or on panic. Free with
+ * [`kestrel_editor_close`].
+ *
+ * Prefer this over [`kestrel_editor_open`] for file contents: the
+ * C-string open truncates at the first interior NUL and folds a BOM
+ * into the editable text.
+ *
+ * # Safety
+ * `data` must point at `len` readable bytes, or be null with
+ * `len == 0`.
+ */
+struct KestrelEditor *kestrel_editor_open_bytes(const uint8_t *data, size_t len);
+
+/**
+ * Writes the editor's contents as encoded file bytes to `out`
+ * (issue #342, the save/save-as path): the encoding and BOM the
+ * buffer was loaded (or last reseeded) with, and line endings
+ * verbatim. Same ownership and error rules as
+ * [`kestrel_editor_text`]: on entry `*out` is zeroed; on success the
+ * caller owns the bytes and frees them once with
+ * [`kestrel_string_free`]. The bytes are binary (UTF-16 included),
+ * not valid UTF-8 in general.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_save_bytes(const struct KestrelEditor *ed,
+                                             struct KestrelString *out);
+
+/**
+ * Reseeds the editor from raw file `bytes` after the file changed
+ * on disk while open (issue #342; external edit, formatter,
+ * `git checkout`). Decoding matches [`kestrel_editor_open_bytes`].
+ * Selections carry over clamped into the new text, any IME
+ * composition ends, undo history resets, and a
+ * [`KestrelEventKind::BufferChanged`] event is queued iff the text
+ * changed (an encoding-only change with identical text still swaps
+ * the load metadata, so a later save uses the new encoding, but
+ * queues nothing). The indent language and Vim enablement survive;
+ * an enabled Vim bridge reseeds its snapshot on its next feed.
+ *
+ * Reports [`KestrelStatus::InvalidArgument`] for a null `data` with
+ * non-zero `len` (editor unchanged), [`KestrelStatus::NullHandle`]
+ * for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`, which
+ * reseeds to an empty document).
+ */
+enum KestrelStatus kestrel_editor_replace_bytes(struct KestrelEditor *ed,
+                                                const uint8_t *data,
+                                                size_t len);
+
+/**
  * Total UTF-16 code units in the document (`UITextInput` document
  * length), or 0 for a null handle / on panic.
  *
@@ -768,6 +913,98 @@ enum KestrelStatus kestrel_editor_vim_feed(struct KestrelEditor *ed, const char 
  * writable for one `i32` (or null, reported).
  */
 enum KestrelStatus kestrel_editor_vim_mode(const struct KestrelEditor *ed, int32_t *out);
+
+/**
+ * Sets the language whose auto-indent [`KestrelCommand::InsertNewline`]
+ * follows (issue #343): newline then indents one level after an
+ * opener-ended line and dedents before a closer, using the
+ * language's default indent unit (see
+ * `kestrel_syntax::indent::IndentOptions::for_language`).
+ *
+ * `language_code` is a stable ABI discriminant: `-1` clears the
+ * language (plain copy-the-line's-indent behaviour, the default);
+ * otherwise `0` Swift, `1` Blood, `2` Rust, `3` C++, `4` C,
+ * `5` Python, `6` TypeScript, `7` TSX, `8` Java. Any other code
+ * reports [`KestrelStatus::InvalidArgument`] and changes nothing.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_indent_language(struct KestrelEditor *ed,
+                                                      int32_t language_code);
+
+/**
+ * Like [`kestrel_editor_set_indent_language`], with explicit indent
+ * units from the shell's tab settings: `use_tabs != 0` indents with
+ * one tab per level, `use_tabs == 0` uses the language default.
+ * `language_code == -1` clears the language (`use_tabs` ignored);
+ * unknown codes report [`KestrelStatus::InvalidArgument`] and change
+ * nothing. When the file's own indent style disagrees with the unit,
+ * the file's style wins for the added/removed level (issue #344).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_indent_options(struct KestrelEditor *ed,
+                                                     int32_t language_code,
+                                                     int32_t use_tabs);
+
+/**
+ * Installs syntax highlighting for the editor's document (issue
+ * #329), so subsequent [`kestrel_frame`] glyph runs carry highlight
+ * colours instead of the plain foreground.
+ *
+ * `language` designates the grammar in any of these forms
+ * (case-insensitive): a path (`"src/Day01.java"`), a bare file
+ * extension with or without the leading dot (`"java"`, `".rs"`), or
+ * a display name (`"Java"`, `"C++"`, `"TypeScript"`). Every language
+ * in the builtin registry is supported (Java, Rust, Swift, C, C++,
+ * Python, TypeScript, TSX); designators with no grammar — unknown
+ * names, `"blood"`, `"json"`, `"markdown"` — report
+ * [`KestrelStatus::InvalidArgument`] and leave any previously
+ * installed highlights untouched. Null `language` reports
+ * [`KestrelStatus::NullString`], non-UTF-8 bytes
+ * [`KestrelStatus::InvalidUtf8`].
+ *
+ * Highlighting is synchronous: the buffer is parsed and highlighted
+ * here (and refreshed on the next frame after any buffer-changing
+ * edit) using the Kestrel Night theme. It also enables
+ * language-aware newline indent. Installing a language replaces any
+ * manual spans from [`kestrel_editor_set_highlights`]; installing
+ * manual spans replaces the language (see that export).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `language` a
+ * valid NUL-terminated string (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_set_language(struct KestrelEditor *ed, const char *language);
+
+/**
+ * Installs manual highlight spans, replacing any language
+ * highlighting (issue #329): subsequent [`kestrel_frame`] glyph
+ * runs are coloured by `spans`, mirroring `Editor::set_highlights`
+ * semantics with byte ranges converted to buffer chars in core.
+ *
+ * `spans` points at `count` [`KestrelHighlightSpan`]s (byte range +
+ * packed `0xRRGGBBAA` colour). Empty, reversed, and stale
+ * (past-end) spans are dropped; overlapping spans resolve
+ * last-wins per glyph, exactly as installed Rust-side spans do.
+ * `count == 0` clears highlighting (a null `spans` is accepted
+ * then); a null `spans` with `count > 0` reports
+ * [`KestrelStatus::InvalidArgument`] and leaves prior highlights
+ * untouched. Manual spans are *not* refreshed after edits — they
+ * colour whatever glyphs now sit under their ranges until replaced
+ * or a [`kestrel_editor_set_language`] call reinstalls automatic
+ * highlighting.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `spans` must
+ * point at `count` readable [`KestrelHighlightSpan`]s (or be null
+ * with `count == 0`, which clears).
+ */
+enum KestrelStatus kestrel_editor_set_highlights(struct KestrelEditor *ed,
+                                                 const struct KestrelHighlightSpan *spans,
+                                                 size_t count);
 
 /**
  * Loads an `.ideavimrc` text into the editor's Vim engine (options,

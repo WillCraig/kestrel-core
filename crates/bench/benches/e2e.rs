@@ -201,6 +201,74 @@ fn e2e_benches(c: &mut Criterion) {
     });
     assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
 
+    // Plain movement keystroke (arrow keys with Vim off): alternate
+    // MoveLeft/MoveRight through the C API, then frame. No edits
+    // between moves — the held-arrow-key pattern.
+    let ed = open_editor(&text, false);
+    let do_left = Cell::new(true);
+    c.bench_function("e2e/capi_move_to_frame_java10k", |b| {
+        b.iter(|| {
+            let code = if do_left.get() {
+                KestrelCommand::MoveLeft.as_i32()
+            } else {
+                KestrelCommand::MoveRight.as_i32()
+            };
+            do_left.set(!do_left.get());
+            assert_eq!(
+                unsafe { kestrel_editor_handle_command(ed, code, std::ptr::null()) },
+                KestrelStatus::Ok
+            );
+            black_box(unsafe { frame_and_drain(ed) })
+        })
+    });
+    assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+
+    // Auto-indented newline (Editor API; indent language has no C-API
+    // setter yet): cursor at the end of the mid-document method
+    // signature line (`... {`), InsertNewline asks the Java indent
+    // hook for the new line's indentation, then frame. Fresh editor
+    // per iteration (setup untimed): cycling undo on one editor
+    // grows the undo tree per iteration and swamps the measurement.
+    {
+        let line_end = offset_of_line_col(&text, MID_LINE, 0)
+            + text[offset_of_line_col(&text, MID_LINE, 0)..]
+                .find('\n')
+                .unwrap();
+        let viewport = Viewport::new(first_row(), VIEWPORT_ROWS, VIEWPORT_WIDTH);
+        let mut blob: Vec<u8> = Vec::new();
+        {
+            // Warm the layout-cache code path once (the per-iteration
+            // editors are fresh, so this only warms allocator state).
+            let mut warm = Editor::from_text(&text);
+            let _ = warm.encode_frame(&viewport, &mut blob);
+            blob.clear();
+        }
+        c.bench_function("e2e/editor_newline_indent_java10k", |b| {
+            b.iter_batched(
+                || {
+                    let mut editor = Editor::from_text(&text);
+                    editor.set_indent_language(Some(kestrel_syntax::Language::Java));
+                    let mut set = SelectionSet::default();
+                    set.add(Selection::cursor(line_end));
+                    editor
+                        .handle(EditorCommand::SetSelections(set))
+                        .expect("cursor in bounds");
+                    editor
+                },
+                |mut editor| {
+                    editor
+                        .handle(EditorCommand::InsertNewline)
+                        .expect("insert newline");
+                    editor
+                        .encode_frame(black_box(&viewport), &mut blob)
+                        .expect("frame encodes");
+                    black_box(blob.len())
+                },
+                BatchSize::SmallInput,
+            )
+        });
+    }
+
     // Highlight leg (Editor API; no C-API install export yet): one
     // typed char, reinstall the viewport's Java syntax spans, encode
     // the frame. Spans are computed once, untimed, from a full
