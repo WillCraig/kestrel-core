@@ -1,0 +1,38 @@
+// Day 1: total lengths of non-empty lines.
+// Provisional Blood-shaped sample for the fallback highlighter:
+// public Blood syntax docs have not shipped yet (docs/blood.md).
+
+struct Counter {
+    value: i64,
+}
+
+fn tally(lines: [String]) -> i64 {
+    let mut total: i64 = 0;
+    let mut counter = Counter { value: 0 };
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        counter.value += line.len() as i64;
+        total += counter.value;
+    }
+    total
+}
+
+fn main() {
+    let lines = ["one", "three"];
+    let seed = 0x2A;
+    let label = "day\t1\n";
+    let done = true;
+    let answer = tally(lines);
+    std.text.push_byte(label, 65);
+    if answer > seed && done {
+        print(label);
+    } else {
+        print("waiting");
+    }
+    match answer {
+        0 => print("zero"),
+        _ => print("done"),
+    }
+}

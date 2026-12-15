@@ -1,5 +1,13 @@
 //! Tasks: run/build task definitions, variable substitution, local or remote execution.
 
+pub mod run_config;
+
+pub use run_config::{
+    compiled_output_path, day_number, from_task_spec, input_candidates, project_plan,
+    resolve_input, run_plan, single_file_plan, InputMode, RunConfig, RunContext, RunPlan,
+    DEFAULT_TIMEOUT_MS,
+};
+
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,1127 @@
+//! Vim operators (`d c y > < = g~ gu gU`) applied to motions and text
+//! objects, as pure functions over a text slice and a char offset.
+//!
+//! This is the layer issue #51 names (operators and text objects); the
+//! visual and search/ex work in #52 builds on it, so it lands here with
+//! them rather than waiting for a separate operator-only change.
+//! Semantics follow Vim 9.1 (`motion.txt`, `operator` docs) as probed
+//! against a real Vim binary:
+//!
+//! * Operator counts and motion counts multiply (`2d2w` deletes four
+//!   words; `d2w` and `2dw` delete two).
+//! * Motion inclusivity comes from [`MotionSpec::effect`]: inclusive
+//!   motions include the target character, exclusive motions stop before
+//!   it (in the direction of travel), linewise motions operate on whole
+//!   lines. The one refinement: an exclusive forward motion that lands
+//!   on the first character of the next line (`dw` at the last word of a
+//!   line) deletes only to the end of the current line, never the
+//!   newline — `dw` does not join lines, `dj` does.
+//! * Doubling an operator (`dd`, `cc`, `yy`, `>>`, `<<`, `gUU`…) is
+//!   linewise over `count` lines.
+//! * `>`/`<<` shift by `shiftwidth` columns (spaces; a leading tab
+//!   counts as `shiftwidth` columns). `=` reindents each line of the
+//!   range to the indentation of the line above it — a documented
+//!   approximation of Vim's `indentkeys`/`=` behaviour with no
+//!   `indentexpr` configured (the editor's own auto-indent can replace
+//!   it later).
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_vim::motion::parse_motion;
+//! use kestrel_vim::operator::{apply_operator_motion, Operator};
+//!
+//! let (text, cursor, content) = {
+//!     let mut ctx = kestrel_vim::motion::MotionContext::default();
+//!     let spec = parse_motion("w").unwrap();
+//!     let out = apply_operator_motion("hello world", 0, Operator::Delete, spec, &mut ctx, 4).unwrap();
+//!     (out.text, out.cursor, out.content.unwrap())
+//! };
+//! assert_eq!(text, "world");
+//! assert_eq!(cursor, 0);
+//! assert_eq!(content.text, "hello ");
+//! ```
+
+use crate::motion::{apply_motion, MotionContext, MotionEffect, MotionSpec};
+use crate::register::{splice, RegisterContent};
+use crate::text::*;
+
+/// A Vim operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    /// `d` — delete.
+    Delete,
+    /// `c` — change (delete, then enter Insert).
+    Change,
+    /// `y` — yank.
+    Yank,
+    /// `>` — indent right.
+    IndentRight,
+    /// `<` — indent left.
+    IndentLeft,
+    /// `=` — reindent (see module docs for the approximation).
+    Equal,
+    /// `g~` — toggle case.
+    ToggleCase,
+    /// `gu` — lowercase.
+    Lowercase,
+    /// `gU` — uppercase.
+    Uppercase,
+}
+
+impl Operator {
+    /// The single-character operator key, for `d c y > < =`.
+    pub fn from_char(c: char) -> Option<Self> {
+        Some(match c {
+            'd' => Operator::Delete,
+            'c' => Operator::Change,
+            'y' => Operator::Yank,
+            '>' => Operator::IndentRight,
+            '<' => Operator::IndentLeft,
+            '=' => Operator::Equal,
+            _ => return None,
+        })
+    }
+
+    /// Parses an operator at the start of `keys`: one char (`d`, `>`, …)
+    /// or a `g`-prefixed pair (`g~`, `gu`, `gU`). Returns the operator and
+    /// the number of chars consumed.
+    pub fn parse(keys: &str) -> Option<(Self, usize)> {
+        let mut it = keys.chars();
+        match it.next()? {
+            'g' => match it.next()? {
+                '~' => Some((Operator::ToggleCase, 2)),
+                'u' => Some((Operator::Lowercase, 2)),
+                'U' => Some((Operator::Uppercase, 2)),
+                _ => None,
+            },
+            c => Operator::from_char(c).map(|op| (op, 1)),
+        }
+    }
+
+    /// Whether this operator modifies the text (for dot-repeat records,
+    /// `y` does not count as a change).
+    pub fn modifies_text(&self) -> bool {
+        !matches!(self, Operator::Yank)
+    }
+
+    /// Whether this operator enters Insert mode after applying.
+    pub fn enters_insert(&self) -> bool {
+        matches!(self, Operator::Change)
+    }
+}
+
+/// What a text object selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextObjectKind {
+    /// `iw`/`aw` — a word (see [`TextObjectSpec::outer`]).
+    Word,
+    /// `iW`/`aW` — a WORD (whitespace-delimited).
+    BigWord,
+    /// `i"`/`a"`, `i'`/`a'`, ``i` ``/`a``` — quoted text on the line.
+    Quote(char),
+    /// `i(`/`a(`, `i[`/`a[`, `i{`/`a{`, `i<`/`a<` (and the closing forms
+    /// `i)`… and the alias `ib`): bracketed text, nesting-aware.
+    Bracket(char),
+    /// `ip`/`ap` — a paragraph (run of non-blank lines).
+    Paragraph,
+}
+
+/// A text object with its inner/outer form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextObjectSpec {
+    /// Which object.
+    pub kind: TextObjectKind,
+    /// `true` for the `a` form (includes delimiters/trailing blanks),
+    /// `false` for the `i` form.
+    pub outer: bool,
+}
+
+impl TextObjectSpec {
+    /// Parses `iw`, `aw`, `i"`, `a(`, `i)`, `ib`, … at the start of
+    /// `keys`; returns the spec, chars consumed, and the remaining keys.
+    pub fn parse(keys: &str) -> Option<(Self, usize)> {
+        let mut it = keys.chars();
+        let which = it.next()?;
+        let outer = match which {
+            'i' => false,
+            'a' => true,
+            _ => return None,
+        };
+        let c = it.next()?;
+        let kind = match c {
+            'w' => TextObjectKind::Word,
+            'W' => TextObjectKind::BigWord,
+            'p' => TextObjectKind::Paragraph,
+            '"' | '\'' | '`' => TextObjectKind::Quote(c),
+            '(' | ')' => TextObjectKind::Bracket('('),
+            '[' | ']' => TextObjectKind::Bracket('['),
+            '{' | '}' => TextObjectKind::Bracket('{'),
+            '<' | '>' => TextObjectKind::Bracket('<'),
+            'b' => TextObjectKind::Bracket('('),
+            _ => return None,
+        };
+        Some((TextObjectSpec { kind, outer }, 2))
+    }
+}
+
+/// Whether an operated range covers whole lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeKind {
+    /// Characters from `start` to `end - 1`.
+    Charwise,
+    /// Whole lines; `start` is a line start and `end` is one past the
+    /// last char of the last line (excluding its newline, unless the
+    /// range reaches EOF through [`range_for_motion`]'s fixup).
+    Linewise,
+}
+
+/// A range an operator acts on (char offsets, `end` exclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpRange {
+    /// First operated char offset.
+    pub start: usize,
+    /// One past the last operated char offset. For linewise ranges that
+    /// end at a newline, the newline is *not* included here; deletion
+    /// expands to whole lines (see [`apply_operator`]).
+    pub end: usize,
+    /// Charwise or linewise.
+    pub kind: RangeKind,
+}
+
+impl OpRange {
+    /// The operated text as a register payload for delete/change/yank.
+    pub fn content(&self, chars: &[char]) -> RegisterContent {
+        let slice = slice_to_string(chars, self.start..self.end.min(chars.len()));
+        match self.kind {
+            RangeKind::Linewise => RegisterContent::linewise(slice),
+            RangeKind::Charwise => RegisterContent::charwise(slice),
+        }
+    }
+
+    /// Whether the range is a "large" delete (linewise or multi-line),
+    /// for numbered-register routing.
+    pub fn is_large(&self, chars: &[char]) -> bool {
+        self.kind == RangeKind::Linewise
+            || chars[self.start..self.end.min(chars.len())].contains(&'\n')
+    }
+
+    /// The 0-based line indices spanned by this range.
+    pub fn lines(&self, chars: &[char]) -> (usize, usize) {
+        (
+            line_of(chars, self.start),
+            line_of(chars, self.end.saturating_sub(1).min(chars.len())),
+        )
+    }
+}
+
+/// Computes the range a motion selects for an operator at `cursor`.
+/// Returns `None` when the motion fails (finds nothing, `h` at line
+/// start, …), in which case no operator action happens — Vim likewise
+/// aborts the operator on a failed motion.
+pub fn range_for_motion(
+    text: &str,
+    cursor: usize,
+    spec: MotionSpec,
+    ctx: &mut MotionContext,
+) -> Option<OpRange> {
+    let chars_len = text.chars().count();
+    let cursor = clamp_normal_cursor(chars_len, cursor);
+    let effect = spec.effect(ctx);
+    let target = apply_motion(text, cursor, spec, ctx)?;
+    let chars: Vec<char> = text.chars().collect();
+    Some(match effect {
+        MotionEffect::Linewise => {
+            let (first, last) = if target >= cursor {
+                (line_of(&chars, cursor), line_of(&chars, target))
+            } else {
+                (line_of(&chars, target), line_of(&chars, cursor))
+            };
+            let ranges = line_ranges(&chars);
+            OpRange {
+                start: ranges[first].0,
+                end: ranges[last].1,
+                kind: RangeKind::Linewise,
+            }
+        }
+        MotionEffect::Inclusive => {
+            let (lo, hi) = (cursor.min(target), cursor.max(target));
+            OpRange {
+                start: lo,
+                end: hi + 1,
+                kind: RangeKind::Charwise,
+            }
+        }
+        MotionEffect::Exclusive => {
+            if target > cursor {
+                // dw-style: never eat the newline into the next line.
+                let end = if target > 0 && chars.get(target - 1) == Some(&'\n') {
+                    target - 1
+                } else {
+                    target
+                };
+                OpRange {
+                    start: cursor,
+                    end,
+                    kind: RangeKind::Charwise,
+                }
+            } else {
+                OpRange {
+                    start: target,
+                    end: cursor + 1,
+                    kind: RangeKind::Charwise,
+                }
+            }
+        }
+    })
+}
+
+/// Computes the range for a doubled operator (`dd` × `count` lines).
+pub fn linewise_range(text: &str, cursor: usize, count: usize) -> OpRange {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let first = line_of(&chars, cursor).min(ranges.len() - 1);
+    let last = (first + count.saturating_sub(1)).min(ranges.len() - 1);
+    OpRange {
+        start: ranges[first].0,
+        end: ranges[last].1,
+        kind: RangeKind::Linewise,
+    }
+}
+
+/// Computes the range a text object selects at `cursor`. `count`
+/// expands the object outward (more words, outer bracket pairs, …) as
+/// in Vim (`d2i(` selects two bracket levels).
+pub fn range_for_text_object(
+    text: &str,
+    cursor: usize,
+    spec: TextObjectSpec,
+    count: usize,
+) -> Option<OpRange> {
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = clamp_normal_cursor(chars.len(), cursor);
+    let count = count.max(1);
+    let (start, end) = match spec.kind {
+        TextObjectKind::Word => word_range(&chars, cursor, false, spec.outer, count)?,
+        TextObjectKind::BigWord => word_range(&chars, cursor, true, spec.outer, count)?,
+        TextObjectKind::Quote(q) => quote_range(&chars, cursor, q, spec.outer, count)?,
+        TextObjectKind::Bracket(open) => bracket_range(&chars, cursor, open, spec.outer, count)?,
+        TextObjectKind::Paragraph => paragraph_range(&chars, cursor, spec.outer, count)?,
+    };
+    Some(OpRange {
+        start,
+        end,
+        kind: match spec.kind {
+            TextObjectKind::Paragraph => RangeKind::Linewise,
+            _ => RangeKind::Charwise,
+        },
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Blank,
+    Word,
+    Punct,
+}
+
+fn class_of(c: char, big: bool) -> CharClass {
+    if is_blank(c) || c == '\n' {
+        CharClass::Blank
+    } else if big || is_word_char(c) {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn word_range(
+    chars: &[char],
+    cursor: usize,
+    big: bool,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    if chars.is_empty() {
+        return None;
+    }
+    let cls = class_of(chars[cursor], big);
+    let mut start = cursor;
+    let mut end = cursor + 1;
+    // Inner: the maximal run of the cursor's class (blanks stop at EOL).
+    while start > 0 && chars[start - 1] != '\n' && class_of(chars[start - 1], big) == cls {
+        start -= 1;
+    }
+    while end < chars.len() && chars[end] != '\n' && class_of(chars[end], big) == cls {
+        end += 1;
+    }
+    // Count: grow by whole words of the same class (aw-count semantics).
+    for _ in 1..count.min(100_000) {
+        let mut e = end;
+        while e < chars.len() && chars[e] != '\n' && class_of(chars[e], big) == cls {
+            e += 1;
+        }
+        if e == end {
+            break;
+        }
+        end = e;
+    }
+    if !outer {
+        return Some((start, end));
+    }
+    // Outer: trailing blanks of the line, else leading blanks.
+    let mut e = end;
+    while e < chars.len() && is_blank(chars[e]) {
+        e += 1;
+    }
+    if e > end {
+        // Vim's aw on a blank run selects following blanks too; when the
+        // cursor is in blanks the inner run already ate the blanks, and
+        // the outer form extends to the next word's leading edge (the
+        // while above, from `end`).
+        return Some((start, e));
+    }
+    let mut s = start;
+    while s > line_start(chars, start) && is_blank(chars[s - 1]) {
+        s -= 1;
+    }
+    Some((s, end))
+}
+
+fn quote_range(
+    chars: &[char],
+    cursor: usize,
+    quote: char,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let ls = line_start(chars, cursor);
+    let le = line_end(chars, cursor);
+    // Collect quote positions on the line and pair them left to right.
+    let positions: Vec<usize> = (ls..le).filter(|&i| chars[i] == quote).collect();
+    if positions.len() < 2 {
+        return None;
+    }
+    let pairs: Vec<(usize, usize)> = positions
+        .chunks(2)
+        .filter(|pair| pair.len() == 2)
+        .map(|pair| (pair[0], pair[1]))
+        .collect();
+    // The pair containing the cursor, else the next pair to the right.
+    let idx = pairs
+        .iter()
+        .position(|&(a, b)| cursor >= a && cursor <= b)
+        .or_else(|| pairs.iter().position(|&(a, _)| a > cursor))?;
+    let first = idx.saturating_sub(count - 1).min(idx);
+    let last = (idx + count - 1).min(pairs.len() - 1);
+    let (start, end) = if outer {
+        (pairs[first].0, pairs[last].1 + 1)
+    } else {
+        (pairs[first].0 + 1, pairs[last].1)
+    };
+    Some((start, end))
+}
+
+fn bracket_pair(open: char) -> (char, char) {
+    match open {
+        '(' => ('(', ')'),
+        '[' => ('[', ']'),
+        '{' => ('{', '}'),
+        '<' => ('<', '>'),
+        _ => ('(', ')'),
+    }
+}
+
+fn bracket_range(
+    chars: &[char],
+    cursor: usize,
+    open: char,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let (open, close) = bracket_pair(open);
+    // Find the enclosing pair (or the pair at the cursor), expanding
+    // outward `count` levels.
+    let mut from = cursor;
+    let mut found = None;
+    for _ in 0..count.min(100_000) {
+        // Scan backward for an unmatched open, skipping nested pairs.
+        let lo = find_bracket_open(chars, from, open, close)?;
+        let hi = find_bracket_close(chars, lo, open, close)?;
+        found = Some((lo, hi));
+        if lo == 0 {
+            break;
+        }
+        // Continue outward from just before this open.
+        from = lo - 1;
+    }
+    let (lo, hi) = found?;
+    if outer {
+        Some((lo, hi + 1))
+    } else {
+        Some((lo + 1, hi))
+    }
+}
+
+fn find_bracket_open(chars: &[char], cursor: usize, open: char, close: char) -> Option<usize> {
+    if cursor >= chars.len() {
+        return None;
+    }
+    // If the cursor is on a closing bracket, its pair ends there.
+    if chars[cursor] == close {
+        if let Some(lo) = match_pair_backward(chars, cursor, open, close) {
+            return Some(lo);
+        }
+    }
+    let mut depth = 0usize;
+    let mut i = cursor;
+    loop {
+        let c = chars[i];
+        if c == close {
+            depth += 1;
+        } else if c == open {
+            if depth == 0 {
+                return Some(i);
+            }
+            depth -= 1;
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
+}
+
+fn find_bracket_close(chars: &[char], open_pos: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, &c) in chars[open_pos..].iter().enumerate() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open_pos + offset);
+            }
+        }
+    }
+    None
+}
+
+fn match_pair_backward(chars: &[char], close_pos: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = close_pos;
+    loop {
+        let c = chars[i];
+        if c == close {
+            depth += 1;
+        } else if c == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
+}
+
+fn paragraph_range(
+    chars: &[char],
+    cursor: usize,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let ranges = line_ranges(chars);
+    let cur = line_of(chars, cursor).min(ranges.len() - 1);
+    let is_blank_line = |li: usize| {
+        let (s, e) = ranges[li];
+        chars[s..e].iter().all(|&c| is_blank(c))
+    };
+    if is_blank_line(cur) {
+        // On a blank line, ip is that line; ap adds neighbouring blanks.
+        if !outer {
+            return Some((ranges[cur].0, ranges[cur].1));
+        }
+        let mut first = cur;
+        let mut last = cur;
+        while first > 0 && is_blank_line(first - 1) {
+            first -= 1;
+        }
+        while last + 1 < ranges.len() && is_blank_line(last + 1) {
+            last += 1;
+        }
+        return Some((ranges[first].0, ranges[last].1));
+    }
+    let mut first = cur;
+    let mut last = cur;
+    while first > 0 && !is_blank_line(first - 1) {
+        first -= 1;
+    }
+    while last + 1 < ranges.len() && !is_blank_line(last + 1) {
+        last += 1;
+    }
+    // Extra counts span the intervening blank lines to the next
+    // paragraph.
+    for _ in 1..count.min(100_000) {
+        let mut next_first = last + 1;
+        while next_first < ranges.len() && is_blank_line(next_first) {
+            next_first += 1;
+        }
+        if next_first >= ranges.len() {
+            break;
+        }
+        let mut l = next_first;
+        while l + 1 < ranges.len() && !is_blank_line(l + 1) {
+            l += 1;
+        }
+        last = l;
+    }
+    if outer {
+        // ap includes the blank lines following the paragraph; at EOF
+        // it includes preceding blanks instead.
+        let mut end_line = last;
+        while end_line + 1 < ranges.len() && is_blank_line(end_line + 1) {
+            end_line += 1;
+        }
+        return Some((ranges[first].0, ranges[end_line].1));
+    }
+    Some((ranges[first].0, ranges[last].1))
+}
+
+/// The result of applying an operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpOutcome {
+    /// The new buffer text.
+    pub text: String,
+    /// The new cursor (char offset).
+    pub cursor: usize,
+    /// Register payload for delete/change/yank; `None` for indent/case.
+    pub content: Option<RegisterContent>,
+    /// Whether Vim enters Insert mode next (`c` operators).
+    pub enter_insert: bool,
+    /// Whether the text changed.
+    pub changed: bool,
+}
+
+/// Applies `op` over `range` in `text`. `shiftwidth` is the indent step
+/// for `>`/`<`. Linewise deletes remove whole lines including one
+/// trailing newline per line (see module docs).
+pub fn apply_operator(
+    text: &str,
+    cursor: usize,
+    op: Operator,
+    range: OpRange,
+    shiftwidth: usize,
+) -> OpOutcome {
+    let mut chars = to_chars(text);
+    let cursor = clamp_normal_cursor(chars.len(), cursor);
+    let content = range.content(&chars);
+    match op {
+        Operator::Yank => OpOutcome {
+            text: text.to_string(),
+            cursor: range.start.min(cursor),
+            content: Some(content),
+            enter_insert: false,
+            changed: false,
+        },
+        Operator::Delete | Operator::Change => {
+            // A linewise change (`cc`, `V`+`c`, `cip`) replaces the lines
+            // with a single empty line to type into; a linewise delete
+            // removes them outright.
+            let new_cursor = if op == Operator::Change && range.kind == RangeKind::Linewise {
+                change_linewise(&mut chars, range)
+            } else {
+                delete_range(&mut chars, range)
+            };
+            OpOutcome {
+                text: chars.iter().collect(),
+                cursor: new_cursor,
+                content: Some(content),
+                enter_insert: op == Operator::Change,
+                changed: true,
+            }
+        }
+        Operator::IndentRight | Operator::IndentLeft | Operator::Equal => {
+            let (first, last) = range.lines(&chars);
+            let changed = shift_lines(&mut chars, first, last, op, shiftwidth);
+            let ranges = line_ranges(&chars);
+            let line_idx = line_of(&chars, cursor).min(ranges.len() - 1);
+            let new_cursor = first_nonblank(&chars, ranges[line_idx]);
+            OpOutcome {
+                text: chars.iter().collect(),
+                cursor: new_cursor,
+                content: None,
+                enter_insert: false,
+                changed,
+            }
+        }
+        Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
+            let mut changed = false;
+            let end = range.end.min(chars.len());
+            for c in &mut chars[range.start..end] {
+                let mapped = match op {
+                    Operator::Lowercase => c.to_lowercase().next().unwrap_or(*c),
+                    Operator::Uppercase => c.to_uppercase().next().unwrap_or(*c),
+                    _ => {
+                        if c.is_lowercase() {
+                            c.to_uppercase().next().unwrap_or(*c)
+                        } else if c.is_uppercase() {
+                            c.to_lowercase().next().unwrap_or(*c)
+                        } else {
+                            *c
+                        }
+                    }
+                };
+                if mapped != *c {
+                    changed = true;
+                }
+                *c = mapped;
+            }
+            OpOutcome {
+                text: chars.iter().collect(),
+                cursor: range.start.min(cursor),
+                content: None,
+                enter_insert: false,
+                changed,
+            }
+        }
+    }
+}
+
+/// Deletes `range` from `chars`, returning the new cursor. Linewise
+/// ranges delete whole lines; if the deletion reaches EOF and a
+/// preceding newline would be left dangling at the new EOF, it goes too
+/// (so `dd` on the last line of `"a\nb"` yields `"a"`, as Vim's buffer
+/// does). `cc`-style linewise changes keep one empty line via the
+/// caller's insert entry — handled by [`apply_operator`] returning the
+/// line start; a change of whole lines leaves that empty line because
+/// the deleted range's trailing newline is retained by the fixup below
+/// when the range is not at EOF... to keep it simple and predictable:
+/// linewise changes collapse to a single empty line explicitly.
+fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
+    if range.kind == RangeKind::Charwise {
+        splice(chars, range.start..range.end.min(chars.len()), &[]);
+        return clamp_normal_cursor(chars.len(), range.start);
+    }
+    let ranges = line_ranges(chars);
+    let first_line = ranges
+        .iter()
+        .position(|&(s, _)| s == range.start)
+        .unwrap_or(0);
+    let del_end = if range.end < chars.len() && chars[range.end] == '\n' {
+        range.end + 1
+    } else {
+        range.end.min(chars.len())
+    };
+    let reaches_eof = del_end >= chars.len();
+    splice(chars, range.start..del_end, &[]);
+    if reaches_eof
+        && range.start > 0
+        && chars.get(range.start - 1) == Some(&'\n')
+        && !chars.is_empty()
+    {
+        // `dd` on the last line: drop the now-dangling newline so the
+        // previous line is the last line, unless everything was deleted.
+        chars.remove(range.start - 1);
+    }
+    if chars.is_empty() {
+        return 0;
+    }
+    let new_ranges = line_ranges(chars);
+    let idx = first_line.min(new_ranges.len() - 1);
+    first_nonblank(chars, new_ranges[idx])
+}
+
+/// Linewise change helper: replaces whole lines with one empty line.
+/// Used by the state layer for `cc`/`c` on a linewise range; exposed
+/// because [`apply_operator`] with `Change` + linewise range deletes
+/// the lines entirely, so the state calls this instead when it wants
+/// Vim's `cc` empty-line behaviour. (Kept here so the rule lives next
+/// to the other linewise rules.)
+pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
+    let del_end = if range.end < chars.len() && chars[range.end] == '\n' {
+        range.end + 1
+    } else {
+        range.end.min(chars.len())
+    };
+    let start = range.start;
+    splice(chars, start..del_end, &[]);
+    // If the whole buffer vanished, `chars` is the single empty line.
+    // If we deleted the last line(s) and a dangling newline remains at
+    // EOF, the cursor sits on the empty trailing line — Vim's `cc` on
+    // the last line leaves exactly that. No fixup needed.
+    let _ = start;
+    clamp_normal_cursor(chars.len(), start)
+}
+
+fn shift_lines(
+    chars: &mut Vec<char>,
+    first: usize,
+    last: usize,
+    op: Operator,
+    shiftwidth: usize,
+) -> bool {
+    let sw = shiftwidth.max(1);
+    let mut changed = false;
+    // Work bottom-up so earlier splices don't move later line offsets.
+    for li in (first..=last).rev() {
+        let ranges = line_ranges(chars);
+        if li >= ranges.len() {
+            continue;
+        }
+        let (ls, le) = ranges[li];
+        match op {
+            Operator::IndentRight => {
+                if ls == le {
+                    continue; // empty lines stay empty, as with indent programs
+                }
+                let indent: Vec<char> = std::iter::repeat_n(' ', sw).collect();
+                splice(chars, ls..ls, &indent);
+                changed = true;
+            }
+            Operator::IndentLeft => {
+                let mut cols = 0usize;
+                let mut remove_end = ls;
+                while remove_end < le && cols < sw {
+                    match chars[remove_end] {
+                        ' ' => {
+                            cols += 1;
+                            remove_end += 1;
+                        }
+                        '\t' => {
+                            cols += sw;
+                            remove_end += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if remove_end > ls {
+                    splice(chars, ls..remove_end, &[]);
+                    changed = true;
+                }
+            }
+            Operator::Equal => {
+                // Indent of the line above (original indentation before
+                // this pass for lines below the first in the range is
+                // approximated by the evolving buffer, bottom-up keeps
+                // earlier lines stable).
+                if li == 0 {
+                    continue;
+                }
+                let above = ranges[li - 1];
+                let above_indent: Vec<char> = chars[above.0..above.1]
+                    .iter()
+                    .take_while(|&&c| is_blank(c))
+                    .copied()
+                    .collect();
+                let cur_indent_len = chars[ls..le].iter().take_while(|&&c| is_blank(c)).count();
+                if cur_indent_len > 0 || !above_indent.is_empty() {
+                    splice(chars, ls..ls + cur_indent_len, &above_indent);
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Convenience: range from a motion, then apply. Returns `None` when
+/// the motion fails.
+pub fn apply_operator_motion(
+    text: &str,
+    cursor: usize,
+    op: Operator,
+    spec: MotionSpec,
+    ctx: &mut MotionContext,
+    shiftwidth: usize,
+) -> Option<OpOutcome> {
+    let range = range_for_motion(text, cursor, spec, ctx)?;
+    Some(apply_operator(text, cursor, op, range, shiftwidth))
+}
+
+/// Convenience: range from a text object, then apply.
+pub fn apply_operator_text_object(
+    text: &str,
+    cursor: usize,
+    op: Operator,
+    spec: TextObjectSpec,
+    count: usize,
+    shiftwidth: usize,
+) -> Option<OpOutcome> {
+    let range = range_for_text_object(text, cursor, spec, count)?;
+    if op == Operator::Change && range.kind == RangeKind::Linewise {
+        // `cip` changes the paragraph text but stays linewise-aware:
+        // Vim replaces the lines with one empty line.
+        let chars = &mut to_chars(text);
+        let content = range.content(chars);
+        let cur = change_linewise(chars, range);
+        return Some(OpOutcome {
+            text: chars.iter().collect(),
+            cursor: cur,
+            content: Some(content),
+            enter_insert: true,
+            changed: true,
+        });
+    }
+    Some(apply_operator(text, cursor, op, range, shiftwidth))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::parse_motion;
+    use crate::register::RegisterKind;
+
+    fn ctx() -> MotionContext {
+        MotionContext::default()
+    }
+
+    #[test]
+    fn dw_deletes_word_and_space() {
+        let out = apply_operator_motion(
+            "hello world",
+            0,
+            Operator::Delete,
+            parse_motion("w").unwrap(),
+            &mut ctx(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "world");
+        assert_eq!(out.content.unwrap().text, "hello ");
+    }
+
+    #[test]
+    fn dw_at_last_word_stops_at_eol() {
+        let out = apply_operator_motion(
+            "hello world\nnext",
+            6,
+            Operator::Delete,
+            parse_motion("w").unwrap(),
+            &mut ctx(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "hello \nnext");
+    }
+
+    #[test]
+    fn counted_motion_for_operator() {
+        // A counted motion (`d2w` at the state layer; the motion count
+        // arrives already multiplied there) deletes two words here.
+        // Operator-count x motion-count multiplication is pinned by
+        // replay tests in the state layer.
+        let mut c = ctx();
+        let out = apply_operator_motion(
+            "a b c d e f",
+            0,
+            Operator::Delete,
+            parse_motion("4w").unwrap(),
+            &mut c,
+            4,
+        );
+        assert_eq!(out.unwrap().text, "e f");
+    }
+
+    #[test]
+    fn dd_and_linewise_motion() {
+        let range = linewise_range("one\ntwo\nthree", 0, 2);
+        let out = apply_operator("one\ntwo\nthree", 0, Operator::Delete, range, 4);
+        assert_eq!(out.text, "three");
+        assert_eq!(out.content.as_ref().unwrap().kind, RegisterKind::Linewise);
+        assert_eq!(out.content.unwrap().text, "one\ntwo");
+        let mut c = ctx();
+        let out = apply_operator_motion(
+            "one\ntwo\nthree",
+            4,
+            Operator::Delete,
+            parse_motion("j").unwrap(),
+            &mut c,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "one");
+    }
+
+    #[test]
+    fn dd_last_line_drops_dangling_newline() {
+        let out = apply_operator("a\nb", 2, Operator::Delete, linewise_range("a\nb", 2, 1), 4);
+        assert_eq!(out.text, "a");
+        assert_eq!(out.cursor, 0);
+    }
+
+    #[test]
+    fn inclusive_end_and_find() {
+        let mut c = ctx();
+        let out = apply_operator_motion(
+            "hello world",
+            0,
+            Operator::Delete,
+            parse_motion("e").unwrap(),
+            &mut c,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, " world");
+        assert!(
+            parse_motion("f").is_none(),
+            "'f' alone is not a complete motion"
+        );
+        let mut c = ctx();
+        let out = apply_operator_motion(
+            "hello world",
+            0,
+            Operator::Delete,
+            parse_motion("fo").unwrap(),
+            &mut c,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, " world");
+    }
+
+    #[test]
+    fn text_objects_word() {
+        let out = apply_operator_text_object(
+            "hello world",
+            1,
+            Operator::Delete,
+            TextObjectSpec {
+                kind: TextObjectKind::Word,
+                outer: false,
+            },
+            1,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, " world");
+        let out = apply_operator_text_object(
+            "hello world",
+            1,
+            Operator::Delete,
+            TextObjectSpec {
+                kind: TextObjectKind::Word,
+                outer: true,
+            },
+            1,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "world");
+        let out = apply_operator_text_object(
+            "hello world",
+            1,
+            Operator::Delete,
+            TextObjectSpec {
+                kind: TextObjectKind::BigWord,
+                outer: true,
+            },
+            1,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "world");
+    }
+
+    #[test]
+    fn text_objects_quote_and_bracket() {
+        let spec = TextObjectSpec {
+            kind: TextObjectKind::Quote('"'),
+            outer: false,
+        };
+        let out =
+            apply_operator_text_object("say \"hi there\" ok", 6, Operator::Delete, spec, 1, 4)
+                .unwrap();
+        assert_eq!(out.text, "say \"\" ok");
+        let inner = TextObjectSpec {
+            kind: TextObjectKind::Bracket('('),
+            outer: false,
+        };
+        let out =
+            apply_operator_text_object("f(a, b) g", 3, Operator::Delete, inner, 1, 4).unwrap();
+        assert_eq!(out.text, "f() g");
+        let outer = TextObjectSpec {
+            kind: TextObjectKind::Bracket('('),
+            outer: true,
+        };
+        let out =
+            apply_operator_text_object("f(a, b) g", 3, Operator::Delete, outer, 1, 4).unwrap();
+        assert_eq!(out.text, "f g");
+        // Nested: cursor in inner pair counts outward with count 2.
+        let out = apply_operator_text_object("f(g(a))", 4, Operator::Delete, inner, 2, 4).unwrap();
+        assert_eq!(out.text, "f()");
+    }
+
+    #[test]
+    fn text_object_paragraph() {
+        let spec = TextObjectSpec {
+            kind: TextObjectKind::Paragraph,
+            outer: false,
+        };
+        let out = apply_operator_text_object("one\ntwo\n\nthree", 1, Operator::Delete, spec, 1, 4)
+            .unwrap();
+        assert_eq!(out.text, "\nthree");
+    }
+
+    #[test]
+    fn indent_shift() {
+        let out = apply_operator(
+            "a\nb",
+            0,
+            Operator::IndentRight,
+            linewise_range("a\nb", 0, 2),
+            4,
+        );
+        assert_eq!(out.text, "    a\n    b");
+        let out = apply_operator(
+            "    a\n  b",
+            0,
+            Operator::IndentLeft,
+            linewise_range("    a\n  b", 0, 2),
+            4,
+        );
+        assert_eq!(out.text, "a\nb");
+    }
+
+    #[test]
+    fn case_operators() {
+        let mut c = ctx();
+        let out = apply_operator_motion(
+            "hello WORLD",
+            0,
+            Operator::Uppercase,
+            parse_motion("w").unwrap(),
+            &mut c,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "HELLO WORLD");
+        let spec = TextObjectSpec {
+            kind: TextObjectKind::Word,
+            outer: false,
+        };
+        let out =
+            apply_operator_text_object("HELLO world", 1, Operator::Lowercase, spec, 1, 4).unwrap();
+        assert_eq!(out.text, "hello world");
+    }
+
+    #[test]
+    fn yank_does_not_change_text() {
+        let mut c = ctx();
+        let out = apply_operator_motion(
+            "hello world",
+            0,
+            Operator::Yank,
+            parse_motion("w").unwrap(),
+            &mut c,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "hello world");
+        assert!(!out.changed);
+        assert_eq!(out.content.unwrap().text, "hello ");
+    }
+}

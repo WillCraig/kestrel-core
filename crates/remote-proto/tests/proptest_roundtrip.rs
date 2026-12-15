@@ -130,15 +130,21 @@ fn arb_request() -> impl Strategy<Value = Request> {
             text(),
             proptest::collection::vec(text(), 0..4),
             opt_text(),
-            envs()
+            envs(),
+            opt_text(),
+            proptest::option::of(any::<u64>())
         )
-            .prop_map(|(id, program, args, cwd, env)| Request::Exec {
-                id,
-                program,
-                args,
-                cwd,
-                env,
-            }),
+            .prop_map(
+                |(id, program, args, cwd, env, stdin, timeout_ms)| Request::Exec {
+                    id,
+                    program,
+                    args,
+                    cwd,
+                    env,
+                    stdin,
+                    timeout_ms,
+                }
+            ),
         (any::<u64>(), any::<u64>()).prop_map(|(id, target)| Request::Cancel { id, target }),
         (
             any::<u64>(),

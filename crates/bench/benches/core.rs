@@ -6,6 +6,10 @@ use kestrel_bench::{
     sample_text,
 };
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
+use kestrel_capi::{
+    kestrel_buffer_free, kestrel_buffer_insert, kestrel_buffer_len_chars, kestrel_buffer_new,
+    kestrel_buffer_text, kestrel_string_free, KestrelStatus, KestrelString,
+};
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
 use kestrel_lsp::{encode_message, FrameDecoder};
@@ -24,6 +28,9 @@ use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
+use kestrel_vim::operator::{apply_operator_motion, Operator};
+use kestrel_vim::visual::{apply_visual_operator, VisualKind, VisualState};
+use std::ffi::CString;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -893,6 +900,115 @@ fn vim_benches(c: &mut Criterion) {
     c.bench_function("vim/percent_count_100k_lines", |b| {
         b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::Percent, 50), &mut ctx))
     });
+    // Operator/visual layers (issue #52) on short, realistic lines.
+    let small = "hello world\nfoo bar baz\nthe quick brown fox\njumps over\n".repeat(4);
+    c.bench_function("vim/operator_delete_word", |b| {
+        b.iter(|| {
+            let mut op_ctx = MotionContext::default();
+            apply_operator_motion(
+                black_box(&small),
+                0,
+                Operator::Delete,
+                spec(Motion::WordForward, 0),
+                &mut op_ctx,
+                4,
+            )
+        })
+    });
+    c.bench_function("vim/visual_block_delete", |b| {
+        b.iter(|| {
+            let state = VisualState::new(VisualKind::Block, 0);
+            let sel = state.selection(black_box(&small), 30);
+            apply_visual_operator(&small, &sel, Operator::Delete, 4)
+        })
+    });
+}
+
+fn commands_benches(c: &mut Criterion) {
+    use kestrel_commands::{Binding, Context, Dispatcher, KeySequence, Keymap, Keystroke};
+    // A realistic keymap: 256 single-stroke bindings plus a chord.
+    let mut keymap = Keymap::new();
+    for i in 0..256 {
+        keymap.bind(Binding::new(
+            KeySequence::parse(&format!("cmd-f{i}")).unwrap(),
+            format!("bench.cmd{i}"),
+        ));
+    }
+    keymap.bind(Binding::new(
+        KeySequence::parse("cmd-k cmd-s").unwrap(),
+        "bench.chord",
+    ));
+    let ctx = Context::with("editor");
+    let bound = Keystroke::parse("cmd-f42").unwrap();
+    let first = Keystroke::parse("cmd-k").unwrap();
+    let second = Keystroke::parse("cmd-s").unwrap();
+
+    let mut dispatcher = Dispatcher::new(&keymap);
+    c.bench_function("commands/dispatch_bound", |b| {
+        b.iter(|| {
+            let out = dispatcher.dispatch(black_box(&bound), black_box(&ctx));
+            black_box(out);
+        })
+    });
+
+    let mut second_turn = false;
+    c.bench_function("commands/dispatch_chord", |b| {
+        b.iter(|| {
+            let stroke = if second_turn {
+                black_box(&second)
+            } else {
+                black_box(&first)
+            };
+            second_turn = !second_turn;
+            let out = dispatcher.dispatch(stroke, black_box(&ctx));
+            black_box(out);
+        })
+    });
+
+    c.bench_function("commands/parse_sequence", |b| {
+        b.iter(|| black_box(KeySequence::parse(black_box("cmd-k cmd-s"))))
+    });
+}
+
+fn capi_benches(c: &mut Criterion) {
+    let text = sample_text(100_000);
+    let whole = CString::new(text.clone()).unwrap();
+    let one = CString::new("x").unwrap();
+
+    // One handle per bench closure; the setup insert is outside the timing.
+    let buf = kestrel_buffer_new();
+    assert!(!buf.is_null());
+    assert_eq!(
+        unsafe { kestrel_buffer_insert(buf, 0, whole.as_ptr()) },
+        KestrelStatus::Ok
+    );
+    let mid = unsafe { kestrel_buffer_len_chars(buf) } / 2;
+
+    c.bench_function("capi/insert_1char_100k_lines", |b| {
+        b.iter(|| {
+            assert_eq!(
+                unsafe { kestrel_buffer_insert(black_box(buf), black_box(mid), one.as_ptr()) },
+                KestrelStatus::Ok
+            )
+        });
+    });
+    c.bench_function("capi/len_chars_100k_lines", |b| {
+        b.iter(|| black_box(unsafe { kestrel_buffer_len_chars(black_box(buf)) }));
+    });
+    c.bench_function("capi/text_out_100k_lines", |b| {
+        b.iter(|| {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe { kestrel_buffer_text(black_box(buf), &mut out) },
+                KestrelStatus::Ok
+            );
+            let len = black_box(out.len);
+            assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+            len
+        });
+    });
+
+    assert_eq!(unsafe { kestrel_buffer_free(buf) }, KestrelStatus::Ok);
 }
 
 criterion_group!(
@@ -913,6 +1029,8 @@ criterion_group!(
     project_search_benches,
     syntax_benches,
     lsp_benches,
-    vim_benches
+    vim_benches,
+    commands_benches,
+    capi_benches
 );
 criterion_main!(benches);

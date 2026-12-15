@@ -1,7 +1,26 @@
-//! Commands and keymap: keystroke parsing, bindings, contexts, the palette.
+//! Commands and keymap: the command registry, keystroke parsing,
+//! context-aware multi-stroke bindings, and dispatch.
+//!
+//! * [`CommandRegistry`] — every action is a named [`Command`]
+//!   (`id`, `title`, `category`) for the palette and keymap files.
+//! * [`Keymap`] — binds key sequences (including chords like
+//!   `cmd-k cmd-s`) to command ids under context [`Predicate`]s, in
+//!   `Default`/`User` layers, loadable from JSON.
+//! * [`Dispatcher`] — the pending-state/timeout state machine fed one
+//!   keystroke at a time.
+
+pub mod keymap;
+pub mod registry;
+
+pub use keymap::{
+    Binding, Conflict, Context, DispatchOutcome, Dispatcher, KeySequence, Keymap, Layer, LoadError,
+    LoadReport, Predicate, PredicateParseError, SequenceParseError,
+};
+pub use registry::{Category, Command, CommandId, CommandRegistry, RegisterError};
 
 use std::fmt;
 
+/// The modifier keys held during a keystroke.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers {
     pub cmd: bool,
@@ -10,6 +29,30 @@ pub struct Modifiers {
     pub shift: bool,
 }
 
+impl Modifiers {
+    /// No modifiers held.
+    pub const NONE: Self = Self {
+        cmd: false,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+
+    /// Whether no modifiers are held.
+    pub fn is_none(&self) -> bool {
+        !self.cmd && !self.ctrl && !self.alt && !self.shift
+    }
+}
+
+/// One key press: modifiers plus a key name.
+///
+/// The key is a canonical lowercase name: a single character (`"p"`,
+/// `"["`), a function key (`"f5"`), or a named key (`"enter"`,
+/// `"escape"`, `"space"`, `"arrowup"`). Named keys are carried as
+/// strings so new keys need no core change; the shell maps hardware
+/// keys onto canonical names. Note that `"-"` itself cannot be written
+/// in the parsed `mod-key` syntax (it is the separator) — construct
+/// such a keystroke directly with [`Keystroke::new`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Keystroke {
     pub modifiers: Modifiers,
@@ -28,27 +71,75 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 impl Keystroke {
-    /// Parses "cmd-shift-p" style keystrokes.
+    /// Parses `"cmd-shift-p"` style keystrokes.
+    ///
+    /// Modifier names are case-insensitive and accept the aliases
+    /// `command`/`meta` (cmd), `control` (ctrl) and `opt`/`option`
+    /// (alt). The key name is normalised to lowercase, so `"CMD-P"`,
+    /// `"cmd-p"` and `"Cmd-P"` are the same keystroke. Whitespace
+    /// around `-` separators is ignored. Duplicate modifiers and an
+    /// empty key are errors.
     pub fn parse(s: &str) -> Result<Self, ParseError> {
         let mut modifiers = Modifiers::default();
-        let parts: Vec<&str> = s.split('-').collect();
+        let parts: Vec<&str> = s.split('-').map(str::trim).collect();
         let (key, mods) = parts.split_last().ok_or_else(|| ParseError(s.into()))?;
         if key.is_empty() {
             return Err(ParseError(s.into()));
         }
         for m in mods {
-            match *m {
-                "cmd" => modifiers.cmd = true,
-                "ctrl" => modifiers.ctrl = true,
-                "alt" | "opt" => modifiers.alt = true,
-                "shift" => modifiers.shift = true,
+            let flag = match m.to_ascii_lowercase().as_str() {
+                "cmd" | "command" | "meta" => &mut modifiers.cmd,
+                "ctrl" | "control" => &mut modifiers.ctrl,
+                "alt" | "opt" | "option" => &mut modifiers.alt,
+                "shift" => &mut modifiers.shift,
                 _ => return Err(ParseError(s.into())),
+            };
+            if *flag {
+                return Err(ParseError(s.into()));
             }
+            *flag = true;
         }
         Ok(Self {
             modifiers,
-            key: key.to_string(),
+            key: key.to_ascii_lowercase(),
         })
+    }
+
+    /// Creates a keystroke from modifiers and a key name, normalising
+    /// the key to lowercase (no validation — see [`Keystroke::parse`]
+    /// for the validating constructor).
+    pub fn new(modifiers: Modifiers, key: impl Into<String>) -> Self {
+        Self {
+            modifiers,
+            key: key.into().to_ascii_lowercase(),
+        }
+    }
+}
+
+impl fmt::Display for Keystroke {
+    /// Canonical form: modifiers in `cmd-ctrl-alt-shift` order followed
+    /// by the key, e.g. `cmd-shift-p`. `Keystroke::parse` of this output
+    /// yields an equal keystroke for any key not containing `-`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut wrote = false;
+        for (name, on) in [
+            ("cmd", self.modifiers.cmd),
+            ("ctrl", self.modifiers.ctrl),
+            ("alt", self.modifiers.alt),
+            ("shift", self.modifiers.shift),
+        ] {
+            if on {
+                if wrote {
+                    f.write_str("-")?;
+                }
+                f.write_str(name)?;
+                wrote = true;
+            }
+        }
+        if wrote {
+            f.write_str("-")?;
+        }
+        f.write_str(&self.key)
     }
 }
 
@@ -63,5 +154,44 @@ mod tests {
         assert_eq!(k.key, "p");
         assert!(Keystroke::parse("hyper-p").is_err());
         assert!(Keystroke::parse("").is_err());
+    }
+
+    #[test]
+    fn parse_is_case_insensitive_and_canonical() {
+        assert_eq!(
+            Keystroke::parse("CMD-Shift-P").unwrap(),
+            Keystroke::parse("cmd-shift-p").unwrap()
+        );
+        assert_eq!(
+            Keystroke::parse("F5").unwrap().key,
+            "f5",
+            "named keys lowercase"
+        );
+        assert_eq!(
+            Keystroke::parse("command-control-option-x")
+                .unwrap()
+                .to_string(),
+            "cmd-ctrl-alt-x"
+        );
+        assert_eq!(
+            Keystroke::parse("cmd - shift - p").unwrap().to_string(),
+            "cmd-shift-p"
+        );
+    }
+
+    #[test]
+    fn parse_rejects_duplicates_and_empty_key() {
+        assert!(Keystroke::parse("cmd-cmd-p").is_err());
+        assert!(Keystroke::parse("cmd-").is_err());
+        assert!(Keystroke::parse("-p").is_err());
+        assert!(Keystroke::parse("cmd-shift-").is_err());
+    }
+
+    #[test]
+    fn display_roundtrips() {
+        for s in ["p", "cmd-p", "shift-a", "ctrl-alt-shift-f5", "escape"] {
+            let k = Keystroke::parse(s).unwrap();
+            assert_eq!(Keystroke::parse(&k.to_string()).unwrap(), k, "{s}");
+        }
     }
 }
