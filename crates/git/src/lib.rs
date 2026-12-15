@@ -4,12 +4,14 @@
 //! (`gix`) only — no libgit2 and no `git` binary, since iPadOS cannot
 //! spawn processes. See the [`repo`] module for opening repositories and
 //! branch/upstream queries, and the [`status`] module for per-file
-//! staged/unstaged status. The pure gutter/transport helpers below are
-//! shared with the editor and remote crates.
+//! staged/unstaged status. The line-diff engine for the gutter lives in
+//! [`diff`]; the rest of this module holds pure types.
 
+pub mod diff;
 pub mod repo;
 pub mod status;
 
+pub use diff::{diff_lines, diff_texts, diff_window, EditWindow, Hunk, LineDiffer};
 pub use repo::{AheadBehind, GitError, Repository};
 pub use status::{
     CancelToken, FileIndexStatus, FileStatusEntry, FileWorktreeStatus, StatusOptions, StatusTask,

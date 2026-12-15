@@ -8,22 +8,19 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-# gix 0.68 is the newest gix release whose dependency tree builds on the
-# workspace's rustc 1.83 toolchain (see the pinned versions in the root
-# Cargo.lock). Default features are disabled to keep the tree small enough
-# for iPad: `status` (index/worktree status + dirwalk), `revision`
-# (rev-walk and merge-base for ahead/behind), `parallel` (status on a
-# producer thread, rayon-backed inside gix).
+# Default features are disabled to keep the tree small enough for iPad:
+# `status` (index/worktree status + dirwalk), `revision` (rev-walk and
+# merge-base for ahead/behind), `parallel` (status on a producer thread,
+# rayon-backed inside gix). Exact versions come from Cargo.lock.
 gix = { version = "0.68", default-features = false, features = ["parallel", "revision", "status"] }
 # Only used to name `gix_dir::walk::EmissionMode`, which `gix` does not
 # re-export but whose dirwalk options need it (ignored-file emission).
 gix-dir = "0.10"
 
-# No dev-dependencies: tests build fixture repositories with the `git`
-# CLI (test-only; product code is gix-only) and cover property-style
-# invariants with deterministic pseudo-random unit tests. This keeps the
-# lockfile free of the rand/getrandom chain, whose newest releases need
-# edition-2024 manifests that rustc 1.83 cannot parse.
+imara-diff = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true
