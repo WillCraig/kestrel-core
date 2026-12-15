@@ -1042,6 +1042,27 @@ enum KestrelStatus kestrel_editor_vim_load_ideavimrc(struct KestrelEditor *ed,
                                                      struct KestrelString *out);
 
 /**
+ * Reloads the shipped `.ideavimrc` into the editor's Vim engine,
+ * replacing whatever configuration is currently loaded, and writes
+ * the loader diagnostics as a JSON array (`[{"line", "message"}]`,
+ * empty for a clean file) to `out`. `*out` is zeroed first, so on
+ * error it holds [`KestrelString::EMPTY`]. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled or
+ * `out` is null. Mirrors
+ * [`crate::vim::kestrel_vim_load_shipped_ideavimrc`] on the
+ * standalone handle; enabling Vim already loads the shipped config
+ * once, so this is the explicit reset-to-shipped after a
+ * shell-supplied config was loaded via
+ * [`kestrel_editor_vim_load_ideavimrc`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must be
+ * writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_load_shipped_ideavimrc(struct KestrelEditor *ed,
+                                                             struct KestrelString *out);
+
+/**
  * Drains the effects of the most recent [`kestrel_editor_vim_feed`]
  * as a JSON array (the same shape as `kestrel_vim_feed`'s out
  * parameter: `{"kind":"command","id":…}`, `{"kind":"message",…}`,
