@@ -1073,6 +1073,32 @@ enum KestrelStatus kestrel_editor_check_external(const struct KestrelEditor *ed,
 enum KestrelStatus kestrel_editor_save_to_path(struct KestrelEditor *ed, const char *path);
 
 /**
+ * Like [`kestrel_editor_save_to_path`], but refuses to overwrite
+ * raced external changes (issue #510): before writing, the target
+ * is re-read and classified against the editor's saved fingerprint
+ * and live buffer; when the disk moved to content that is neither
+ * (external-only change or conflict), the save reports
+ * [`KestrelStatus::IoError`] and writes nothing — the shell should
+ * prompt (reload / keep mine / merge) via
+ * [`kestrel_editor_check_external`] instead of clobbering. A
+ * missing target still saves (new file, or recreating a deleted
+ * one). Use this for regular saves to the editor's own path; use
+ * the plain variant for a shell-confirmed Save-As overwrite.
+ *
+ * The guard shrinks the check-then-save window from a shell
+ * round-trip to one local read+write; it cannot eliminate the
+ * theoretical race with a writer landing between the re-read and
+ * the rename.
+ *
+ * All other behaviour and error reporting match
+ * [`kestrel_editor_save_to_path`].
+ *
+ * # Safety
+ * Same contract as [`kestrel_editor_save_to_path`].
+ */
+enum KestrelStatus kestrel_editor_save_to_path_guarded(struct KestrelEditor *ed, const char *path);
+
+/**
  * Writes the buffer's load metadata as a JSON object to `out`
  * (issue #452; caller frees with [`kestrel_string_free`], errors
  * zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"`),

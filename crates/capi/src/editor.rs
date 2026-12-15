@@ -110,6 +110,12 @@
 //! preserved) and marks the editor saved, so a crash cannot tear the
 //! user's file the way a shell-side non-atomic write could; failures
 //! report [`KestrelStatus::IoError`] and leave the dirty state alone.
+//! [`kestrel_editor_save_to_path_guarded`] adds an external-change
+//! guard for regular saves (issue #510): it re-reads the target and
+//! refuses (`IoError`, nothing written) when the disk moved since
+//! the editor's saved fingerprint to content the buffer does not
+//! have, closing the check-then-save clobber window a shell-side
+//! [`kestrel_editor_check_external`] poll cannot.
 //! [`kestrel_editor_load_info`] exports the load metadata as JSON
 //! (encoding, BOM, replacement count, low-confidence flag, line
 //! endings, source size, large-file flag) so the shell can warn
@@ -199,7 +205,7 @@ use kestrel_editor::{
     Editor, EditorCommand, ExternalChange, FindError, FindOptions,
     HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
 };
-use kestrel_project::fs::{block_on, Fs, LocalFs};
+use kestrel_project::fs::{block_on, Fs, FsErrorKind, LocalFs};
 use kestrel_remote_proto::{Response, Stream};
 use kestrel_syntax::indent::IndentOptions;
 use kestrel_syntax::{
@@ -2267,7 +2273,7 @@ fn check_external_impl(
     KestrelStatus::Ok
 }
 
-fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char) -> KestrelStatus {
+fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
         return KestrelStatus::NullHandle;
@@ -2302,6 +2308,29 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char) -> KestrelStat
         // nothing was written and the editor stays dirty.
         return KestrelStatus::IoError;
     };
+    if guarded {
+        // External-change guard (issue #510): re-read the target and
+        // refuse when the disk moved to content that is neither the
+        // saved state nor the current buffer — writing then would
+        // silently clobber a raced external edit (a build tool, a
+        // `git checkout`, iCloud sync) because the shell's earlier
+        // check_external poll cannot close that window. The plain
+        // variant keeps unconditional Save-As semantics.
+        match block_on(fs.read(Path::new(file_name))) {
+            Ok(disk) => match state.editor.check_external_change(Some(&disk)) {
+                ExternalChange::Unchanged | ExternalChange::LocalOnly => {}
+                ExternalChange::ExternalOnly | ExternalChange::Conflict => {
+                    return KestrelStatus::IoError;
+                }
+                // Unreachable for Some(disk); refuse rather than guess.
+                ExternalChange::Deleted => return KestrelStatus::IoError,
+            },
+            // Missing target (new file, or deleted since open): an
+            // explicit save recreates it — that is the user's intent.
+            Err(e) if e.kind() == FsErrorKind::NotFound => {}
+            Err(_) => return KestrelStatus::IoError,
+        }
+    }
     let bytes = state.editor.buffer().to_bytes();
     if block_on(fs.write_atomic(Path::new(file_name), &bytes)).is_err() {
         return KestrelStatus::IoError;
@@ -3559,7 +3588,37 @@ pub unsafe extern "C" fn kestrel_editor_save_to_path(
     ed: *mut KestrelEditor,
     path: *const c_char,
 ) -> KestrelStatus {
-    guard_status(|| save_to_path_impl(ed, path))
+    guard_status(|| save_to_path_impl(ed, path, false))
+}
+
+/// Like [`kestrel_editor_save_to_path`], but refuses to overwrite
+/// raced external changes (issue #510): before writing, the target
+/// is re-read and classified against the editor's saved fingerprint
+/// and live buffer; when the disk moved to content that is neither
+/// (external-only change or conflict), the save reports
+/// [`KestrelStatus::IoError`] and writes nothing — the shell should
+/// prompt (reload / keep mine / merge) via
+/// [`kestrel_editor_check_external`] instead of clobbering. A
+/// missing target still saves (new file, or recreating a deleted
+/// one). Use this for regular saves to the editor's own path; use
+/// the plain variant for a shell-confirmed Save-As overwrite.
+///
+/// The guard shrinks the check-then-save window from a shell
+/// round-trip to one local read+write; it cannot eliminate the
+/// theoretical race with a writer landing between the re-read and
+/// the rename.
+///
+/// All other behaviour and error reporting match
+/// [`kestrel_editor_save_to_path`].
+///
+/// # Safety
+/// Same contract as [`kestrel_editor_save_to_path`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_save_to_path_guarded(
+    ed: *mut KestrelEditor,
+    path: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| save_to_path_impl(ed, path, true))
 }
 
 /// Writes the buffer's load metadata as a JSON object to `out`
@@ -5017,6 +5076,88 @@ mod tests {
             );
             assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
             assert_eq!(dirty, 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_path_guarded_refuses_raced_external_changes() {
+        // Issue #510: the guarded save re-reads the target and
+        // refuses when the disk moved away from both the saved
+        // fingerprint and the live buffer.
+        let dir = save_test_dir("guarded");
+        let target = dir.join("main.rs");
+        std::fs::write(&target, b"saved v1\n").unwrap();
+        let source = b"saved v1\n";
+        let ed = unsafe { kestrel_editor_open_bytes(source.as_ptr(), source.len()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let cpath = CString::new(target.to_str().unwrap()).unwrap();
+            let mut dirty: i32 = 0;
+
+            // External-only change (buffer still at saved state):
+            // refused, disk bytes preserved.
+            std::fs::write(&target, b"external edit\n").unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, cpath.as_ptr()),
+                KestrelStatus::IoError
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"external edit\n");
+
+            // Conflict (buffer also moved): still refused, editor
+            // stays dirty, disk preserved.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, cpath.as_ptr()),
+                KestrelStatus::IoError
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"external edit\n");
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "refused guarded save leaves dirty state alone");
+
+            // Disk back at the saved bytes (LocalOnly): the guard
+            // lets the save through and cleans the editor.
+            std::fs::write(&target, b"saved v1\n").unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, cpath.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), ffi_save_bytes(ed));
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0);
+
+            // Clean editor + untouched disk (Unchanged): Ok.
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, cpath.as_ptr()),
+                KestrelStatus::Ok
+            );
+
+            // Missing target: guarded save creates it.
+            let fresh = dir.join("fresh.rs");
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"?".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let cfresh = CString::new(fresh.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, cfresh.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(std::fs::read(&fresh).unwrap(), ffi_save_bytes(ed));
+
+            // The plain variant keeps unconditional (Save-As)
+            // semantics: it overwrites the external change.
+            std::fs::write(&target, b"someone else\n").unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), ffi_save_bytes(ed));
+
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
         let _ = std::fs::remove_dir_all(&dir);
