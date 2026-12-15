@@ -286,6 +286,97 @@ fn checkout_carries_over_dirty_file_unchanged_between_branches() {
     assert_eq!(repo.read("shared.txt"), "feature\n");
 }
 
+/// Issue #589: a dirty file on an unaffected (identical-in-both-trees)
+/// path that cannot be read at snapshot time (mode 0o000) must abort
+/// the checkout before anything is mutated — HEAD stays put and the
+/// file's bytes and mode are untouched — instead of snapshotting as
+/// empty and truncating the user's file during restore.
+#[cfg(unix)]
+#[test]
+fn checkout_refuses_unreadable_dirty_file_and_leaves_it_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = two_branch_repo();
+    // only_main.txt is identical on both branches, so its dirty
+    // contents would normally carry over via snapshot/restore.
+    repo.write("only_main.txt", "dirty but unreadable\n");
+    let abs = repo.path().join("only_main.txt");
+    fs::set_permissions(&abs, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&abs).is_ok() {
+        // Running as root: 0o000 does not block reads, so the
+        // unreadable scenario cannot be reproduced here.
+        let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(0o644));
+        return;
+    }
+    let handle = repo.open();
+    let result = handle.checkout_branch("feature");
+    let err = result.expect_err("unreadable dirty file must abort checkout");
+    assert!(
+        matches!(err, GitError::Io(ref m) if m.contains("only_main.txt")),
+        "expected typed Io snapshot error naming the path, got {err:?}"
+    );
+    assert_eq!(
+        handle.branch_name().as_deref(),
+        Some("main"),
+        "HEAD must not move when snapshot capture fails"
+    );
+    assert!(
+        !repo.path().join("only_feature.txt").exists(),
+        "checkout must not have mutated the worktree"
+    );
+    let mode = fs::symlink_metadata(&abs).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0, "file mode must be untouched");
+    fs::set_permissions(&abs, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&abs).unwrap(),
+        "dirty but unreadable\n",
+        "file bytes must be untouched (never truncated to empty)"
+    );
+}
+
+/// Issue #589: a dirty symlink on an unaffected path carries over a
+/// branch switch as a symlink with its dirty target, even when the
+/// checkout removes a sibling in the same directory.
+#[cfg(unix)]
+#[test]
+fn checkout_carries_over_dirty_symlink() {
+    let repo = TestRepo::new();
+    repo.write("dir/only_main.txt", "main only\n");
+    let link = repo.path().join("dir/link");
+    std::os::unix::fs::symlink("target-a", &link).unwrap();
+    repo.commit_all("seed on main");
+
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    repo.git_ok(&["rm", "-q", "dir/only_main.txt"]);
+    repo.git_ok(&["commit", "-m", "drop only_main"]);
+    repo.git_ok(&["checkout", "main"]);
+
+    // dir/link is identical in both trees; retarget it dirty in the
+    // worktree. The sibling removal on checkout exercises parent
+    // pruning around the carried-over symlink.
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("target-dirty", &link).unwrap();
+
+    let handle = repo.open();
+    handle
+        .checkout_branch("feature")
+        .expect("checkout carries dirty symlink over");
+    assert_eq!(handle.branch_name().as_deref(), Some("feature"));
+    assert!(
+        !repo.path().join("dir/only_main.txt").exists(),
+        "feature branch really dropped the sibling"
+    );
+    let meta = fs::symlink_metadata(&link).expect("dir/link after checkout");
+    assert!(
+        meta.file_type().is_symlink(),
+        "carried-over path must remain a symlink"
+    );
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        PathBuf::from("target-dirty"),
+        "dirty symlink target must survive the branch switch"
+    );
+}
+
 #[test]
 fn checkout_refuses_untracked_collision() {
     let repo = two_branch_repo();
