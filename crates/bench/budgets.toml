@@ -116,27 +116,27 @@ max_ns_per_iter = 100000000
 
 [[bench]]
 name = "movement/next_grapheme_line_sweep"
-max_ns_per_iter = 20_000 # measured 2.51 µs for a full 51-grapheme line sweep (~49 ns/step)
+max_ns_per_iter = 2_000 # measured 247 ns for a full 51-grapheme line sweep after ASCII fast paths (was 2.51 µs)
 
 [[bench]]
 name = "movement/prev_grapheme_line_sweep"
-max_ns_per_iter = 20_000 # measured 2.56 µs
+max_ns_per_iter = 2_000 # measured 261 ns after ASCII fast paths (was 2.56 µs)
 
 [[bench]]
 name = "movement/next_word_start_subword_line"
-max_ns_per_iter = 30_000 # measured 3.75 µs for a full subword sweep of one line
+max_ns_per_iter = 10_000 # measured 1.54 µs for a full subword sweep of one line after ASCII fast paths (was 3.75 µs)
 
 [[bench]]
 name = "movement/smart_line_start_line"
-max_ns_per_iter = 2_000 # measured 127 ns for one smart-home call
+max_ns_per_iter = 500 # measured 81 ns for one smart-home call after ASCII fast paths (was 127 ns)
 
 [[bench]]
 name = "movement/move_down_10k_lines_mid"
-max_ns_per_iter = 1_500_000 # measured 157 µs; dominated by &str char<->byte conversion to the cursor
+max_ns_per_iter = 100_000 # measured 5.7 µs after ASCII fast paths (was 157 µs, dominated by &str char<->byte conversion to the cursor)
 
 [[bench]]
 name = "movement/prev_grapheme_100k_doc_end"
-max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see movement.rs module docs)
+max_ns_per_iter = 2_000_000 # measured 127 µs after ASCII fast paths (was 3.05 ms); now bounded by one is_ascii scan of the document
 
 [[bench]]
 name = "render/encode_60_line_viewport"
