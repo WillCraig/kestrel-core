@@ -45,6 +45,9 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+
 use gix::bstr::BStr;
 use gix::protocol::transport::Protocol;
 use gix::remote::Direction;
@@ -1723,7 +1726,12 @@ fn write_blob_path(abs: &Path, data: &[u8], mode_bits: u32) -> Result<(), GitErr
         let _ = std::fs::remove_file(abs);
         #[cfg(unix)]
         {
-            let target = String::from_utf8_lossy(data).into_owned();
+            // Symlink blob bytes are the raw target path, which is
+            // not guaranteed UTF-8 (issue #588): build the link target
+            // as an `OsString` from the exact blob bytes so a
+            // stage -> checkout round trip is byte-identical instead
+            // of substituting U+FFFD for invalid sequences.
+            let target = std::ffi::OsString::from_vec(data.to_vec());
             std::os::unix::fs::symlink(target, abs)
                 .map_err(|e| GitError::Object(format!("{e}")))?;
         }
@@ -1907,6 +1915,41 @@ mod tests {
             0,
             "100755 checkout must set exec bits, mode is {:o}",
             mode_of(&file)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #588: a symlink blob whose target bytes are not valid
+    /// UTF-8 (legal on Unix, and produced byte-exactly by staging)
+    /// must check out as a link with byte-identical target bytes,
+    /// not U+FFFD-mangled replacement characters.
+    #[cfg(unix)]
+    #[test]
+    fn write_blob_path_symlink_preserves_non_utf8_target_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-git-symlink-bytes-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("link");
+        let raw_target: &[u8] = &[0xFF, b'-', b'x'];
+        write_blob_path(&link, raw_target, 0o120000).unwrap();
+        let read_back = std::fs::read_link(&link).unwrap();
+        assert_eq!(
+            read_back.as_os_str().as_bytes(),
+            raw_target,
+            "non-UTF8 symlink target bytes must survive checkout byte-exactly"
+        );
+        // A plain UTF-8 target keeps working through the same path.
+        write_blob_path(&link, b"some/target.txt", 0o120000).unwrap();
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("some/target.txt")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
