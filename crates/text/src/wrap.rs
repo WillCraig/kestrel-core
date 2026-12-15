@@ -112,9 +112,14 @@ fn to_next_stop(at_x: f64, stop: f64) -> f64 {
     }
 }
 
-/// Column-based widths: every non-tab char is one column; tabs advance to
-/// the next multiple of `tab_width` columns. Wrap widths are then columns
-/// (e.g. 80.0).
+/// Column-based widths: a non-tab scalar advances by its
+/// [`char_grapheme_width`](crate::width::char_grapheme_width) — the same
+/// single width model the shaper uses — so wide CJK/emoji scalars are
+/// 2 columns and combining/control scalars are 0; tabs advance to the
+/// next multiple of `tab_width` columns. Wrap widths are then columns
+/// (e.g. 80.0). Measurement is per scalar (see the `WidthProvider`
+/// docs), so a multi-scalar grapheme such as a ZWJ sequence measures as
+/// the sum of its scalars' widths rather than one cluster width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnWidth {
     /// Tab stop interval in columns, at least 1.
@@ -135,17 +140,22 @@ impl WidthProvider for ColumnWidth {
         if ch == '\t' {
             to_next_stop(at_x, self.tab_width.max(1) as f64)
         } else {
-            1.0
+            crate::width::char_grapheme_width(ch) as f64
         }
     }
 }
 
-/// Fixed-pitch pixel/point widths: every non-tab char is `char_width`;
-/// tabs advance to the next multiple of `tab_width`. Wrap widths are then
-/// in the same unit as `char_width` (e.g. points).
+/// Fixed-pitch pixel/point widths: a non-tab scalar advances by
+/// `char_width` times its
+/// [`char_grapheme_width`](crate::width::char_grapheme_width) — the same
+/// single width model the shaper uses — so wide CJK/emoji scalars cost
+/// `2 * char_width` and combining/control scalars cost 0; tabs advance
+/// to the next multiple of `tab_width`. Wrap widths are then in the same
+/// unit as `char_width` (e.g. points). Measurement is per scalar, like
+/// [`ColumnWidth`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonospaceWidth {
-    /// Advance of every non-tab character.
+    /// Advance of one display column of a non-tab character.
     pub char_width: f64,
     /// Tab stop interval; non-positive or non-finite falls back to
     /// `char_width`.
@@ -171,7 +181,7 @@ impl WidthProvider for MonospaceWidth {
                 sanitize_width(self.char_width)
             }
         } else {
-            sanitize_width(self.char_width)
+            sanitize_width(self.char_width) * crate::width::char_grapheme_width(ch) as f64
         }
     }
 }
@@ -1063,6 +1073,30 @@ mod tests {
         assert_eq!(segs[0].byte_range, 0..10);
         assert_eq!(segs[0].width, 90.0);
         assert_eq!(segs[1].width, 40.0);
+    }
+
+    #[test]
+    fn monospace_and_column_widths_use_grapheme_widths() {
+        // Both built-in providers route through width::char_grapheme_width:
+        // a wide scalar costs 2 columns, a combining mark costs 0.
+        let mono = MonospaceWidth::new(10.0, 40.0);
+        assert_eq!(mono.advance('a', 0.0), 10.0);
+        assert_eq!(mono.advance('中', 0.0), 20.0);
+        assert_eq!(mono.advance('\u{301}', 0.0), 0.0);
+        assert_eq!(mono.advance('\0', 0.0), 0.0);
+        assert_eq!(mono.width_of("a中e\u{301}", 0.0), 40.0);
+
+        let cols = ColumnWidth::new(4);
+        assert_eq!(cols.advance('a', 0.0), 1.0);
+        assert_eq!(cols.advance('中', 0.0), 2.0);
+        assert_eq!(cols.advance('\u{301}', 0.0), 0.0);
+        assert_eq!(cols.width_of("a中b", 0.0), 4.0);
+        // Consistency with the line-based column model for single-scalar
+        // graphemes: wrapping counts the same columns display_columns does.
+        assert_eq!(
+            cols.width_of("中a中", 0.0),
+            crate::width::display_columns("中a中", 4) as f64
+        );
     }
 
     #[test]
