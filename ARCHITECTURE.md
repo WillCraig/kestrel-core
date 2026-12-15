@@ -313,8 +313,9 @@ file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
 - No panics cross the boundary: every exported function catches unwinds and returns a `KestrelStatus`
   error code (`Ok`/`NullHandle`/`NullString`/`InvalidUtf8`/`OutOfRange`/`Panic`/`InvalidArgument`,
   frozen discriminants). On any error an out-parameter is zeroed and the target is left unmutated.
-- Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
-  with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
+- Frames: the shell calls `kestrel_frame(editor, first_row, row_count, width_points, out)` and
+  receives a display-list blob it walks with Metal. Glyph rasterization uses CoreText on iOS
+  behind a shaping trait in `kestrel-text`.
 - Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
   packed little-endian layout the shell walks with zero parsing allocations. A 24-byte header
   (`KDL1` magic, version `u16`, flags, primitive/damage/glyph counts, total length) is followed by
@@ -327,6 +328,21 @@ file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
   (`crates/bench/budgets.toml`).
 - Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
   event queue once per frame — no Swift closures called from background Rust threads.
+- Editor surface (`crates/capi/src/editor.rs`, issue #57): `kestrel_editor_open`/`close` own an
+  `Editor` on the shell's thread; `kestrel_editor_handle_command` takes a `KestrelCommand`
+  discriminant as `i32` (unknown codes report `InvalidArgument`, never UB) plus the text argument
+  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. IME composition is
+  `kestrel_editor_set_marked_text` (UTF-16 location/length; an active composition is replaced
+  wholesale, empty text clears it) + `kestrel_editor_commit_marked_text`; any explicit command,
+  selection set, or close ends a composition with its text kept. Selections cross as single
+  UTF-16 anchor/head pairs (`kestrel_editor_set_selection_utf16` / `..._selection_utf16`).
+  `kestrel_frame(editor, first_row, row_count, width_points, out)` returns the KDL1 blob above as
+  a core-owned byte string via the editor's reused encode buffer (one copy out). The event queue
+  is polled with `kestrel_editor_next_event` (`NoEvent` = drained): buffer-changed events are
+  queued by the editor on any text change, and the `Diagnostic` / `TaskOutput` / `GitStatus`
+  kinds carry per-kind `value`/`code`/`line`/`column_utf16` fields plus a core-owned `message`
+  (severity / stream+exit code / status code + path) from crate-side producer helpers. The queue
+  caps at 1024 events (oldest dropped) and closing an editor frees unconsumed messages.
 
 ## Remote protocol
 
