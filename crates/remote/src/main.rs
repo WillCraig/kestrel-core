@@ -215,6 +215,9 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
     drop(manager);
     drop(exec);
     drop(fs);
+    // The forwarder ends only once every sender is gone; this loop's
+    // own handle must go too, or shutdown always burns the full grace.
+    drop(pty_tx);
     let _ = done_rx.recv_timeout(SHUTDOWN_GRACE);
     Ok(())
 }
