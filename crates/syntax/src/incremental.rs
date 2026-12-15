@@ -943,6 +943,16 @@ impl IncrementalSession {
     /// from the committed tree and serving the rest from the cache.
     /// Returns clipped, sorted spans. Empty when nothing has been
     /// committed yet. Ranges clamp to the committed source.
+    ///
+    /// While an edit is uncommitted (`head_version !=
+    /// committed_version`) the cache lives in head coordinates —
+    /// `apply_edit` shifted it for serving the current buffer — so
+    /// this method bypasses it entirely and highlights the committed
+    /// range fresh from the committed tree, leaving the cache
+    /// untouched (issue #641). Inserting committed-coordinate spans
+    /// into the head cache (or serving head-shifted spans as
+    /// committed) would poison both coordinate systems; the same
+    /// applies right after a behind-head commit cleared the cache.
     pub fn highlight_viewport(&mut self, range: Range<usize>) -> Vec<HighlightSpan> {
         let (Some(tree), Some(source)) = (&self.committed_tree, &self.committed_source) else {
             return Vec::new();
@@ -951,6 +961,9 @@ impl IncrementalSession {
         let end = range.end.min(source.len());
         if start >= end {
             return Vec::new();
+        }
+        if self.head_version != self.committed_version {
+            return self.highlighter.highlight(tree, source, start..end);
         }
         let gaps = self.cache.uncovered(start..end);
         for gap in gaps {
@@ -1317,6 +1330,111 @@ mod tests {
         let fresh = parser.parse(&new_source, None).unwrap();
         assert_eq!(result.tree().to_sexp(), fresh.to_sexp());
         assert_eq!(session.commit(result), CommitOutcome::Applied);
+    }
+
+    #[test]
+    fn highlight_viewport_while_edit_pending_serves_committed_without_poisoning_cache() {
+        // Regression (issue #641): after apply_edit the cache lives
+        // in head coordinates (invalidated/shifted for serving), but
+        // highlight_viewport speaks committed coordinates. While an
+        // edit is uncommitted it must serve committed spans WITHOUT
+        // inserting them into the head-coordinate cache (or serving
+        // head-shifted spans as committed ones).
+        let source = "fn main() { let x = 1; }";
+        let (mut session, mut parser) = session_with(source);
+        let committed_spans = session.highlight_viewport(0..source.len());
+        assert!(!committed_spans.is_empty());
+
+        // Edit issued, reparse not yet run/committed: insert at 0.
+        let edit = ByteEdit::new(0..0, b"zz".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let _job = session.apply_edit(edit, Arc::clone(&new_source), 1, None);
+        let cache_after_edit: Vec<HighlightSpan> = session.cache().all().to_vec();
+        let coverage_after_edit: Vec<Range<usize>> = session.cache().covered_ranges().to_vec();
+
+        // Documented contract: highlight_viewport highlights the
+        // committed source. The answer must equal a fresh highlight
+        // of the committed tree/source…
+        let served = session.highlight_viewport(0..source.len());
+        let expected = session
+            .highlighter()
+            .highlight_all(session.committed_tree().unwrap(), source.as_bytes());
+        assert_eq!(served, expected);
+        assert_eq!(served, committed_spans);
+        // …and the head-coordinate cache must be byte-identical:
+        // nothing committed-coordinate was inserted, nothing shifted.
+        assert_eq!(session.cache().all(), cache_after_edit.as_slice());
+        assert_eq!(
+            session.cache().covered_ranges(),
+            coverage_after_edit.as_slice()
+        );
+        invariants(session.cache());
+
+        // Once the pending edit commits, the cache path resumes and
+        // serves the new source's spans exactly.
+        let job = {
+            // Re-issue a job for the same head state is not possible
+            // (apply_edit already consumed it), so drive a fresh
+            // edit + job + commit instead.
+            let edit = ByteEdit::new(0..0, b"q".to_vec());
+            let src2: Arc<[u8]> = Arc::from(edit.apply_to(&new_source).as_slice());
+            session.apply_edit(edit, Arc::clone(&src2), 2, None)
+        };
+        let token = CancellationToken::new();
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert_eq!(session.commit(result), CommitOutcome::Applied);
+        let committed_now = session.committed_source().unwrap().to_vec();
+        let served = session.highlight_viewport(0..committed_now.len());
+        let expected = session
+            .highlighter()
+            .highlight_all(session.committed_tree().unwrap(), &committed_now);
+        assert_eq!(served, expected);
+        invariants(session.cache());
+    }
+
+    #[test]
+    fn highlight_viewport_after_behind_head_commit_does_not_refill_cache() {
+        // Issue #641, second half: committing job A while edit B is
+        // already issued clears the cache (#499). The next
+        // highlight_viewport must serve A's committed spans fresh
+        // WITHOUT refilling the (head-coordinate) cache with them —
+        // head (B) != committed (A) still holds.
+        let source = "fn alpha() {} fn beta() {}";
+        let (mut session, mut parser) = session_with(source);
+        assert!(!session.highlight_viewport(0..source.len()).is_empty());
+
+        let src_a = format!("x{source}");
+        let job_a = session.apply_edit(
+            ByteEdit::new(0..0, b"x".to_vec()),
+            Arc::from(src_a.as_bytes()),
+            1,
+            Some(0..src_a.len()),
+        );
+        let token = CancellationToken::new();
+        let result_a = job_a
+            .run(&mut parser, session.highlighter(), &token)
+            .unwrap();
+        let src_b = format!("yy{src_a}");
+        let _job_b = session.apply_edit(
+            ByteEdit::new(0..0, b"yy".to_vec()),
+            Arc::from(src_b.as_bytes()),
+            2,
+            None,
+        );
+        assert_eq!(session.commit(result_a), CommitOutcome::Applied);
+        assert_eq!(session.committed_version(), Some(1));
+        assert!(session.cache().all().is_empty());
+
+        let served = session.highlight_viewport(0..src_a.len());
+        let expected = session
+            .highlighter()
+            .highlight_all(session.committed_tree().unwrap(), src_a.as_bytes());
+        assert_eq!(served, expected);
+        assert!(
+            session.cache().all().is_empty() && session.cache().covered_ranges().is_empty(),
+            "committed spans must not refill the head-coordinate cache"
+        );
+        invariants(session.cache());
     }
 
     #[test]
