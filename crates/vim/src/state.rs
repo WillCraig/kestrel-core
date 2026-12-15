@@ -4641,17 +4641,25 @@ impl VimState {
             )));
             return;
         };
-        let range = match dir {
-            SearchDirection::Forward => OpRange {
-                start: self.cursor,
-                end: start + 1,
-                kind: RangeKind::Charwise,
-            },
-            SearchDirection::Backward => OpRange {
-                start,
-                end: self.cursor,
-                kind: RangeKind::Charwise,
-            },
+        // The search wraps (`wrapscan`), so the target can land on
+        // either side of the cursor regardless of `dir`: a backward
+        // search from the first match wraps to the last one past the
+        // cursor (`?foo` then `dn` on corpus `search-dn-001`), and
+        // symmetrically forward. Vim operates on the text between
+        // the cursor and the target match, exclusive of the match —
+        // probed against Vim 9.1 for both wrapped and unwrapped
+        // `dn`/`dN` — so build the ordered range from the two
+        // endpoints rather than assuming `dir` orders them (#229).
+        if start == self.cursor {
+            // The only match is the one under the cursor (the search
+            // wrapped all the way around): Vim does nothing.
+            self.cancel_pending_counts();
+            return;
+        }
+        let range = OpRange {
+            start: self.cursor.min(start),
+            end: self.cursor.max(start),
+            kind: RangeKind::Charwise,
         };
         let body = format!("{}{}", op_ctx.op.keys(), if reverse { "N" } else { "n" });
         self.execute_operator(

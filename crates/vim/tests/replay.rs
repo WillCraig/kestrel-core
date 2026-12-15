@@ -272,6 +272,51 @@ fn search_sequences() {
 }
 
 #[test]
+fn operator_search_dn_wraps() {
+    // Corpus `search-dn-001` under `VimState` defaults
+    // (case-sensitive): `?foo` from 29 lands on 17, then `dn`
+    // repeats backward and wrapscan wraps to the match at 29 —
+    // past the cursor. The reversed operator range used to panic
+    // in register routing (`OpRange::is_large`, #229); Vim 9.1
+    // (probed) deletes the ordered span [17, 29) instead.
+    let mut s = st("start Foo middle foo FOO end foo");
+    s.set_cursor(29);
+    s.feed("?foo<CR>");
+    assert_eq!(s.cursor(), 17);
+    s.feed("dn");
+    assert_eq!(s.text(), "start Foo middle foo");
+    assert_eq!(s.cursor(), 17);
+    assert_eq!(
+        s.registers().get(RegisterName::Unnamed).unwrap().text,
+        "foo FOO end "
+    );
+
+    // Forward wrap is symmetric: `/two` wraps to the first match,
+    // `dn` operates forward to the second.
+    let mut s = st("one two one two");
+    s.set_cursor(12);
+    s.feed("/two<CR>");
+    assert_eq!(s.cursor(), 4);
+    s.feed("dn");
+    assert_eq!(s.text(), "one two");
+    assert_eq!(s.cursor(), 4);
+    assert_eq!(
+        s.registers().get(RegisterName::Unnamed).unwrap().text,
+        "two one "
+    );
+
+    // The only match is under the cursor (the search wrapped all
+    // the way around): the operator does nothing.
+    let mut s = st("xx foo yy");
+    s.set_cursor(3);
+    s.feed("/foo<CR>");
+    assert_eq!(s.cursor(), 3);
+    s.feed("dn");
+    assert_eq!(s.text(), "xx foo yy");
+    assert_eq!(s.cursor(), 3);
+}
+
+#[test]
 fn ex_sequences_and_effects() {
     let mut s = st("foo bar foo\nfoo baz");
     let fx = s.feed(":%s/foo/qux/g<CR>");
