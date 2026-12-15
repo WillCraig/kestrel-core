@@ -267,6 +267,17 @@ pub enum VimEffect {
         /// subdirectory).
         raw: String,
     },
+    /// `gx` — open the URL under the cursor (#740, following the
+    /// `gf` precedent of #531). The engine never opens anything
+    /// itself: it extracts the `scheme://…` span at the cursor and
+    /// the shell opens the result in a browser (reporting its own
+    /// failure when no handler exists).
+    OpenUrl {
+        /// The URL exactly as written under the cursor (any
+        /// surrounding quotes/brackets and trailing sentence
+        /// punctuation excluded).
+        url: String,
+    },
     /// `:bd[elete]` — delete a buffer (#532). The target is carried
     /// verbatim for the shell, which owns the buffer list: `range`
     /// is the leading buffer-number address (`:2bd`, `:%bd`), `name`
@@ -4794,6 +4805,35 @@ impl VimState {
         }
     }
 
+    /// `gx` (#740): open the URL or file under the cursor, like
+    /// Vim/netrw. A `scheme://…` span at the cursor emits
+    /// [`VimEffect::OpenUrl`]; otherwise a file-like name (one
+    /// containing `.` or `/`, as in `Day1.java` or `src/Day1.java`)
+    /// reuses [`VimEffect::OpenFile`] exactly like `gf`, resolved
+    /// the same way. Anything else (a plain word, punctuation, an
+    /// empty buffer) is a no-op message, never a silent swallow and
+    /// never a bogus open. The shell performs the actual open.
+    fn do_gx(&mut self) {
+        self.count = None;
+        if let Some(url) = url_at_cursor(&self.text, self.cursor) {
+            self.effects.push(VimEffect::OpenUrl { url });
+            return;
+        }
+        match filename_at_cursor(&self.text, self.cursor) {
+            Some(raw) if looks_like_file_for_gx(&raw) => {
+                let path = resolve_open_file_path(
+                    &raw,
+                    self.filename.as_deref(),
+                    self.workspace_root.as_deref(),
+                );
+                self.effects.push(VimEffect::OpenFile { path, raw });
+            }
+            _ => self
+                .effects
+                .push(VimEffect::Message("No URL or file under cursor".into())),
+        }
+    }
+
     fn dispatch_g_normal(&mut self, key: Key) {
         self.pending_g = false;
         let Key::Char(c) = key else {
@@ -4838,6 +4878,14 @@ impl VimState {
                 // pending (`dgf`) this arm is skipped and the
                 // fallthrough below cancels, as before.
                 self.do_gf();
+                return;
+            }
+            'x' if self.pending_operator.is_none() => {
+                // `gx`: open the URL or file under the cursor
+                // (#740). Not an operator motion — with an operator
+                // pending (`dgx`) this arm is skipped and the
+                // fallthrough below cancels, like `dgf`.
+                self.do_gx();
                 return;
             }
             'j' => {
@@ -5322,6 +5370,13 @@ impl VimState {
                         // file under the cursor (#531, like `gq`).
                         self.exit_visual();
                         self.do_gf();
+                    }
+                    'x' => {
+                        // Visual `gx`: leave Visual and open the
+                        // URL or file under the cursor (#740, like
+                        // `gf`).
+                        self.exit_visual();
+                        self.do_gx();
                     }
                     'c' if self.options.commentary => {
                         self.do_visual_commentary();
@@ -8345,6 +8400,88 @@ fn filename_at_cursor(text: &str, cursor: usize) -> Option<String> {
     }
 }
 
+/// Whether `c` may appear inside a URL span for `gx` (#740):
+/// anything except whitespace, quotes and brackets — the span
+/// stop set Vim/netrw uses, so `(https://example.com)` and
+/// `"https://example.com"` yield the bare URL. Sentence
+/// punctuation at the end of the span is trimmed separately in
+/// [`url_at_cursor`].
+fn is_url_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+}
+
+/// The URL at `cursor` (char offset) for `gx` (#740): the maximal
+/// run of [`is_url_char`] around the cursor, trimmed of trailing
+/// sentence punctuation (`. , ; : ! ?`), from which a
+/// `scheme://…` URL is cut. The scheme is the run of scheme
+/// characters (`https`, `file`, `ftp`, … — any
+/// letter-led `[A-Za-z0-9+.-]` run) ending at the first `://`,
+/// so a prefix glued to the span (`url=https://…`) does not
+/// leak in, and the cursor must sit at or after the scheme
+/// start. Returns `None` when the cursor is not on a URL
+/// character or the span holds no `://` with a valid scheme and
+/// a non-empty rest.
+fn url_at_cursor(text: &str, cursor: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let cur = *chars.get(cursor)?;
+    if !is_url_char(cur) {
+        return None;
+    }
+    let mut start = cursor;
+    while start > 0 && is_url_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = cursor + 1;
+    while end < chars.len() && is_url_char(chars[end]) {
+        end += 1;
+    }
+    while end > start && matches!(chars[end - 1], '.' | ',' | ';' | ':' | '!' | '?') {
+        end -= 1;
+    }
+    // First `://` in the span.
+    let mut delim = None;
+    let mut i = start;
+    while i + 2 < end {
+        if chars[i] == ':' && chars[i + 1] == '/' && chars[i + 2] == '/' {
+            delim = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let delim = delim?;
+    // The scheme is the scheme-character run ending at `://`.
+    let mut scheme_start = delim;
+    while scheme_start > start {
+        let c = chars[scheme_start - 1];
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            break;
+        }
+        scheme_start -= 1;
+    }
+    if scheme_start == delim || !chars[scheme_start].is_ascii_alphabetic() {
+        return None;
+    }
+    // Something must follow `://`, and the cursor must be on the
+    // URL itself (at or after the scheme start).
+    if end <= delim + 3 || cursor < scheme_start {
+        return None;
+    }
+    Some(chars[scheme_start..end].iter().collect())
+}
+
+/// Whether a `gx` file-name token looks like a file rather than a
+/// plain word (#740): it must carry a `.` or a `/` (`Day1.java`,
+/// `src/Day1.java`, `../shared/Input.java`) and at least one
+/// alphanumeric, so plain words, `.`/`..` and `/` alone are the
+/// no-op message instead of a bogus open.
+fn looks_like_file_for_gx(raw: &str) -> bool {
+    (raw.contains('.') || raw.contains('/')) && raw.chars().any(|c| c.is_alphanumeric())
+}
+
 /// Lexically normalises a `/`-separated path: empty and `.`
 /// segments drop, `..` pops the previous segment (never above
 /// the root of an absolute path; a leading `..` of a relative
@@ -10282,6 +10419,137 @@ mod tests {
             vec![VimEffect::OpenFile {
                 path: "Main.java".to_string(),
                 raw: "Main.java".to_string(),
+            }]
+        );
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn gx_opens_https_url_mid_span() {
+        // Issue #740: `gx` with the cursor in the middle of an
+        // `https://…` span emits the whole URL as an OpenUrl
+        // effect (previously: silence).
+        let mut s = st("go https://example.com/day1 end");
+        s.feed("w");
+        s.feed("10l");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+        assert_eq!(s.text(), "go https://example.com/day1 end");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn gx_url_span_stops_at_brackets_and_sentence_punctuation() {
+        // Quotes/brackets delimit the span and a trailing `.`
+        // is sentence punctuation, not part of the URL.
+        let mut s = st("(https://example.com/day1)");
+        s.feed("l");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+        let mut s = st("see https://example.com/day1.");
+        s.feed("w");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+        // `file://` is a URL scheme too, not an OpenFile.
+        let mut s = st("file:///tmp/Day1.java");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "file:///tmp/Day1.java".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gx_opens_file_under_cursor_like_gf() {
+        // Issue #740: `gx` on a file name reuses the `gf`
+        // OpenFile channel, resolved against the current file's
+        // directory the same way.
+        let mut s = st("see Day1.java here");
+        s.set_filename("/aoc/src/Main.java");
+        s.feed("w");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenFile {
+                path: "/aoc/src/Day1.java".to_string(),
+                raw: "Day1.java".to_string(),
+            }]
+        );
+        assert_eq!(s.text(), "see Day1.java here");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn gx_on_plain_word_is_a_noop_message() {
+        // A plain word is neither a URL nor a file-like name:
+        // no open effect, just the no-op message (and nothing
+        // changes). Punctuation and an empty buffer agree.
+        let mut s = st("hello world");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::Message(
+                "No URL or file under cursor".to_string()
+            )]
+        );
+        assert_eq!(s.text(), "hello world");
+        assert_eq!(s.cursor(), 0);
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        let mut s = st("hello (world)");
+        s.feed("f(");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::Message(
+                "No URL or file under cursor".to_string()
+            )]
+        );
+        let mut s = st("");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::Message(
+                "No URL or file under cursor".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn gx_is_not_an_operator_motion_and_count_works() {
+        // `dgx` cancels (no deletion, no OpenUrl), like `dgf`…
+        let mut s = st("go https://example.com/day1 end");
+        s.feed("w");
+        let effects = s.feed("dgx");
+        assert_eq!(s.text(), "go https://example.com/day1 end");
+        assert!(effects.is_empty(), "got {effects:?}");
+        // …and a count is accepted, like `2gF`.
+        assert_eq!(
+            s.feed("2gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gx_in_visual_exits_visual_and_opens() {
+        let mut s = st("go https://example.com/day1 end");
+        s.feed("w");
+        s.feed("v");
+        assert_eq!(s.mode(), crate::Mode::Visual);
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
             }]
         );
         assert_eq!(s.mode(), crate::Mode::Normal);
