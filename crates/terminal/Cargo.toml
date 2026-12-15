@@ -8,7 +8,14 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# VT/ANSI state machine (Apache-2.0 OR MIT, alacritty/vte). Permissive-only
+# per LICENSING.md; we own all grid/style semantics above it.
+vte = "0.15"
 
+[dev-dependencies]
+# Property tests for parser/grid invariants (MIT OR Apache-2.0).
+# Version/features mirror kestrel-vim so Cargo unifies one proptest.
+proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
