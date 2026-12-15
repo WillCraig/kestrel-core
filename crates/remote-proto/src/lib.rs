@@ -224,6 +224,8 @@ mod tests {
             args: vec!["build".into()],
             cwd: None,
             env: vec![],
+            stdin: None,
+            timeout_ms: None,
         };
         let bytes = encode(&req);
         assert!(decode::<Request>(&bytes[..3]).unwrap().is_none());
@@ -267,6 +269,17 @@ mod tests {
         let exec: &[u8] = br#"{"type":"exec","id":1,"program":"ls","args":[],"cwd":null}"#;
         let req: Request = serde_json::from_slice(exec).unwrap();
         assert_eq!(req.id(), 1);
+        // Exec without the AoC stdin/timeout fields (a pre-#100 peer)
+        // decodes as EOF stdin with no deadline.
+        match &req {
+            Request::Exec {
+                stdin, timeout_ms, ..
+            } => {
+                assert_eq!(*stdin, None);
+                assert_eq!(*timeout_ms, None);
+            }
+            other => panic!("expected Exec, got {other:?}"),
+        }
         let err: &[u8] = br#"{"type":"error","id":2,"message":"boom"}"#;
         let resp: Response = serde_json::from_slice(err).unwrap();
         assert_eq!(
