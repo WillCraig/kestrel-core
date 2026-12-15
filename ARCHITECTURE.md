@@ -560,6 +560,18 @@ a host running **`kestrel-remote`** (macOS or Linux).
   (`tasks/parse_problems_recorded_256kib`, `tasks/feed_problems_streaming_256kib`
   in `crates/bench/budgets.toml`); the terminal grid's own clickable-link
   detection remains the fallback for free-form output.
+- **Structured test results (`kestrel-tasks::test_results`, issue #316):**
+  `parse_junit_xml` (hand-rolled, total: malformed reports are a typed
+  `JUnitXmlError`, fuzzed `junit_xml` target) turns
+  `build/test-results/test/TEST-*.xml` into per-suite `TestResult`s
+  (passed/failed/error/skipped, duration, failure message/type/stack
+  anchored at the first non-framework frame), and
+  `parse_gradle_console_tests` reads the same shape off
+  `Class > method() PASSED|FAILED|SKIPPED` console events, enriching
+  `FAILED` lines from the printed exception/frames. Failing results
+  convert to the same `Problem`s the console matcher emits, so the
+  test list and problems panel agree. Bench-gated
+  (`tasks/parse_junit_xml_200_cases`, `tasks/parse_gradle_console_200_cases`).
 - **End to end:** the daemon side is `ExecManager` (issue #15, PR #76) behind
   the negotiated `exec` capability; a full remote build is
   `Hello` → `Exec` (compile) → `Output`… → `Exit 0` → `Exec` (run) → `Exit`,

@@ -54,7 +54,7 @@ mod transport;
 pub use backoff::{Backoff, BackoffPolicy};
 pub use bootstrap::{
     daemon_path, daemon_start_command, detect_host, ensure_daemon, BootstrapConfig,
-    BootstrappedDaemon,
+    BootstrappedDaemon, DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT,
 };
 pub use channel::{CommandOutput, DaemonChannel, FrameStream};
 pub use config::{ConnectionConfig, Identity, IdentityKind, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT};
