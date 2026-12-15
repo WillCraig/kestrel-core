@@ -917,7 +917,7 @@ impl VimState {
         let new_mid_count = new_lines.len() - prefix - suffix;
         let line_delta = new_mid_count as i64 - (old_mid_end - prefix) as i64;
         let last_old_line = old_lines.len() - 1;
-        for (_, mark) in marks.iter_mut() {
+        for mark in marks.values_mut() {
             let (line, col) = *mark;
             let line = line.min(last_old_line);
             let mapped = if line < prefix {
