@@ -271,8 +271,10 @@ struct EditorState {
     /// [`kestrel_editor_push_problems_json`] measures problem
     /// columns against. `None` until the shell names the file.
     filename: Option<String>,
-    /// Effects of the most recent Vim feed, awaiting drain via
-    /// `kestrel_editor_vim_effects` (#306).
+    /// Undrained effects of Vim feeds, awaiting drain via
+    /// `kestrel_editor_vim_effects` (#306). Feeds append (issue
+    /// #730) — replacing would destroy a pending `:w` Write effect
+    /// whenever the shell fed another key before draining.
     vim_effects: Vec<VimEffect>,
     /// Char range of the current IME composition, if any.
     marked: Option<Range<usize>>,
@@ -2581,7 +2583,7 @@ fn vim_feed_state(state: &mut EditorState, notation: &str) -> KestrelStatus {
         let unconsumed = bridge.last_unconsumed_key();
         (effects, unconsumed)
     };
-    state.vim_effects = effects;
+    state.vim_effects.extend(effects);
     if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
@@ -2916,7 +2918,7 @@ fn vim_feed_at_impl(ed: *mut KestrelEditor, notation: *const c_char, at_ms: u64)
     let effects = bridge.feed_at(&mut state.editor, &notation, at_ms);
     // Unconsumed-key signal (#352), as in `vim_feed_impl`.
     let unconsumed = bridge.last_unconsumed_key();
-    state.vim_effects = effects;
+    state.vim_effects.extend(effects);
     if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
@@ -4371,8 +4373,9 @@ pub unsafe extern "C" fn kestrel_editor_vim_load_shipped_ideavimrc(
     guard_status(|| vim_load_shipped_ideavimrc_impl(ed, out))
 }
 
-/// Drains the effects of the most recent [`kestrel_editor_vim_feed`]
-/// as a JSON array (the same shape as `kestrel_vim_feed`'s out
+/// Drains the effects accumulated from Vim feeds since the last
+/// drain (feeds append, issue #730) as a JSON array (the same shape
+/// as `kestrel_vim_feed`'s out
 /// parameter: `{"kind":"command","id":…}`, `{"kind":"message",…}`,
 /// `{"kind":"write",…}`, `{"kind":"quit"}`, …) and clears them, so
 /// a second call returns `[]`. This is how the shell learns the
@@ -8477,6 +8480,33 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
             let drained = take_ffi_string(&out);
             assert!(drained.contains("vim.showRegisters"), "{drained}");
+
+            // Issue #730: a later feed must not destroy undrained
+            // effects from an earlier one (a pending :w Write effect
+            // would never reach the shell). feed/feed_at append to
+            // the retained queue like poll_at; drain is the take().
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":bd<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"l".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c":registers<CR>".as_ptr(), 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c"l".as_ptr(), 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                drained.contains("buffer.close") && drained.contains("vim.showRegisters"),
+                "undrained effects must survive later feeds: {drained}"
+            );
 
             // Disabling clears any undrained effects.
             assert_eq!(

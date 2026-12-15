@@ -1547,8 +1547,9 @@ enum KestrelStatus kestrel_editor_vim_load_shipped_ideavimrc(struct KestrelEdito
                                                              struct KestrelString *out);
 
 /**
- * Drains the effects of the most recent [`kestrel_editor_vim_feed`]
- * as a JSON array (the same shape as `kestrel_vim_feed`'s out
+ * Drains the effects accumulated from Vim feeds since the last
+ * drain (feeds append, issue #730) as a JSON array (the same shape
+ * as `kestrel_vim_feed`'s out
  * parameter: `{"kind":"command","id":…}`, `{"kind":"message",…}`,
  * `{"kind":"write",…}`, `{"kind":"quit"}`, …) and clears them, so
  * a second call returns `[]`. This is how the shell learns the
