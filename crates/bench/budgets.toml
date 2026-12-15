@@ -95,3 +95,21 @@ max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see m
 name = "render/encode_60_line_viewport"
 # Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
 max_ns_per_iter = 500000
+
+# Full parallel scan (with ignore rules) of a generated tree with
+# 100_000 files / 101_100 entries; one iteration is one whole scan.
+# Measured locally at ~277ms when added (issue #17 PR), so this cap
+# leaves several-x headroom for GitHub-hosted runner variance while
+# still catching a catastrophic (e.g. accidentally quadratic)
+# regression. The on-device budget (M-series iPad) is <1s to first
+# paint for a 100 MB file.
+[[bench]]
+name = "project/scan_100k_files"
+max_ns_per_iter = 2_000_000_000
+
+# Incremental rescan of one 100-file directory inside the same tree:
+# the work a filesystem event should cost, orders of magnitude below
+# a full scan. Measured locally at ~1.4ms when added.
+[[bench]]
+name = "project/rescan_one_dir_100_files"
+max_ns_per_iter = 100_000_000

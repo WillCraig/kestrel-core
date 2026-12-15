@@ -1,8 +1,13 @@
+use std::path::Path;
+
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
-use kestrel_bench::{mixed_width_lines, sample_text};
+use kestrel_bench::{
+    generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_text,
+};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_project::{FileTree, ScanOptions};
 use kestrel_render::encode::{
     decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
 };
@@ -498,6 +503,36 @@ fn render_benches(c: &mut Criterion) {
     });
 }
 
+fn project_benches(c: &mut Criterion) {
+    // Generated once, outside the timed loops: 100 top-level dirs x
+    // 10 subdirs x 100 files = 100_000 files (101_100 entries with
+    // directories and the root).
+    let root = generated_tree_root("scan-100k");
+    let total = generate_file_tree(&root, 100, 10, 100);
+    assert_eq!(total, 100_000);
+    let options = ScanOptions {
+        respect_global_gitignore: false,
+        respect_parent_ignores: false,
+        ..ScanOptions::default()
+    };
+
+    let mut group = c.benchmark_group("project");
+    group.bench_function("scan_100k_files", |b| {
+        b.iter(|| FileTree::scan(black_box(&root), &options).unwrap())
+    });
+
+    let mut tree = FileTree::scan(&root, &options).unwrap();
+    group.bench_function("rescan_one_dir_100_files", |b| {
+        b.iter(|| {
+            tree.rescan_dir(black_box(Path::new("dir_000/sub_000")), &options)
+                .unwrap()
+        })
+    });
+    group.finish();
+
+    remove_generated_tree(&root);
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -508,6 +543,7 @@ criterion_group!(
     layout_benches,
     editor_benches,
     undo_benches,
-    render_benches
+    render_benches,
+    project_benches
 );
 criterion_main!(benches);
