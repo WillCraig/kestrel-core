@@ -55,10 +55,17 @@ impl CommentString {
     /// Parses a `commentstring` value at the first `%s`. A value
     /// without `%s` is treated as a bare prefix with the placeholder
     /// appended after one blank (`"//"` → `"// %s"`), matching how
-    /// editors repair a missing placeholder; empty input yields the
-    /// `// %s` default.
+    /// editors repair a missing placeholder. Empty input is an
+    /// *inactive* commentstring (no marker, no suffix): languages
+    /// without comments (JSON, #533) derive `""` from their file
+    /// name, and toggling is a no-op for them.
     pub fn parse(raw: &str) -> Self {
-        let raw = if raw.is_empty() { "// %s" } else { raw };
+        if raw.is_empty() {
+            return Self {
+                prefix: String::new(),
+                suffix: String::new(),
+            };
+        }
         match raw.find("%s") {
             Some(at) => Self {
                 prefix: raw[..at].to_string(),
@@ -308,9 +315,10 @@ mod tests {
         assert_eq!(c.prefix, "/* ");
         assert_eq!(c.suffix, " */");
         assert_eq!(c.marker(), "/*");
-        // Missing placeholder is repaired; empty input defaults.
+        // Missing placeholder is repaired; empty input is
+        // inactive (#533), not the `//` default.
         assert_eq!(CommentString::parse("//").prefix, "// ");
-        assert_eq!(CommentString::parse("").prefix, "// ");
+        assert_eq!(CommentString::parse("").prefix, "");
         assert_eq!(CommentString::parse("%s").marker(), "");
     }
 
@@ -387,5 +395,12 @@ mod tests {
         assert!(!out.changed);
         assert_eq!(out.text, "int x;");
         assert_eq!(out.cursor, 3);
+        // Empty input parses inactive too (JSON derivation, #533),
+        // not as the `// %s` default.
+        let empty = CommentString::parse("");
+        assert_eq!(empty.marker(), "");
+        let out = toggle_comment("int x;", 3, 0, 0, &empty);
+        assert!(!out.changed);
+        assert_eq!(out.text, "int x;");
     }
 }
