@@ -141,45 +141,108 @@ pub fn detect_line_endings(text: &str) -> LineEnding {
 /// treated as UTF-8. The heuristic is biased towards ASCII: BOM-less
 /// UTF-16 full of non-ASCII text may be misread as UTF-8 (lossily), which
 /// is the standard trade-off of BOM-less UTF-16 detection.
+///
+/// The design decision (issue #113) for the inherently ambiguous corner —
+/// a short sample whose bytes are simultaneously valid UTF-8-with-NULs
+/// and ASCII UTF-16, e.g. `a\0b\0…` — is to prefer the UTF-16 reading
+/// (alternating NULs in a text file overwhelmingly mean UTF-16 in
+/// practice) but flag it: such detections are reported with
+/// [`LoadMetadata::encoding_low_confidence`] set on loaded buffers, so
+/// the shell can warn or offer a retry as UTF-8. A single pair (`a\0`)
+/// carries no evidence either way and stays UTF-8.
 pub fn detect_encoding(sample: &[u8]) -> Encoding {
     detect_encoding_and_bom(sample).0
 }
 
-fn detect_encoding_and_bom(sample: &[u8]) -> (Encoding, usize) {
+/// `(encoding, bom_len, low_confidence)`: the confidence flag is only set
+/// for BOM-less heuristic detections on weak evidence (see
+/// [`heuristic_utf16`]); BOM detections are authoritative.
+fn detect_encoding_and_bom(sample: &[u8]) -> (Encoding, usize, bool) {
     if sample.starts_with(&[0xFF, 0xFE]) {
-        (Encoding::Utf16Le, 2)
+        (Encoding::Utf16Le, 2, false)
     } else if sample.starts_with(&[0xFE, 0xFF]) {
-        (Encoding::Utf16Be, 2)
+        (Encoding::Utf16Be, 2, false)
     } else if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        (Encoding::Utf8, 3)
+        (Encoding::Utf8, 3, false)
     } else {
-        (heuristic_utf16(sample).unwrap_or(Encoding::Utf8), 0)
+        match heuristic_utf16(sample) {
+            Some(m) => (m.encoding, 0, m.low_confidence),
+            None => (Encoding::Utf8, 0, false),
+        }
     }
 }
 
-fn heuristic_utf16(sample: &[u8]) -> Option<Encoding> {
+struct HeuristicMatch {
+    encoding: Encoding,
+    low_confidence: bool,
+}
+
+/// BOM-less UTF-16 heuristic over the first byte pairs of the sample.
+///
+/// Two evidence tiers per byte order (little-endian shown):
+///
+/// - **Perfect**: at least 2 pairs and *every* pair has a non-NUL low byte
+///   and a NUL high byte. This is what makes a tiny 4-byte UTF-16LE file
+///   (`a\0b\0`) detectable at all.
+/// - **Strong**: at least 4 pairs, at least half the high bytes are NUL,
+///   strictly more than the opposite side, and at least one pair has a
+///   non-NUL low byte (so an all-NUL blob matches neither order).
+///
+/// A detection is **low confidence** unless it is perfect over at least
+/// 16 pairs: short samples and non-perfect patterns are exactly where
+/// UTF-8-with-NULs bytes are indistinguishable from UTF-16, so loaded
+/// buffers surface the flag (`LoadMetadata::encoding_low_confidence`)
+/// for the shell to warn or retry as UTF-8.
+fn heuristic_utf16(sample: &[u8]) -> Option<HeuristicMatch> {
     let pairs = (sample.len() / 2).min(1024);
-    if pairs < 4 {
+    if pairs < 2 {
         return None;
     }
     let mut le_zeros = 0usize; // NUL in the odd (high) byte -> little-endian
     let mut be_zeros = 0usize; // NUL in the even (high) byte -> big-endian
+    let mut le_hits = 0usize; // odd == 0 && even != 0
+    let mut be_hits = 0usize; // even == 0 && odd != 0
     for i in 0..pairs {
-        if sample[2 * i + 1] == 0 {
+        let even = sample[2 * i];
+        let odd = sample[2 * i + 1];
+        if odd == 0 {
             le_zeros += 1;
+            if even != 0 {
+                le_hits += 1;
+            }
         }
-        if sample[2 * i] == 0 {
+        if even == 0 {
             be_zeros += 1;
+            if odd != 0 {
+                be_hits += 1;
+            }
         }
     }
-    let pairs = pairs as u64;
-    if le_zeros as u64 * 2 >= pairs && (le_zeros as u64) > be_zeros as u64 {
-        Some(Encoding::Utf16Le)
-    } else if be_zeros as u64 * 2 >= pairs && (be_zeros as u64) > le_zeros as u64 {
-        Some(Encoding::Utf16Be)
-    } else {
-        None
+    /// Classify one byte order; `Some(low_confidence)` on a match.
+    fn direction(pairs: usize, zeros: usize, opposite_zeros: usize, hits: usize) -> Option<bool> {
+        let perfect = hits == pairs;
+        if perfect {
+            Some(pairs < 16)
+        } else if pairs >= 4 && zeros * 2 >= pairs && zeros > opposite_zeros && hits > 0 {
+            Some(true)
+        } else {
+            None
+        }
     }
+    // Both orders perfect is impossible for pairs >= 1 (it would require
+    // every byte to be both NUL and non-NUL), and both orders strong is
+    // impossible under the strict `zeros > opposite_zeros` comparison.
+    direction(pairs, le_zeros, be_zeros, le_hits)
+        .map(|low_confidence| HeuristicMatch {
+            encoding: Encoding::Utf16Le,
+            low_confidence,
+        })
+        .or_else(|| {
+            direction(pairs, be_zeros, le_zeros, be_hits).map(|low_confidence| HeuristicMatch {
+                encoding: Encoding::Utf16Be,
+                low_confidence,
+            })
+        })
 }
 
 /// Which regions of a large file get syntax highlighting.
@@ -304,6 +367,12 @@ pub struct LoadMetadata {
     /// Whether the source started with a BOM (stripped from the rope,
     /// restored by [`Buffer::write_to`]).
     pub had_bom: bool,
+    /// Whether the encoding was chosen by the BOM-less UTF-16 heuristic
+    /// on weak evidence (short sample or imperfect NUL pattern), where
+    /// the same bytes could be UTF-8 with NULs. Always `false` for BOM
+    /// detections, plain UTF-8, and `from_text` buffers. The shell can
+    /// warn and offer a retry as UTF-8 when this is set.
+    pub encoding_low_confidence: bool,
     /// Line ending counts over the decoded text.
     pub line_ending_counts: LineEndingCounts,
     /// U+FFFD substitutions made for invalid input bytes.
@@ -321,6 +390,7 @@ impl Default for LoadMetadata {
         Self {
             encoding: Encoding::Utf8,
             had_bom: false,
+            encoding_low_confidence: false,
             line_ending_counts: LineEndingCounts::default(),
             replacement_count: 0,
             source_bytes: 0,
@@ -707,9 +777,10 @@ impl Buffer {
             }
         }
 
-        let (encoding, bom_len) = detect_encoding_and_bom(&sample);
+        let (encoding, bom_len, low_confidence) = detect_encoding_and_bom(&sample);
         buffer.meta.encoding = encoding;
         buffer.meta.had_bom = bom_len > 0;
+        buffer.meta.encoding_low_confidence = low_confidence;
         let mut decoder = match encoding {
             Encoding::Utf8 => Decoder::Utf8(Utf8Decoder::default()),
             Encoding::Utf16Le => Decoder::Utf16(Utf16Decoder::new(false)),
@@ -1073,6 +1144,107 @@ mod tests {
             )),
             Encoding::Utf16Be
         );
+    }
+
+    #[test]
+    fn tiny_utf16_without_bom_detected_on_perfect_evidence() {
+        // Corpus (#113): a 4-byte BOM-less UTF-16LE "ab" was previously
+        // read as UTF-8 "a\0b\0" because the heuristic demanded >= 4
+        // pairs. Two perfect pairs are now enough to detect, flagged
+        // low-confidence because the same bytes could be UTF-8 with NULs.
+        for big_endian in [false, true] {
+            let bytes = utf16_bytes("ab", big_endian, false);
+            assert_eq!(bytes.len(), 4);
+            let b = load_bytes(&bytes);
+            assert_eq!(b.text(), "ab", "big_endian={big_endian}");
+            assert_eq!(
+                b.encoding(),
+                if big_endian {
+                    Encoding::Utf16Be
+                } else {
+                    Encoding::Utf16Le
+                }
+            );
+            assert!(b.load_metadata().encoding_low_confidence);
+            assert_eq!(b.to_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn single_pair_sample_stays_utf8() {
+        // Corpus (#113): one pair (`a\0`) is indistinguishable from UTF-8
+        // `a` followed by a NUL; no heuristic match fires.
+        assert_eq!(detect_encoding(&[b'a', 0]), Encoding::Utf8);
+        let b = load_bytes(&[b'a', 0]);
+        assert_eq!(b.text(), "a\0");
+        assert!(!b.load_metadata().encoding_low_confidence);
+    }
+
+    #[test]
+    fn utf8_with_nuls_is_ambiguous_and_flagged_low_confidence() {
+        // Corpus (#113): these bytes are simultaneously UTF-8 with NULs
+        // and perfect UTF-16LE ASCII — no detector can tell them apart.
+        // The decided behaviour is to take the UTF-16 reading but flag
+        // it low-confidence so the shell can warn / retry as UTF-8.
+        let bytes = b"a\0b\0c\0d\0e\0f\0g\0h\0";
+        let b = load_bytes(bytes);
+        assert_eq!(b.encoding(), Encoding::Utf16Le);
+        assert_eq!(b.text(), "abcdefgh");
+        assert!(b.load_metadata().encoding_low_confidence);
+    }
+
+    #[test]
+    fn utf16_heuristic_confidence_tiers() {
+        // Perfect pattern over >= 16 pairs: trusted silently.
+        let long_ascii = utf16_bytes("hello world, this is long enough", false, false);
+        let b = load_bytes(&long_ascii);
+        assert_eq!(b.encoding(), Encoding::Utf16Le);
+        assert!(!b.load_metadata().encoding_low_confidence);
+
+        // BOM detections are authoritative, never low-confidence — even
+        // for a 2-char file.
+        let bommed = utf16_bytes("ab", false, true);
+        let b = load_bytes(&bommed);
+        assert_eq!(b.encoding(), Encoding::Utf16Le);
+        assert!(!b.load_metadata().encoding_low_confidence);
+
+        // Strong but imperfect (some high bytes non-NUL): detected, but
+        // flagged. "aébc" in UTF-16LE: é = U+00E9 -> bytes E9 00 (still a
+        // LE hit); use U+0100 pairs to break perfection instead.
+        let mut mixed = utf16_bytes("abcdef", false, false);
+        // Turn two high bytes non-NUL (units become U+0162/U+0165-ish);
+        // 4 of 6 pairs still have NUL high bytes, above the opposite side.
+        mixed[3] = 0x01;
+        mixed[9] = 0x01;
+        let b = load_bytes(&mixed);
+        assert_eq!(b.encoding(), Encoding::Utf16Le);
+        assert!(b.load_metadata().encoding_low_confidence);
+    }
+
+    #[test]
+    fn utf16_non_ascii_heavy_without_bom_falls_back_to_utf8() {
+        // Corpus (#113): CJK code units have no NUL bytes, so the
+        // ASCII-biased heuristic cannot see this as UTF-16. It falls back
+        // to UTF-8 (lossily) rather than guessing — BOM-less non-ASCII
+        // UTF-16 needs a BOM, documented trade-off.
+        let bytes = utf16_bytes("中文中文", false, false);
+        assert_eq!(detect_encoding(&bytes), Encoding::Utf8);
+        let b = load_bytes(&bytes);
+        assert_eq!(b.encoding(), Encoding::Utf8);
+        assert!(!b.load_metadata().encoding_low_confidence);
+    }
+
+    #[test]
+    fn utf8_nuls_past_the_sample_do_not_trigger_utf16() {
+        // Corpus (#113): NULs appearing only after the 2 KiB detection
+        // sample must not flip a UTF-8 file to UTF-16.
+        let mut text = "a".repeat(SAMPLE_SIZE + 64);
+        text.push('\0');
+        text.push_str("tail");
+        let b = load_bytes(text.as_bytes());
+        assert_eq!(b.encoding(), Encoding::Utf8);
+        assert_eq!(b.text(), text);
+        assert!(!b.load_metadata().encoding_low_confidence);
     }
 
     #[test]

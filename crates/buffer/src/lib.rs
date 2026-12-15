@@ -286,6 +286,35 @@ mod tests {
     }
 
     #[test]
+    fn line_breaks_follow_ropey_cr_lines_semantics() {
+        // Characterizes the line indexing `Buffer` exposes today. The
+        // workspace enables ropey's `cr_lines` but not `unicode_lines`, so
+        // only LF, CRLF (one break) and CR end a line, and a trailing break
+        // still starts a final empty line. VT, FF, NEL, LS and PS are
+        // ordinary characters. Pinned by the `rope_edits` fuzz target
+        // (issue #31), whose model must agree exactly; the minimized fuzz
+        // input is fuzz/corpus/rope_edits/seed-007.
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[""]),
+            ("a\n", &["a\n", ""]),
+            ("a\r\nb", &["a\r\n", "b"]),
+            ("a\rb", &["a\r", "b"]),
+            ("a\u{b}b", &["a\u{b}b"]),
+            ("a\u{c}b", &["a\u{c}b"]),
+            ("a\u{85}b", &["a\u{85}b"]),
+            ("a\u{2028}b", &["a\u{2028}b"]),
+            ("a\u{2029}b", &["a\u{2029}b"]),
+        ];
+        for (text, expected_lines) in cases {
+            let buffer = Buffer::from_text(text);
+            assert_eq!(buffer.line_count(), expected_lines.len(), "{text:?}");
+            for (idx, expected) in expected_lines.iter().enumerate() {
+                assert_eq!(buffer.line(idx), *expected, "{text:?} line {idx}");
+            }
+        }
+    }
+
+    #[test]
     fn line_clamps_out_of_range_index_to_last_line() {
         // Regression (#107): line(99) used to panic inside ropey. The
         // index module clamps, so the read accessor clamps too.

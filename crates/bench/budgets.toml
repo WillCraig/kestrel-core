@@ -84,7 +84,7 @@ max_ns_per_iter = 25000000 # measured 950µs
 
 [[bench]]
 name = "workloads/fuzzy_search_50k_paths"
-max_ns_per_iter = 100000000 # measured 9.37ms
+max_ns_per_iter = 100000000 # measured 9.37ms originally; ~22.9ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~25.2ms)
 
 [[bench]]
 name = "workloads/log_search_10mb"
@@ -241,7 +241,7 @@ max_ns_per_iter = 50_000_000 # measured ~4.41 ms
 
 [[bench]]
 name = "search/fuzzy_10k_paths"
-max_ns_per_iter = 10_000_000 # measured ~1.11 ms
+max_ns_per_iter = 10_000_000 # measured ~1.11 ms originally; ~1.33ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~1.70ms)
 
 # Remote SSH client (issue #16), measured 2026-12-15, criterion
 # sample-size 30, linux x86_64 workstation.
@@ -487,3 +487,35 @@ name = "terminal/ingest_10mb_cargo_output"
 # One iteration ingests ~10 MB of cargo build output into the styled grid.
 # Measured 118ms (~81 MiB/s) on a linux x86_64 VM (see PR #86).
 max_ns_per_iter = 2_000_000_000
+
+[[bench]]
+name = "fs/fakefs_write_read_4k"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "fs/fakefs_read_dir_1000"
+max_ns_per_iter = 10000000
+
+[[bench]]
+name = "fs/localfs_write_atomic_64k"
+max_ns_per_iter = 25000000
+
+[[bench]]
+name = "fs/localfs_read_64k"
+max_ns_per_iter = 5000000
+
+[[bench]]
+name = "text/column_mapping_mixed_line"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "text/display_columns_100k_mixed_lines"
+max_ns_per_iter = 500000000
+
+[[bench]]
+name = "render/decode_60_line_viewport"
+max_ns_per_iter = 500000
+frame_path = true
+
+# Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
+# Whole-file loads are not frame-path work.

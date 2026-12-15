@@ -28,6 +28,7 @@ kestrel-commands = { path = "../crates/commands" }
 kestrel-capi = { path = "../crates/capi" }
 kestrel-tasks = { path = "../crates/tasks" }
 kestrel-terminal = { path = "../crates/terminal" }
+serde = "1"
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -166,5 +167,23 @@ path = "fuzz_targets/parse_tasks_file.rs"
 [[bin]]
 name = "terminal"
 path = "fuzz_targets/terminal.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rope_edits"
+path = "fuzz_targets/rope_edits.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lsp_decode"
+path = "fuzz_targets/lsp_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "remote_decode"
+path = "fuzz_targets/remote_decode.rs"
 test = false
 doc = false

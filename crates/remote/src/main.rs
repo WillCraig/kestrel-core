@@ -18,11 +18,26 @@ use std::time::Duration;
 
 use kestrel_remote::pty::PtyManager;
 use kestrel_remote::{handle, VERSION};
-use kestrel_remote_proto::{decode, encode, Request, Response};
+use kestrel_remote_proto::{decode, encode, try_encode, ErrorCode, Request, Response};
 
 /// Frames the PTY output channel holds before session threads block
 /// (backpressure; see `pty` module docs).
 const PTY_OUTPUT_QUEUE_CAPACITY: usize = 64;
+
+/// Frames one response for stdout. Payloads like file contents and
+/// streamed output (including PTY output) are unbounded; never emit a
+/// frame the client cannot decode. An oversized response fails here as
+/// a terminal `Error` for its request instead.
+fn frame_response(resp: &Response) -> Vec<u8> {
+    match try_encode(resp) {
+        Ok(frame) => frame,
+        Err(e) => encode(&Response::Error {
+            id: resp.id(),
+            code: ErrorCode::Internal,
+            message: format!("response too large to frame: {e}"),
+        }),
+    }
+}
 /// How long shutdown waits for session threads to report their terminal
 /// frames and the forwarder to flush before exiting anyway (a grandchild
 /// holding a PTY slave open must not hang the daemon forever).
@@ -56,7 +71,7 @@ fn serve_stdio() -> io::Result<()> {
         // forwarder.
         while let Ok(resp) = pty_rx.recv() {
             let mut out = forwarder_stdout.lock().unwrap();
-            if out.write_all(&encode(&resp)).is_err() || out.flush().is_err() {
+            if out.write_all(&frame_response(&resp)).is_err() || out.flush().is_err() {
                 break;
             }
         }
@@ -88,7 +103,7 @@ fn serve_stdio() -> io::Result<()> {
                             let mut out = stdout.lock().unwrap();
                             let mut write_failed = false;
                             for resp in handle(&req) {
-                                if out.write_all(&encode(&resp)).is_err() {
+                                if out.write_all(&frame_response(&resp)).is_err() {
                                     write_failed = true;
                                     break;
                                 }

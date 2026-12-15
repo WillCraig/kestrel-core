@@ -84,9 +84,24 @@ Budgets are enforced, not aspirational:
    search). Results go to the job summary.
 3. **On-device numbers:** keystroke-to-pixel, scroll frame time and startup are measured on a real
    iPad with os_signpost and Instruments and recorded per release; CI cannot measure these.
-4. Overriding the gate needs a written justification in the PR and Will's approval.
+4. Overriding the gate needs the `bench-gate-override` label, a `bench-gate justification: <reason>`
+   line in the PR body, and Will's approval. The workflow enforces label + justification; branch
+   protection enforces the approval. An override is bannered in the job summary, never silent.
 
-Until the gate lands (tracked in the backlog), CI runs a bench smoke proving every bench compiles and runs once.
+The gate itself is the `bench-gate` binary in `kestrel-bench` (`crates/bench/src/gate.rs`, wrapped by
+`scripts/bench-gate`), driven by `.github/workflows/bench.yml` on a single `ubuntu-latest` job so
+base and head are measured on the same class of runner. "Noise-adjusted" means a >5% mean move only
+fails when the lower bound of the change computed from the two 95% confidence intervals is itself
+over 5% *and* proven past a >25% noise-adjusted bound *and* a 1 ms/iteration absolute floor; moves that don't clear that bar are reported
+as noise (mere interval non-overlap is not enough — sequential-run drift on a shared runner produces
+borderline +5% point estimates with tight within-run intervals and no code change behind them, and
+sub-microsecond benches drift 5–10% between runs while remaining irrelevant to the 8 ms frame
+budget; the absolute budgets still catch catastrophic moves there).
+New, removed, and not-yet-run benches are warnings, so budget entries can land ahead of their bench
+(parallel PRs union `budgets.toml`; unknown fields and duplicate names are tolerated, strictest
+budget wins). The gate runs a self-test with a deliberately slowed bench on every run
+(`bench-gate --self-test`) to prove it trips. CI also still runs a bench smoke proving every bench
+compiles and runs once.
 
 ## Crate map
 
@@ -114,6 +129,20 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
+
+### Filesystem abstraction (`kestrel-project::fs`)
+
+One rooted async `Fs` trait fronts local storage, security-scoped folders and
+remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
+`rename`, `remove`, `watch`. Paths resolve under the backend root; `..` or
+symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
+byte-exact (line endings never normalised; existing permissions preserved).
+`LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
+snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
+API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+watch events) so every behaviour is testable without touching disk. The trait
+uses boxed futures and needs no async runtime; `block_on` drives it from
+synchronous callers.
 
 ### Project search (`kestrel-search::project`)
 
@@ -362,6 +391,21 @@ a host running **`kestrel-remote`** (macOS or Linux).
 
 Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
 an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
+
+### Language-server registry (`kestrel-lsp::registry`)
+
+`ServerRegistry::builtin()` is the single source of truth for launching servers remotely: one
+definition per launch language (C and C++ share `clangd`; Python prefers `basedpyright-langserver`,
+falling back to `pyright-langserver`; Blood is an unavailable TBD slot whose launch plan is `None`).
+A definition carries command candidates, default args (`--stdio` where the server needs it), root
+markers, `initializationOptions`, and its `workspace/configuration` section. Root detection walks
+from the file's directory to the nearest marker ancestor, then the nearest `.git` ancestor, then
+the starting directory (single-file mode); the existence probe is injected so the same walk runs
+against the remote filesystem. Launch plans take `kestrel-settings` per-language overrides: a
+configured command takes its configured args verbatim, extra configured args append to the
+defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
+intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
+60s window and then give up, and a run stable for 60s resets the budget.
 
 ## Large files
 
