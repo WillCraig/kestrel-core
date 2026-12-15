@@ -184,8 +184,8 @@ pub fn selection_range(
     to_eol: bool,
 ) -> VisualSelection {
     let chars = to_chars(text);
-    let anchor = clamp_normal_cursor(chars.len(), anchor);
-    let head = clamp_normal_cursor(chars.len(), head);
+    let anchor = clamp_normal_cursor(&chars, anchor);
+    let head = clamp_normal_cursor(&chars, head);
     match kind {
         VisualKind::Char => {
             let (lo, hi) = (anchor.min(head), anchor.max(head));
@@ -315,7 +315,7 @@ pub fn apply_visual_operator(
             let top_line = line_of(&chars, sel.ranges[0].start.min(chars.len()));
             let ls = lines.get(top_line).map_or(0, |r| r.0);
             let cursor = clamp_normal_cursor(
-                chars.len(),
+                &chars,
                 (ls + sel.block_left)
                     .min(lines[top_line].1.max(ls + sel.block_left).min(chars.len())),
             );
@@ -368,7 +368,7 @@ pub fn apply_visual_operator(
             }
             VisualOutcome {
                 text: chars.iter().collect(),
-                cursor: clamp_normal_cursor(chars.len(), sel.ranges[0].start),
+                cursor: clamp_normal_cursor(&chars, sel.ranges[0].start),
                 content: None,
                 enter_insert: false,
                 changed,
@@ -383,7 +383,7 @@ pub fn apply_visual_operator(
             }
             VisualOutcome {
                 text: chars.iter().collect(),
-                cursor: clamp_normal_cursor(chars.len(), sel.ranges[0].start),
+                cursor: clamp_normal_cursor(&chars, sel.ranges[0].start),
                 content: None,
                 enter_insert: false,
                 changed,
