@@ -26,11 +26,8 @@ use proptest::prelude::*;
 const DOC_TOKENS: &[&str] = &["foo", "bar ", "x=1\n", "\t", "é", "(", "\"q\""];
 
 fn doc_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(
-        prop::sample::select(DOC_TOKENS.iter().copied().collect::<Vec<_>>()),
-        0..8,
-    )
-    .prop_map(|ts| ts.join(""))
+    prop::collection::vec(prop::sample::select(DOC_TOKENS.to_vec()), 0..8)
+        .prop_map(|ts| ts.join(""))
 }
 
 fn feed_strategy() -> impl Strategy<Value = &'static str> {
@@ -153,10 +150,14 @@ fn assert_ffi_invariants(ed: *mut KestrelEditor, ctx: &str) -> Result<(), TestCa
 }
 
 fn check_status(status: KestrelStatus, ctx: &str) -> Result<(), TestCaseError> {
+    // `Unconsumed` is the documented vim-feed outcome when the
+    // engine does not consume the last key (e.g. an insert-mode
+    // control key) — the shell falls back to plain editing for it.
     prop_assert!(
         status == KestrelStatus::Ok
             || status == KestrelStatus::InvalidArgument
-            || status == KestrelStatus::NullString,
+            || status == KestrelStatus::NullString
+            || status == KestrelStatus::Unconsumed,
         "{}: unexpected status {:?} (Panic/OutOfRange would be a bug)",
         ctx,
         status

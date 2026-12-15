@@ -25,19 +25,13 @@ use proptest::prelude::*;
 const ALPHABET: &[char] = &['a', 'b', ' ', 'x', 'é', '\n', '\t', 'e', '€'];
 
 fn small_text_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(
-        prop::sample::select(ALPHABET.iter().copied().collect::<Vec<_>>()),
-        0..24,
-    )
-    .prop_map(|cs| cs.into_iter().collect())
+    prop::collection::vec(prop::sample::select(ALPHABET.to_vec()), 0..24)
+        .prop_map(|cs| cs.into_iter().collect())
 }
 
 fn insert_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(
-        prop::sample::select(ALPHABET.iter().copied().collect::<Vec<_>>()),
-        0..5,
-    )
-    .prop_map(|cs| cs.into_iter().collect())
+    prop::collection::vec(prop::sample::select(ALPHABET.to_vec()), 0..5)
+        .prop_map(|cs| cs.into_iter().collect())
 }
 
 #[derive(Debug, Clone)]

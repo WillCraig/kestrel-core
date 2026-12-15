@@ -30,14 +30,8 @@ const DOC_TOKENS: &[&str] = &[
 
 fn doc_strategy() -> impl Strategy<Value = String> {
     (
-        prop::collection::vec(
-            prop::sample::select(DOC_TOKENS.iter().copied().collect::<Vec<_>>()),
-            0..10,
-        ),
-        prop::collection::vec(
-            prop::sample::select(DOC_TOKENS.iter().copied().collect::<Vec<_>>()),
-            0..10,
-        ),
+        prop::collection::vec(prop::sample::select(DOC_TOKENS.to_vec()), 0..10),
+        prop::collection::vec(prop::sample::select(DOC_TOKENS.to_vec()), 0..10),
     )
         .prop_map(|(a, b)| format!("{}\n{}", a.join(""), b.join("")))
 }
