@@ -514,7 +514,12 @@ a host running **`kestrel-remote`** (macOS or Linux).
 - **Multiplexing:** every message carries a request `id`; streamed responses (`Output`, `PtyOutput`,
   `LspData`, watch/search events) reference the opening request's id and end with exactly one terminal
   `Exit` or `Error` for that id. Cancellation via `Cancel { id, target }` (acked under its own id; the
-  target stream ends `Error { code: cancelled }`).
+  target stream ends `Error { code: cancelled }`). When the connection itself dies no further
+  frames can arrive: the shell (which owns the socket) reports the loss and the core terminates
+  locally — `kestrel_remote_connection_lost` synthesizes one terminal `Error { code: io }` per
+  pending id and clears the pending set, and `TaskRunner::connection_lost` /
+  `kestrel_task_runner_connection_lost` finishes an in-flight run as `Failed(Io)` (issues #401/#402),
+  so iPad sleep mid-run never leaves a spinner or a wedged runner.
 - **Exec semantics:** `Exec` carries `program`, `args`, optional `cwd`, and `env` entries layered
   over the daemon's inherited environment. Output streams as tagged `Output` frames (byte order
   preserved per stream), ending with `Exit { code }` — a child killed by a signal reports
