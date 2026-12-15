@@ -512,9 +512,21 @@ impl Repository {
     }
 
     pub(crate) fn load_index_state(&self) -> Result<gix::index::State, GitError> {
-        let index = self.inner().index_or_empty()?;
-        let state: &gix::index::State = &index;
-        Ok(state.clone())
+        // Read the index fresh from disk on every operation instead
+        // of using gix's shared snapshot (`index_or_empty`): the
+        // snapshot's staleness check can miss our own atomic rename
+        // when it lands in the same mtime tick with the same file
+        // size (the common case for a same-paths index rewrite),
+        // which would silently resurrect the pre-write index for the
+        // next operation on this handle. Staging/committing is a
+        // cold path; correctness beats the saved decode.
+        match self.inner().open_index() {
+            Ok(file) => Ok((*file).clone()),
+            Err(_err) if !self.inner().index_path().exists() => {
+                Ok(gix::index::State::new(self.inner().object_hash()))
+            }
+            Err(err) => Err(GitError::Index(Box::new(err))),
+        }
     }
 
     pub(crate) fn write_blob(&self, bytes: &[u8]) -> Result<gix::hash::ObjectId, GitError> {
