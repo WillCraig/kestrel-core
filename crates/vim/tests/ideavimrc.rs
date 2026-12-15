@@ -1699,6 +1699,56 @@ fn gq_operator_formats_via_lsp_command() {
 }
 
 #[test]
+fn visual_case_operators_and_gw_format() {
+    // Issue #621: Visual `gu`/`gU`/`g~` were silent no-ops (the
+    // pending-`g` visual handler only knew `gq`), and `gw` was
+    // swallowed so following keys (`i`, `p`) leaked into the buffer
+    // as edits. Vim: visual g-case operators case-change the
+    // selection; `gw{motion}` formats like `gq`.
+    let mut s = shipped("FOO BAR");
+    s.feed("viwgu");
+    assert_eq!(s.text(), "foo BAR", "visual gu lowercases the selection");
+    assert_eq!(s.mode(), Mode::Normal, "visual gu exits Visual");
+
+    let mut s = shipped("foo bar");
+    s.feed("viwgU");
+    assert_eq!(s.text(), "FOO bar");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = shipped("fOO");
+    s.feed("vllg~");
+    assert_eq!(s.text(), "Foo", "visual g~ toggles case");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // The g-prefix forms repeat as one undo step like the plain ones.
+    let mut s = shipped("FOO");
+    s.feed("viwgu");
+    s.feed("u");
+    assert_eq!(s.text(), "FOO");
+
+    // `gw` formats exactly like `gq` (#529/#564): no leaked letters.
+    let mut s = shipped("one two three");
+    let fx = s.feed("gwip");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.text(), "one two three", "no leaked motion characters");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = shipped("l1\nl2\nl3");
+    assert_eq!(
+        commands(&s.feed("gww")),
+        vec!["lsp.format"],
+        "gw doubles like gqq"
+    );
+
+    // Visual `gw` formats the selection and returns to Normal.
+    let mut s = shipped("one two three");
+    let fx = s.feed("viwgw");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.mode(), Mode::Normal);
+    assert_eq!(s.text(), "one two three");
+}
+
+#[test]
 fn sentence_motions_through_state() {
     // Issue #522: `(` and `)` were silent no-ops (the `is`/`as`
     // text objects existed, the motions did not).
