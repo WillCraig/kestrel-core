@@ -59,7 +59,9 @@
 //! reloads the shipped default.
 //! [`kestrel_editor_vim_feed_at`] / [`kestrel_editor_vim_poll_at`] carry
 //! the shell's monotonic clock for `timeoutlen` expiry, and
-//! [`kestrel_editor_vim_set_filename`] supplies the commentstring
+//! [`kestrel_editor_set_filename`] names the file (issue #662;
+//! the Vim export [`kestrel_editor_vim_set_filename`] shares the
+//! same editor-owned store) and supplies the commentstring
 //! derivation input (issue #307), and the viewport setters
 //! [`kestrel_editor_vim_set_page_lines`] /
 //! [`kestrel_editor_vim_set_viewport_top`] /
@@ -204,7 +206,7 @@ use kestrel_buffer::{Buffer, Encoding, LineEnding, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{
     Editor, EditorCommand, ExternalChange, FindError, FindOptions,
-    HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
+    HighlightSpan as EditorHighlightSpan, SavedFingerprint, Selection, SelectionSet, Viewport,
 };
 use kestrel_project::fs::{block_on, Fs, FsErrorKind, LocalFs};
 use kestrel_remote_proto::{Response, Stream};
@@ -262,6 +264,13 @@ struct EditorState {
     events: VecDeque<KestrelEvent>,
     /// Live Vim bridge when Vim mode is enabled (issue #205).
     vim: Option<VimBridge>,
+    /// Buffer filename supplied by the shell
+    /// ([`kestrel_editor_set_filename`], issue #662), independent of
+    /// the Vim bridge: it survives Vim off/on toggles, seeds the
+    /// bridge when Vim is enabled, and is what
+    /// [`kestrel_editor_push_problems_json`] measures problem
+    /// columns against. `None` until the shell names the file.
+    filename: Option<String>,
     /// Effects of the most recent Vim feed, awaiting drain via
     /// `kestrel_editor_vim_effects` (#306).
     vim_effects: Vec<VimEffect>,
@@ -308,6 +317,15 @@ struct EditorState {
     /// Buffer text changed since `syntax_language` highlights were
     /// computed (or they never were); the next frame refreshes them.
     highlights_dirty: bool,
+    /// Fingerprint of the buffer at the last
+    /// [`kestrel_editor_save_bytes`] capture (issue #642). The shell
+    /// writes those bytes asynchronously and then calls
+    /// [`kestrel_editor_mark_saved`]; the mark only adopts the live
+    /// buffer as saved while it still matches this capture, so an
+    /// edit landing between capture and mark is never falsely
+    /// clean. Cleared when a mark adopts, on reseed, and after a
+    /// successful `save_to_path`; `None` until the first capture.
+    pending_save: Option<SavedFingerprint>,
 }
 
 impl Drop for EditorState {
@@ -1844,6 +1862,7 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             editor,
             events: VecDeque::new(),
             vim: None,
+            filename: None,
             vim_effects: Vec::new(),
             marked: None,
             frame_blob: Vec::new(),
@@ -1859,6 +1878,7 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             syntax_head_version: None,
             syntax_cache_version: None,
             highlights_dirty: false,
+            pending_save: None,
         },
     }))
 }
@@ -2191,10 +2211,18 @@ fn save_bytes_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> Kestrel
     }
     // SAFETY: caller guarantees `out` is writable for one KestrelString.
     unsafe { *out = KestrelString::EMPTY };
-    // SAFETY: null handle is reported by state_ref, not dereferenced.
-    let Ok(state) = (unsafe { state_ref(ed) }) else {
+    // SAFETY: the handle allocation is a `Box` created by
+    // `editor_handle` and every export takes the same handle on the
+    // creating thread, so a captured `*const` may mutate through
+    // `cast_mut` exactly like the `*mut` exports do; a null handle is
+    // reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed.cast_mut()) }) else {
         return KestrelStatus::NullHandle;
     };
+    // Record exactly what is being captured (issue #642): the
+    // matching `mark_saved` may only adopt this content, never an
+    // edit that lands while the shell writes these bytes out.
+    state.pending_save = Some(state.editor.current_fingerprint());
     let bytes = state.editor.buffer().to_bytes();
     // SAFETY: `out` checked non-null above and writable per the contract.
     unsafe { *out = owned_string(&bytes) };
@@ -2215,8 +2243,10 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     };
     // A reseed ends any IME composition (its range belongs to the old
     // text); the Vim bridge, if enabled, reseeds its snapshot from
-    // the editor on the next feed.
+    // the editor on the next feed. A pending save capture belongs to
+    // the old text too (issue #642) and must not gate later marks.
     state.marked = None;
+    state.pending_save = None;
     if state.editor.reseed(buffer) {
         state.push_buffer_changed();
     }
@@ -2250,6 +2280,18 @@ fn mark_saved_impl(ed: *mut KestrelEditor) -> KestrelStatus {
     let Ok(state) = (unsafe { state_mut(ed) }) else {
         return KestrelStatus::NullHandle;
     };
+    // Issue #642: when save_bytes captured a pending save, the mark
+    // adopts only if the live buffer still matches that capture.
+    // A mismatch means an edit landed while the shell wrote the
+    // captured bytes — they are NOT what is on disk for the live
+    // buffer, so stay dirty (and keep the capture) until the shell
+    // recaptures. With no capture, keep the unconditional form.
+    if let Some(pending) = state.pending_save {
+        if !state.editor.current_fingerprint().matches_content(&pending) {
+            return KestrelStatus::Ok;
+        }
+        state.pending_save = None;
+    }
     state.editor.mark_saved();
     KestrelStatus::Ok
 }
@@ -2373,6 +2415,9 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
         return KestrelStatus::IoError;
     }
     state.editor.mark_saved();
+    // The bytes just written are the live buffer's, synchronously:
+    // any earlier save_bytes capture is superseded (issue #642).
+    state.pending_save = None;
     KestrelStatus::Ok
 }
 
@@ -2440,6 +2485,12 @@ fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
             // jj, smartcase, plugin gates), not Vim defaults. The
             // shell can replace it via `kestrel_editor_vim_load_ideavimrc`.
             bridge.vim_mut().load_shipped_ideavimrc();
+            // A filename named while Vim was off (issue #662) seeds
+            // the fresh bridge: commentstring/shiftwidth derivation
+            // and `%` must not depend on the shell's enable order.
+            if let Some(filename) = state.filename.clone() {
+                bridge.vim_mut().set_filename(filename);
+            }
             bridge.sync_display_options(&mut state.editor);
             state.vim = Some(bridge);
         }
@@ -2896,7 +2947,7 @@ fn vim_poll_at_impl(ed: *mut KestrelEditor, at_ms: u64) -> KestrelStatus {
     KestrelStatus::Ok
 }
 
-fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> KestrelStatus {
+fn editor_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
         return KestrelStatus::NullHandle;
@@ -2909,11 +2960,19 @@ fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> Kestrel
         return KestrelStatus::InvalidUtf8;
     };
     let name = valid.to_owned();
-    let Some(bridge) = state.vim.as_mut() else {
-        return KestrelStatus::InvalidArgument;
-    };
-    bridge.vim_mut().set_filename(name);
+    state.filename = Some(name.clone());
+    if let Some(bridge) = state.vim.as_mut() {
+        bridge.vim_mut().set_filename(name);
+    }
     KestrelStatus::Ok
+}
+
+fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> KestrelStatus {
+    // The filename lives on the editor (issue #662), not only on
+    // the Vim bridge, so the Vim export shares the plain setter:
+    // it also succeeds with Vim disabled, and the stored name is
+    // applied to the bridge when Vim is later enabled.
+    editor_set_filename_impl(ed, name)
 }
 
 fn vim_set_workspace_root_impl(ed: *mut KestrelEditor, root: *const c_char) -> KestrelStatus {
@@ -3396,6 +3455,68 @@ pub unsafe extern "C" fn kestrel_editor_set_selection_line_col(
     })
 }
 
+/// The reverse of [`caret_offset_utf16_for_line_col`] (issue #663):
+/// the 1-based line and 1-based char column of a UTF-16 offset
+/// (clamped/snapped like the buffer index, so an offset past the
+/// end reports the document end and a mid-surrogate-pair offset
+/// snaps down to its owning char). An offset exactly at a line
+/// start reports that line at column 1.
+fn caret_line_col_for_offset_utf16(buffer: &Buffer, offset_utf16: usize) -> (usize, usize) {
+    let char_offset = buffer.utf16_to_char(offset_utf16);
+    let point = buffer.char_to_point(char_offset);
+    let col = char_offset - buffer.line_start_char(point.line) + 1;
+    (point.line + 1, col)
+}
+
+/// Writes the 1-based line and 1-based char column of the UTF-16
+/// offset `offset_utf16` to `out_line` / `out_col` (issue #663):
+/// the reverse of [`kestrel_editor_offset_utf16_for_line_col`] /
+/// [`kestrel_editor_set_selection_line_col`], in the same units
+/// task [`Problem`](kestrel_tasks::Problem) coordinates and the
+/// forward jump use, so the two directions round-trip. This is
+/// what the shell needs for a status-bar `Ln N, Col M` readout
+/// and for the caret line [`kestrel_tasks_run_plan_json`] takes,
+/// without fetching the whole document to count lines itself.
+/// Out-of-range offsets clamp to the document per the buffer
+/// index. Both outs are zeroed on entry; a null out reports
+/// [`KestrelStatus::InvalidArgument`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and both outs
+/// writable for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_line_col_for_offset_utf16(
+    ed: *const KestrelEditor,
+    offset_utf16: usize,
+    out_line: *mut usize,
+    out_col: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        if !out_line.is_null() {
+            // SAFETY: caller guarantees a non-null out is writable.
+            unsafe { *out_line = 0 };
+        }
+        if !out_col.is_null() {
+            // SAFETY: caller guarantees a non-null out is writable.
+            unsafe { *out_col = 0 };
+        }
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        let Ok(state) = (unsafe { state_ref(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        if out_line.is_null() || out_col.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        let (line, col) = caret_line_col_for_offset_utf16(state.editor.buffer(), offset_utf16);
+        // SAFETY: checked non-null above and writable per the contract.
+        unsafe {
+            *out_line = line;
+            *out_col = col;
+        }
+        KestrelStatus::Ok
+    })
+}
+
 /// Parses one runner-shaped problem object back into a [`Problem`]
 /// for [`EditorState::push_problems`]. Returns `None` on any
 /// malformed field (the whole push then refuses). `kind`/`code`/
@@ -3452,8 +3573,9 @@ fn problem_from_value(value: &serde_json::Value) -> Option<Problem> {
 /// [`EditorState::push_problems`]): path resolved root-relative,
 /// 1-based line/char-column converted to 0-based line + UTF-16
 /// column — measured against this editor's buffer when the
-/// resolved path matches the editor's Vim filename, else the
-/// char-column fallback. Drain with
+/// resolved path matches the editor's filename
+/// ([`kestrel_editor_set_filename`]), else the char-column
+/// fallback. Drain with
 /// [`kestrel_editor_next_event`]. Malformed JSON (not an array, a
 /// bad severity/coordinate) is `InvalidArgument` and queues
 /// nothing.
@@ -3500,13 +3622,18 @@ pub unsafe extern "C" fn kestrel_editor_push_problems_json(
             }
         }
         // Measure columns against this editor's buffer only when the
-        // resolved path names this editor's file (its Vim filename).
+        // resolved path names this editor's file. The stored editor
+        // filename (issue #662) is authoritative so measurement
+        // works with Vim off too; the bridge's name is the fallback
+        // for a name set some other way.
         let buffer = state.editor.snapshot();
-        let filename = state
-            .vim
-            .as_ref()
-            .and_then(|bridge| bridge.vim().filename())
-            .map(str::to_string);
+        let filename = state.filename.clone().or_else(|| {
+            state
+                .vim
+                .as_ref()
+                .and_then(|bridge| bridge.vim().filename())
+                .map(str::to_string)
+        });
         let buffer_for = |path: &str| -> Option<Buffer> {
             let name = filename.as_deref()?;
             let suffix = format!("/{path}");
@@ -3630,7 +3757,10 @@ pub unsafe extern "C" fn kestrel_editor_is_dirty(
 /// (issue #450): call after durably writing [`kestrel_editor_save_bytes`]
 /// output yourself. (Save-to-path does this for you.) Afterwards
 /// [`kestrel_editor_is_dirty`] reports clean until the content
-/// diverges again.
+/// diverges again. When a save capture is pending (issue #642), the
+/// mark only adopts while the live buffer still matches the captured
+/// content — an edit that landed while the shell wrote the captured
+/// bytes keeps the editor dirty instead of reading falsely clean.
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported).
@@ -4426,10 +4556,35 @@ pub unsafe extern "C" fn kestrel_editor_vim_poll_at(
     guard_status(|| vim_poll_at_impl(ed, at_ms))
 }
 
+/// Names the editor's file (issue #662): the shell calls this on
+/// open-file, with Vim on or off. The name is stored on the editor
+/// independent of the Vim bridge, so it survives Vim off/on
+/// toggles; when Vim is (or later becomes) enabled it seeds the
+/// bridge's filename (commentstring/shiftwidth derivation,
+/// commentary `gcc`/`gc`, `%`). Independently of Vim, it is what
+/// [`kestrel_editor_push_problems_json`] matches resolved problem
+/// paths against when measuring columns against this buffer.
+/// Reports [`KestrelStatus::NullString`] for a null `name` and
+/// [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any error
+/// the previously stored name (if any) is kept.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `name` must
+/// be a valid NUL-terminated string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_filename(
+    ed: *mut KestrelEditor,
+    name: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| editor_set_filename_impl(ed, name))
+}
+
 /// Sets the buffer filename on the editor's Vim engine, deriving
 /// its commentstring (used by commentary `gcc`/`gc`) from the
-/// extension (#307). Reports
-/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+/// extension (#307). Since issue #662 this shares the editor-owned
+/// store with [`kestrel_editor_set_filename`]: it succeeds with Vim
+/// disabled too, and the stored name is applied to the bridge when
+/// Vim is enabled.
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported), and `name` must
@@ -5052,6 +5207,71 @@ mod tests {
                 kestrel_editor_mark_saved(std::ptr::null_mut()),
                 KestrelStatus::NullHandle
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn mark_saved_after_interleaved_edit_stays_dirty() {
+        // Issue #642: save_bytes captures a snapshot with no
+        // bookkeeping, and mark_saved used to re-fingerprint the
+        // LIVE buffer unconditionally. When the shell writes
+        // asynchronously (capture -> write -> mark) and a keystroke
+        // lands in between, the interleaved edit was silently
+        // marked saved although disk holds the older snapshot.
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            fn paste(ed: *mut KestrelEditor, text: &std::ffi::CStr) {
+                assert_eq!(
+                    unsafe {
+                        kestrel_editor_handle_command(
+                            ed,
+                            KestrelCommand::Paste.as_i32(),
+                            text.as_ptr(),
+                        )
+                    },
+                    KestrelStatus::Ok
+                );
+            }
+            fn dirty(ed: *mut KestrelEditor) -> i32 {
+                let mut value: i32 = 99;
+                assert_eq!(
+                    unsafe { kestrel_editor_is_dirty(ed, &mut value) },
+                    KestrelStatus::Ok
+                );
+                value
+            }
+
+            // Capture the bytes the shell is about to write...
+            assert_eq!(ffi_save_bytes(ed), b"abc".to_vec());
+            // ...a keystroke lands before the write/mark completes...
+            paste(ed, c"!");
+            assert_eq!(dirty(ed), 1, "interleaved edit dirties");
+            // ...and mark_saved must not adopt the live buffer as
+            // saved: disk (when the shell finishes) holds "abc",
+            // but the buffer has moved on to "!abc".
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(
+                dirty(ed),
+                1,
+                "mark_saved must refuse the stale capture (buffer moved since save_bytes)"
+            );
+            // A fresh capture of the live buffer then marks clean.
+            assert_eq!(ffi_save_bytes(ed), b"!abc".to_vec());
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(dirty(ed), 0, "mark_saved after recapture cleans");
+
+            // Content that returns to the capture (undo) still
+            // adopts: the pending check is by content, not version.
+            assert_eq!(ffi_save_bytes(ed), b"!abc".to_vec());
+            paste(ed, c"?");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(dirty(ed), 0, "undo back to the capture cleans");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
@@ -5749,6 +5969,65 @@ mod tests {
                 kestrel_editor_set_selection_line_col(std::ptr::null_mut(), 1, 1),
                 KestrelStatus::NullHandle
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn line_col_for_offset_round_trips_and_clamps() {
+        // Issue #663: the reverse of the #512 forward jump. Same
+        // fixture: "ab\n" (UTF-16 0..3), line 2 `x😀yz` (x at 3,
+        // 😀 at 4..6, y at 6, z at 7, \n at 8), final empty line
+        // starts at 9. Columns come back in chars, not UTF-16.
+        let ed = unsafe { kestrel_editor_open(c"ab\nx\u{1F600}yz\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let line_col = |offset: usize| {
+                let (mut line, mut col) = (usize::MAX, usize::MAX);
+                let st = kestrel_editor_line_col_for_offset_utf16(ed, offset, &mut line, &mut col);
+                (st, line, col)
+            };
+            assert_eq!(line_col(0), (KestrelStatus::Ok, 1, 1));
+            assert_eq!(line_col(3), (KestrelStatus::Ok, 2, 1), "line start");
+            assert_eq!(line_col(6), (KestrelStatus::Ok, 2, 3), "char col 3 = y");
+            assert_eq!(line_col(7), (KestrelStatus::Ok, 2, 4), "char col 4 = z");
+            // Mid-surrogate offset (inside 😀 at UTF-16 4..6) snaps
+            // down to its owning char: still char col 2.
+            assert_eq!(line_col(5), (KestrelStatus::Ok, 2, 2));
+            // The terminator itself belongs to line 2, one past z;
+            // the next offset is the final line's start.
+            assert_eq!(line_col(8), (KestrelStatus::Ok, 2, 5));
+            assert_eq!(line_col(9), (KestrelStatus::Ok, 3, 1));
+            // Past EOF clamps to the document end (line 3, col 1).
+            assert_eq!(line_col(10_000), (KestrelStatus::Ok, 3, 1));
+            // Round-trip: every offset the forward jump produces
+            // for an in-range (line, col) maps back to itself.
+            for (line, col) in [(1i32, 1i32), (2, 1), (2, 2), (2, 3), (2, 4), (3, 1)] {
+                let mut off = usize::MAX;
+                assert_eq!(
+                    kestrel_editor_offset_utf16_for_line_col(ed, line, col, &mut off),
+                    KestrelStatus::Ok
+                );
+                assert_eq!(
+                    line_col(off),
+                    (KestrelStatus::Ok, line as usize, col as usize),
+                    "round trip {line}:{col}"
+                );
+            }
+            // Null outs report InvalidArgument (the non-null out is
+            // zeroed); null handle is NullHandle with outs zeroed.
+            let mut line = 7usize;
+            assert_eq!(
+                kestrel_editor_line_col_for_offset_utf16(ed, 0, &mut line, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(line, 0);
+            let mut col = 7usize;
+            assert_eq!(
+                kestrel_editor_line_col_for_offset_utf16(std::ptr::null(), 0, &mut line, &mut col),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!((line, col), (0, 0));
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
@@ -7697,9 +7976,12 @@ BUILD FAILED in 2s\n";
                 kestrel_editor_vim_poll_at(ed, 0),
                 KestrelStatus::InvalidArgument
             );
+            // Since #662 the filename is editor-owned: setting it
+            // with Vim disabled succeeds (and is applied when Vim
+            // is enabled below), instead of InvalidArgument.
             assert_eq!(
                 kestrel_editor_vim_set_filename(ed, c"script.py".as_ptr()),
-                KestrelStatus::InvalidArgument
+                KestrelStatus::Ok
             );
             assert_eq!(
                 kestrel_editor_vim_feed_at(std::ptr::null_mut(), c"gcc".as_ptr(), 0),
@@ -7745,6 +8027,81 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
             assert_eq!(ffi_editor_text(ed), "x = 1");
             assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn editor_filename_without_vim_measures_problem_columns() {
+        // #662: with Vim off the shell can still name the file, and
+        // push_problems measures the column against this buffer:
+        // line 2 is `x😀yz`, problem col 3 (chars) is `y`, whose
+        // UTF-16 column is 3 — not the char fallback's 2.
+        let ed = unsafe { kestrel_editor_open(c"ab\nx\u{1F600}yz\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_filename(ed, c"/aoc/src/main/java/Day15.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_filename(std::ptr::null_mut(), c"Day15.java".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_set_filename(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            let bad_utf8 = CString::new(vec![0xff_u8]).unwrap();
+            assert_eq!(
+                kestrel_editor_set_filename(ed, bad_utf8.as_ptr()),
+                KestrelStatus::InvalidUtf8
+            );
+            while ffi_next_event(ed).is_some() {}
+            let problems = r#"[{"severity":"error","message":"m","file":"/aoc/src/main/java/Day15.java","line":2,"col":3,"code":null,"kind":"java","context":[]}]"#;
+            assert_eq!(
+                kestrel_editor_push_problems_json(
+                    ed,
+                    CString::new(problems).unwrap().as_ptr(),
+                    c"/aoc".as_ptr(),
+                ),
+                KestrelStatus::Ok
+            );
+            let ev = ffi_next_event(ed).expect("one diagnostic");
+            assert_eq!(ev.0, KestrelEventKind::Diagnostic);
+            assert_eq!(ev.3, 1, "0-based line");
+            assert_eq!(ev.4, 3, "UTF-16 column measured against the buffer");
+            assert_eq!(ev.6, "src/main/java/Day15.java");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn editor_filename_survives_vim_toggle_for_commentary() {
+        // #662: a filename named with Vim off seeds the bridge on
+        // enable, and survives an off/on toggle — `gcc` on a
+        // Python file keeps `#` (before the fix the toggle dropped
+        // the name and gcc fell back to the `//` default).
+        let ed = unsafe { kestrel_editor_open(c"x = 1".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_filename(ed, c"script.py".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gcc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "# x = 1");
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 0), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gcc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "x = 1", "gcc still uncomments with #");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
