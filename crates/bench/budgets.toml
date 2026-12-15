@@ -310,3 +310,39 @@ max_ns_per_iter = 2000000000
 [[bench]]
 name = "syntax/highlight_viewport_50_lines"
 max_ns_per_iter = 100000000
+
+[[bench]]
+name = "git/diff_texts_100k_lines_100_edits"
+max_ns_per_iter = 20_000_000 # measured ~4.3ms
+
+[[bench]]
+name = "git/diff_lines_100k_lines_100_edits"
+max_ns_per_iter = 5_000_000 # measured ~0.41ms
+
+[[bench]]
+name = "git/rediff_window_100k_lines_1_edit"
+max_ns_per_iter = 1_000_000 # measured ~0.75us
+
+[[bench]]
+name = "vim/word_forward_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/word_forward_count10_100k_lines"
+max_ns_per_iter = 100000
+
+[[bench]]
+name = "vim/down_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/find_char_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/goto_last_line_100k_lines"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "vim/percent_count_100k_lines"
+max_ns_per_iter = 25000000

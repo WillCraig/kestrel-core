@@ -16,6 +16,7 @@ lsp-types = "0.97"
 tokio = { version = "1", default-features = false, features = ["io-util", "rt", "sync", "time"] }
 proptest = "1"
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+imara-diff = { version = "0.2", default-features = false }
 # Project search (issue #20): BurntSushi's ripgrep crates, MIT/Unlicense.
 grep-matcher = "0.1.7"
 grep-regex = "0.1.13"
