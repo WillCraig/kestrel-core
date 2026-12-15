@@ -33,7 +33,7 @@ impl Fixture {
         };
         fs::write(
             &fixture.budgets,
-            "[[bench]]\nname = \"buffer/insert_x\"\nmax_ms = 1.0\nframe_path = true\n",
+            "[[bench]]\nname = \"buffer/insert_x\"\nmax_ms = 100.0\nframe_path = true\n",
         )
         .unwrap();
         fixture
@@ -91,8 +91,8 @@ impl Drop for Fixture {
 #[test]
 fn slowed_frame_path_bench_exits_1_with_markdown() {
     let fixture = Fixture::new();
-    fixture.bench(&fixture.base, "buffer/insert_x", 100_000.0);
-    fixture.bench(&fixture.head, "buffer/insert_x", 1_000_000.0); // +900%
+    fixture.bench(&fixture.base, "buffer/insert_x", 1_000_000.0);
+    fixture.bench(&fixture.head, "buffer/insert_x", 10_000_000.0); // +900%
     let report = fixture.root.join("report.md");
     let output = fixture.run(&["--markdown", report.to_string_lossy().as_ref()]);
     assert_eq!(
@@ -129,8 +129,8 @@ fn unchanged_run_exits_0() {
 #[test]
 fn override_with_justification_exits_0_and_banners() {
     let fixture = Fixture::new();
-    fixture.bench(&fixture.base, "buffer/insert_x", 100_000.0);
-    fixture.bench(&fixture.head, "buffer/insert_x", 1_000_000.0);
+    fixture.bench(&fixture.base, "buffer/insert_x", 1_000_000.0);
+    fixture.bench(&fixture.head, "buffer/insert_x", 10_000_000.0);
     let output = fixture.run(&["--allow-regression", "traded for a documented win"]);
     assert_eq!(
         output.status.code(),

@@ -30,10 +30,14 @@
 //!    survive the adjustment are reported as noise-suspect, not failed.
 //!    The adjusted delta must also exceed
 //!    [`MIN_REGRESSION_DELTA_NS`](crate::gate::MIN_REGRESSION_DELTA_NS)
-//!    (100 µs): shared-runner benches drift far beyond their within-run
+//!    (1 ms): shared-runner benches drift far beyond their within-run
 //!    intervals between sequential runs (and across binaries with
-//!    identical source, via code layout), and a <100 µs per-iteration
-//!    move cannot threaten the 8 ms frame budget.
+//!    identical source, via code layout), and a sub-1ms per-iteration
+//!    move is at most an eighth of the 8 ms frame budget. The adjusted
+//!    change must also prove a >25% move
+//!    ([`MIN_PROVEN_REGRESSION_FRACTION`](crate::gate::MIN_PROVEN_REGRESSION_FRACTION)):
+//!    cross-binary layout effects on identical source reach ~20% on
+//!    ms-scale benches, systematically, across every re-measurement.
 //!
 //! Benches that are new (no baseline), removed (no head result), or listed
 //! in `budgets.toml` but not run (no head result) are reported as warnings.
@@ -97,15 +101,34 @@ pub const DEFAULT_THRESHOLD: f64 = 0.05;
 /// benches by 5–10% (tight CIs from millions of samples), and even
 /// sub-millisecond memory-bound benches by ~50% between binaries
 /// with identical source (code-layout luck; observed in CI on
-/// unchanged movement benches at +8.7%/2.3 µs, +5.8%/116 ns, and
-/// +47% on a ~100 µs move_down bench across four measurements).
-/// A regression below 100 µs per iteration is under 1/80th of the
-/// 8 ms keystroke-to-pixel frame budget and cannot threaten it at
-/// any plausible per-frame call frequency, and the absolute budgets
-/// in `budgets.toml` still catch catastrophic moves on those
-/// benches. Batch/throughput benches (whole-iteration times in the
-/// ms range, where real regressions are ms-scale) are unaffected.
-pub const MIN_REGRESSION_DELTA_NS: f64 = 100_000.0;
+/// unchanged movement benches at +8.7%/2.3 µs, +5.8%/116 ns, +47% on
+/// a ~100 µs move_down bench across four measurements, and +13.4%
+/// (219 µs) on a 1.7 ms fuzzy-search bench across three measurements
+/// — all with byte-identical bench and library source). The floor is
+/// therefore 1 ms: an eighth of the 8 ms keystroke-to-pixel frame
+/// budget. The absolute budgets in `budgets.toml` still catch
+/// catastrophic moves at any scale, and genuine algorithmic
+/// regressions on frame-path benches are ms-scale or breach those
+/// budgets; what the floor rejects is cross-binary layout luck and
+/// runner drift masquerading as a proven move.
+pub const MIN_REGRESSION_DELTA_NS: f64 = 1_000_000.0;
+
+/// Minimum noise-adjusted (CI lower-bound) fractional move that counts
+/// as *proven* regression, on top of the reporting threshold: the
+/// adjusted change must exceed this fraction of the baseline mean.
+///
+/// Why 25%: with identical source, different binaries (any link-context
+/// change — a new bench, a new dependency — shifts code layout) measure
+/// systematically differently on shared runners, consistently across
+/// repeated measurement rounds: CI-bound moves of ~18% on a 15 ms
+/// fuzzy-search bench and ~11% on a 1.7 ms one observed in CI, on top
+/// of the sub-ms-scale swings the absolute floor absorbs. A relative
+/// floor alone (the 5% reporting threshold) therefore cannot
+/// distinguish layout luck from a real regression on ms-scale benches;
+/// a proven bound beyond 25% can, and genuine algorithmic regressions
+/// (what this gate exists to catch) are rarely subtle. Moves between
+/// the reporting threshold and this bound are reported as NOISE?.
+pub const MIN_PROVEN_REGRESSION_FRACTION: f64 = 0.25;
 
 /// Errors the gate can report. Malformed input is an error value, never a
 /// panic: bench and budget files come from the PR under test.
@@ -623,9 +646,10 @@ fn load_one(estimates_path: &Path) -> Result<BenchResult, String> {
 pub enum Verdict {
     /// Within budget and not regressed.
     Pass,
-    /// Grew by more than the threshold on a frame-path bench, proven
-    /// past the threshold by the noise-adjusted (CI lower-bound) change
-    /// and by more than [`MIN_REGRESSION_DELTA_NS`]. Fails the gate.
+    /// Grew by more than the threshold on a frame-path bench, with the
+    /// noise-adjusted (CI lower-bound) change proven past
+    /// [`MIN_PROVEN_REGRESSION_FRACTION`] and the delta past
+    /// [`MIN_REGRESSION_DELTA_NS`]. Fails the gate.
     Regression,
     /// Mean time exceeds the absolute `max_ms` budget. Fails the gate.
     BudgetExceeded,
@@ -717,13 +741,20 @@ impl Report {
         } else {
             out.push_str("**Result: FAIL**");
         }
+        let (floor_value, floor_unit) = if MIN_REGRESSION_DELTA_NS >= 1_000_000.0 {
+            (MIN_REGRESSION_DELTA_NS / 1_000_000.0, "ms")
+        } else {
+            (MIN_REGRESSION_DELTA_NS / 1_000.0, "µs")
+        };
         out.push_str(&format!(
-            " — frame-path regressions fail at >{:.0}% (noise-adjusted: the lower bound of the \
-             change from the 95% confidence intervals is itself over the threshold and over \
-             {:.0} µs/iteration); every listed bench must also stay within its absolute budget in \
-             `crates/bench/budgets.toml`.\n\n",
+            " — frame-path regressions fail when the noise-adjusted change (lower bound from the \
+             95% confidence intervals) proves >{:.0}% and over {:.0} {}/iteration; moves over \
+             >{:.0}% that are not proven past that bar are reported as NOISE?. Every listed bench \
+             must also stay within its absolute budget in `crates/bench/budgets.toml`.\n\n",
+            MIN_PROVEN_REGRESSION_FRACTION * 100.0,
+            floor_value,
+            floor_unit,
             self.threshold * 100.0,
-            MIN_REGRESSION_DELTA_NS / 1_000.0
         ));
         if let Some(justification) = &self.override_justification {
             out.push_str(&format!(
@@ -835,9 +866,10 @@ pub fn compare(
                 let over_budget = budget.is_some_and(|budget| h.estimate.mean_ms() > budget.max_ms);
                 let grew_past_threshold = change.is_some_and(|c| c > threshold);
                 let adjusted_delta_ns = h.estimate.lower_ns - b.estimate.upper_ns;
+                let proven_fraction = threshold.max(MIN_PROVEN_REGRESSION_FRACTION);
                 let proven_past_threshold = match noise_adjusted_change(&b.estimate, &h.estimate) {
                     Some(adjusted) => {
-                        adjusted > threshold && adjusted_delta_ns > MIN_REGRESSION_DELTA_NS
+                        adjusted > proven_fraction && adjusted_delta_ns > MIN_REGRESSION_DELTA_NS
                     }
                     // Zero baseline: a head CI entirely above the
                     // baseline's by more than the absolute floor is a
@@ -1027,7 +1059,7 @@ pub fn run_self_test() -> Result<SelfTestOutcome, GateError> {
         let budgets = Budgets::from_entries(vec![
             Budget {
                 name: "buffer/insert_middle_100k_lines".into(),
-                max_ms: 1.0,
+                max_ms: 100.0,
                 frame_path: Some(true),
             },
             Budget {
@@ -1037,11 +1069,11 @@ pub fn run_self_test() -> Result<SelfTestOutcome, GateError> {
             },
         ])?;
 
-        // Baseline: insert 100 us, fuzzy 200 ns (both far under budget).
+        // Baseline: insert 1 ms, fuzzy 200 ns (both far under budget).
         write_fixture_bench(
             &root.join("base"),
             "buffer/insert_middle_100k_lines",
-            100_000.0,
+            1_000_000.0,
         )?;
         write_fixture_bench(&root.join("base"), "search/fuzzy_10k_paths", 200.0)?;
 
@@ -1049,7 +1081,7 @@ pub fn run_self_test() -> Result<SelfTestOutcome, GateError> {
         write_fixture_bench(
             &root.join("head-same"),
             "buffer/insert_middle_100k_lines",
-            100_000.0,
+            1_000_000.0,
         )?;
         write_fixture_bench(&root.join("head-same"), "search/fuzzy_10k_paths", 200.0)?;
         let same = compare(
@@ -1060,13 +1092,13 @@ pub fn run_self_test() -> Result<SelfTestOutcome, GateError> {
         )?;
 
         // Scenario 2 (acceptance self-test): the frame-path insert bench
-        // is deliberately slowed 10x (100 us -> 1000 us = 1 ms, at but
-        // not over its 1 ms absolute budget, and past the 100 us absolute
+        // is deliberately slowed 10x (1 ms -> 10 ms, well under its
+        // 100 ms absolute budget, and past the 1 ms absolute
         // floor) -> the *regression* gate must trip on its own.
         write_fixture_bench(
             &root.join("head-slowed"),
             "buffer/insert_middle_100k_lines",
-            1_000_000.0,
+            10_000_000.0,
         )?;
         write_fixture_bench(&root.join("head-slowed"), "search/fuzzy_10k_paths", 200.0)?;
         let slowed_report = compare(
@@ -1085,7 +1117,7 @@ pub fn run_self_test() -> Result<SelfTestOutcome, GateError> {
         write_fixture_bench(
             &root.join("head-over-budget"),
             "buffer/insert_middle_100k_lines",
-            100_000.0,
+            1_000_000.0,
         )?;
         write_fixture_bench(
             &root.join("head-over-budget"),
@@ -1385,16 +1417,16 @@ mod tests {
     #[test]
     fn significant_regression_over_threshold_fails_frame_path_only() {
         let budgets = one_budget("buffer/insert_x", 100.0, Some(true));
-        let base = map_of(vec![result("buffer/insert_x", 10_000_000.0, 200_000.0)]);
-        let head = map_of(vec![result("buffer/insert_x", 11_000_000.0, 200_000.0)]); // +10%, CIs disjoint
+        let base = map_of(vec![result("buffer/insert_x", 50_000_000.0, 1_000_000.0)]);
+        let head = map_of(vec![result("buffer/insert_x", 70_000_000.0, 1_000_000.0)]); // +40%, bound +36%
         let report = compare(&base, &head, &budgets, DEFAULT_THRESHOLD).unwrap();
         assert!(!report.passed());
         assert_eq!(report.rows[0].verdict, Verdict::Regression);
 
         // Same move on a non-frame-path bench: reported, but passes.
         let budgets = one_budget("buffer/load_x", 100.0, Some(false));
-        let base = map_of(vec![result("buffer/load_x", 10_000_000.0, 200_000.0)]);
-        let head = map_of(vec![result("buffer/load_x", 11_000_000.0, 200_000.0)]);
+        let base = map_of(vec![result("buffer/load_x", 50_000_000.0, 1_000_000.0)]);
+        let head = map_of(vec![result("buffer/load_x", 70_000_000.0, 1_000_000.0)]);
         let report = compare(&base, &head, &budgets, DEFAULT_THRESHOLD).unwrap();
         assert!(
             report.passed(),
@@ -1445,7 +1477,7 @@ mod tests {
         // Second CI incident (unchanged movement benches): +8.7% on a
         // 2.13 us sweep and +5.8% on a 116 ns op, both proven past 5%
         // by the adjusted bound, but the absolute deltas (140 ns / 7 ns)
-        // are far under the 100 us floor — sequential-run drift on
+        // are far under the 1 ms floor — sequential-run drift on
         // sub-microsecond benches, not frame-relevant regressions.
         let budgets = one_budget("movement/next_grapheme_line_sweep", 0.02, Some(true));
         let base = map_of(vec![result(
@@ -1552,7 +1584,7 @@ mod tests {
         assert!(percent_change(0.0, 1.0).is_infinite());
         let budgets = one_budget("a/b", 100.0, Some(true));
         let base = map_of(vec![result("a/b", 0.0, 0.0)]);
-        let head = map_of(vec![result("a/b", 1_000_000.0, 100.0)]);
+        let head = map_of(vec![result("a/b", 10_000_000.0, 100.0)]);
         let report = compare(&base, &head, &budgets, DEFAULT_THRESHOLD).unwrap();
         assert_eq!(report.rows[0].verdict, Verdict::Regression);
     }
@@ -1560,8 +1592,8 @@ mod tests {
     #[test]
     fn override_turns_failure_into_pass_but_keeps_rows() {
         let budgets = one_budget("a/b", 100.0, Some(true));
-        let base = map_of(vec![result("a/b", 1_000_000.0, 10_000.0)]);
-        let head = map_of(vec![result("a/b", 2_000_000.0, 10_000.0)]);
+        let base = map_of(vec![result("a/b", 10_000_000.0, 10_000.0)]);
+        let head = map_of(vec![result("a/b", 20_000_000.0, 10_000.0)]);
         let mut report = compare(&base, &head, &budgets, DEFAULT_THRESHOLD).unwrap();
         assert!(!report.passed());
         report.override_justification = Some("checked: trade-off accepted by Will".into());

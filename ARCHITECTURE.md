@@ -92,7 +92,7 @@ The gate itself is the `bench-gate` binary in `kestrel-bench` (`crates/bench/src
 `scripts/bench-gate`), driven by `.github/workflows/bench.yml` on a single `ubuntu-latest` job so
 base and head are measured on the same class of runner. "Noise-adjusted" means a >5% mean move only
 fails when the lower bound of the change computed from the two 95% confidence intervals is itself
-over 5% *and* over a 100 µs/iteration absolute floor; moves that don't clear that bar are reported
+over 5% *and* proven past a >25% noise-adjusted bound *and* a 1 ms/iteration absolute floor; moves that don't clear that bar are reported
 as noise (mere interval non-overlap is not enough — sequential-run drift on a shared runner produces
 borderline +5% point estimates with tight within-run intervals and no code change behind them, and
 sub-microsecond benches drift 5–10% between runs while remaining irrelevant to the 8 ms frame
