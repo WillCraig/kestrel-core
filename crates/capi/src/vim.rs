@@ -945,6 +945,28 @@ pub unsafe extern "C" fn kestrel_vim_set_page_lines(
     })
 }
 
+/// Sets the 0-based line at the top of the screen, which
+/// `H`/`M`/`L` measure from (#528). The editor shell syncs this
+/// from its frame viewport; standalone states take it from here.
+///
+/// # Safety
+/// `vim` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_set_viewport_top(
+    vim: *mut KestrelVim,
+    line: usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(vim) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        state.state.set_viewport_top(line);
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
 /// Sets the `commentstring` for `gcc`/`gc{motion}` (e.g. `"// %s"`).
 ///
 /// # Safety

@@ -1702,6 +1702,18 @@ enum KestrelStatus kestrel_editor_vim_set_filename(struct KestrelEditor *ed, con
 enum KestrelStatus kestrel_editor_vim_set_page_lines(struct KestrelEditor *ed, size_t lines);
 
 /**
+ * Sets the 0-based line at the top of the screen, which
+ * `H`/`M`/`L` measure from (#528). `kestrel_frame` syncs this
+ * (and the page height) from the shell viewport on every frame;
+ * call this to override between frames. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_viewport_top(struct KestrelEditor *ed, size_t line);
+
+/**
  * Sets the soft-wrap width in columns used by `gj`/`gk` (and the
  * shipped `<expr>` `j`/`k` mappings when `wrap` is on), from the
  * shell's viewport width. 0 (the default) means lines are not
@@ -3331,6 +3343,16 @@ enum KestrelStatus kestrel_vim_set_shiftwidth(struct KestrelVim *vim, size_t col
  * `vim` must be a live handle (or null, reported).
  */
 enum KestrelStatus kestrel_vim_set_page_lines(struct KestrelVim *vim, size_t lines);
+
+/**
+ * Sets the 0-based line at the top of the screen, which
+ * `H`/`M`/`L` measure from (#528). The editor shell syncs this
+ * from its frame viewport; standalone states take it from here.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_viewport_top(struct KestrelVim *vim, size_t line);
 
 /**
  * Sets the `commentstring` for `gcc`/`gc{motion}` (e.g. `"// %s"`).

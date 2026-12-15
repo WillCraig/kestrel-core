@@ -1364,3 +1364,52 @@ fn ctrl_w_o_equalize_and_friends() {
         assert!(specs.iter().any(|sp| sp.id == id && !sp.stub), "{id}");
     }
 }
+
+#[test]
+fn screen_motions_and_z_scroll() {
+    // Issue #528: `M` never moved (no viewport-top state), and
+    // `H`/`L` only did anything via the shipped tab remaps.
+    let text = vec!["xx"; 30].join("\n");
+
+    // Plain state (no config): H/M/L measure from the viewport.
+    let mut s = VimState::new(&text);
+    s.set_page_lines(10);
+    s.set_viewport_top(10);
+    s.set_cursor(45); // line 15
+    s.feed("H");
+    assert_eq!(s.cursor(), 30, "top line 10");
+    s.feed("M");
+    assert_eq!(s.cursor(), 45, "middle line 15");
+    s.feed("L");
+    assert_eq!(s.cursor(), 57, "bottom line 19");
+    s.feed("2H");
+    assert_eq!(s.cursor(), 33, "one below the top");
+    s.feed("2L");
+    assert_eq!(s.cursor(), 54, "one above the bottom");
+    assert!(s.jump_positions().contains(&45), "H/M/L are jumps");
+
+    // Operator form is exclusive toward the screen line.
+    let mut s = VimState::new(&text);
+    s.set_page_lines(10);
+    s.set_viewport_top(10);
+    s.set_cursor(45);
+    s.feed("dH");
+    assert_eq!(s.text().lines().count(), 25);
+    assert_eq!(s.cursor(), 30);
+
+    // zt/zz/zb reposition the viewport around the cursor line.
+    let mut s = shipped(&text);
+    s.set_cursor(45); // line 15, page height still the default 10
+    s.feed("zz");
+    assert_eq!(s.viewport_top(), 10);
+    s.feed("zt");
+    assert_eq!(s.viewport_top(), 15);
+    s.feed("zb");
+    assert_eq!(s.viewport_top(), 6);
+
+    // Under Will's shipped config `H` is the tab mapping, which
+    // still wins over the raw screen motion.
+    let mut s = shipped(&text);
+    assert_eq!(commands(&s.feed("H")), vec!["buffer.previousTab"]);
+    assert_eq!(commands(&s.feed("L")), vec!["buffer.nextTab"]);
+}

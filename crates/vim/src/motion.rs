@@ -100,6 +100,12 @@ pub enum Motion {
     ParagraphForward,
     /// `{` — to the previous empty line (paragraph backward).
     ParagraphBackward,
+    /// `H` — to the top line of the screen (viewport).
+    ScreenTop,
+    /// `M` — to the middle line of the screen (viewport).
+    ScreenMiddle,
+    /// `L` — to the bottom line of the screen (viewport).
+    ScreenBottom,
     /// `'a` — to the first non-blank of the mark's line (linewise
     /// for operators). The mark name travels with the motion;
     /// `''` is the context mark (previous jump position).
@@ -160,6 +166,9 @@ impl MotionSpec {
             | Motion::FirstNonBlank
             | Motion::ParagraphForward
             | Motion::ParagraphBackward
+            | Motion::ScreenTop
+            | Motion::ScreenMiddle
+            | Motion::ScreenBottom
             | Motion::MarkToExact(_) => MotionEffect::Exclusive,
             Motion::Down
             | Motion::Up
@@ -188,6 +197,14 @@ impl MotionSpec {
 }
 
 /// Whether an operator includes the character at the motion target.
+/// Which screen line an `H`/`M`/`L` motion targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenPos {
+    Top,
+    Middle,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionEffect {
     /// The target character is included in the operated range
@@ -245,10 +262,16 @@ pub struct LastFind {
 /// buffer is opened mid-line (see [`MotionContext::new`]); the default
 /// context assumes column 0, which is wrong for a first `j`/`k` from
 /// elsewhere in the line.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MotionContext {
     /// Column `j`/`k` preserves.
     pub goal_column: GoalColumn,
+    /// 0-based line at the top of the screen, for `H`/`M`/`L`
+    /// (synced from `VimState::set_viewport_top` and editor frames).
+    pub viewport_top: usize,
+    /// Screen height in lines, for `H`/`M`/`L` (synced from
+    /// `VimState::set_page_lines`).
+    pub page_lines: usize,
     /// The latest find for `;`/`,`, or `None` after a failed find.
     pub last_find: Option<LastFind>,
     /// Named marks by name (`a`–`z`, `A`–`Z`, `0`–`9`, `<`, `>`,
@@ -259,12 +282,26 @@ pub struct MotionContext {
     pub marks: std::collections::BTreeMap<char, (usize, usize)>,
 }
 
+impl Default for MotionContext {
+    fn default() -> Self {
+        Self {
+            goal_column: GoalColumn::default(),
+            viewport_top: 0,
+            page_lines: 10,
+            last_find: None,
+            marks: Default::default(),
+        }
+    }
+}
+
 impl MotionContext {
     /// Creates a context whose goal column is `goal_column`, with no
     /// remembered find and no marks.
     pub fn new(goal_column: GoalColumn) -> Self {
         Self {
             goal_column,
+            viewport_top: 0,
+            page_lines: 10,
             last_find: None,
             marks: std::collections::BTreeMap::new(),
         }
@@ -352,6 +389,9 @@ fn parse_body(rest: &str) -> Option<Motion> {
         ";" => Some(Motion::RepeatFind),
         "," => Some(Motion::RepeatFindReverse),
         "%" => Some(Motion::Percent),
+        "H" => Some(Motion::ScreenTop),
+        "M" => Some(Motion::ScreenMiddle),
+        "L" => Some(Motion::ScreenBottom),
         "}" => Some(Motion::ParagraphForward),
         "{" => Some(Motion::ParagraphBackward),
         _ => parse_find_body(rest),
@@ -1040,6 +1080,28 @@ impl<'a> Engine<'a> {
         (from > 0).then_some(0)
     }
 
+    /// `H`/`M`/`L` (#528): land on the first non-blank of the
+    /// top/middle/bottom screen line. Counts offset from the
+    /// edges (`2H` is one below the top, `2L` one above the
+    /// bottom); `M` ignores its count. Targets clamp to the
+    /// buffer's last line.
+    fn screen_motion(&self, ctx: &MotionContext, count: usize, which: ScreenPos) -> Option<usize> {
+        let height = ctx.page_lines.max(1);
+        let top = ctx.viewport_top;
+        let line = match which {
+            ScreenPos::Top => top.saturating_add(count - 1),
+            ScreenPos::Middle => top.saturating_add(height / 2),
+            ScreenPos::Bottom => top
+                .saturating_add(height - 1)
+                .saturating_sub(count - 1)
+                .max(top),
+        };
+        let last_line = self.text.bytes().filter(|&b| b == b'\n').count();
+        let line = line.min(last_line);
+        let start = self.move_down(0, line);
+        Some(self.first_nonblank_of_line(start))
+    }
+
     fn counted_paragraph(&self, count: usize, forward: bool) -> Option<usize> {
         let mut pos = self.cursor;
         for _ in 0..count {
@@ -1275,6 +1337,9 @@ impl<'a> Engine<'a> {
                 Some(n) => self.percent_line(n.get()),
                 None => self.percent_bracket(),
             },
+            Motion::ScreenTop => self.screen_motion(ctx, count, ScreenPos::Top),
+            Motion::ScreenMiddle => self.screen_motion(ctx, count, ScreenPos::Middle),
+            Motion::ScreenBottom => self.screen_motion(ctx, count, ScreenPos::Bottom),
             Motion::ParagraphForward => self.counted_paragraph(count, true),
             Motion::ParagraphBackward => self.counted_paragraph(count, false),
             Motion::MarkToLine(ch) => {
@@ -1609,6 +1674,41 @@ mod tests {
             apply_seq(text, 0, &["to", "0", ";"]),
             vec![Some(3), Some(0), Some(3)]
         );
+    }
+
+    #[test]
+    fn screen_motions() {
+        // 30 uniform lines ("xx"), line i starts at byte 3i.
+        // Default context: viewport top 0, height 10.
+        let text = vec!["xx"; 30].join("\n");
+        assert_eq!(apply_keys(&text, 45, "H"), Some(0));
+        assert_eq!(apply_keys(&text, 45, "M"), Some(15));
+        assert_eq!(apply_keys(&text, 45, "L"), Some(27));
+        // Counts offset from the edges.
+        assert_eq!(apply_keys(&text, 45, "2H"), Some(3));
+        assert_eq!(apply_keys(&text, 45, "2L"), Some(24));
+        // A scrolled viewport shifts all three targets.
+        let spec = parse_motion("H").unwrap();
+        let mut ctx = MotionContext {
+            viewport_top: 10,
+            page_lines: 10,
+            ..MotionContext::default()
+        };
+        assert_eq!(apply_motion(&text, 45, spec, &mut ctx), Some(30));
+        let spec = parse_motion("M").unwrap();
+        assert_eq!(apply_motion(&text, 45, spec, &mut ctx), Some(45));
+        let spec = parse_motion("L").unwrap();
+        assert_eq!(apply_motion(&text, 45, spec, &mut ctx), Some(57));
+        // Targets clamp at the buffer end.
+        let mut ctx = MotionContext {
+            viewport_top: 28,
+            page_lines: 10,
+            ..MotionContext::default()
+        };
+        let spec = parse_motion("L").unwrap();
+        assert_eq!(apply_motion(&text, 0, spec, &mut ctx), Some(87));
+        let spec = parse_motion("M").unwrap();
+        assert_eq!(apply_motion(&text, 0, spec, &mut ctx), Some(87));
     }
 
     #[test]

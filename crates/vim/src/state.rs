@@ -519,6 +519,9 @@ pub struct VimState {
     /// width only fills in while this is false.
     shiftwidth_explicit: bool,
     page_lines: usize,
+    /// 0-based line at the top of the screen, for `H`/`M`/`L`
+    /// and `zt`/`zz`/`zb` (#528); synced to `motion_ctx`.
+    viewport_top: usize,
     visual: Option<VisualState>,
     last_visual: Option<LastVisual>,
     count: Option<usize>,
@@ -714,6 +717,7 @@ impl VimState {
             shiftwidth: 8,
             shiftwidth_explicit: false,
             page_lines: 10,
+            viewport_top: 0,
             visual: None,
             last_visual: None,
             count: None,
@@ -1223,6 +1227,21 @@ impl VimState {
 
     pub fn set_page_lines(&mut self, n: usize) {
         self.page_lines = n.max(2);
+        self.motion_ctx.page_lines = self.page_lines;
+    }
+
+    /// Sets the 0-based line at the top of the screen, which
+    /// `H`/`M`/`L` measure from (#528). The editor shell syncs
+    /// this (and the page height) from its frame viewport; the
+    /// standalone path takes it from `kestrel_vim_set_viewport_top`.
+    pub fn set_viewport_top(&mut self, line: usize) {
+        self.viewport_top = line;
+        self.motion_ctx.viewport_top = line;
+    }
+
+    /// The current viewport-top line (#528).
+    pub fn viewport_top(&self) -> usize {
+        self.viewport_top
     }
 
     /// The registers (clipboard=unnamedplus lives here).
@@ -1987,9 +2006,15 @@ impl VimState {
             return;
         }
         if self.pending_z {
-            // `z{char}` (zv opens a fold): the fold model is the
-            // shell's; consume the second char without moving.
+            // `z{char}`: `zt`/`zz`/`zb` scroll the viewport
+            // (#528); anything else (zv opens a fold — the fold
+            // model is the shell's) is consumed without moving.
             self.pending_z = false;
+            if let Key::Char(c) = key {
+                if matches!(c, 't' | 'z' | 'b') {
+                    self.do_z_scroll(c);
+                }
+            }
             return;
         }
         if self.pending_gs {
@@ -4118,6 +4143,21 @@ impl VimState {
         }
     }
 
+    /// `zt`/`zz`/`zb` (#528): put the cursor line at the top /
+    /// middle / bottom of the viewport. A count offsets from the
+    /// named edge (`2zt` puts the cursor second from the top).
+    fn do_z_scroll(&mut self, c: char) {
+        let count = self.count.take().unwrap_or(1);
+        let cursor_line = line_of_char(&self.text, self.cursor);
+        let height = self.page_lines.max(1);
+        let top = match c {
+            't' => cursor_line.saturating_sub(count - 1),
+            'z' => cursor_line.saturating_sub(height / 2),
+            _ => (cursor_line + count).saturating_sub(height),
+        };
+        self.set_viewport_top(top);
+    }
+
     fn dispatch_g_normal(&mut self, key: Key) {
         self.pending_g = false;
         let Key::Char(c) = key else {
@@ -5185,6 +5225,9 @@ impl VimState {
                 Motion::FirstLine
                     | Motion::LastLine
                     | Motion::Percent
+                    | Motion::ScreenTop
+                    | Motion::ScreenMiddle
+                    | Motion::ScreenBottom
                     | Motion::MarkToLine(_)
                     | Motion::MarkToExact(_)
             ) {
@@ -7208,6 +7251,9 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::Percent => "%".into(),
         Motion::ParagraphForward => "}".into(),
         Motion::ParagraphBackward => "{".into(),
+        Motion::ScreenTop => "H".into(),
+        Motion::ScreenMiddle => "M".into(),
+        Motion::ScreenBottom => "L".into(),
         Motion::MarkToLine(c) => format!("'{}", notation_char(c)),
         Motion::MarkToExact(c) => format!("`{}", notation_char(c)),
     }
