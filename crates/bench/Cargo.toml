@@ -13,6 +13,7 @@ publish = false
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "0.8"
+kestrel-buffer = { path = "../buffer" }
 
 [dev-dependencies]
 # Used by benches/ and the lib unit test, not by the gate binary.
@@ -28,6 +29,7 @@ kestrel-render = { path = "../render" }
 kestrel-remote-proto = { path = "../remote-proto" }
 kestrel-theme = { path = "../theme" }
 kestrel-settings = { path = "../settings" }
+kestrel-remote = { path = "../remote" }
 
 [[bench]]
 name = "core"
@@ -41,9 +43,16 @@ harness = false
 name = "movement"
 harness = false
 
-
 [[bench]]
 name = "remote_proto"
+harness = false
+
+[[bench]]
+name = "remote"
+harness = false
+
+[[bench]]
+name = "workloads"
 harness = false
 
 [lints]

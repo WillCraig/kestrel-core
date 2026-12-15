@@ -130,6 +130,38 @@ compiles and runs once.
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
 
+### Project search (`kestrel-search::project`)
+
+The ripgrep-class engine behind project search (issue #20), built on the
+MIT/Unlicense `grep-searcher` / `grep-regex` / `grep-matcher` crates over the
+`ignore` walker (which honours `.gitignore`/`.ignore`, hidden rules, and never
+searches `.git` internals):
+
+- **Streaming by default.** `search_streaming` runs on a background thread and
+  delivers one `SearchMatch` (file, 1-based line, line text, byte ranges) at a
+  time over a bounded channel, so first results render long before a huge tree
+  is fully scanned — the budget is "first result < 200 ms" for a 1 GB remote
+  tree. `search_with_sink` is the sequential, deterministic variant;
+  `collect_matches` is a convenience collector.
+- **Cooperative cancellation.** A cloneable `CancellationToken` (one atomic
+  flag) stops the search at the next file boundary; cancellation is reported
+  in `SearchStats`, never as an error. The bounded channel gives
+  backpressure: the search thread blocks rather than buffering unbounded
+  results in memory.
+- **Options:** literal (fixed-string, the fast path) or regex patterns; smart /
+  sensitive / insensitive case (smart uses the matcher's literal-aware
+  analysis); whole-word; include/exclude globs (`*.rs` matches basenames at any
+  depth, globs with `/` match root-relative paths); a result cap; symlink and
+  hidden/ignore toggles. Binary files are auto-detected and skipped.
+- **Replace preview, no writes.** `preview_replace` /
+  `preview_replace_with_options` compute the per-file, per-line effect of a
+  replacement (literal text, or `$`-template expansion for regex searches)
+  without touching the filesystem. Applying replacements is a separate issue
+  that consumes this model.
+- **Perf:** `search/project_50k_files/*` benches in `crates/bench` (50,000-file
+  generated tree) with entries in `crates/bench/budgets.toml`. Fuzz targets in
+  `fuzz/` cover untrusted contents/patterns and the preview builder.
+
 ### Settings contract (`kestrel-settings`)
 
 Settings files are JSONC (comments and trailing commas; `crates/settings/src/jsonc.rs`
@@ -227,6 +259,20 @@ a host running **`kestrel-remote`** (macOS or Linux).
   and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   restricts `Fs` to configured roots.
+
+### SSH client and daemon bootstrap (`kestrel-remote`, `client` module)
+
+- **No `ssh` subprocess:** the client is pure-Rust russh, so it runs inside the iOS sandbox.
+  Public-key auth (Ed25519/RSA/ECDSA) with keys loaded from the Keychain by the shell.
+- **Host keys:** verified against `known_hosts` before auth. Unknown keys go to a callback
+  (the app's confirmation prompt; trust-on-first-use only if accepted, then learned).
+  A *changed* key is a hard error with the presented fingerprint, never auto-trusted.
+- **Bootstrap:** `uname -sm` picks the matching shipped daemon binary; `kestrel-remote --version`
+  on the host decides whether it is uploaded (streamed to a `.tmp` path, `chmod 755`, atomic
+  `mv` into `~/.kestrel/bin/kestrel-remote`) or reused. The daemon is then started with `--stdio`
+  and the `Hello`/`Pong` protocol negotiation is checked before the framed channel is handed out.
+- **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
+  features multiplex over the one framed `DaemonChannel`.
 
 ## Language support matrix
 

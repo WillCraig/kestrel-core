@@ -1,4 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
+};
 use kestrel_bench::{
     generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_text,
 };
@@ -9,13 +11,17 @@ use kestrel_project::{FileTree, ScanOptions};
 use kestrel_render::encode::{
     decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
 };
-use kestrel_search::fuzzy_score;
+use kestrel_search::project::{
+    collect_matches, search_streaming, CancellationToken, CaseSensitivity, SearchOptions,
+};
+use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
 use kestrel_settings::{jsonc, Settings, SettingsStack};
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Synthetic file contents of at least `target` bytes (repeated code lines).
 fn synthetic_file_bytes(target: usize) -> Vec<u8> {
@@ -139,6 +145,21 @@ fn search_benches(c: &mut Criterion) {
     let paths: Vec<String> = (0..10_000)
         .map(|i| format!("src/module_{i}/file_{i}.rs"))
         .collect();
+    // 100k candidates for the file-finder budget (16 ms per keystroke):
+    // a deterministic spread of directory depths and filenames, with a
+    // few strong matches for the benchmark queries mixed in.
+    let mut paths_100k: Vec<String> = (0..100_000)
+        .map(|i| match i % 97 {
+            0 => format!("src/module_{}/deep/nested/file_{}.rs", i % 1000, i),
+            1 => format!("crates/crate_{}/src/lib_{}.rs", i % 100, i),
+            _ => format!("src/module_{}/file_{}.rs", i % 1000, i),
+        })
+        .collect();
+    paths_100k[500] = "src/main.rs".to_string();
+    paths_100k[50_000] = "src/models.rs".to_string();
+    paths_100k[99_000] = "tests/main.rs".to_string();
+    let paths_100k_refs: Vec<&str> = paths_100k.iter().map(String::as_str).collect();
+
     c.bench_function("search/fuzzy_10k_paths", |b| {
         b.iter(|| {
             paths
@@ -146,6 +167,15 @@ fn search_benches(c: &mut Criterion) {
                 .filter_map(|p| fuzzy_score(black_box("modfile9"), p))
                 .count()
         })
+    });
+    c.bench_function("search/fuzzy_match_src/main.rs", |b| {
+        b.iter(|| fuzzy_match(black_box("mrs"), black_box("src/main.rs")))
+    });
+    c.bench_function("search/fuzzy_top_k_100k_k10", |b| {
+        b.iter(|| fuzzy_top_k(black_box("mrs"), &paths_100k_refs, black_box(10)))
+    });
+    c.bench_function("search/fuzzy_top_k_100k_k100", |b| {
+        b.iter(|| fuzzy_top_k(black_box("modfile"), &paths_100k, black_box(100)))
     });
 }
 
@@ -644,6 +674,79 @@ fn settings_benches(c: &mut Criterion) {
     c.bench_function("settings/json_schema", |b| b.iter(Settings::json_schema));
 }
 
+fn project_search_tree_50k() -> &'static PathBuf {
+    static TREE: OnceLock<PathBuf> = OnceLock::new();
+    TREE.get_or_init(|| {
+        let root = std::env::temp_dir().join("kestrel-project-search-50k");
+        let marker = root.join(".kestrel-bench-complete");
+        if marker.exists() {
+            return root;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let mut dirs = Vec::new();
+        for group in 0..250 {
+            let dir = root.join(format!("src/group_{group}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dirs.push(dir);
+        }
+        for i in 0..50_000usize {
+            let contents = format!(
+                "fn function_{i}() {{}}\n\
+                 let needle_value = {i};\n\
+                 let other = compute_{i}(needle_value);\n\
+                 let filler_one = alpha_{i};\n\
+                 let filler_two = beta_{i};\n\
+                 let filler_three = gamma_{i};\n\
+                 let filler_four = delta_{i};\n\
+                 // end of file {i}\n",
+            );
+            std::fs::write(dirs[i % 250].join(format!("file_{i}.rs")), contents).unwrap();
+        }
+        std::fs::write(&marker, "50000").unwrap();
+        root
+    })
+}
+
+fn project_search_benches(c: &mut Criterion) {
+    let root = project_search_tree_50k();
+    let mut group = c.benchmark_group("search/project_50k_files");
+    // Each sample is a full 50k-file scan; 10 samples keep a measurement run
+    // bounded while still averaging out noise.
+    group.sample_size(10);
+
+    let literal = SearchOptions::literal("needle_value").with_case(CaseSensitivity::Sensitive);
+    group.bench_with_input(BenchmarkId::new("literal", 50_000), root, |b, root| {
+        b.iter(|| {
+            let (matches, stats) =
+                collect_matches(root, &literal, &CancellationToken::new()).unwrap();
+            black_box((matches.len(), stats.total_matches))
+        })
+    });
+
+    let regex = SearchOptions::regex(r"needle_value = \d+").with_case(CaseSensitivity::Sensitive);
+    group.bench_with_input(BenchmarkId::new("regex", 50_000), root, |b, root| {
+        b.iter(|| {
+            let (matches, stats) =
+                collect_matches(root, &regex, &CancellationToken::new()).unwrap();
+            black_box((matches.len(), stats.total_matches))
+        })
+    });
+
+    group.bench_with_input(
+        BenchmarkId::new("streaming_parallel", 50_000),
+        root,
+        |b, root| {
+            b.iter(|| {
+                let stream = search_streaming(root, &literal, &CancellationToken::new()).unwrap();
+                let lines: usize = stream.receiver.iter().count();
+                let stats = stream.join().unwrap();
+                black_box((lines, stats.total_matches))
+            })
+        },
+    );
+    group.finish();
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -658,6 +761,7 @@ criterion_group!(
     render_benches,
     project_benches,
     theme_benches,
-    settings_benches
+    settings_benches,
+    project_search_benches
 );
 criterion_main!(benches);

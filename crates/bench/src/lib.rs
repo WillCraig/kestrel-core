@@ -1,13 +1,16 @@
 //! Benchmark fixtures shared by the criterion benches in benches/.
 //!
+//! Realistic editor workloads live in [`workloads`].
+//!
 //! Also home of the CI benchmark gate ([`gate`]): absolute budgets in
-//! `budgets.toml` plus the noise-adjusted regression check the
-//! `.github/workflows/bench.yml` workflow runs on every PR.
+//! budgets.toml plus the noise-adjusted regression check the
+//! .github/workflows/bench.yml workflow runs on every PR.
 
 /// CI benchmark gate: budgets, criterion-result comparison, and the
 /// deliberately-slowed self-test. See the module docs for how verdicts
 /// are reached and how parallel PRs add budget entries.
 pub mod gate;
+pub mod workloads;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -87,6 +90,23 @@ pub fn remove_generated_tree(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_path_benches_have_budget_entries() {
+        // Every hot-path bench must appear in budgets.toml so the CI bench
+        // gate can enforce it; keep this list in step with benches/core.rs.
+        let budgets = include_str!("../budgets.toml");
+        for bench in [
+            "search/project_50k_files/literal/50000",
+            "search/project_50k_files/regex/50000",
+            "search/project_50k_files/streaming_parallel/50000",
+        ] {
+            assert!(
+                budgets.contains(bench),
+                "budgets.toml is missing an entry for {bench}"
+            );
+        }
+    }
 
     #[test]
     fn sample_text_has_requested_lines() {
