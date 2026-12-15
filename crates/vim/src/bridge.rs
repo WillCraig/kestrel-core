@@ -348,6 +348,23 @@ mod tests {
     }
 
     #[test]
+    fn block_visual_delete_applies_and_undoes_as_one_step() {
+        // Regression (#265): the editor holds one selection per block
+        // segment here, and the delete feed must not panic the
+        // editor's replace_range pairing.
+        let mut editor = Editor::from_text("aaaa\nbbbb\ncccc");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "<C-V>jl");
+        assert_eq!(editor.selections().len(), 2);
+        bridge.feed(&mut editor, "d");
+        assert_eq!(editor.buffer().text(), bridge.vim().text());
+        assert_eq!(editor.buffer().text(), "aa\nbb\ncccc");
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "aaaa\nbbbb\ncccc");
+        assert_eq!(editor.selections().len(), 2);
+    }
+
+    #[test]
     fn external_cursor_move_is_adopted() {
         let mut editor = Editor::from_text("one two three");
         let mut bridge = VimBridge::new(&editor);

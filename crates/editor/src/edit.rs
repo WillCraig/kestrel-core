@@ -393,12 +393,21 @@ pub fn replace_range(
             len_chars: buffer.len_chars(),
         });
     }
+    // execute pairs each planned edit with one before-selection, so
+    // hand it a synthetic selection for this single range (the find
+    // replace_next pattern), then restore the caller's full before
+    // set on the transaction: undo must bring back every pre-edit
+    // selection (e.g. a block-visual multi-cursor), not one cursor.
     let mut outcome = replace_ranges(
         buffer,
         std::slice::from_ref(&range),
         &[text.to_owned()],
-        before.as_slice().to_vec(),
+        vec![Selection {
+            anchor: range.start,
+            head: range.end,
+        }],
     )?;
+    outcome.transaction.before = before.clone();
     outcome.transaction.after = after.clone();
     outcome.selections = after;
     Ok(outcome)

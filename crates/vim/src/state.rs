@@ -22,8 +22,9 @@
 //! * Insert mode handles chars, `<CR>`, `<BS>`; `<C-W>`/`<C-U>` word/line
 //!   kills and completion keys belong to the shell/mapping layer (#96).
 //! * Macros `q`/`@`/`@@` are recorded as normalized notation and
-//!   replayed with a hard budget (100k keys per top-level feed) so a
-//!   self-referential macro cannot hang the editor.
+//!   replayed with a hard budget (100k keys per top-level feed) plus
+//!   a nesting-depth cap, so a self-referential macro cannot hang
+//!   the editor or overflow the stack.
 //! * Block insert (`<C-V>…I`/`A`) replicates typed text on every
 //!   selected line on `<Esc>`, as Vim does. Plain block change (`c`)
 //!   types only at the top segment, also as Vim does.
@@ -4710,6 +4711,16 @@ impl VimState {
                 self.macros.get(&r).cloned().unwrap_or_default()
             }
         };
+        // Bound nesting, not just total keys: a self-playing macro
+        // (@a inside a) would otherwise nest tens of thousands of
+        // play_macro frames inside the 100k key budget and overflow
+        // the stack (an abort, not a catchable panic). Mirrors the
+        // recursive-mapping depth cap in execute_mapping.
+        if self.macro_depth > 50 {
+            self.effects
+                .push(VimEffect::Message("E223: recursive macro".into()));
+            return;
+        }
         self.macro_depth += 1;
         for key in keys {
             if self.key_budget == 0 {
@@ -5319,6 +5330,50 @@ mod tests {
     }
 
     #[test]
+    fn replay_bracket_count_clamps_to_outermost() {
+        // Regression (#251): `d2i(`/`d5i(`/`2di(` on a single pair
+        // clamped to that pair instead of silently cancelling.
+        for keys in ["lld2i(", "lld5i(", "ll2di("] {
+            let mut s = st("f(a, b) g");
+            s.feed(keys);
+            assert_eq!(s.text(), "f() g", "{keys}");
+        }
+        // Cascade: `c2i(` must enter Insert so the typed text is
+        // inserted rather than replayed as Normal-mode commands.
+        let mut s = st("f(a, b) g");
+        s.feed("llc2i(xyz");
+        assert_eq!(s.mode(), crate::Mode::Insert);
+        s.feed("<Esc>");
+        assert_eq!(s.text(), "f(xyz) g");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn replay_visual_put_on_empty_buffer_does_not_panic() {
+        // Regression (#251): char-visual `p` on an empty buffer (and
+        // on the trailing empty line) panicked on the `0..1` range.
+        let mut s = st("");
+        s.feed("v");
+        assert_eq!(s.visual_selections(), vec![0..0]);
+        s.feed("p");
+        assert_eq!(s.text(), "");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        let mut s = st("abc\n");
+        s.feed("jv");
+        assert_eq!(s.visual_selections(), vec![4..4]);
+        s.feed("p");
+        assert_eq!(s.text(), "abc\n");
+        // With register content present the put still lands (the
+        // insertion point is the clamped empty range).
+        let mut s = st("xy");
+        s.feed("yiw");
+        s.feed("daw");
+        assert_eq!(s.text(), "");
+        s.feed("vp");
+        assert_eq!(s.text(), "xy");
+    }
+
+    #[test]
     fn replay_counts_multiply_and_dot_count() {
         let mut s = st("a b c d e f g h");
         s.feed("2d2w");
@@ -5499,6 +5554,60 @@ mod tests {
         s.feed("@a");
         // Recording `x` deleted "a"; playback `x` on "c d" deletes "c".
         assert_eq!(s.text(), " b\n d");
+    }
+
+    #[test]
+    fn self_playing_macro_terminates_at_depth_cap() {
+        // `qa@aq` records @a into a and plays it back while recording;
+        // before the depth cap this nested play_macro until the stack
+        // overflowed and aborted the process.
+        let mut s = st("hello world");
+        let effects = s.feed("qa@aq");
+        assert_eq!(s.text(), "hello world");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, VimEffect::Message(m) if m.contains("recursive"))),
+            "depth cap should report recursion: {effects:?}"
+        );
+        // The recorded macro still self-plays on a later top-level
+        // feed and must terminate the same way.
+        let effects = s.feed("@a");
+        assert_eq!(s.text(), "hello world");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, VimEffect::Message(m) if m.contains("recursive"))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn mutually_recursive_macros_terminate_at_depth_cap() {
+        let mut s = st("hello world");
+        s.feed("qa@bq"); // a := @b
+        s.feed("qb@aq"); // b := @a
+        let effects = s.feed("@a");
+        assert_eq!(s.text(), "hello world");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, VimEffect::Message(m) if m.contains("recursive"))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn nested_macro_playback_still_works() {
+        // Recording executes keys, so the recordings themselves
+        // delete: b records x (deletes a), a records @b@b (deletes
+        // b, c), and playback of a then deletes d, e.
+        let mut s = st("abcdef");
+        s.feed("qbxq"); // b := x
+        s.feed("qa@b@bq"); // a := @b@b
+        assert_eq!(s.text(), "def");
+        s.feed("@a");
+        assert_eq!(s.text(), "f");
     }
 
     #[test]
