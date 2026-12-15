@@ -20,14 +20,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lsp_types::{
-    ClientCapabilities, ClientInfo, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFilter,
-    GeneralClientCapabilities, InitializeParams, InitializeResult, PositionEncodingKind,
-    PublishDiagnosticsClientCapabilities, ServerCapabilities, ServerInfo,
-    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind,
-    TextDocumentSyncSaveOptions, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities,
-    WorkDoneProgressParams, WorkspaceClientCapabilities, WorkspaceFolder,
+    ChangeAnnotationWorkspaceEditClientCapabilities, ClientCapabilities, ClientInfo,
+    CompletionClientCapabilities, CompletionItemCapability, CompletionItemCapabilityResolveSupport,
+    CompletionItemKind, CompletionItemKindCapability, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentFilter, DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
+    HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
+    ParameterInformationSettings, PositionEncodingKind, PrepareSupportDefaultBehavior,
+    PublishDiagnosticsClientCapabilities, ReferenceClientCapabilities, RenameClientCapabilities,
+    ResourceOperationKind, ServerCapabilities, ServerInfo, SignatureHelpClientCapabilities,
+    SignatureInformationSettings, TextDocumentContentChangeEvent, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
+    TextDocumentSyncKind, TextDocumentSyncSaveOptions, Uri, VersionedTextDocumentIdentifier,
+    WindowClientCapabilities, WorkDoneProgressParams, WorkspaceClientCapabilities,
+    WorkspaceEditClientCapabilities, WorkspaceFolder, WorkspaceSymbolClientCapabilities,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -1154,10 +1160,40 @@ async fn run_reader<R>(
 /// input uses). Document sync with `didSave`, publish-diagnostics with
 /// related information, `workspace/configuration` answered by the
 /// handler, and work-done progress enabled.
+///
+/// Navigation (issue #40) is advertised in full: hover and signature
+/// help prefer markdown, go-to requests support `LocationLink`,
+/// document symbols are hierarchical, rename supports
+/// `prepareRename` (defaulting to selecting the identifier) and
+/// change annotations, and workspace edits may use versioned
+/// `documentChanges` with create/rename/delete resource operations
+/// — everything [`crate::navigation`] consumes. `workspace/applyEdit`
+/// is *not* advertised: this client answers rename edits as request
+/// results, not as server-initiated apply requests.
 pub fn default_client_capabilities() -> ClientCapabilities {
+    let goto = GotoCapability {
+        dynamic_registration: Some(false),
+        link_support: Some(true),
+    };
     ClientCapabilities {
         workspace: Some(WorkspaceClientCapabilities {
             configuration: Some(true),
+            workspace_edit: Some(WorkspaceEditClientCapabilities {
+                document_changes: Some(true),
+                resource_operations: Some(vec![
+                    ResourceOperationKind::Create,
+                    ResourceOperationKind::Rename,
+                    ResourceOperationKind::Delete,
+                ]),
+                change_annotation_support: Some(ChangeAnnotationWorkspaceEditClientCapabilities {
+                    groups_on_label: Some(true),
+                }),
+                ..Default::default()
+            }),
+            symbol: Some(WorkspaceSymbolClientCapabilities {
+                dynamic_registration: Some(false),
+                ..Default::default()
+            }),
             ..Default::default()
         }),
         text_document: Some(lsp_types::TextDocumentClientCapabilities {
@@ -1167,8 +1203,92 @@ pub fn default_client_capabilities() -> ClientCapabilities {
                 will_save_wait_until: Some(false),
                 did_save: Some(true),
             }),
+            hover: Some(HoverClientCapabilities {
+                dynamic_registration: Some(false),
+                content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+            }),
+            signature_help: Some(SignatureHelpClientCapabilities {
+                dynamic_registration: Some(false),
+                context_support: Some(true),
+                signature_information: Some(SignatureInformationSettings {
+                    documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+                    parameter_information: Some(ParameterInformationSettings {
+                        label_offset_support: Some(true),
+                    }),
+                    active_parameter_support: Some(true),
+                }),
+            }),
+            references: Some(ReferenceClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            document_symbol: Some(DocumentSymbolClientCapabilities {
+                dynamic_registration: Some(false),
+                hierarchical_document_symbol_support: Some(true),
+                ..Default::default()
+            }),
+            declaration: Some(goto),
+            definition: Some(goto),
+            type_definition: Some(goto),
+            implementation: Some(goto),
+            rename: Some(RenameClientCapabilities {
+                dynamic_registration: Some(false),
+                prepare_support: Some(true),
+                prepare_support_default_behavior: Some(PrepareSupportDefaultBehavior::IDENTIFIER),
+                honors_change_annotations: Some(true),
+            }),
             publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                 related_information: Some(true),
+                ..Default::default()
+            }),
+            // Completion (issue #38): context (trigger kind/character),
+            // snippets, commit characters, preselect/deprecated, label
+            // details, insert/replace edits, and lazy resolve of
+            // documentation/detail. Servers only send snippet insert
+            // text and resolve data to clients that advertise these.
+            completion: Some(CompletionClientCapabilities {
+                context_support: Some(true),
+                completion_item: Some(CompletionItemCapability {
+                    snippet_support: Some(true),
+                    commit_characters_support: Some(true),
+                    documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+                    deprecated_support: Some(true),
+                    preselect_support: Some(true),
+                    insert_replace_support: Some(true),
+                    label_details_support: Some(true),
+                    resolve_support: Some(CompletionItemCapabilityResolveSupport {
+                        properties: vec!["documentation".to_string(), "detail".to_string()],
+                    }),
+                    ..Default::default()
+                }),
+                completion_item_kind: Some(CompletionItemKindCapability {
+                    value_set: Some(vec![
+                        CompletionItemKind::TEXT,
+                        CompletionItemKind::METHOD,
+                        CompletionItemKind::FUNCTION,
+                        CompletionItemKind::CONSTRUCTOR,
+                        CompletionItemKind::FIELD,
+                        CompletionItemKind::VARIABLE,
+                        CompletionItemKind::CLASS,
+                        CompletionItemKind::INTERFACE,
+                        CompletionItemKind::MODULE,
+                        CompletionItemKind::PROPERTY,
+                        CompletionItemKind::UNIT,
+                        CompletionItemKind::VALUE,
+                        CompletionItemKind::ENUM,
+                        CompletionItemKind::KEYWORD,
+                        CompletionItemKind::SNIPPET,
+                        CompletionItemKind::COLOR,
+                        CompletionItemKind::FILE,
+                        CompletionItemKind::REFERENCE,
+                        CompletionItemKind::FOLDER,
+                        CompletionItemKind::ENUM_MEMBER,
+                        CompletionItemKind::CONSTANT,
+                        CompletionItemKind::STRUCT,
+                        CompletionItemKind::EVENT,
+                        CompletionItemKind::OPERATOR,
+                        CompletionItemKind::TYPE_PARAMETER,
+                    ]),
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1908,5 +2028,61 @@ mod tests {
         let caps = default_client_capabilities();
         let encodings = caps.general.unwrap().position_encodings.unwrap();
         assert_eq!(encodings, vec![PositionEncodingKind::UTF16]);
+    }
+
+    #[test]
+    fn default_capabilities_advertise_navigation() {
+        let caps = default_client_capabilities();
+        let td = caps.text_document.as_ref().unwrap();
+        let hover = td.hover.as_ref().unwrap();
+        assert_eq!(
+            hover.content_format.as_deref(),
+            Some([MarkupKind::Markdown, MarkupKind::PlainText].as_slice())
+        );
+        let sig = td.signature_help.as_ref().unwrap();
+        assert_eq!(sig.context_support, Some(true));
+        assert_eq!(
+            sig.signature_information
+                .as_ref()
+                .and_then(|s| s.active_parameter_support),
+            Some(true)
+        );
+        for goto in [
+            &td.definition,
+            &td.declaration,
+            &td.type_definition,
+            &td.implementation,
+        ] {
+            let goto = goto.as_ref().unwrap();
+            assert_eq!(goto.link_support, Some(true));
+        }
+        assert_eq!(
+            td.document_symbol
+                .as_ref()
+                .and_then(|d| d.hierarchical_document_symbol_support),
+            Some(true)
+        );
+        let rename = td.rename.as_ref().unwrap();
+        assert_eq!(rename.prepare_support, Some(true));
+        assert_eq!(rename.honors_change_annotations, Some(true));
+
+        let ws = caps.workspace.as_ref().unwrap();
+        // applyEdit requests are not supported (rename returns edits
+        // as results), so it must stay unset.
+        assert_eq!(ws.apply_edit, None);
+        let edit = ws.workspace_edit.as_ref().unwrap();
+        assert_eq!(edit.document_changes, Some(true));
+        assert_eq!(
+            edit.resource_operations.as_deref(),
+            Some(
+                [
+                    ResourceOperationKind::Create,
+                    ResourceOperationKind::Rename,
+                    ResourceOperationKind::Delete,
+                ]
+                .as_slice()
+            )
+        );
+        assert!(ws.symbol.is_some());
     }
 }

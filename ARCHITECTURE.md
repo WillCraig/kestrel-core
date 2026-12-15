@@ -212,6 +212,31 @@ file leaves the old settings in place, reporting the effective keys that changed
 `Settings::json_schema()` emits the JSON Schema editors use to complete a
 settings file.
 
+### Completion contract (`kestrel-lsp::completion`)
+
+`CompletionSession` owns one popup's worth of state (issue #38):
+
+- **Trigger.** A `TriggerPolicy` transcribed from the server's
+  `CompletionOptions` (trigger characters, resolve provider) decides
+  when typing auto-triggers; manual invocation is always available.
+  The policy is built through the `CompletionOptionsProvider` trait —
+  implemented for the negotiated capabilities now, and for registry
+  entries (issue #41) when that lands.
+- **Local re-filter.** After the single `textDocument/completion`
+  request, every further keystroke re-ranks the held items locally
+  with the `kestrel-search` fuzzy scorer over each item's
+  `filterText` (or label): < 2 ms for 5,000 items
+  (`lsp/completion_refilter_5k` bench), with matched indices computed
+  only for displayed items. Servers that mark the list `isIncomplete`
+  are re-asked with trigger kind 3 instead. Responses are
+  generation-guarded so stale results drop.
+- **Resolve + snippets.** `completionItem/resolve` runs lazily on
+  selection, only when the server advertised a resolve provider.
+  Snippet insert text is parsed by a total, fuzzed parser
+  (`kestrel_lsp::completion::snippet`, tabstops/placeholders/choices/
+  variables, mirrored indices, `$0` final stop) and expanded to plain
+  text plus byte-range tabstops before insertion.
+
 ### Text layout contract (`kestrel-text::layout`)
 
 - `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
@@ -261,6 +286,33 @@ Measured keystroke → encoded frame for a 60-row viewport mid-100k-line
 file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
 `crates/bench`, budgets in `budgets.toml` at the issue's < 2 ms CI bar).
 
+### Folding, auto-indent and brackets (`kestrel-syntax`, issue #36)
+
+- **Folding** (`fold` module): per-language `queries/<lang>/folds.scm`
+  capture `@fold` nodes (blocks, suites, lists, JSX elements);
+  `Folder::fold_ranges` returns sorted, deduped multi-line
+  `FoldRange`s (byte span + start/end rows; `hidden_line_range()` is
+  the collapsed line span). Blood has no grammar, so
+  `fold_ranges_best_effort` folds multi-line lexical bracket pairs.
+- **Auto-indent** (`indent` module): `suggest_indent(source, byte_offset,
+  language, options)` returns the exact string the editor newline
+  hook inserts. C-family rules keep the previous line's indent, +1
+  after an opener-ended line, −1 before a closer; Python adds `:` /
+  `\` continuation and `else`/`elif`/`except`/`finally` dedent rules.
+  It is deliberately lexical (works mid-typing on error trees);
+  `suggest_indent_with_tree` is the fold-driven refinement.
+  `line_indent` reindents a finished line (closer / dedent keyword).
+  `Editor::set_indent_language` wires the suggestion into
+  `InsertNewline` (default off = copy-indent behaviour).
+- **Brackets** (`brackets` module): `BracketIndex` built lexically
+  (skips strings/chars/comments/raw strings; TypeScript templates
+  and regexes handled) or from tree-sitter delimiter leaves
+  (`from_tree`, string/comment subtrees and template-substitution
+  closers excluded; C/C++ `preproc_arg` macro bodies are lexical-only).
+  `matching`/`rainbow_depth` are O(log n) binary searches; pair
+  `depth` is the rainbow nesting level (0 = outermost). Angle
+  brackets are never paired (comparison operators first).
+
 ### Find/replace contract (`kestrel-editor::find`)
 
 - Search scans the rope in bounded windows (32K chars pulled via
@@ -280,6 +332,32 @@ file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
   `SelectionSet`s for the same multi-cursor edit path. Regex replacement
   expansion (`$1`, `${name}`, `$$`) re-matches with one char of context
   per side so boundary-sensitive patterns expand correctly.
+
+### LSP navigation contract (`kestrel-lsp::navigation`)
+
+`NavigationService<T: LspRequester>` implements go-to definition /
+declaration / typeDefinition / implementation, references, hover,
+signature help, document/workspace symbols, and rename
+(`prepareRename` + `rename`) over any request transport — the
+production `LspClient`, or a fake in tests. It does not depend on the
+language-server registry (#41): callers supply the transport plus the
+`ServerCapabilities` negotiated at `initialize`, and features the
+server did not advertise fail locally as `NavigationError::Unsupported`
+(a `-32601` reply maps to the same outcome). Results are normalized
+for the UI: all go-to shapes become `Vec<NavigationTarget>`, hover
+becomes markdown (`HoverInfo`), and both document-symbol wire shapes
+become one tree (`DocumentSymbolNode`, with a depth-first `flatten()`
+for outline lists). Rename returns a `WorkspaceEditPlan`: the server's
+edit validated (well-formed, non-overlapping ranges; annotation ids
+resolvable — read from the wire JSON directly, because `lsp-types`'
+untagged `OneOf<TextEdit, AnnotatedTextEdit>` drops `annotationId`),
+with per-document edits sorted into reverse document order and the
+expected document version carried for the editor to check before
+applying. `default_client_capabilities()` advertises these features
+(markdown-first hover/signature help, `LocationLink`, hierarchical
+document symbols, `prepareRename`, versioned `documentChanges` with
+resource operations); `workspace/applyEdit` is deliberately not
+advertised.
 
 ## Threading model
 
@@ -408,6 +486,20 @@ defaults, and `enabled: false` suppresses the launch. Crash policy lives in `Ser
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
 60s window and then give up, and a run stable for 60s resets the budget.
 
+### Diagnostics store (`kestrel-lsp::diagnostics`)
+
+`DiagnosticsStore` collects `publishDiagnostics` pushes and `textDocument/diagnostic` pull reports
+per URI. Incoming UTF-16 ranges are converted to char offsets against the buffer they were reported
+for (clamping/snapping per buffer-index rules) and stored as anchors that stick to the flagged
+characters (start `Bias::Right`, end `Bias::Left`, so text typed at a boundary is not absorbed) —
+so diagnostics survive arbitrary later edits and resolve on query. A publish whose
+version is older than the stored version for that URI is discarded as stale; unversioned publishes
+always apply. Pull `full` reports replace and remember their `resultId`; `unchanged` reports keep
+the diagnostics. Queries cover the whole document, overlap with a char range (zero-width
+diagnostics count as points at range edges), the caret point, and strict next/previous by
+diagnostic start, plus per-file and project severity counts (an omitted severity counts as an
+error, an unrecognised one as information). At most 10,000 diagnostics are kept per document.
+
 ## Large files
 
 Files over a threshold (default 8 MB) open in **large-file mode**: chunked lazy load into the rope,
@@ -450,3 +542,42 @@ text exactly); regions it cannot resync within the lookahead go to imara-diff's 
 algorithm. This keeps the per-keystroke path free of whole-file hashing/interning: a
 100k-line file with 100 scattered edits diffs in well under the 5 ms budget, and
 `LineDiffer::rediff` reuses hunks outside the edited line window entirely.
+
+### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
+
+The Vim mode is layered pure functions over `&str` + char offsets, with
+one key-sequence replay engine on top:
+
+- `motion` (#22): motions incl. counts, goal column, remembered find.
+- `register`: unnamed/named/numbered/small/system registers with Vim
+  routing (yank → `0`, large delete → `1`–`9` shift, small delete →
+  `-`, named yank skips `0`, `"_` black hole). With
+  `clipboard=unnamedplus` the unnamed register mirrors the system
+  clipboard through the `Clipboard` trait (the shell backs it with
+  `UIPasteboard`); reading unnamed prefers the clipboard.
+- `operator`: `d c y > < = g~ gu gU` over motions and text objects
+  (`iw/aw`, `iW/aW`, quotes, brackets, `ip/ap`), counts multiplying,
+  `cw` behaving like `ce`, `dw` never eating the newline and deleting
+  to EOL when the word motion clamps at the last word.
+- `visual`: `v`/`V`/`<C-V>` selections. Block selections are one range
+  per line (`VisualState::selections`), mapping 1:1 onto the editor's
+  multi-cursor selections; block operators apply per segment, `$`
+  stretches to EOL, `gv` reselects via (line, col) so it survives
+  indent edits.
+- `search`: `/`/`?` with Vim-regex translation to the `regex` crate
+  (magic/very-magic/very-nomagic, `\<`/` \>`, `\zs`/`\ze`, `\c`/`\C`),
+  `ignorecase`/`smartcase`/`wrapscan`/`hlsearch`/`incsearch`,
+  `n`/`N` following the last search direction (IdeaVim's LazyVim
+  remap in #96 layers on top), `*`/`#`, and search history.
+- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
+  p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
+  addresses and ranges, `:noh`. File effects are returned for the
+  shell (`ExEffect`); `:set`/options belong to #96's config layer.
+- `state`: `VimState` replays notation strings (`"ciwbye<Esc>"`,
+  `"<C-V>jld"`, `":%s/a/b/g<CR>"`) through all of the above with
+  dot-repeat, macros (`q`/`@`/`@@`, budget-bounded), snapshot
+  undo/redo, and block-insert replication. The editor integration
+  will translate its operations onto rope edits and the editor undo
+  tree; the mapping layer (#96) consumes `feed`/`feed_key` plus
+  `visual_selections()`, `search_input()`, `incsearch_preview()` and
+  the pending-operator/count status accessors.

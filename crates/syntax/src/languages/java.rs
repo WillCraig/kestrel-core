@@ -55,6 +55,24 @@ mod tests {
     }
 
     #[test]
+    fn java_fold_query_compiles_and_folds() {
+        use crate::LanguageRegistry;
+        let registry = LanguageRegistry::builtin();
+        let folder = registry.folder(Language::Java).unwrap();
+        let mut parser = definition().parser().unwrap();
+        let source = "class Day01 {\n    int solve() {\n        return 1;\n    }\n}\n";
+        let tree = parser.parse_str(source, None).unwrap();
+        assert!(!tree.has_error());
+        let folds = folder.fold_ranges(&tree, source.as_bytes());
+        assert!(
+            folds
+                .iter()
+                .any(|f| f.end_row > f.start_row && f.end_byte <= source.len()),
+            "expected a multi-line fold: {folds:?}"
+        );
+    }
+
+    #[test]
     fn parses_java_source_without_error() {
         let mut parser = definition().parser().unwrap();
         let source = "package aoc.day01;\n\npublic class Day01 {\n    public static void main(String[] args) {\n        int day = 1;\n    }\n}\n";
