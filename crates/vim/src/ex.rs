@@ -458,7 +458,7 @@ pub enum ExCommand {
     },
     /// `:<line>` (also `:$`, `:.`, `:+n` …): go to a line.
     GotoLine(LineExpr),
-    /// `:noh`, `:nohlsearch`.
+    /// `:noh[l[s[e[arch]]]]`.
     NoHighlight,
     /// Anything else (including `:set`, owned by #96): the executor
     /// reports `E492: Not an editor command: <name>`.
@@ -511,7 +511,7 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
             path: nonempty(args),
             force,
         },
-        "noh" | "nohlsearch" => ExCommand::NoHighlight,
+        "noh" | "nohl" | "nohls" | "nohlse" | "nohlsearch" => ExCommand::NoHighlight,
         "s" | "substitute" => parse_substitute(range, args)?,
         "d" | "del" | "delete" => parse_delete(range, args)?,
         "m" | "move" => parse_move_copy(range, args, name, true)?,
@@ -1786,10 +1786,15 @@ mod tests {
             ExCommand::Quit { force: true }
         ));
         assert!(matches!(parse_ex("noh").unwrap(), ExCommand::NoHighlight));
-        assert!(matches!(
-            parse_ex("nohlsearch").unwrap(),
-            ExCommand::NoHighlight
-        ));
+        // Vim's optional-suffix abbreviations `noh[l[s[e[arch]]]]`
+        // (issue #526): `:nohls` used to be E492.
+        for abbrev in ["nohl", "nohls", "nohlse", "nohlsearch"] {
+            assert!(
+                matches!(parse_ex(abbrev).unwrap(), ExCommand::NoHighlight),
+                "{abbrev}"
+            );
+        }
+        assert!(matches!(parse_ex("no").unwrap(), ExCommand::Unknown { .. }));
         assert!(matches!(parse_ex("2").unwrap(), ExCommand::GotoLine(_)));
         assert!(matches!(parse_ex("$").unwrap(), ExCommand::GotoLine(_)));
     }

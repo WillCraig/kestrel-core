@@ -348,10 +348,14 @@ step; consecutive typing may group further), and `Editor::frame(viewport)` /
 visible rows only: background, gutter line numbers, current-line and
 selection rects, glyph runs, carets. Glyph encoding clips at the
 viewport text width plus one column of margin (issue #409), so a
-60-row frame over 38 KiB lines is O(viewport) — shaping still lays
-out the full line through the cache so caret/selection x stays
-exact, and there is no horizontal scroll offset in the frame API
-yet. Shaping is bridged here
+60-row frame over 38 KiB lines is O(viewport). Shaping is likewise
+bounded (issue #509): unwrapped rows shape only a prefix of the
+line sized to the viewport (wrapped rows only to their segment
+end), so a multi-MB single line costs one viewport of shaping, not
+a glyph per char; caret/selection x stays exact inside the prefix
+and clamps past it (carets past the prefix are still emitted, the
+shell clips them). There is no horizontal scroll offset in the
+frame API yet. Shaping is bridged here
 (`text::layout::Glyph` → `render::encode::EncodedGlyph`, runs split at
 highlight boundaries) so `kestrel-render` stays free of `kestrel-text`.
 Highlights installed via `set_highlights` (computed on a `Buffer::snapshot`
@@ -896,6 +900,9 @@ chunk (2 KiB) and after every chunk with the partially-loaded buffer, so the fir
 paint before the full load completes; peak memory during load is the rope plus one chunk.
 Line endings (LF/CRLF/CR/mixed) are preserved verbatim in the rope and detected into the load
 metadata, so saving reproduces the file's original bytes in its original encoding.
+Binary data is flagged (`LoadMetadata::is_binary`, git's NUL rule over the whole
+stream, UTF-16 exempt; issue #508) and exported as `binary` in
+`kestrel_editor_load_info`, so the shell can warn or refuse before a lossy save.
 `LargeFileMode` (threshold + feature policy: soft wrap off, viewport-only highlight, LSP off by
 default above the threshold) classifies the loaded file; benches and budgets for 10 MB / 100 MB
 loads live in `crates/bench`.
