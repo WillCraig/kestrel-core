@@ -73,6 +73,9 @@ pub struct VimOptions {
     pub sneak: bool,
     /// `which-key` — enable the pending-key hint popup model.
     pub which_key: bool,
+    /// `highlightedyank` — flash the yanked text (#459): yanks emit
+    /// a `YankHighlight` effect for the shell to paint briefly.
+    pub highlightedyank: bool,
     /// `shiftwidth` — indent step for `>`/`<`.
     pub shiftwidth: usize,
     /// Whether `shiftwidth` was set explicitly (`set shiftwidth=…`
@@ -112,6 +115,7 @@ impl Default for VimOptions {
             nerdtree: false,
             sneak: false,
             which_key: false,
+            highlightedyank: false,
             shiftwidth: 8,
             shiftwidth_explicit: false,
             tabstop: 8,
@@ -144,6 +148,7 @@ fn bool_option(options: &VimOptions, name: &str) -> Option<bool> {
         "nerdtree" => options.nerdtree,
         "sneak" => options.sneak,
         "which-key" => options.which_key,
+        "highlightedyank" => options.highlightedyank,
         _ => return None,
     })
 }
@@ -274,7 +279,7 @@ impl VimOptions {
     /// when off; `unnamedplus`/`ideaput` appear only inside the
     /// `clipboard=` line, as in Vim.
     pub fn list_lines(&self) -> Vec<String> {
-        const BOOLS: [&str; 19] = [
+        const BOOLS: [&str; 20] = [
             "number",
             "relativenumber",
             "wrap",
@@ -294,6 +299,7 @@ impl VimOptions {
             "nerdtree",
             "sneak",
             "which-key",
+            "highlightedyank",
         ];
         const VALUES: [&str; 7] = [
             "scrolloff",
@@ -435,6 +441,7 @@ impl VimOptions {
             "nerdtree" => self.nerdtree = on,
             "sneak" => self.sneak = on,
             "which-key" => self.which_key = on,
+            "highlightedyank" => self.highlightedyank = on,
             other => return Err(format!("E518: Unknown option: {other}")),
         }
         Ok(())
@@ -503,6 +510,24 @@ mod tests {
     }
 
     #[test]
+    fn highlightedyank_toggle_forms() {
+        let mut o = VimOptions::default();
+        assert!(!o.highlightedyank);
+        o.apply_token("highlightedyank").unwrap();
+        assert!(o.highlightedyank);
+        assert_eq!(
+            o.query_token("highlightedyank?").unwrap(),
+            "highlightedyank"
+        );
+        o.apply_token("highlightedyank!").unwrap();
+        assert!(!o.highlightedyank);
+        o.apply_token("highlightedyank!").unwrap();
+        assert!(o.highlightedyank);
+        o.apply_token("nohighlightedyank").unwrap();
+        assert!(!o.highlightedyank);
+    }
+
+    #[test]
     fn unknown_and_bad_values_error() {
         let mut o = VimOptions::default();
         assert!(o.apply_token("frobnicate").unwrap_err().contains("E518"));
@@ -547,7 +572,8 @@ mod tests {
         o.apply_token("scrolloff=3").unwrap();
         let all = o.describe_all();
         let lines: Vec<&str> = all.lines().collect();
-        assert_eq!(lines.len(), 26, "one line per known option: {lines:?}");
+        assert_eq!(lines.len(), 27, "one line per known option: {lines:?}");
+        assert!(lines.contains(&"nohighlightedyank"));
         assert!(lines.contains(&"number"));
         assert!(lines.contains(&"wrap"));
         assert!(lines.contains(&"scrolloff=3"));

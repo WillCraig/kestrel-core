@@ -782,6 +782,47 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn highlightedyank_emits_yank_ranges_when_set() {
+    // Issue #459: operator, visual, and line yanks emit
+    // YankHighlight char ranges only under `set highlightedyank`.
+    let yank_ranges = |fx: &[VimEffect]| -> Vec<Vec<(usize, usize)>> {
+        fx.iter()
+            .filter_map(|e| match e {
+                VimEffect::YankHighlight { ranges } => Some(ranges.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut s = VimState::new("hello world\nsecond");
+    assert!(s.load_ideavimrc("set highlightedyank\n").is_empty());
+    let fx = s.feed("yiw");
+    assert_eq!(yank_ranges(&fx), vec![vec![(0, 5)]]);
+    let fx = s.feed("yy");
+    assert_eq!(yank_ranges(&fx), vec![vec![(0, 11)]], "whole first line");
+    let fx = s.feed("viwy");
+    assert_eq!(yank_ranges(&fx), vec![vec![(0, 5)]], "visual yank");
+    // Deletes/changes never emit it.
+    let fx = s.feed("diw");
+    assert!(yank_ranges(&fx).is_empty(), "{fx:?}");
+
+    // Off by default and after `set nohighlightedyank`.
+    let mut s = VimState::new("hello world");
+    let fx = s.feed("yiw");
+    assert!(yank_ranges(&fx).is_empty(), "{fx:?}");
+    let mut s = VimState::new("hello world");
+    assert!(s
+        .load_ideavimrc("set highlightedyank\nset nohighlightedyank\n")
+        .is_empty());
+    let fx = s.feed("yiw");
+    assert!(yank_ranges(&fx).is_empty(), "{fx:?}");
+    // Typed :set toggles it live, like the other boolean options.
+    s.feed(":set highlightedyank<CR>");
+    let fx = s.feed("yiw");
+    assert_eq!(yank_ranges(&fx), vec![vec![(0, 5)]]);
+}
+
+#[test]
 fn user_config_overrides_shipped_leader() {
     // A user file with a different leader falls back to itself, not
     // to the shipped defaults (the shell decides which to load).
