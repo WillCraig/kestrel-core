@@ -629,6 +629,15 @@ name = "vim/feed_macro_play"
 max_ns_per_iter = 50000
 frame_path = true
 
+# Issue #96: ideavimrc-applied keystrokes. Measured 2026-12-15
+# (criterion --quick, cloud VM): vim/keystroke_to_edit ~24.3µs,
+# vim/feed_leader_ff ~18.1µs; both under the 50µs cap.
+
+[[bench]]
+name = "vim/feed_leader_ff"
+max_ns_per_iter = 50000
+frame_path = true
+
 [[bench]]
 name = "vim/feed_diq"
 max_ns_per_iter = 50000
@@ -646,6 +655,16 @@ frame_path = true
 
 [[bench]]
 name = "vim/feed_gcc"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_ysiw"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_ds"
 max_ns_per_iter = 50000
 frame_path = true
 

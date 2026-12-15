@@ -56,7 +56,7 @@ pub const CATEGORY_ALLOWED_NEEDS: &[(&str, &[Option<&str>])] = &[
     ("visual", &[Some("52")]),
     ("search", &[Some("52")]),
     ("config", &[Some("21")]),
-    ("surround", &[Some("98")]),
+    ("surround", &[None]),
     ("commentary", &[None]),
     ("mini-ai", &[None]),
     ("argtextobj", &[None]),

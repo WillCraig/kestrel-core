@@ -176,8 +176,8 @@ impl TextObjectSpec {
             '[' | ']' => TextObjectKind::Bracket('['),
             '{' | '}' => TextObjectKind::Bracket('{'),
             '<' | '>' => TextObjectKind::Bracket('<'),
-            'q' => TextObjectKind::AnyQuote,
             'b' => TextObjectKind::AnyBracket,
+            'q' => TextObjectKind::AnyQuote,
             'a' => TextObjectKind::Argument,
             _ => return None,
         };
@@ -357,7 +357,7 @@ pub fn range_for_text_object(
         TextObjectKind::Bracket(open) => bracket_range(&chars, cursor, open, spec.outer, count)?,
         TextObjectKind::AnyQuote => any_quote_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::AnyBracket => any_bracket_range(&chars, cursor, spec.outer, count)?,
-        TextObjectKind::Argument => argument_range(&chars, cursor, spec.outer)?,
+        TextObjectKind::Argument => argument_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Paragraph => paragraph_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Sentence => sentence_range(&chars, cursor, spec.outer, count)?,
     };
@@ -563,7 +563,7 @@ fn bracket_range(
 /// All matched `(open, close)` pairs of one bracket type in `chars`,
 /// using a per-type stack scan (unmatched closers are ignored), like
 /// the corpus generator's reference pairing.
-fn bracket_pairs_for(chars: &[char], open: char, close: char) -> Vec<(usize, usize)> {
+pub(crate) fn bracket_pairs_for(chars: &[char], open: char, close: char) -> Vec<(usize, usize)> {
     let mut stack: Vec<usize> = Vec::new();
     let mut pairs = Vec::new();
     for (i, &c) in chars.iter().enumerate() {
@@ -658,103 +658,6 @@ fn any_bracket_range(
     Some(if outer { (o, c + 1) } else { (o + 1, c) })
 }
 
-/// Splits `chars[start..end]` (a bracket pair's interior) into raw
-/// argument segments at top-level commas, returned as absolute
-/// `(start, end)` spans (end is the comma position, or `end` for the
-/// last segment). Nested `()`/`[]`/`{}` raise the depth; commas
-/// inside `'...'`/`"..."`/`` `...` `` quotes (with backslash escapes)
-/// do not split — the argtextobj quote rule. Angle brackets do not
-/// nest, so a comparison inside an argument cannot hide a comma.
-fn argument_segments(chars: &[char], start: usize, end: usize) -> Vec<(usize, usize)> {
-    let mut segs = Vec::new();
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut seg_start = start;
-    let mut i = start;
-    while i < end {
-        let c = chars[i];
-        if let Some(q) = quote {
-            if c == '\\' {
-                i += 2;
-                continue;
-            }
-            if c == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '"' | '\'' | '`' => quote = Some(c),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                segs.push((seg_start, i));
-                seg_start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    segs.push((seg_start, end));
-    segs
-}
-
-/// Trims spaces/tabs (only those, matching the corpus generator's
-/// reference behaviour) from both ends of a span.
-fn trim_blanks(chars: &[char], mut s: usize, mut e: usize) -> (usize, usize) {
-    while s < e && (chars[s] == ' ' || chars[s] == '\t') {
-        s += 1;
-    }
-    while e > s && (chars[e - 1] == ' ' || chars[e - 1] == '\t') {
-        e -= 1;
-    }
-    (s, e)
-}
-
-/// argtextobj `ia`/`aa` (#98): the argument at the cursor inside the
-/// innermost enclosing `()`/`[]`/`{}` pair (the cursor must be
-/// strictly inside the pair). The segment is the first raw segment
-/// with `start <= cursor <= end`, so a cursor on a comma selects the
-/// preceding argument. `ia` returns the argument trimmed of
-/// surrounding spaces/tabs. `aa` also takes one separator:
-///
-/// * not the last argument: the following `,` plus the blanks up to
-///   the next argument (`beta, ` in `f(alpha, beta, gamma)`),
-/// * the last argument (with a predecessor): the blanks after the
-///   preceding comma plus the argument (` gamma`) — the comma itself
-///   stays, matching the plugin,
-/// * a sole argument: just the argument.
-///
-/// Counts are not expanded (argtextobj has no count semantics).
-/// Returns `None` outside every pair (the plugin then does nothing).
-fn argument_range(chars: &[char], cursor: usize, outer: bool) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
-        for (o, c) in bracket_pairs_for(chars, open, close) {
-            if o < cursor && cursor < c && best.is_none_or(|(bo, bc)| (c - o, o) < (bc - bo, bo)) {
-                best = Some((o, c));
-            }
-        }
-    }
-    let (o, c) = best?;
-    let segs = argument_segments(chars, o + 1, c);
-    let idx = segs.iter().position(|&(s, e)| s <= cursor && cursor <= e)?;
-    let (cs, ce) = trim_blanks(chars, segs[idx].0, segs[idx].1);
-    if !outer {
-        return Some((cs, ce));
-    }
-    if idx + 1 < segs.len() {
-        let next_start = trim_blanks(chars, segs[idx + 1].0, segs[idx + 1].1).0;
-        Some((cs, next_start))
-    } else if idx > 0 {
-        let prev_end = trim_blanks(chars, segs[idx - 1].0, segs[idx - 1].1).1;
-        Some((prev_end + 1, ce))
-    } else {
-        Some((cs, ce))
-    }
-}
-
 fn find_bracket_open(chars: &[char], cursor: usize, open: char, close: char) -> Option<usize> {
     if cursor >= chars.len() {
         return None;
@@ -817,6 +720,110 @@ fn match_pair_backward(chars: &[char], close_pos: usize, open: char, close: char
         }
         i -= 1;
     }
+}
+
+fn argument_range(
+    chars: &[char],
+    cursor: usize,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    // Container: innermost bracket pair holding the cursor, else the
+    // cursor's line.
+    let (content_start, content_end) = {
+        let mut containing: Vec<(usize, usize)> = Vec::new();
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')] {
+            containing.extend(bracket_pairs_for(chars, open, close));
+        }
+        containing.retain(|&(lo, hi)| cursor >= lo && cursor <= hi);
+        containing.sort_by_key(|&(lo, hi)| hi - lo);
+        match containing.first() {
+            Some(&(lo, hi)) => (lo + 1, hi),
+            // Outside every pair there is no argument (plugin does nothing).
+            None => return None,
+        }
+    };
+    // Top-level commas inside the container (quote- and nest-aware).
+    let mut commas: Vec<usize> = Vec::new();
+    let mut depth = 0i64;
+    let mut quote: Option<char> = None;
+    let mut i = content_start;
+    while i < content_end {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' | ']' | '}' | '>' => depth -= 1,
+                ',' if depth == 0 => commas.push(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    // Raw segment bounds between commas.
+    let mut raw: Vec<(usize, usize)> = Vec::new();
+    let mut start = content_start;
+    for &comma in &commas {
+        raw.push((start, comma));
+        start = comma + 1;
+    }
+    raw.push((start, content_end));
+    if raw.is_empty() {
+        return None;
+    }
+    let mut idx = raw.len() - 1;
+    for (k, &(_, end)) in raw.iter().enumerate() {
+        if cursor < commas.get(k).copied().unwrap_or(end) || k == raw.len() - 1 {
+            idx = k;
+            break;
+        }
+        if cursor <= end {
+            idx = k;
+            break;
+        }
+    }
+    if cursor >= content_start && cursor < content_end {
+        // The loop above already settled on the segment at/after the
+        // cursor; a cursor exactly on a comma moves to the next arg.
+        if let Some(k) = commas.iter().position(|&c| c == cursor) {
+            // A cursor on a comma selects the preceding argument
+            // (corpus/plugin rule).
+            idx = k;
+        }
+    }
+    let last_idx = (idx + count.max(1) - 1).min(raw.len() - 1);
+    let trim = |mut s: usize, mut e: usize| {
+        while s < e && matches!(chars[s], ' ' | '\t' | '\n' | '\r') {
+            s += 1;
+        }
+        while e > s && matches!(chars[e - 1], ' ' | '\t' | '\n' | '\r') {
+            e -= 1;
+        }
+        (s, e)
+    };
+    let (inner_start, inner_end) = trim(raw[idx].0, raw[last_idx].1);
+    if !outer {
+        return Some((inner_start, inner_end));
+    }
+    if let Some(&comma) = commas.get(last_idx) {
+        let mut end = comma + 1;
+        while end < content_end && matches!(chars[end], ' ' | '\t') {
+            end += 1;
+        }
+        return Some((inner_start, end));
+    }
+    if idx > 0 {
+        // Start after the preceding comma: the outer form of the last
+        // argument keeps that comma (plugin rule pinned by the corpus).
+        let comma = commas[idx - 1];
+        return Some((comma + 1, inner_end));
+    }
+    Some((inner_start, inner_end))
 }
 
 fn paragraph_range(
