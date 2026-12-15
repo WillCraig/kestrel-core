@@ -899,6 +899,30 @@ enum KestrelStatus kestrel_editor_set_selection_line_col(struct KestrelEditor *e
                                                          int32_t col);
 
 /**
+ * Queues runner problems as `Diagnostic` editor events (issue
+ * #514): `problems_json` is the JSON array
+ * [`kestrel_task_runner_problems`](crate::tasks::kestrel_task_runner_problems)
+ * writes (or a finished summary's `problems`), `root` the
+ * workspace root problem paths resolve against. Each problem
+ * becomes one `Diagnostic` event (see
+ * [`EditorState::push_problems`]): path resolved root-relative,
+ * 1-based line/char-column converted to 0-based line + UTF-16
+ * column — measured against this editor's buffer when the
+ * resolved path matches the editor's Vim filename, else the
+ * char-column fallback. Drain with
+ * [`kestrel_editor_next_event`]. Malformed JSON (not an array, a
+ * bad severity/coordinate) is `InvalidArgument` and queues
+ * nothing.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported); the strings
+ * must be valid NUL-terminated UTF-8 (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_push_problems_json(struct KestrelEditor *ed,
+                                                     const char *problems_json,
+                                                     const char *root);
+
+/**
  * Writes the editor's full text as a core-owned [`KestrelString`] to
  * `out` (save/export path). Same ownership and error rules as
  * `kestrel_buffer_text`: on entry `*out` is zeroed, and on success the
