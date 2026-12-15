@@ -338,6 +338,28 @@ typedef struct KestrelEvent {
 } KestrelEvent;
 
 /**
+ * One manual highlight span for [`kestrel_editor_set_highlights`]
+ * (issue #329): a byte range in the buffer text plus a packed
+ * `0xRRGGBBAA` colour. Byte ranges are converted to buffer char
+ * offsets in core (mirroring `Editor::set_syntax_highlights`);
+ * empty, reversed, and stale (past-end) spans are dropped.
+ */
+typedef struct KestrelHighlightSpan {
+  /**
+   * Inclusive start byte offset in the buffer text.
+   */
+  size_t start_byte;
+  /**
+   * Exclusive end byte offset in the buffer text.
+   */
+  size_t end_byte;
+  /**
+   * Fill colour packed `0xRRGGBBAA`.
+   */
+  uint32_t rgba;
+} KestrelHighlightSpan;
+
+/**
  * Supplies HTTPS credentials. Called on the fetch/pull/push thread
  * when the remote asks for authentication: return non-zero and fill
  * `username_out` / `password_out` with core-owned strings (allocate
@@ -830,6 +852,63 @@ enum KestrelStatus kestrel_editor_vim_feed(struct KestrelEditor *ed, const char 
  * writable for one `i32` (or null, reported).
  */
 enum KestrelStatus kestrel_editor_vim_mode(const struct KestrelEditor *ed, int32_t *out);
+
+/**
+ * Installs syntax highlighting for the editor's document (issue
+ * #329), so subsequent [`kestrel_frame`] glyph runs carry highlight
+ * colours instead of the plain foreground.
+ *
+ * `language` designates the grammar in any of these forms
+ * (case-insensitive): a path (`"src/Day01.java"`), a bare file
+ * extension with or without the leading dot (`"java"`, `".rs"`), or
+ * a display name (`"Java"`, `"C++"`, `"TypeScript"`). Every language
+ * in the builtin registry is supported (Java, Rust, Swift, C, C++,
+ * Python, TypeScript, TSX); designators with no grammar — unknown
+ * names, `"blood"`, `"json"`, `"markdown"` — report
+ * [`KestrelStatus::InvalidArgument`] and leave any previously
+ * installed highlights untouched. Null `language` reports
+ * [`KestrelStatus::NullString`], non-UTF-8 bytes
+ * [`KestrelStatus::InvalidUtf8`].
+ *
+ * Highlighting is synchronous: the buffer is parsed and highlighted
+ * here (and refreshed on the next frame after any buffer-changing
+ * edit) using the Kestrel Night theme. It also enables
+ * language-aware newline indent. Installing a language replaces any
+ * manual spans from [`kestrel_editor_set_highlights`]; installing
+ * manual spans replaces the language (see that export).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `language` a
+ * valid NUL-terminated string (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_set_language(struct KestrelEditor *ed, const char *language);
+
+/**
+ * Installs manual highlight spans, replacing any language
+ * highlighting (issue #329): subsequent [`kestrel_frame`] glyph
+ * runs are coloured by `spans`, mirroring `Editor::set_highlights`
+ * semantics with byte ranges converted to buffer chars in core.
+ *
+ * `spans` points at `count` [`KestrelHighlightSpan`]s (byte range +
+ * packed `0xRRGGBBAA` colour). Empty, reversed, and stale
+ * (past-end) spans are dropped; overlapping spans resolve
+ * last-wins per glyph, exactly as installed Rust-side spans do.
+ * `count == 0` clears highlighting (a null `spans` is accepted
+ * then); a null `spans` with `count > 0` reports
+ * [`KestrelStatus::InvalidArgument`] and leaves prior highlights
+ * untouched. Manual spans are *not* refreshed after edits — they
+ * colour whatever glyphs now sit under their ranges until replaced
+ * or a [`kestrel_editor_set_language`] call reinstalls automatic
+ * highlighting.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `spans` must
+ * point at `count` readable [`KestrelHighlightSpan`]s (or be null
+ * with `count == 0`, which clears).
+ */
+enum KestrelStatus kestrel_editor_set_highlights(struct KestrelEditor *ed,
+                                                 const struct KestrelHighlightSpan *spans,
+                                                 size_t count);
 
 /**
  * Loads an `.ideavimrc` text into the editor's Vim engine (options,

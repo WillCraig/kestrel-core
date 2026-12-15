@@ -483,6 +483,16 @@ advertised.
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
   `kestrel_editor_replace_bytes` reseeds an open editor after an external edit (selections
   clamped, undo reset, `BufferChanged` iff the text changed).
+  Syntax highlighting crosses the same boundary (issue #329):
+  `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
+  display name for any builtin-registry grammar (Java first; JSON/Markdown/
+  Blood have no grammar and report `InvalidArgument` with prior highlights
+  untouched), parses + highlights in core against Kestrel Night on install
+  and after buffer-changing edits, and enables language-aware newline
+  indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
+  byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
+  chars in core; empty/reversed/stale spans dropped). Either install
+  replaces the other; `kestrel_frame` glyph runs then carry the colours.
 
 ## Remote protocol
 

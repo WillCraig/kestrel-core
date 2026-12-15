@@ -78,6 +78,22 @@
 //! truncates at the first interior NUL and cannot represent a BOM
 //! apart from the text.
 //!
+//! # Syntax highlighting (issue #329)
+//!
+//! [`kestrel_editor_set_language`] installs tree-sitter highlighting
+//! for the document's language (by name, extension, or path — Java
+//! first, then every other grammar in the builtin registry): the
+//! core parses the buffer, resolves scopes through the Kestrel Night
+//! theme, and [`kestrel_frame`] glyph runs carry the highlight
+//! colours. Highlighting refreshes synchronously on install and
+//! after any buffer-changing edit, so colours track typing without
+//! the shell driving a background highlighter.
+//! [`kestrel_editor_set_highlights`] is the manual counterpart: the
+//! shell installs precomputed byte-range spans with packed
+//! `0xRRGGBBAA` colours (empty/reversed/stale spans are dropped in
+//! core), which replaces language highlighting until the next
+//! [`kestrel_editor_set_language`] call.
+//!
 //! # Example
 //!
 //! ```
@@ -109,14 +125,18 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, CStr};
 use std::io::Cursor;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use kestrel_buffer::{Buffer, Point};
 use kestrel_editor::movement::{Motion, WordKind};
-use kestrel_editor::{Editor, EditorCommand, Selection, SelectionSet, Viewport};
+use kestrel_editor::{
+    Editor, EditorCommand, HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
+};
 use kestrel_remote_proto::{Response, Stream};
+use kestrel_syntax::{Highlighter, Language, LanguageRegistry};
 use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
+use kestrel_theme::Theme;
 use kestrel_vim::bridge::VimBridge;
 use kestrel_vim::state::VimEffect;
 
@@ -151,6 +171,14 @@ struct EditorState {
     /// Reused encode buffer for [`kestrel_frame`]; the blob handed out
     /// is a copy, so it survives later frames.
     frame_blob: Vec<u8>,
+    /// Language installed by [`kestrel_editor_set_language`]
+    /// (issue #329), with its compiled highlighter. `None` in manual
+    /// mode ([`kestrel_editor_set_highlights`]) or before any install.
+    syntax_language: Option<Language>,
+    highlighter: Option<Highlighter>,
+    /// Buffer text changed since `syntax_language` highlights were
+    /// computed (or they never were); the next frame refreshes them.
+    highlights_dirty: bool,
 }
 
 impl Drop for EditorState {
@@ -405,6 +433,22 @@ impl KestrelEvent {
         message: KestrelString::EMPTY,
         path: KestrelString::EMPTY,
     };
+}
+
+/// One manual highlight span for [`kestrel_editor_set_highlights`]
+/// (issue #329): a byte range in the buffer text plus a packed
+/// `0xRRGGBBAA` colour. Byte ranges are converted to buffer char
+/// offsets in core (mirroring `Editor::set_syntax_highlights`);
+/// empty, reversed, and stale (past-end) spans are dropped.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KestrelHighlightSpan {
+    /// Inclusive start byte offset in the buffer text.
+    pub start_byte: usize,
+    /// Exclusive end byte offset in the buffer text.
+    pub end_byte: usize,
+    /// Fill colour packed `0xRRGGBBAA`.
+    pub rgba: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -727,6 +771,7 @@ fn apply_command(state: &mut EditorState, command: EditorCommand) -> KestrelStat
     match state.editor.handle(command) {
         Ok(outcome) => {
             if outcome.buffer_changed {
+                state.highlights_dirty = true;
                 state.push_buffer_changed();
             }
             KestrelStatus::Ok
@@ -756,6 +801,144 @@ fn utf8_text(bytes: &[u8]) -> Result<&str, KestrelStatus> {
 // Inner implementations. Exports below are thin catch_unwind wrappers.
 // ---------------------------------------------------------------------------
 
+/// Resolves a shell-supplied language designator to a [`Language`]:
+/// a path (`src/Day01.java`), a bare extension with or without the
+/// leading dot (`java`, `.java`, `rs`), or a display name in any case
+/// (`Java`, `C++`, `TypeScript`). Returns `None` for anything else
+/// (including empty input); grammar availability is checked
+/// separately by [`supported_highlight_language`].
+fn language_from_name_or_extension(input: &str) -> Option<Language> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(language) = Language::from_path(Path::new(trimmed)) {
+        return Some(language);
+    }
+    let key = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    if let Some(language) = Language::from_extension(key) {
+        return Some(language);
+    }
+    Language::ALL
+        .iter()
+        .copied()
+        .find(|language| language.name().eq_ignore_ascii_case(key))
+}
+
+/// The [`Language`] `input` designates when the builtin registry has a
+/// grammar for it (issue #329). Languages without a grammar — Blood
+/// (awaiting upstream), JSON and Markdown (no `Language` entry or
+/// grammar yet) — return `None`.
+fn supported_highlight_language(input: &str) -> Option<Language> {
+    let language = language_from_name_or_extension(input)?;
+    LanguageRegistry::builtin().get(language).copied()?;
+    Some(language)
+}
+
+/// Recomputes installed syntax highlights when the buffer changed
+/// since they were computed (issue #329): parses the whole buffer,
+/// highlights it, and installs the spans through
+/// `Editor::set_syntax_highlights` with the Kestrel Night theme
+/// (also wiring language-aware newline indent). Synchronous and
+/// whole-document by design for this live-today surface — frames
+/// never block on a background highlighter that does not exist yet;
+/// viewport-limited incremental highlighting is a follow-up. A parse
+/// failure keeps the previous spans and the dirty flag, so the next
+/// frame retries; with no language installed this is a no-op and
+/// manual highlights ([`kestrel_editor_set_highlights`]) survive
+/// edits untouched.
+fn refresh_syntax_highlights(state: &mut EditorState) {
+    let (Some(language), Some(highlighter)) = (state.syntax_language, state.highlighter.as_ref())
+    else {
+        return;
+    };
+    if !state.highlights_dirty {
+        return;
+    }
+    let text = state.editor.buffer().text();
+    let registry = LanguageRegistry::builtin();
+    let Ok(mut parser) = registry.parser(language) else {
+        return;
+    };
+    let Ok(tree) = parser.parse(text.as_bytes(), None) else {
+        return;
+    };
+    let spans = highlighter.highlight_all(&tree, text.as_bytes());
+    state
+        .editor
+        .set_syntax_highlights(&spans, &Theme::kestrel_night());
+    state.editor.set_indent_language(Some(language));
+    state.highlights_dirty = false;
+}
+
+fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `language` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(language) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let Some(resolved) = supported_highlight_language(valid) else {
+        return KestrelStatus::InvalidArgument;
+    };
+    let Ok(highlighter) = LanguageRegistry::builtin().highlighter(resolved) else {
+        return KestrelStatus::InvalidArgument;
+    };
+    state.syntax_language = Some(resolved);
+    state.highlighter = Some(highlighter);
+    state.highlights_dirty = true;
+    refresh_syntax_highlights(state);
+    KestrelStatus::Ok
+}
+
+fn set_highlights_impl(
+    ed: *mut KestrelEditor,
+    spans: *const KestrelHighlightSpan,
+    count: usize,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    if count == 0 {
+        // Clearing: a null array is fine here (nothing to read).
+        state.syntax_language = None;
+        state.highlighter = None;
+        state.highlights_dirty = false;
+        state.editor.clear_highlights();
+        return KestrelStatus::Ok;
+    }
+    if spans.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `count` readable spans at `spans`.
+    let spans = unsafe { std::slice::from_raw_parts(spans, count) };
+    let buffer = state.editor.buffer();
+    let converted: Vec<EditorHighlightSpan> = spans
+        .iter()
+        .filter(|span| span.end_byte > span.start_byte)
+        .map(|span| {
+            EditorHighlightSpan::new(
+                buffer.byte_to_char(span.start_byte)..buffer.byte_to_char(span.end_byte),
+                span.rgba,
+            )
+        })
+        .filter(|span| !span.range.is_empty())
+        .collect();
+    // Manual spans replace language highlighting (documented on the
+    // export): edits must not silently overwrite them on refresh.
+    state.syntax_language = None;
+    state.highlighter = None;
+    state.highlights_dirty = false;
+    state.editor.set_highlights(converted);
+    KestrelStatus::Ok
+}
+
 fn open_impl(text: *const c_char) -> *mut KestrelEditor {
     let editor = if text.is_null() {
         // A null initial text opens a new, empty document.
@@ -780,6 +963,9 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             vim_effects: Vec::new(),
             marked: None,
             frame_blob: Vec::new(),
+            syntax_language: None,
+            highlighter: None,
+            highlights_dirty: false,
         },
     }))
 }
@@ -949,6 +1135,7 @@ fn set_marked_text(
         }
     };
     if outcome.buffer_changed {
+        state.highlights_dirty = true;
         state.push_buffer_changed();
     }
     state.marked = if text.is_empty() {
@@ -975,6 +1162,7 @@ fn frame_impl(
     let Ok(state) = (unsafe { state_mut(ed) }) else {
         return KestrelStatus::NullHandle;
     };
+    refresh_syntax_highlights(state);
     let viewport = Viewport::new(first_row, row_count, width_points);
     if state
         .editor
@@ -1123,6 +1311,7 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     };
     state.vim_effects = effects;
     if state.editor.buffer().version() != version_before {
+        state.highlights_dirty = true;
         state.push_buffer_changed();
     }
     KestrelStatus::Ok
@@ -1221,6 +1410,7 @@ fn vim_feed_at_impl(ed: *mut KestrelEditor, notation: *const c_char, at_ms: u64)
     let effects = bridge.feed_at(&mut state.editor, &notation, at_ms);
     state.vim_effects = effects;
     if state.editor.buffer().text() != before {
+        state.highlights_dirty = true;
         state.push_buffer_changed();
     }
     KestrelStatus::Ok
@@ -1240,6 +1430,7 @@ fn vim_poll_at_impl(ed: *mut KestrelEditor, at_ms: u64) -> KestrelStatus {
     let effects = bridge.poll_at(&mut state.editor, at_ms);
     state.vim_effects.extend(effects);
     if state.editor.buffer().text() != before {
+        state.highlights_dirty = true;
         state.push_buffer_changed();
     }
     KestrelStatus::Ok
@@ -1692,6 +1883,70 @@ pub unsafe extern "C" fn kestrel_editor_vim_mode(
     out: *mut i32,
 ) -> KestrelStatus {
     guard_status(|| vim_mode_impl(ed, out))
+}
+
+/// Installs syntax highlighting for the editor's document (issue
+/// #329), so subsequent [`kestrel_frame`] glyph runs carry highlight
+/// colours instead of the plain foreground.
+///
+/// `language` designates the grammar in any of these forms
+/// (case-insensitive): a path (`"src/Day01.java"`), a bare file
+/// extension with or without the leading dot (`"java"`, `".rs"`), or
+/// a display name (`"Java"`, `"C++"`, `"TypeScript"`). Every language
+/// in the builtin registry is supported (Java, Rust, Swift, C, C++,
+/// Python, TypeScript, TSX); designators with no grammar — unknown
+/// names, `"blood"`, `"json"`, `"markdown"` — report
+/// [`KestrelStatus::InvalidArgument`] and leave any previously
+/// installed highlights untouched. Null `language` reports
+/// [`KestrelStatus::NullString`], non-UTF-8 bytes
+/// [`KestrelStatus::InvalidUtf8`].
+///
+/// Highlighting is synchronous: the buffer is parsed and highlighted
+/// here (and refreshed on the next frame after any buffer-changing
+/// edit) using the Kestrel Night theme. It also enables
+/// language-aware newline indent. Installing a language replaces any
+/// manual spans from [`kestrel_editor_set_highlights`]; installing
+/// manual spans replaces the language (see that export).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `language` a
+/// valid NUL-terminated string (or null, likewise reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_language(
+    ed: *mut KestrelEditor,
+    language: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| set_language_impl(ed, language))
+}
+
+/// Installs manual highlight spans, replacing any language
+/// highlighting (issue #329): subsequent [`kestrel_frame`] glyph
+/// runs are coloured by `spans`, mirroring `Editor::set_highlights`
+/// semantics with byte ranges converted to buffer chars in core.
+///
+/// `spans` points at `count` [`KestrelHighlightSpan`]s (byte range +
+/// packed `0xRRGGBBAA` colour). Empty, reversed, and stale
+/// (past-end) spans are dropped; overlapping spans resolve
+/// last-wins per glyph, exactly as installed Rust-side spans do.
+/// `count == 0` clears highlighting (a null `spans` is accepted
+/// then); a null `spans` with `count > 0` reports
+/// [`KestrelStatus::InvalidArgument`] and leaves prior highlights
+/// untouched. Manual spans are *not* refreshed after edits — they
+/// colour whatever glyphs now sit under their ranges until replaced
+/// or a [`kestrel_editor_set_language`] call reinstalls automatic
+/// highlighting.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `spans` must
+/// point at `count` readable [`KestrelHighlightSpan`]s (or be null
+/// with `count == 0`, which clears).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_highlights(
+    ed: *mut KestrelEditor,
+    spans: *const KestrelHighlightSpan,
+    count: usize,
+) -> KestrelStatus {
+    guard_status(|| set_highlights_impl(ed, spans, count))
 }
 
 /// Loads an `.ideavimrc` text into the editor's Vim engine (options,
@@ -2879,6 +3134,305 @@ BUILD FAILED in 2s\n";
                 "motion-only feed queues no BufferChanged"
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    /// Decodes one frame for the visible rows through the C ABI.
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn ffi_frame(ed: *mut KestrelEditor) -> kestrel_render::encode::EncodedFrame {
+        let mut blob = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_frame(ed, 0, 64, 800.0, &mut blob) },
+            KestrelStatus::Ok
+        );
+        let bytes = unsafe { std::slice::from_raw_parts(blob.ptr.cast::<u8>(), blob.len) };
+        let frame = decode(bytes).expect("frame blob decodes");
+        assert_eq!(unsafe { kestrel_string_free(&blob) }, KestrelStatus::Ok);
+        frame
+    }
+
+    fn glyphs_with_rgba(frame: &kestrel_render::encode::EncodedFrame, rgba: u32) -> usize {
+        frame
+            .primitives
+            .iter()
+            .map(|p| match p {
+                EncodedPrimitive::GlyphRun {
+                    glyphs,
+                    rgba: run_rgba,
+                    ..
+                } if *run_rgba == rgba => glyphs.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Packed `0xRRGGBBAA` for the Kestrel Night keyword style.
+    fn keyword_rgba() -> u32 {
+        let c = kestrel_theme::Theme::kestrel_night()
+            .style_for("keyword")
+            .foreground;
+        (u32::from(c.0) << 24) | (u32::from(c.1) << 16) | (u32::from(c.2) << 8) | u32::from(c.3)
+    }
+
+    const JAVA_SOURCE: &str = "package aoc.day01;\n\
+        \n\
+        public final class Day01 {\n\
+        \x20   public static int solve(long input) {\n\
+        \x20       return 42;\n\
+        \x20   }\n\
+        }\n";
+
+    #[test]
+    fn set_language_by_extension_colors_java_frame_glyphs() {
+        let ed = unsafe { kestrel_editor_open(CString::new(JAVA_SOURCE).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Before install every glyph paints in the foreground.
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()), 0);
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let pink = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(
+                pink >= 16,
+                "package/public/final/class keywords coloured: {pink}"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn set_language_rehighlights_after_an_edit() {
+        let ed = unsafe { kestrel_editor_open(c"class A {}".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"Java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(before >= 5, "`class` coloured: {before}");
+            // Cursor sits at 0: typing a new keyword colours it too.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"public ".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let after = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(
+                after >= before + 6,
+                "inserted `public` coloured: {before} -> {after}"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn set_language_accepts_names_extensions_paths_and_rejects_unsupported() {
+        let ed = unsafe { kestrel_editor_open(CString::new(JAVA_SOURCE).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            for lang in [
+                "java",
+                "Java",
+                "JAVA",
+                ".java",
+                "src/Day01.java",
+                "rs",
+                "Rust",
+                "rust",
+                "swift",
+                "py",
+                "python",
+                "ts",
+                "TypeScript",
+                "tsx",
+                "c",
+                "cpp",
+                "C++",
+            ] {
+                let c_lang = CString::new(lang).unwrap();
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c_lang.as_ptr()),
+                    KestrelStatus::Ok,
+                    "{lang}"
+                );
+            }
+            // Java again so the untouched-check below has colours.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let pink_before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(pink_before > 0, "java installed: {pink_before}");
+            for lang in ["json", "markdown", "md", "blood", "javascript", "bogus", ""] {
+                let c_lang = CString::new(lang).unwrap();
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c_lang.as_ptr()),
+                    KestrelStatus::InvalidArgument,
+                    "{lang:?}"
+                );
+            }
+            assert_eq!(
+                glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()),
+                pink_before,
+                "rejected installs leave prior highlights untouched"
+            );
+            // Error token shapes leave everything untouched too.
+            assert_eq!(
+                kestrel_editor_set_language(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            let invalid: [u8; 2] = [0xFF, 0x00];
+            assert_eq!(
+                kestrel_editor_set_language(ed, invalid.as_ptr().cast()),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_editor_set_language(std::ptr::null_mut(), c"java".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()),
+                pink_before
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn set_highlights_colors_frame_drops_stale_and_errors_leave_prior_untouched() {
+        let ed = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            // Manual spans replace language highlighting.
+            let spans = [KestrelHighlightSpan {
+                start_byte: 0,
+                end_byte: 5,
+                rgba: 0x1122_3344,
+            }];
+            assert_eq!(
+                kestrel_editor_set_highlights(ed, spans.as_ptr(), spans.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), 0x1122_3344), 5);
+            // Typing does not resurrect language highlighting over
+            // manual spans (the mode was replaced, not paused).
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"public ".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()), 0);
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), 0x1122_3344), 5);
+            // A rejected null array leaves prior spans untouched.
+            assert_eq!(
+                kestrel_editor_set_highlights(ed, std::ptr::null(), 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), 0x1122_3344), 5);
+            assert_eq!(
+                kestrel_editor_set_highlights(std::ptr::null_mut(), spans.as_ptr(), 1),
+                KestrelStatus::NullHandle
+            );
+            // Stale/empty/reversed spans drop safely (replace
+            // semantics: the previous colour is gone, none paints).
+            let stale = [
+                KestrelHighlightSpan {
+                    start_byte: 999,
+                    end_byte: 1000,
+                    rgba: 0xff00_00ff,
+                },
+                KestrelHighlightSpan {
+                    start_byte: 3,
+                    end_byte: 3,
+                    rgba: 0x00ff_00ff,
+                },
+                KestrelHighlightSpan {
+                    start_byte: 8,
+                    end_byte: 2,
+                    rgba: 0x0000_ffff,
+                },
+            ];
+            assert_eq!(
+                kestrel_editor_set_highlights(ed, stale.as_ptr(), stale.len()),
+                KestrelStatus::Ok
+            );
+            let frame = ffi_frame(ed);
+            assert_eq!(glyphs_with_rgba(&frame, 0xff00_00ff), 0);
+            assert_eq!(glyphs_with_rgba(&frame, 0x1122_3344), 0);
+            // count 0 (null array accepted) clears.
+            assert_eq!(
+                kestrel_editor_set_highlights(ed, spans.as_ptr(), spans.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), 0x1122_3344), 5);
+            assert_eq!(
+                kestrel_editor_set_highlights(ed, std::ptr::null(), 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), 0x1122_3344), 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Byte ranges convert to chars in core: bytes 0..3 of
+            // "héllo" are chars 0..2 (`h`, `é`) — two glyphs.
+            let ed2 = kestrel_editor_open(c"héllo".as_ptr());
+            let wide = [KestrelHighlightSpan {
+                start_byte: 0,
+                end_byte: 3,
+                rgba: 0x1122_3344,
+            }];
+            assert_eq!(
+                kestrel_editor_set_highlights(ed2, wide.as_ptr(), wide.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed2), 0x1122_3344), 2);
+            assert_eq!(kestrel_editor_close(ed2), KestrelStatus::Ok);
+        }
+    }
+
+    proptest! {
+        /// Arbitrary language designators and manual spans never
+        /// panic and leave the editor usable (#329).
+        #[test]
+        fn prop_highlight_installs_never_panic(
+            lang in prop::collection::vec(any::<char>().prop_filter("no NUL", |c| *c != '\0'), 0..20)
+                .prop_map(|cs| cs.into_iter().collect::<String>()),
+            raw_spans in prop::collection::vec((any::<u32>(), any::<u32>(), any::<u32>()), 0..6),
+        ) {
+            let ed = unsafe { kestrel_editor_open(c"class A {}".as_ptr()) };
+            prop_assert!(!ed.is_null());
+            let c_lang = CString::new(lang).unwrap();
+            let status = unsafe { kestrel_editor_set_language(ed, c_lang.as_ptr()) };
+            prop_assert!(status == KestrelStatus::Ok || status == KestrelStatus::InvalidArgument);
+            let spans: Vec<KestrelHighlightSpan> = raw_spans
+                .iter()
+                .map(|&(a, b, c)| KestrelHighlightSpan {
+                    start_byte: (a % 32) as usize,
+                    end_byte: (b % 32) as usize,
+                    rgba: c,
+                })
+                .collect();
+            prop_assert_eq!(
+                unsafe { kestrel_editor_set_highlights(ed, spans.as_ptr(), spans.len()) },
+                KestrelStatus::Ok
+            );
+            prop_assert_eq!(
+                unsafe { kestrel_editor_insert_text(ed, c"!".as_ptr()) },
+                KestrelStatus::Ok
+            );
+            let mut blob = KestrelString::EMPTY;
+            prop_assert_eq!(
+                unsafe { kestrel_frame(ed, 0, 4, 400.0, &mut blob) },
+                KestrelStatus::Ok
+            );
+            let bytes = unsafe { std::slice::from_raw_parts(blob.ptr.cast::<u8>(), blob.len) };
+            prop_assert!(decode(bytes).is_ok());
+            prop_assert_eq!(unsafe { kestrel_string_free(&blob) }, KestrelStatus::Ok);
+            prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
         }
     }
 
