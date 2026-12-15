@@ -66,7 +66,7 @@ use crate::surround::{
 use crate::text::*;
 use crate::visual::{apply_visual_operator, VisualKind, VisualState};
 use crate::whichkey::WhichKeyEntry;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 
 /// One key fed to [`VimState`].
@@ -467,8 +467,8 @@ pub struct VimState {
     commentstring: String,
     commentstring_explicit: bool,
     modified: bool,
-    undo_stack: Vec<(String, usize)>,
-    redo_stack: Vec<(String, usize)>,
+    undo_stack: VecDeque<(String, usize)>,
+    redo_stack: VecDeque<(String, usize)>,
     recording: Option<char>,
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
@@ -566,8 +566,8 @@ impl VimState {
             commentstring: "// %s".to_string(),
             commentstring_explicit: false,
             modified: false,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             recording: None,
             macros: HashMap::new(),
             last_macro: None,
@@ -2508,8 +2508,13 @@ impl VimState {
         let was_replace = self.mode == crate::Mode::Replace;
         if let Some(block) = &session.block {
             self.apply_block_insert(block);
-            if self.text != session.undo_snapshot.0 {
-                self.push_undo_snapshot_taken(session.undo_snapshot.clone());
+            // Length differs ⇒ changed without a full compare; the
+            // snapshot moves into the undo stack instead of cloning
+            // the whole text a second time (#375).
+            let changed = self.text.len() != session.undo_snapshot.0.len()
+                || self.text != session.undo_snapshot.0;
+            if changed {
+                self.push_undo_snapshot_taken(session.undo_snapshot);
                 self.modified = true;
             }
             self.mode = crate::Mode::Normal;
@@ -2534,9 +2539,14 @@ impl VimState {
                 self.cursor += extra_len;
             }
         }
-        let changed = self.text != session.undo_snapshot.0;
+        // Length differs ⇒ changed without a full compare (#375);
+        // equal-length edits (Replace overwrites) still compare.
+        let changed = self.text.len() != session.undo_snapshot.0.len()
+            || self.text != session.undo_snapshot.0;
         if changed {
-            self.push_undo_snapshot_taken(session.undo_snapshot.clone());
+            // Move (not clone) the session snapshot into the undo
+            // stack: it is the only copy the level needs (#375).
+            self.push_undo_snapshot_taken(session.undo_snapshot);
             self.modified = true;
         }
         if let Some(mut dot) = session.dot.take() {
@@ -2554,34 +2564,47 @@ impl VimState {
     }
 
     fn apply_block_insert(&mut self, block: &BlockInsert) {
-        let mut chars = to_chars(&self.text);
-        let typed: Vec<char> = block.typed.chars().collect();
+        // Byte-spliced (#375): one `insert_str` per affected line
+        // (plus one padding insert for short lines) instead of a
+        // whole-document `Vec<char>` rebuilt with a `Vec::insert`
+        // memmove per typed char.
         for &li in block.lines.iter().rev() {
-            let ranges = line_ranges(&chars);
-            if li >= ranges.len() {
+            if li > line_of_char(&self.text, char_len(&self.text)) {
                 continue;
             }
-            let (ls, mut le) = ranges[li];
+            let (ls, le) = line_range_by_index_char(&self.text, li);
             let mut at = (ls + block.column).min(le);
             if block.column > le - ls {
                 // Pad short lines with spaces up to the block column.
-                while le - ls < block.column {
-                    chars.insert(le, ' ');
-                    le += 1;
-                }
+                let pad = " ".repeat(block.column - (le - ls));
+                let at_byte = byte_of_char(&self.text, le);
+                self.text.insert_str(at_byte, &pad);
                 at = ls + block.column;
             }
-            for (i, ch) in typed.iter().enumerate() {
-                chars.insert(at + i, *ch);
-            }
+            let at_byte = byte_of_char(&self.text, at);
+            self.text.insert_str(at_byte, &block.typed);
         }
-        self.text = chars.iter().collect();
     }
 
     fn start_insert_session(&mut self, dot: Option<DotChange>, insert_start: usize, repeat: usize) {
+        let snapshot = (self.text.clone(), self.cursor);
+        self.start_insert_session_with(dot, insert_start, repeat, snapshot);
+    }
+
+    /// Like [`Self::start_insert_session`] but with a caller-supplied
+    /// pre-edit snapshot, so `c`-operator entry does not clone the
+    /// (post-delete) text only to overwrite it with the pre-change
+    /// snapshot it already holds (#375).
+    fn start_insert_session_with(
+        &mut self,
+        dot: Option<DotChange>,
+        insert_start: usize,
+        repeat: usize,
+        undo_snapshot: (String, usize),
+    ) {
         self.insert_session = Some(InsertSession {
             dot,
-            undo_snapshot: (self.text.clone(), self.cursor),
+            undo_snapshot,
             insert_start,
             repeat,
             block: None,
@@ -4180,12 +4203,11 @@ impl VimState {
                         insert: String::new(),
                         enter_insert: true,
                     };
-                    self.start_insert_session(Some(dot_change), self.cursor, 1);
-                    // Single undo unit back to the pre-change text (the
-                    // session snapshot would otherwise be post-delete).
-                    if let Some(session) = &mut self.insert_session {
-                        session.undo_snapshot = pre;
-                    }
+                    // Single undo unit back to the pre-change text:
+                    // hand the session the pre-change snapshot
+                    // directly instead of cloning the post-delete
+                    // text just to overwrite it (#375).
+                    self.start_insert_session_with(Some(dot_change), self.cursor, 1, pre);
                 } else {
                     self.push_undo_snapshot_taken(pre);
                     self.last_change = Some(DotChange {
@@ -4668,8 +4690,8 @@ impl VimState {
     }
 
     fn do_undo(&mut self) {
-        if let Some((text, cursor)) = self.undo_stack.pop() {
-            self.redo_stack.push((self.text.clone(), self.cursor));
+        if let Some((text, cursor)) = self.undo_stack.pop_back() {
+            self.redo_stack.push_back((self.text.clone(), self.cursor));
             self.text = text;
             self.cursor = cursor;
             self.modified = true;
@@ -4679,8 +4701,8 @@ impl VimState {
     }
 
     fn do_redo(&mut self) {
-        if let Some((text, cursor)) = self.redo_stack.pop() {
-            self.undo_stack.push((self.text.clone(), self.cursor));
+        if let Some((text, cursor)) = self.redo_stack.pop_back() {
+            self.undo_stack.push_back((self.text.clone(), self.cursor));
             self.text = text;
             self.cursor = cursor;
             self.modified = true;
@@ -5151,7 +5173,7 @@ impl VimState {
         // entry into the session.
         let undo_entry = self
             .undo_stack
-            .pop()
+            .pop_back()
             .unwrap_or_else(|| (self.text.clone(), self.cursor));
         self.insert_session = Some(InsertSession {
             dot: Some(dot),
@@ -5256,9 +5278,11 @@ impl VimState {
     }
 
     fn push_undo_snapshot_taken(&mut self, snap: (String, usize)) {
-        self.undo_stack.push(snap);
+        self.undo_stack.push_back(snap);
         if self.undo_stack.len() > 1000 {
-            self.undo_stack.remove(0);
+            // O(1) eviction (#375): `Vec::remove(0)` memmoved the
+            // whole 1000-entry stack on every edit past the cap.
+            self.undo_stack.pop_front();
         }
         self.redo_stack.clear();
     }
@@ -5738,6 +5762,24 @@ mod tests {
         s.feed("@a");
         // Recording `x` deleted "a"; playback `x` on "c d" deletes "c".
         assert_eq!(s.text(), " b\n d");
+    }
+
+    #[test]
+    fn macro_insert_playback_replays_functionally_at_scale() {
+        // Regression tripwire for #375: a macro that enters Insert,
+        // types one char and leaves (`qa iy<Esc> q`) played back
+        // hundreds of times must insert exactly one `y` per play at
+        // the cursor. Before the in-place insert fixes each play
+        // rebuilt the whole buffer via `Vec<char>` (O(n) alloc per
+        // key, O(k·n) per burst); the functional result here is the
+        // pin, kept at a size that stays fast in debug builds.
+        let original = "a".repeat(2_000);
+        let mut s = VimState::new(&original);
+        let plays = 1_000usize;
+        s.feed("qaiy<Esc>q"); // the recorded keys execute once while recording
+        s.feed(&"@a".repeat(plays));
+        let expected = format!("{}{original}", "y".repeat(plays + 1));
+        assert_eq!(s.text(), expected);
     }
 
     #[test]

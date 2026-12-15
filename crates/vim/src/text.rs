@@ -14,13 +14,24 @@ pub(crate) fn to_chars(text: &str) -> Vec<char> {
 
 /// Byte offset of char offset `char_idx` in `text`, clamped to
 /// `text.len()` past the end. ASCII text (the common case for code)
-/// answers in O(1) after the SIMD `is_ascii` scan; other text scans
-/// char boundaries from the start. Lets single-char edits mutate
-/// the `String` in place instead of rebuilding it from a
+/// answers after a SIMD `is_ascii` scan bounded by the cursor: if
+/// the first `char_idx` bytes are ASCII they are the first
+/// `char_idx` chars (#375 — insert-at-cursor pays O(cursor), and
+/// O(1) at the document start where macro playback runs, instead
+/// of a whole-document scan per key). Other text scans char
+/// boundaries from the start. Lets single-char edits mutate the
+/// `String` in place instead of rebuilding it from a
 /// whole-document `Vec<char>` per keystroke (#326).
 pub(crate) fn byte_of_char(text: &str, char_idx: usize) -> usize {
     if char_idx == 0 {
         return 0;
+    }
+    if char_idx <= text.len() {
+        if let Some(prefix) = text.get(..char_idx) {
+            if prefix.is_ascii() {
+                return char_idx;
+            }
+        }
     }
     if text.is_ascii() {
         return char_idx.min(text.len());
@@ -141,11 +152,16 @@ pub(crate) fn char_of_byte(text: &str, byte: usize) -> usize {
     if byte == 0 {
         return 0;
     }
-    if text.is_ascii() {
-        return byte;
-    }
     while !text.is_char_boundary(byte) {
         byte -= 1;
+    }
+    if byte == 0 {
+        return 0;
+    }
+    // Prefix-bounded ASCII check (#375), mirroring `byte_of_char`:
+    // an all-ASCII prefix of `byte` bytes holds exactly `byte` chars.
+    if text[..byte].is_ascii() {
+        return byte;
     }
     text[..byte].chars().count()
 }
@@ -193,9 +209,12 @@ pub(crate) fn line_of_char(text: &str, pos: usize) -> usize {
 }
 
 /// 0-based char column of `pos` within its line; see [`col_of`].
+/// Line-local (#375): converts `pos` to a byte offset (prefix scan),
+/// then counts chars only between the line start and `pos`.
 pub(crate) fn col_of_char(text: &str, pos: usize) -> usize {
-    let pos = pos.min(char_len(text));
-    pos - line_start_char(text, pos)
+    let byte = byte_of_char(text, pos);
+    let ls_byte = text[..byte].rfind('\n').map_or(0, |i| i + 1);
+    text[ls_byte..byte].chars().count()
 }
 
 /// `(start, end_excluding_newline)` of line `idx` (char offsets),
@@ -221,20 +240,22 @@ pub(crate) fn line_range_by_index_char(text: &str, idx: usize) -> (usize, usize)
 }
 
 /// [`clamp_normal_cursor`] computed directly on the string: byte
-/// scans around the cursor only, no whole-document char vector.
+/// scans around the cursor only, no whole-document char vector and
+/// no whole-document ASCII scan (#375 — the column arithmetic is
+/// line-local; only the line-start conversion scans a prefix).
 pub(crate) fn clamp_normal_cursor_str(text: &str, pos: usize) -> usize {
-    let len = char_len(text);
-    if len == 0 {
+    if text.is_empty() {
         return 0;
     }
-    let pos = pos.min(len);
-    let ls = line_start_char(text, pos);
-    let le = line_end_char(text, pos);
-    if le == ls {
-        ls
-    } else {
-        pos.min(le - 1)
+    let byte = byte_of_char(text, pos);
+    let ls_byte = text[..byte].rfind('\n').map_or(0, |i| i + 1);
+    let le_byte = text[byte..].find('\n').map_or(text.len(), |i| byte + i);
+    if le_byte == ls_byte {
+        return char_of_byte(text, ls_byte);
     }
+    let col = text[ls_byte..byte].chars().count();
+    let line_chars = text[ls_byte..le_byte].chars().count();
+    char_of_byte(text, ls_byte) + col.min(line_chars - 1)
 }
 
 /// [`first_nonblank`] computed directly on the string. Blanks are
@@ -371,6 +392,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn byte_of_char_prefix_fast_path_cases() {
+        // ASCII prefix answers directly; a cursor splitting a
+        // multi-byte char (or past a non-ASCII prefix) falls back to
+        // the char-boundary scan (#375).
+        assert_eq!(byte_of_char("héllo", 1), 1); // 'h'
+        assert_eq!(byte_of_char("héllo", 2), 3); // past 'é' (2 bytes)
+        assert_eq!(byte_of_char("héllo", 6), 6);
+        assert_eq!(byte_of_char("héllo", 99), 6);
+        assert_eq!(byte_of_char("plain", 3), 3);
+        assert_eq!(byte_of_char("plain", 99), 5);
+        assert_eq!(byte_of_char("", 4), 0);
+        // ASCII prefix with non-ASCII later still answers directly.
+        assert_eq!(byte_of_char("abcé", 3), 3);
+        assert_eq!(char_of_byte("héllo", 2), 1); // snaps down to 'h' end
+        assert_eq!(char_of_byte("héllo", 3), 2);
+        assert_eq!(char_of_byte("abcé", 3), 3);
     }
 
     #[test]
