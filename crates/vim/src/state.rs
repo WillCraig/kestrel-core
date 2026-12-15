@@ -242,6 +242,15 @@ pub enum VimEffect {
     /// Command ids are the registry ids in
     /// [`crate::keymap_vim::ideavim_command_specs`].
     Command(String),
+    /// `highlightedyank` (issue #459): the char ranges just yanked
+    /// (start, end-exclusive per range; block yanks carry one range
+    /// per row segment), for the shell to flash briefly. Emitted
+    /// only when the `highlightedyank` option is on; empty ranges
+    /// are dropped.
+    YankHighlight {
+        /// Yanked char ranges, in buffer order.
+        ranges: Vec<(usize, usize)>,
+    },
     /// A key the engine did not consume: an unmapped Ctrl key in
     /// Insert/Replace mode (issue #352). The key changed nothing —
     /// the shell may handle it itself (completion next/prev when
@@ -879,6 +888,28 @@ impl VimState {
     /// Whether the sneak motion currently owns `s`/`S`.
     pub fn sneak_enabled(&self) -> bool {
         self.sneak_enabled
+    }
+
+    /// Whether `highlightedyank` is in force (#459): yanks emit a
+    /// [`VimEffect::YankHighlight`] effect for the shell to flash.
+    pub fn highlighted_yank_enabled(&self) -> bool {
+        self.options.highlightedyank
+    }
+
+    /// Emits the yank-highlight effect for `ranges` when the
+    /// `highlightedyank` option is on (#459); empty ranges and the
+    /// option-off case emit nothing.
+    fn emit_yank_highlight(&mut self, ranges: Vec<(usize, usize)>) {
+        if !self.options.highlightedyank {
+            return;
+        }
+        let ranges: Vec<(usize, usize)> = ranges
+            .into_iter()
+            .filter(|(start, end)| end > start)
+            .collect();
+        if !ranges.is_empty() {
+            self.effects.push(VimEffect::YankHighlight { ranges });
+        }
     }
     /// The current commentstring value.
     pub fn commentstring(&self) -> &str {
@@ -4810,6 +4841,12 @@ impl VimState {
                         _ => Action::Change,
                     };
                     self.registers.store(register, content, action, large);
+                    if op == Operator::Yank {
+                        // Operator/text-object/`Y` yank (#459): flash
+                        // the yanked range when highlightedyank is on.
+                        let ranges = vec![(range.start, range.end)];
+                        self.emit_yank_highlight(ranges);
+                    }
                 }
             }
             _ => {}
@@ -5676,6 +5713,13 @@ impl VimState {
                 && (matches!(sel.kind, VisualKind::Line) || content.is_large());
             if matches!(op, Operator::Delete | Operator::Change | Operator::Yank) {
                 self.registers.store(register, content, action, large);
+            }
+            if op == Operator::Yank {
+                // Visual yank (#459): one range per selection segment
+                // (block visual = one per row).
+                let ranges: Vec<(usize, usize)> =
+                    sel.ranges.iter().map(|r| (r.start, r.end)).collect();
+                self.emit_yank_highlight(ranges);
             }
         }
         if changed && op.modifies_text() {

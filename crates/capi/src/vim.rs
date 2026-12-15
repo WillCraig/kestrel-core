@@ -43,7 +43,10 @@
 //! `{"kind":"unconsumed_key","key":string}` (a key the engine did
 //! not consume — an unmapped Insert-mode Ctrl key, #352 — which
 //! the shell may handle itself; `key` is its notation, e.g.
-//! `"<C-N>"`).
+//! `"<C-N>"`), and
+//! `{"kind":"yank_highlight","ranges":[[start,end],…]}`
+//! (`highlightedyank`, #459: char ranges just yanked, for the
+//! shell to flash; emitted only when the option is on).
 //!
 //! # Status JSON
 //!
@@ -59,7 +62,8 @@
 //! string|null, "options": {"number": bool,
 //! "relativenumber": bool, "wrap": bool, "scrolloff": number,
 //! "sidescrolloff": number, "timeout": bool, "timeoutlen": number,
-//! "which_key": bool}}` (the options object is additive, #349;
+//! "which_key": bool, "highlightedyank": bool}}` (the options object
+//! is additive, #349;
 //! the editor path exposes the same JSON via
 //! `kestrel_editor_vim_status`). Modes are
 //! `normal|insert|visual|visual_line|visual_block|select|
@@ -221,6 +225,15 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
             VimEffect::UnconsumedKey(key) => {
                 serde_json::json!({"kind": "unconsumed_key", "key": key.notation()})
             }
+            VimEffect::YankHighlight { ranges } => {
+                serde_json::json!({
+                    "kind": "yank_highlight",
+                    "ranges": ranges
+                        .iter()
+                        .map(|(start, end)| serde_json::json!([start, end]))
+                        .collect::<Vec<_>>(),
+                })
+            }
         })
         .collect::<Vec<_>>())
 }
@@ -288,6 +301,7 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
             "timeout": state.options().timeout,
             "timeoutlen": state.options().timeoutlen,
             "which_key": state.options().which_key,
+            "highlightedyank": state.options().highlightedyank,
         },
     })
 }
@@ -1268,6 +1282,49 @@ mod tests {
             );
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
             assert_eq!(kestrel_vim_close(std::ptr::null_mut()), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn highlightedyank_effect_flows_through_feed_json() {
+        let vim = unsafe { kestrel_vim_new(c"hello world".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            // Default off: a yank emits no effect.
+            assert_eq!(feed_json(vim, "yiw"), serde_json::json!([]));
+
+            // `set highlightedyank` loads clean (no E518) and the
+            // next yank flashes via the effects JSON (#459).
+            let mut out = KestrelString::EMPTY;
+            let rc = CString::new("set highlightedyank\n").unwrap();
+            assert_eq!(
+                kestrel_vim_load_ideavimrc(vim, rc.as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(json_of(&out), serde_json::json!([]));
+            assert_eq!(
+                status_json(vim)["options"]["highlightedyank"],
+                serde_json::json!(true)
+            );
+            assert_eq!(
+                feed_json(vim, "yiw"),
+                serde_json::json!([{"kind": "yank_highlight", "ranges": [[0, 5]]}])
+            );
+            // Visual yank carries its selection range too.
+            assert_eq!(
+                feed_json(vim, "vlly"),
+                serde_json::json!([{"kind": "yank_highlight", "ranges": [[0, 3]]}])
+            );
+
+            // Runtime `:set nohighlightedyank` silences it again.
+            feed_json(vim, ":set nohighlightedyank<CR>");
+            assert_eq!(
+                status_json(vim)["options"]["highlightedyank"],
+                serde_json::json!(false)
+            );
+            assert_eq!(feed_json(vim, "yiw"), serde_json::json!([]));
+
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }
 

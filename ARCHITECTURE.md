@@ -948,6 +948,12 @@ one key-sequence replay engine on top:
   behaviours); debugger/Copilot/blame actions are explicit stubs
   that surface `Not available yet: …`. Commands the shell must
   register are exported as specs by `ideavim_command_specs()`.
+  `set highlightedyank` (#459) is accepted like the other toggles
+  and, when on, every completed yank (operator, visual incl.
+  block-segment ranges, `Y`) emits `VimEffect::YankHighlight`
+  carrying the yanked char ranges, surfaced in the C API effects
+  JSON as `{"kind":"yank_highlight","ranges":[[start,end],…]}` for
+  the shell to flash; off by default emits nothing.
   The shipped default config is `assets/ideavimrc` (Will's file
   verbatim, loaded by `VimState::load_shipped_ideavimrc`).
   Behavioural plugins are reimplemented from their documented

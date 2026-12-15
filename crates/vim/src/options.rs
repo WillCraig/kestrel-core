@@ -71,6 +71,10 @@ pub struct VimOptions {
     /// `sneak` — two-character jump (`s{aa}`/`S{aa}`); engine in
     /// `VimState::set_sneak` (#209), synced from this option.
     pub sneak: bool,
+    /// `highlightedyank` — flash the yanked text (issue #459); the
+    /// engine emits a `YankHighlight` effect carrying the yanked
+    /// char ranges for the shell to flash. Off by default.
+    pub highlightedyank: bool,
     /// `which-key` — enable the pending-key hint popup model.
     pub which_key: bool,
     /// `shiftwidth` — indent step for `>`/`<`.
@@ -111,6 +115,7 @@ impl Default for VimOptions {
             argtextobj: false,
             nerdtree: false,
             sneak: false,
+            highlightedyank: false,
             which_key: false,
             shiftwidth: 8,
             shiftwidth_explicit: false,
@@ -143,6 +148,7 @@ fn bool_option(options: &VimOptions, name: &str) -> Option<bool> {
         "argtextobj" => options.argtextobj,
         "nerdtree" => options.nerdtree,
         "sneak" => options.sneak,
+        "highlightedyank" => options.highlightedyank,
         "which-key" => options.which_key,
         _ => return None,
     })
@@ -434,6 +440,7 @@ impl VimOptions {
             "argtextobj" => self.argtextobj = on,
             "nerdtree" => self.nerdtree = on,
             "sneak" => self.sneak = on,
+            "highlightedyank" => self.highlightedyank = on,
             "which-key" => self.which_key = on,
             other => return Err(format!("E518: Unknown option: {other}")),
         }
