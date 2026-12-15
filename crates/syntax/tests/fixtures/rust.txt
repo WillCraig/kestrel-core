@@ -1,0 +1,29 @@
+use std::collections::HashMap;
+
+// Day 1: count word lengths
+pub struct Counter {
+    value: i64,
+}
+
+const LIMIT: i64 = 42;
+
+impl Counter {
+    pub fn add_all(&mut self, lines: &[String]) -> i64 {
+        for line in lines {
+            self.value += line.len() as i64;
+        }
+        self.value
+    }
+}
+
+fn main() {
+    let mut counter = Counter { value: 0 };
+    let lines = vec!["one".to_string(), "three".to_string()];
+    let total = counter.add_all(&lines);
+    let label = format!("total={total}\n");
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    counts.insert(label, 1);
+    if total > LIMIT && total != 0 {
+        println!("{label}");
+    }
+}
