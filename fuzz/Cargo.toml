@@ -4,7 +4,7 @@
 # `cargo test --workspace` build. Run with:
 #
 #   cargo install cargo-fuzz
-#   cargo +nightly fuzz run diff_lines
+#   cargo +nightly fuzz run <target>
 #
 [package]
 name = "kestrel-fuzz"
@@ -12,9 +12,24 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[package.metadata]
+cargo-fuzz = true
+
 [dependencies]
-kestrel-git = { path = "../crates/git" }
 libfuzzer-sys = "0.4"
+unicode-segmentation = "1"
+kestrel-git = { path = "../crates/git" }
+kestrel-text = { path = "../crates/text" }
+
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
+[workspace]
+
+[[bin]]
+name = "width"
+path = "fuzz_targets/width.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "diff_lines"
@@ -24,5 +39,3 @@ doc = false
 
 [profile.release]
 debug = 1
-
-[workspace]

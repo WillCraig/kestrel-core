@@ -1,7 +1,8 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
-use kestrel_bench::sample_text;
+use kestrel_bench::{mixed_width_lines, sample_text};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
 use kestrel_search::fuzzy_score;
+use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 
 fn buffer_benches(c: &mut Criterion) {
     let text = sample_text(100_000);
@@ -192,11 +193,35 @@ fn anchor_benches(c: &mut Criterion) {
     });
 }
 
+fn text_benches(c: &mut Criterion) {
+    let lines = mixed_width_lines(100_000);
+    c.bench_function("text/display_columns_100k_mixed_lines", |b| {
+        b.iter(|| {
+            lines
+                .iter()
+                .map(|line| display_columns(black_box(line), 4))
+                .sum::<usize>()
+        })
+    });
+
+    // One long mixed line (~2k chars); caret mapping scans from line start,
+    // so probe near the end of the line.
+    let long_line = mixed_width_lines(40).join("");
+    let probe_char = long_line.chars().count() * 9 / 10;
+    c.bench_function("text/column_mapping_mixed_line", |b| {
+        b.iter(|| {
+            let col = char_offset_to_column(black_box(&long_line), probe_char, 4);
+            column_to_char_offset(black_box(&long_line), col, 4)
+        })
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
     index_benches,
     search_benches,
-    anchor_benches
+    anchor_benches,
+    text_benches
 );
 criterion_main!(benches);
