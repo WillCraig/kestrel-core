@@ -891,6 +891,97 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn cmdline_editing_keys_and_history_recall() {
+    // Issue #623: search/ex prompts ignored `<C-U>`, `<C-W>` and
+    // `<Up>`/`<Down>` history. Vim cmdline editing: `<C-U>` deletes
+    // everything before the cursor, `<C-W>` the word before it,
+    // arrows walk the prompt's history.
+    use kestrel_vim::search::SearchDirection;
+
+    // Search `<C-U>` clears the pattern being typed.
+    let mut s = shipped("one two");
+    s.feed("/one<C-u>two<CR>");
+    assert_eq!(s.cursor(), 4, "pattern is just `two` after <C-U>");
+    assert_eq!(s.search().pattern(), "two");
+
+    // Search `<C-W>` deletes the word (and trailing blanks) before
+    // the cursor.
+    let mut s = shipped("alpha beta");
+    s.feed("/alpha <C-w>beta<CR>");
+    assert_eq!(s.cursor(), 6, "pattern is just `beta` after <C-W>");
+    assert_eq!(s.search().pattern(), "beta");
+
+    // Ex `<C-U>` / `<C-W>` edit the command line the same way.
+    let mut s = shipped("one two");
+    s.feed(":s/on<C-u>%s/two/2/<CR>");
+    assert_eq!(s.text(), "one 2", ":s/on cleared by <C-U>, then %s ran");
+
+    let mut s = shipped("one two");
+    s.feed(":s/two/three<C-w>2/<CR>");
+    assert_eq!(s.text(), "one 2", "`three` word-deleted by <C-W>");
+
+    // Incsearch preview follows backspaces (shortened pattern
+    // re-matches instead of jumping to the origin).
+    let mut s = shipped("one two");
+    s.feed("/tw");
+    assert_eq!(s.cursor(), 4, "incsearch preview on `tw`");
+    s.feed("<BS>");
+    assert_eq!(s.cursor(), 4, "preview follows `t` after backspace");
+    s.feed("<BS><BS>");
+    assert_eq!(s.cursor(), 0, "empty pattern returns to the origin");
+
+    // Search history: <Up> recalls older patterns, <Down> newer,
+    // past the newest restores the in-progress line.
+    let mut s = shipped("one two one two");
+    s.feed("/one<CR>/two<CR>");
+    s.feed("/");
+    s.feed("<Up>");
+    assert_eq!(
+        s.search_input(),
+        Some((SearchDirection::Forward, "two")),
+        "newest entry recalled"
+    );
+    s.feed("<Up>");
+    assert_eq!(s.search_input(), Some((SearchDirection::Forward, "one")));
+    s.feed("<Down>");
+    assert_eq!(s.search_input(), Some((SearchDirection::Forward, "two")));
+    s.feed("<Down>");
+    assert_eq!(
+        s.search_input(),
+        Some((SearchDirection::Forward, "")),
+        "past the newest restores the typed line"
+    );
+    s.feed("<C-c>");
+
+    // A recalled pattern runs with the new prompt's direction.
+    let mut s = shipped("one two one two");
+    s.feed("/one<CR>/two<CR>");
+    s.set_cursor(11); // between the two matches
+    s.feed("?<Up><CR>");
+    assert_eq!(s.cursor(), 4, "recalled `two` searched backward");
+
+    // Ex history: recorded on Enter, recalled the same way.
+    let mut s = shipped("abc");
+    s.feed(":set number<CR>");
+    s.feed(":set wrap<CR>");
+    assert_eq!(
+        s.ex_history(),
+        ["set number", "set wrap"],
+        "executed commands recorded oldest first"
+    );
+    assert!(s.options().wrap);
+    s.feed(":");
+    s.feed("<Up>");
+    assert_eq!(s.ex_input(), Some("set wrap"));
+    s.feed("<Up>");
+    assert_eq!(s.ex_input(), Some("set number"));
+    s.feed("<Down><Down>");
+    assert_eq!(s.ex_input(), Some(""));
+    s.feed("<Esc>");
+    assert_eq!(s.ex_input(), None);
+}
+
+#[test]
 fn highlightedyank_emits_yank_ranges_when_set() {
     // Issue #459: operator, visual, and line yanks emit
     // YankHighlight char ranges only under `set highlightedyank`.
