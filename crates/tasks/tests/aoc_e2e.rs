@@ -449,7 +449,7 @@ fn compile_failure_output(root: &str) -> String {
 > Task :compileJava FAILED
 {root}/{MAIN_REL}:21: error: ';' expected
         return totl
-                    ^
+                   ^
 {root}/{MAIN_REL}:6: warning: [deprecation] Day01 is deprecated
 1 error
 1 warning
@@ -638,10 +638,12 @@ fn aoc_loop_compile_fail_fix_junit_fail_fix_green() {
         Point { line: 5, col: 0 }
     );
     assert_eq!(resolved[1].severity, DiagSeverity::Error);
-    // javac reports no column: zero-width at line 21 (0-based 20).
+    // javac reports no column on the diagnostic line; the caret
+    // line pins it just past `totl` (#397): char col 19 of line 21
+    // (0-based 20), where the `;` belongs.
     assert_eq!(
         main_buffer.char_to_point(resolved[1].range.start),
-        Point { line: 20, col: 0 }
+        Point { line: 20, col: 19 }
     );
     assert_eq!(line_text(main_buffer, 20), "        return totl");
 

@@ -13,7 +13,7 @@
 //! | Clang/GCC ([`MatcherKind::Clang`]) | `file.c:3:5: error: … [-W…]`, `fatal error:`, GCC `In function` prelude lines ignored, `collect2: error: …` location-less link failures |
 //! | TypeScript ([`MatcherKind::Tsc`]) | `src/main.ts(3,5): error TS2322: …`, the `file:3:5 - error TS…` form, and `--pretty` location-then-message blocks |
 //! | Python ([`MatcherKind::Python`]) | tracebacks anchored at the innermost frame with the exception line as the message, pytest `test.py:12: SomeError` lines |
-//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame), Gradle `* What went wrong:` failure blocks, Kotlin `e:`/`w:` diagnostics and DSL `Line N:` script errors, Groovy `build.gradle: N: …` errors (including the quoted `build file '…': N: … @ line N, column C` form and `* Where:` headers), JUnit 5 failures anchored at the first non-framework frame, plus Gradle's short console form (`<Exception> at File.java:N`, no frames) |
+//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …` (the following source/caret lines supply the column and snippet context, #397), Gradle runtime stack traces anchored at the throw site (first frame; bare `printStackTrace()` headers included, #398), Gradle `* What went wrong:` failure blocks, Kotlin `e:`/`w:` diagnostics and DSL `Line N:` script errors, Groovy `build.gradle: N: …` errors (including the quoted `build file '…': N: … @ line N, column C` form and `* Where:` headers), JUnit 5 failures anchored at the first non-framework frame, plus Gradle's short console form (`<Exception> at File.java:N`, no frames) |
 //!
 //! Matchers auto-detect per line, so one parser fed the default
 //! [`MatcherKind::ALL`] set handles mixed output (e.g. a Gradle build
@@ -190,7 +190,8 @@ pub struct Problem {
     /// 1-based line, when the toolchain reported one.
     pub line: Option<u32>,
     /// 1-based column, when reported (`None` for `path:line:` shapes
-    /// and Python frames).
+    /// and Python frames; javac's `path:line:` shape recovers it
+    /// from the caret line that follows, #397).
     pub col: Option<u32>,
     /// Machine code when present: rustc `E0308`, tsc `TS2322`,
     /// clang `-Wunused-variable`.
@@ -373,6 +374,21 @@ struct JavaTrace {
     /// `(file, line)` per located `at …(File.java:N)` frame, throw
     /// site first.
     frames: Vec<(String, u32)>,
+    /// Opened by a bare `printStackTrace()` header rather than
+    /// `Exception in thread …` / `Caused by:` (#398): the bare
+    /// shape is heuristic, so a frameless bare trace is dropped
+    /// instead of surfacing as a location-less problem.
+    bare: bool,
+}
+
+/// A javac colon diagnostic held for its source/caret lines: javac
+/// prints `file.java:N: error: …` with no column, followed by the
+/// source line and a caret line whose caret offset is the exact
+/// column (#397).
+struct PendingJavac {
+    problem: Problem,
+    /// The indented source snippet line, once seen.
+    snippet: Option<String>,
 }
 
 /// An in-flight Gradle `* What went wrong:` block.
@@ -413,6 +429,8 @@ pub struct ProblemParser {
     gradle_where: Option<(String, u32, Option<u32>)>,
     /// Index into `problems` currently collecting rustc snippet lines.
     rust_context: Option<usize>,
+    /// A column-less javac diagnostic awaiting its caret line (#397).
+    pending_javac: Option<PendingJavac>,
     problems: Vec<Problem>,
 }
 
@@ -444,6 +462,7 @@ impl ProblemParser {
             script_line: None,
             gradle_where: None,
             rust_context: None,
+            pending_javac: None,
             problems: Vec::new(),
         }
     }
@@ -478,6 +497,7 @@ impl ProblemParser {
         self.script_line = None;
         self.gradle_where = None;
         self.rust_context = None;
+        self.pending_javac = None;
         self.problems.clear();
     }
 
@@ -522,11 +542,16 @@ impl ProblemParser {
             self.process_line(&line, &mut done);
         }
         self.flush_pending(&mut done);
+        self.flush_javac(&mut done);
         if let Some(trace) = self.python.take() {
             self.emit_python(trace, None, &mut done);
         }
         if let Some(trace) = self.java.take() {
-            self.emit_java(trace, &mut done);
+            // A bare header that never collected a frame was a
+            // stray mention, not a failure (#398).
+            if !(trace.bare && trace.frames.is_empty()) {
+                self.emit_java(trace, &mut done);
+            }
         }
         if let Some(block) = self.gradle_block.take() {
             self.emit_gradle_block(block, &mut done);
@@ -580,6 +605,40 @@ impl ProblemParser {
             }
         }
         self.pending_tsc = None;
+    }
+
+    /// Emits a colon diagnostic, holding a column-less Java one for
+    /// the source/caret lines javac prints immediately after it
+    /// (#397): the caret offset becomes the problem's column.
+    /// Everything else emits at once, as before.
+    fn hold_or_emit_javac(&mut self, problem: Problem, done: &mut Vec<Problem>) {
+        let holdable = problem.kind == MatcherKind::Java
+            && problem.col.is_none()
+            && problem.line.is_some()
+            && problem
+                .file
+                .as_deref()
+                .is_some_and(|f| f.to_ascii_lowercase().ends_with(".java"));
+        if holdable {
+            // Mirror `emit`'s `* Where:` consumption now: a located
+            // diagnostic consumes the header even though it is
+            // re-emitted a line or two later.
+            self.gradle_where.take();
+            self.pending_javac = Some(PendingJavac {
+                problem,
+                snippet: None,
+            });
+        } else {
+            self.emit(problem, done);
+        }
+    }
+
+    /// Emits a held javac diagnostic unchanged (no caret line ever
+    /// arrived, or the stream ended first).
+    fn flush_javac(&mut self, done: &mut Vec<Problem>) {
+        if let Some(held) = self.pending_javac.take() {
+            self.emit(held.problem, done);
+        }
     }
 
     fn emit_python(
@@ -693,6 +752,7 @@ impl ProblemParser {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             self.flush_pending(done);
+            self.flush_javac(done);
             if let Some(trace) = self.java.take() {
                 let has_frames = !trace.frames.is_empty();
                 if has_frames {
@@ -744,6 +804,11 @@ impl ProblemParser {
                 || trimmed == "* What went wrong:"
                 || is_junit_summary_line(trimmed)
                 || is_java_exception_header(line);
+            // A bare exception header is deliberately NOT a JUnit
+            // terminator (#398): unindented JUnit reports print the
+            // exception line at column 0, where the bare shape
+            // would claim it and anchor at the first (framework)
+            // frame instead of the JUnit state's first user frame.
             if terminator {
                 self.flush_junit(done);
                 // Fall through: the line may open a Gradle block, a
@@ -878,22 +943,58 @@ impl ProblemParser {
                 }
                 return;
             }
-            let restarting = is_java_exception_header(line);
+            let strong_header = is_java_exception_header(line);
+            let restarting = strong_header || is_bare_java_exception_header(line);
             let trace = self.java.take().unwrap();
-            if !trace.frames.is_empty() || !restarting {
+            if !trace.frames.is_empty() || (!restarting && !trace.bare) {
                 self.emit_java(trace, done);
             } else {
                 // Header with no frames yet, immediately superseded by
-                // another header (chained `Caused by:`): drop it.
+                // another header (chained `Caused by:`): drop it. A
+                // bare header that produced no frames before ordinary
+                // output resumed is dropped the same way (#398).
             }
             if restarting {
                 self.java = Some(JavaTrace {
                     header: java_header_message(line),
                     frames: Vec::new(),
+                    bare: !strong_header,
                 });
                 return;
             }
             // Otherwise fall through and process this line afresh.
+        }
+
+        // --- held javac diagnostic awaiting its caret line (#397) -------
+        if self.pending_javac.is_some() {
+            let have_snippet = self.pending_javac.as_ref().unwrap().snippet.is_some();
+            if have_snippet && trimmed.starts_with('^') {
+                let held = self.pending_javac.take().unwrap();
+                let mut prob = held.problem;
+                // The caret's char position in its line is the
+                // 1-based column javac points at (javac alignment
+                // is char-based for the space-indented sources AoC
+                // uses; a tab before the caret counts as one char,
+                // matching the editor's char columns).
+                prob.col = line
+                    .find('^')
+                    .map(|at| line[..at].chars().count() as u32 + 1);
+                prob.context = vec![held.snippet.unwrap(), line.trim_end().to_string()];
+                self.emit(prob, done);
+                return;
+            }
+            if !have_snippet
+                && (line.starts_with(' ') || line.starts_with('\t'))
+                && parse_colon_diag(line).is_none()
+                && !is_java_exception_header(line)
+            {
+                self.pending_javac.as_mut().unwrap().snippet = Some(line.trim_end().to_string());
+                return;
+            }
+            // Anything else: no caret is coming for the held
+            // diagnostic (or none was printed). Emit it unchanged
+            // and process this line normally below.
+            self.flush_javac(done);
         }
 
         // --- states that open a multi-line diagnostic -------------------
@@ -906,10 +1007,14 @@ impl ProblemParser {
             });
             return;
         }
-        if is_java_exception_header(line) && self.enabled_kind(MatcherKind::Java) {
+        let strong_header = is_java_exception_header(line);
+        if (strong_header || is_bare_java_exception_header(line))
+            && self.enabled_kind(MatcherKind::Java)
+        {
             self.java = Some(JavaTrace {
                 header: java_header_message(line),
                 frames: Vec::new(),
+                bare: !strong_header,
             });
             return;
         }
@@ -1077,7 +1182,7 @@ impl ProblemParser {
                 };
                 prob.code = colon.code.clone();
                 if !is_summary(&colon.message) {
-                    self.emit(prob, done);
+                    self.hold_or_emit_javac(prob, done);
                 }
             }
             return;
@@ -1539,6 +1644,36 @@ fn is_java_exception_header(line: &str) -> bool {
     line.starts_with("Exception in thread")
         || line.starts_with("Caused by:")
         || line.starts_with("Error in thread")
+}
+
+/// Whether a line is a bare `Throwable.printStackTrace()` header —
+/// `com.example.FailureException: message`, or the class name
+/// alone (#398). The JVM prints no `Exception in thread` prefix for
+/// caught exceptions, so without this shape the wrapper trace (and
+/// its anchoring frame) was dropped entirely.
+///
+/// Deliberately strict, since ordinary output lines must not open
+/// a trace: column 0 (indented lines are frames or report
+/// furniture), and the head before the first `:` is a dotted
+/// class-shaped name ending in `Exception`/`Error`/`Throwable`.
+/// Log lines fail on the spaces in their head; `path.java:14:
+/// error:` fails on the `/` and the `.java` ending.
+fn is_bare_java_exception_header(line: &str) -> bool {
+    if line.chars().next().is_none_or(|c| c.is_whitespace()) {
+        return false;
+    }
+    let head = match line.find(':') {
+        Some(at) => &line[..at],
+        None => line.trim_end(),
+    };
+    head.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && head.contains('.')
+        && (head.ends_with("Exception") || head.ends_with("Error") || head.ends_with("Throwable"))
+        && head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'))
 }
 
 /// The message for a Java trace: the header minus `Caused by: `.
@@ -2420,7 +2555,9 @@ BUILD SUCCESSFUL in 2s
         let problems = parse_problems(JAVAC);
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert_eq!(problems[0].severity, Severity::Error);
-        assert_eq!((problems[0].line, problems[0].col), (Some(14), None));
+        // The fixture's caret line (20 spaces + `^`) supplies the
+        // column javac omitted from the diagnostic line (#397).
+        assert_eq!((problems[0].line, problems[0].col), (Some(14), Some(21)));
         assert_eq!(problems[1].severity, Severity::Warning);
 
         let trace = parse_problems(JAVA_TRACE);
@@ -2434,6 +2571,99 @@ BUILD SUCCESSFUL in 2s
             trace[0].message
         );
         assert_eq!(trace[0].kind, MatcherKind::Java);
+    }
+
+    #[test]
+    fn bare_print_stack_trace_header_anchors_wrapper_and_cause() {
+        // `printStackTrace()` prints a bare FQCN header (no
+        // `Exception in thread`): both the wrapper and its
+        // `Caused by:` chain anchor at their first frames (#398).
+        let text = "\
+java.lang.RuntimeException: wrapper
+\tat aoc.Day01.run(Day01.java:9)
+Caused by: java.io.IOException: disk
+\tat aoc.Day01.solve(Day01.java:21)
+\t... 1 more
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].file.as_deref(), Some("Day01.java"));
+        assert_eq!(problems[0].line, Some(9));
+        assert_eq!(problems[0].message, "java.lang.RuntimeException: wrapper");
+        assert_eq!(problems[0].kind, MatcherKind::Java);
+        assert_eq!(problems[1].file.as_deref(), Some("Day01.java"));
+        assert_eq!(problems[1].line, Some(21));
+        assert_eq!(problems[1].message, "java.io.IOException: disk");
+
+        // Bare header with no chain: one anchored problem, also
+        // when the header carries no `: message` suffix.
+        let text = "\
+aoc.Day01$BadInputException
+\tat aoc.Day01.solve(Day01.java:33)
+\tat aoc.Day01.main(Day01.java:5)
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].line, Some(33));
+        assert_eq!(problems[0].message, "aoc.Day01$BadInputException");
+    }
+
+    #[test]
+    fn unindented_junit_report_still_anchors_at_user_frame() {
+        // Some emitters print the JUnit exception line at column
+        // 0, where it also matches the bare-header shape (#398).
+        // The JUnit state must keep priority: anchor at the first
+        // user frame, not the framework frame a bare trace would
+        // pick.
+        let text = "\
+Day01Test > part1() FAILED
+org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
+at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)
+at aoc.day01.Day01Test.part1(Day01Test.java:10)
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].file.as_deref(), Some("Day01Test.java"));
+        assert_eq!(problems[0].line, Some(10));
+    }
+
+    #[test]
+    fn bare_exception_mentions_without_frames_stay_silent() {
+        // A stray class-name mention followed by ordinary output
+        // must not surface as a location-less problem (#398).
+        let text = "\
+com.example.SomeExceptionalHandler helps parsing
+BUILD SUCCESSFUL in 2s
+";
+        assert!(
+            parse_problems(text).is_empty(),
+            "{:?}",
+            parse_problems(text)
+        );
+        // `ExceptionalHandler` fails the suffix rule; a real bare
+        // header at EOF with no frames is dropped too.
+        let text = "java.lang.IllegalStateException: never thrown\n";
+        assert!(parse_problems(text).is_empty());
+        // Ordinary lookalikes: log lines (spaces in the head),
+        // javac lines, and non-dotted Python-style headers.
+        for text in [
+            "2026-12-15 INFO  com.example.FailureException - retrying\n",
+            "/home/dev/aoc/Day01.java:14: error: ';' expected\n",
+            "ZeroDivisionError: division by zero\n",
+            "FAILURE: Build failed with an exception.\n",
+        ] {
+            let problems = parse_problems(text);
+            assert!(
+                problems
+                    .iter()
+                    .all(|p| p.kind != MatcherKind::Java || p.file.is_some()),
+                "{text:?} -> {problems:?}"
+            );
+        }
+        // …and the javac line still parses as its own diagnostic.
+        let problems = parse_problems("/home/dev/aoc/Day01.java:14: error: ';' expected\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].line, Some(14));
     }
 
     #[test]
@@ -2666,6 +2896,113 @@ BUILD FAILED in 1s
             problems[0].message
         );
         assert_eq!(problems[0].kind, MatcherKind::Java);
+        // The caret line pins the column (23 spaces + `^` -> col
+        // 24, under `missing` in the snippet) with the snippet kept
+        // as context (#397).
+        assert_eq!(problems[0].col, Some(24));
+        assert_eq!(
+            problems[0].context,
+            vec![
+                "        return total + missing;".to_string(),
+                "                       ^".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn javac_caret_line_derives_column_and_context() {
+        let text = "\
+/home/dev/aoc/src/Day01.java:14: error: illegal start of expression
+        int x = ;
+                ^
+1 error
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        // 16 spaces before the caret: column 17 (the `;`).
+        assert_eq!(problems[0].col, Some(17));
+        assert_eq!(problems[0].line, Some(14));
+        assert_eq!(problems[0].severity, Severity::Error);
+        assert_eq!(problems[0].context[0], "        int x = ;", "{problems:?}");
+        // Warnings derive the column too.
+        let warn = "\
+/home/dev/aoc/src/Day01.java:3: warning: [deprecation] old() has been deprecated
+        old();
+        ^
+";
+        let problems = parse_problems(warn);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].severity, Severity::Warning);
+        assert_eq!(problems[0].col, Some(9));
+    }
+
+    #[test]
+    fn javac_diagnostic_without_caret_line_keeps_no_column() {
+        // Back-to-back diagnostics: the first had no snippet/caret
+        // printed (annotation-processing style), so it flushes
+        // unchanged when the next diagnostic line arrives.
+        let text = "\
+/home/dev/aoc/src/Day01.java:10: error: annotation processor exploded
+/home/dev/aoc/src/Day02.java:3: error: ';' expected
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].col, None);
+        assert!(problems[0].context.is_empty(), "{problems:?}");
+        assert_eq!(
+            problems[1].file.as_deref(),
+            Some("/home/dev/aoc/src/Day02.java")
+        );
+        // EOF right after the snippet line: finish() flushes.
+        let text = "/home/dev/aoc/src/Day01.java:14: error: broken\n        int x = ;\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, None);
+        // A blank line between snippet and caret also flushes.
+        let text = "/home/dev/aoc/src/Day01.java:14: error: broken\n        int x = ;\n\n                ^\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, None);
+    }
+
+    #[test]
+    fn javac_caret_applies_only_to_java_files() {
+        // Same shape from another toolchain: no holding, no column
+        // recovery, and the snippet/caret lines stay inert.
+        let text = "\
+/home/dev/aoc/src/main.swift:14: error: something broke
+        int x = ;
+                ^
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, None);
+        assert!(problems[0].context.is_empty(), "{problems:?}");
+        // ECJ-style lines already carry a column: untouched.
+        let text = "\
+/home/dev/aoc/src/Day01.java:14:5: error: The method foo() is undefined
+        foo();
+        ^^^
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(5));
+    }
+
+    #[test]
+    fn javac_caret_survives_arbitrary_chunk_splits() {
+        // The held diagnostic completes only at the caret line,
+        // however the stream was chunked (#397 streaming invariant).
+        let text = "/home/dev/aoc/src/Day01.java:14: error: illegal start of expression\n        int x = ;\n                ^\n1 error\n";
+        let mut parser = ProblemParser::for_program("gradlew");
+        let mut got = Vec::new();
+        for chunk in text.as_bytes().chunks(7) {
+            got.extend(parser.feed(std::str::from_utf8(chunk).unwrap()));
+        }
+        got.extend(parser.finish());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].col, Some(17));
+        assert_eq!(got, parse_problems(text));
     }
 
     #[test]

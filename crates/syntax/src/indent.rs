@@ -10,7 +10,13 @@
 //! * C-family languages (Rust, Swift, C, C++, TypeScript, TSX, Blood)
 //!   keep the previous line's indentation, add one unit after an
 //!   opener-ended line (`{`, `[`, `(`) and remove one unit before a
-//!   closer (`}`, `]`, `)`).
+//!   closer (`}`, `]`, `)`). Java additionally continues one unit
+//!   after a brace-less arrow line (`case 1 ->`, `() ->`, #396).
+//! * Inside a Java text block the cursor sits in literal content:
+//!   suggestions copy the previous line's indent untouched and
+//!   `line_indent` returns a content line's existing indent, so
+//!   bracket-shaped string content never opens or closes a level
+//!   and rewriting never changes the literal (#396).
 //! * Python additionally indents after a block-opening `:` (and after
 //!   a `\` continuation at bracket depth 0) and dedents `else` /
 //!   `elif` / `except` / `finally` lines by one unit.
@@ -166,10 +172,27 @@ pub fn suggest_indent(
     };
 
     let base = leading_whitespace(prev_text);
+
+    // Inside a Java text block the cursor is in literal content:
+    // copying the previous line's indent is the only safe answer —
+    // bracket-shaped content must not open or dedent levels (#396).
+    if language == Language::Java && inside_java_text_block(source, offset) {
+        return base.to_owned();
+    }
+
     let mut delta: i32 = 0;
 
     let last = last_significant_char(prev_text, language);
     if matches!(last, Some(c) if BracketKind::from_open(c as u8).is_some()) {
+        delta += 1;
+    }
+
+    // A Java arrow with no brace (`case 1 ->`, `() ->`) continues
+    // its body one level in on the next line (#396). Braced forms
+    // already got the level from the opener above — their last
+    // significant char is `{`, not `>` — so this cannot
+    // double-indent them.
+    if language == Language::Java && ends_with_arrow(prev_text, language) {
         delta += 1;
     }
 
@@ -228,6 +251,17 @@ pub fn suggest_indent_with_tree(
         return String::new();
     };
     let offset = snap(text, offset.min(text.len()));
+    // Text-block content and brace-less arrow continuations are
+    // lexical concerns the fold span cannot see; let the lexical
+    // suggestion answer those (#396).
+    if language == Language::Java {
+        let line_start = line_start_of(text, offset);
+        let prev_ends_arrow = previous_nonblank_line(text, line_start)
+            .is_some_and(|(prev, _)| ends_with_arrow(prev, language));
+        if inside_java_text_block(text, offset) || prev_ends_arrow {
+            return suggest_indent(text, offset, language, options);
+        }
+    }
     let cursor_row = text[..offset].matches('\n').count();
     let folds = folder.fold_ranges(tree, source);
     let enclosing = folds
@@ -298,6 +332,14 @@ pub fn line_indent(
     let first_byte = start + (line.len() - trimmed_start.len());
     let first_char = trimmed_start.chars().next().unwrap_or('\0');
 
+    // A Java text-block content or closing-delimiter line: its
+    // leading whitespace is literal content (incidental indent is
+    // stripped from the string's value), so rewriting it from
+    // bracket depth would change the string. Keep it as-is (#396).
+    if language == Language::Java && inside_java_text_block(source, first_byte) {
+        return leading_whitespace(line).to_owned();
+    }
+
     if language == Language::Python {
         let Some((prev_text, prev_start)) = previous_nonblank_line(source, start) else {
             return String::new();
@@ -325,6 +367,15 @@ pub fn line_indent(
     let mut depth = index.depth_before(first_byte) as i32;
     if BracketKind::from_close(first_char as u8).is_some() {
         depth -= 1;
+    }
+    // The first body line after a brace-less Java arrow (`case 1 ->`
+    // / `() ->`) sits one level past the arrow line's own depth
+    // (#396), matching what `suggest_indent` offers after the arrow.
+    if language == Language::Java
+        && previous_nonblank_line(source, start)
+            .is_some_and(|(prev, _)| ends_with_arrow(prev, language))
+    {
+        depth += 1;
     }
     let unit = infer_source_level(source, options.unit());
     let mut out = String::new();
@@ -533,6 +584,18 @@ fn remove_one_level(indent: &str, unit: &str) -> String {
 
 /// The last significant (non-whitespace, outside strings/comments)
 /// character of one line fragment, for opener/colon detection.
+fn last_significant_char(fragment: &str, language: Language) -> Option<char> {
+    last_two_significant_chars(fragment, language).1
+}
+
+/// Whether the fragment's last two significant characters are the
+/// Java arrow `->` (switch-rule and lambda continuations, #396).
+fn ends_with_arrow(fragment: &str, language: Language) -> bool {
+    last_two_significant_chars(fragment, language) == (Some('-'), Some('>'))
+}
+
+/// The last two significant (non-whitespace, outside
+/// strings/comments) characters of one line fragment, oldest first.
 ///
 /// Strings are skipped with the same single-line rules the bracket
 /// scanner uses; an unterminated string swallows the rest of the
@@ -540,10 +603,11 @@ fn remove_one_level(indent: &str, unit: &str) -> String {
 /// impossible — the quote kind is reported instead via the opening
 /// quote byte, which is never an opener/colon, so callers stay
 /// conservative). A `//`/`#` comment start ends the scan.
-fn last_significant_char(fragment: &str, language: Language) -> Option<char> {
+fn last_two_significant_chars(fragment: &str, language: Language) -> (Option<char>, Option<char>) {
     let bytes = fragment.as_bytes();
     let python = language == Language::Python;
     let mut last: Option<char> = None;
+    let mut second_last: Option<char> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -586,6 +650,7 @@ fn last_significant_char(fragment: &str, language: Language) -> Option<char> {
                     _ => j += 1,
                 }
             }
+            second_last = last.take();
             last = Some(quote as char);
             i = j.min(bytes.len());
             continue;
@@ -595,12 +660,14 @@ fn last_significant_char(fragment: &str, language: Language) -> Option<char> {
             if b >= 0x80 {
                 match fragment[i..].chars().next() {
                     Some(c) => {
+                        second_last = last.take();
                         last = Some(c);
                         i += c.len_utf8();
                     }
                     None => i += 1,
                 }
             } else {
+                second_last = last.take();
                 last = Some(b as char);
                 i += 1;
             }
@@ -608,7 +675,98 @@ fn last_significant_char(fragment: &str, language: Language) -> Option<char> {
             i += 1;
         }
     }
-    last
+    (second_last, last)
+}
+
+/// Whether `offset` in `source` lies inside a Java text block
+/// (`""" ... """`), scanning the prefix with Java's lexical states
+/// (comments, strings and char literals skipped; backslash escapes
+/// honoured inside the block). Mid-typing input is fine: an
+/// unterminated block simply reports `true` up to the offset, which
+/// is exactly the conservative answer the indent rules want. The
+/// scan is O(offset); callers pass editor-windowed text.
+fn inside_java_text_block(source: &str, offset: usize) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum State {
+        Code,
+        LineComment,
+        BlockComment,
+        Str,
+        Chr,
+        TextBlock,
+    }
+
+    let bytes = source.as_bytes();
+    let end = offset.min(bytes.len());
+    let at = |i: usize, j: usize| bytes.get(i + j).copied();
+    let triple_at = |i: usize| at(i, 1) == Some(b'"') && at(i, 2) == Some(b'"');
+    let mut state = State::Code;
+    let mut i = 0usize;
+    while i < end {
+        match state {
+            State::Code => match bytes[i] {
+                b'/' if at(i, 1) == Some(b'/') => {
+                    state = State::LineComment;
+                    i += 2;
+                }
+                b'/' if at(i, 1) == Some(b'*') => {
+                    state = State::BlockComment;
+                    i += 2;
+                }
+                b'"' if triple_at(i) => {
+                    state = State::TextBlock;
+                    i += 3;
+                }
+                b'"' => {
+                    state = State::Str;
+                    i += 1;
+                }
+                b'\'' => {
+                    state = State::Chr;
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+            State::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = State::Code;
+                }
+                i += 1;
+            }
+            State::BlockComment => {
+                if bytes[i] == b'*' && at(i, 1) == Some(b'/') {
+                    state = State::Code;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Str | State::Chr => {
+                let quote = if state == State::Str { b'"' } else { b'\'' };
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'\n' => {
+                        state = State::Code;
+                        i += 1;
+                    }
+                    c if c == quote => {
+                        state = State::Code;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            State::TextBlock => match bytes[i] {
+                b'\\' => i += 2,
+                b'"' if triple_at(i) => {
+                    state = State::Code;
+                    i += 3;
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    state == State::TextBlock
 }
 
 #[cfg(test)]
@@ -769,7 +927,10 @@ mod tests {
             ),
             ""
         );
-        // Text-block braces do not skew the depth.
+        // Text-block braces do not skew the depth, and the closing
+        // delimiter line keeps its existing indent: that indent is
+        // the block's incidental whitespace, so "normalising" it
+        // from bracket depth would change the string's value (#396).
         let text_block =
             "class Day01 {\n    String s = \"\"\"\n        {not code}\n        \"\"\";\n}";
         let after = text_block.find("\"\"\";").unwrap();
@@ -780,8 +941,103 @@ mod tests {
                 Language::Java,
                 &IndentOptions::for_language(Language::Java)
             ),
+            "        "
+        );
+    }
+
+    #[test]
+    fn java_text_block_content_never_opens_or_dedents_levels() {
+        // Regression (#396): a content line ending in `{` used to
+        // suggest one level deeper; bracket-shaped content is
+        // literal text, not structure.
+        let src = "class A {\n    String s = \"\"\"\n        abc{\n";
+        assert_eq!(at_end(src, Language::Java), "        ");
+        // Same on a fresh blank line inside the block (the previous
+        // non-blank line is the content line).
+        let src = "class A {\n    String s = \"\"\"\n        abc{\n        ";
+        assert_eq!(at_end(src, Language::Java), "        ");
+        // A `}` at the start of the remainder (mid-line split inside
+        // the block) must not dedent either.
+        let src = "class A {\n    String s = \"\"\"\n        abc }def\n";
+        let at = src.find('}').unwrap();
+        assert_eq!(suggest(src, at, Language::Java), "        ");
+        // line_indent leaves content and closing lines untouched:
+        // their leading whitespace is the block's incidental indent.
+        let src = "class A {\n    String s = \"\"\"\n        {content}\n            \"\"\";\n}";
+        assert_eq!(
+            line_indent(
+                src,
+                src.find("{content}").unwrap(),
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            "        "
+        );
+        let close = src.find("\"\"\";").unwrap();
+        assert_eq!(
+            line_indent(
+                src,
+                close,
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            "            "
+        );
+        // Code after the closing delimiter indents normally again.
+        let src = "class A {\n    String s = \"\"\"\n        x\n        \"\"\";\n    int y;\n}";
+        assert_eq!(
+            line_indent(
+                src,
+                src.find("int y").unwrap(),
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
             "    "
         );
+        // Escaped quotes and braces in a normal string do not fool
+        // the text-block scan into thinking a block is open.
+        let src = "class A {\n    String s = \"\\\"\\\"\\\"{\";\n    int y;\n}";
+        assert_eq!(
+            line_indent(
+                src,
+                src.find("int y").unwrap(),
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            "    "
+        );
+    }
+
+    #[test]
+    fn java_arrow_continuation_indents_one_level() {
+        // Brace-less switch arrow: Enter after `case 1 ->` offers
+        // the body level, and line_indent agrees (#396).
+        let src = "class A {\n    int f(int x) {\n        switch (x) {\n            case 1 ->\n";
+        assert_eq!(at_end(src, Language::Java), "                ");
+        let body = "class A {\n    int f(int x) {\n        switch (x) {\n            case 1 ->\n                return 1;\n            default -> 0;\n        }\n    }\n}";
+        assert_eq!(
+            line_indent(
+                body,
+                body.find("return").unwrap(),
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            "                "
+        );
+        // Lambda arrow without a brace behaves the same.
+        let lambda = "class A {\n    void f() {\n        Runnable r = () ->\n";
+        assert_eq!(at_end(lambda, Language::Java), "            ");
+        // Braced arrows keep the single opener level (no double).
+        let braced =
+            "class A {\n    int f(int x) {\n        switch (x) {\n            case 1 -> {\n";
+        assert_eq!(at_end(braced, Language::Java), "                ");
+        // The arrow rule is Java-only: a Rust trailing-return arrow
+        // keeps the copied indent.
+        assert_eq!(at_end("fn f() ->", Language::Rust), "");
+        // A trailing comment does not hide the arrow.
+        let commented =
+            "class A {\n    int f(int x) {\n        switch (x) {\n            case 1 -> // one\n";
+        assert_eq!(at_end(commented, Language::Java), "                ");
     }
 
     #[test]

@@ -764,17 +764,21 @@ impl SearchState {
         let Ok(re) = compile(&self.pattern, &self.options) else {
             return Vec::new();
         };
-        let (chars, byte_of) = char_index(text);
-        let _ = chars;
-        re.captures_iter(text)
-            .map(|caps| {
-                let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
-                (
-                    byte_to_char(&byte_of, m.start()),
-                    byte_to_char(&byte_of, m.end()),
-                )
-            })
-            .collect()
+        // Convert match byte ranges to char ranges with a running
+        // count between successive matches: O(text) total, no
+        // whole-document index (issue #408).
+        let mut out = Vec::new();
+        let mut prev_byte = 0usize;
+        let mut prev_char = 0usize;
+        for caps in re.captures_iter(text) {
+            let (gs, ge) = reported_range(&caps);
+            let cs = prev_char + text[prev_byte..gs].chars().count();
+            let ce = cs + text[gs..ge].chars().count();
+            out.push((cs, ce));
+            prev_byte = ge;
+            prev_char = ce;
+        }
+        out
     }
 }
 
@@ -782,23 +786,43 @@ impl SearchState {
 /// Word chars are alphanumeric or `_` (Vim `iskeyword` default).
 /// Returns `None` when the cursor is not on a word char.
 pub fn word_at(text: &str, cursor: usize) -> Option<(usize, usize, String)> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+    if text.is_empty() {
         return None;
     }
-    let cursor = cursor.min(chars.len() - 1);
-    if !crate::text::is_word_char(chars[cursor]) {
+    // Locate the cursor char in place (no whole-text Vec<char> copy,
+    // issue #408). A cursor at/past the end clamps to the last char,
+    // matching the previous collect-based behaviour; only that edge
+    // path pays for a char count.
+    let (effective, cursor_byte, cursor_ch) = match text.char_indices().nth(cursor) {
+        Some((byte, ch)) => (cursor, byte, ch),
+        None => {
+            let len_chars = text.chars().count();
+            let (byte, ch) = text.char_indices().last().expect("non-empty text");
+            (len_chars - 1, byte, ch)
+        }
+    };
+    if !crate::text::is_word_char(cursor_ch) {
         return None;
     }
-    let mut start = cursor;
-    while start > 0 && crate::text::is_word_char(chars[start - 1]) {
+    let mut start = effective;
+    let mut start_byte = cursor_byte;
+    for (byte, ch) in text[..cursor_byte].char_indices().rev() {
+        if !crate::text::is_word_char(ch) {
+            break;
+        }
+        start_byte = byte;
         start -= 1;
     }
-    let mut end = cursor + 1;
-    while end < chars.len() && crate::text::is_word_char(chars[end]) {
+    let mut end = effective + 1;
+    let mut end_byte = cursor_byte + cursor_ch.len_utf8();
+    for (rel_byte, ch) in text[cursor_byte..].char_indices().skip(1) {
+        if !crate::text::is_word_char(ch) {
+            break;
+        }
+        end_byte = cursor_byte + rel_byte + ch.len_utf8();
         end += 1;
     }
-    Some((start, end, chars[start..end].iter().collect()))
+    Some((start, end, text[start_byte..end_byte].to_string()))
 }
 
 /// The anchored word pattern for `*`/`#` (`\<word\>`).
@@ -819,21 +843,28 @@ pub fn word_search_pattern(word: &str, anchored: bool) -> String {
     }
 }
 
-fn char_index(text: &str) -> (Vec<char>, Vec<usize>) {
-    let mut chars = Vec::new();
-    let mut byte_of = vec![0usize];
-    for (b, c) in text.char_indices() {
-        chars.push(c);
-        byte_of.push(b + c.len_utf8());
-    }
-    if text.is_empty() {
-        byte_of = vec![0];
-    }
-    (chars, byte_of)
+/// Byte offset of char `char_pos` in `text` (`text.len()` at/past the
+/// end). Scans from the start but allocates nothing (issue #408).
+fn byte_of_char(text: &str, char_pos: usize) -> usize {
+    text.char_indices()
+        .nth(char_pos)
+        .map_or(text.len(), |(byte, _)| byte)
 }
 
-fn byte_to_char(byte_of: &[usize], byte: usize) -> usize {
-    byte_of.partition_point(|&b| b <= byte).saturating_sub(1)
+/// The reported match range in bytes: capture group 1 when the
+/// pattern has one (the `\zs`/`\ze` trimmed range), else group 0.
+fn reported_range(caps: &regex::Captures<'_>) -> (usize, usize) {
+    let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
+    (m.start(), m.end())
+}
+
+/// Converts a reported byte range to char offsets by counting the
+/// chars it touches: O(range end), no index. Byte order equals char
+/// order, so all start comparisons in `find_once` stay in bytes.
+fn to_char_range(text: &str, byte_range: (usize, usize)) -> (usize, usize) {
+    let start = text[..byte_range.0].chars().count();
+    let end = start + text[byte_range.0..byte_range.1].chars().count();
+    (start, end)
 }
 
 fn find_once(
@@ -844,67 +875,85 @@ fn find_once(
     wrapscan: bool,
     inclusive: bool,
 ) -> Option<(usize, usize)> {
-    let (_, byte_of) = char_index(text);
-    let len_chars = byte_of.len().saturating_sub(1);
-    let from_byte = byte_of
-        .get(from.min(len_chars))
-        .copied()
-        .unwrap_or(text.len());
+    // `from` past the end clamps to the end (byte_of_char), as the
+    // previous index-based version clamped to len_chars.
+    let from_byte = byte_of_char(text, from);
     match dir {
         SearchDirection::Forward => {
             // First match whose (trimmed) start is > from (or >= when
-            // inclusive, for incsearch preview).
-            for caps in re.captures_iter(text) {
-                let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
-                let cs = byte_to_char(&byte_of, m.start());
-                if cs > from || (inclusive && cs == from) {
-                    return Some((cs, byte_to_char(&byte_of, m.end())));
+            // inclusive, for incsearch preview). Patterns without
+            // capture groups report the whole match, so searching
+            // from `from_byte` with captures_at finds exactly the
+            // leftmost qualifying match; patterns with groups keep
+            // the from-0 scan (in bytes) because a match starting
+            // before `from` can still trim (\zs) to a start after it.
+            if re.captures_len() <= 1 {
+                let mut start = from_byte;
+                while start <= text.len() {
+                    let Some(caps) = re.captures_at(text, start) else {
+                        break;
+                    };
+                    let whole = caps.get(0).expect("group 0 always exists");
+                    let (ws, we) = (whole.start(), whole.end());
+                    if ws > from_byte || (inclusive && ws == from_byte) {
+                        return Some(to_char_range(text, (ws, we)));
+                    }
+                    // Reported exactly at `from` (exclusive search):
+                    // skip past this match and keep looking.
+                    if we > ws {
+                        start = we;
+                    } else {
+                        match text[ws..].chars().next() {
+                            Some(ch) => start = ws + ch.len_utf8(),
+                            None => break,
+                        }
+                    }
                 }
-                if !inclusive && cs == from {
-                    continue;
+            } else {
+                for caps in re.captures_iter(text) {
+                    let (gs, ge) = reported_range(&caps);
+                    if gs > from_byte || (inclusive && gs == from_byte) {
+                        return Some(to_char_range(text, (gs, ge)));
+                    }
                 }
             }
             if wrapscan {
                 if let Some(caps) = re.captures(text) {
-                    let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
-                    return Some((
-                        byte_to_char(&byte_of, m.start()),
-                        byte_to_char(&byte_of, m.end()),
-                    ));
+                    return Some(to_char_range(text, reported_range(&caps)));
                 }
             }
             None
         }
         SearchDirection::Backward => {
+            // Last match whose reported start is < from (or <= when
+            // inclusive). Matches arrive in whole-match order and a
+            // reported start is never before its whole start, so the
+            // scan can stop once whole starts pass `from_byte`; only
+            // the winning bytes are converted to chars.
             let mut best: Option<(usize, usize)> = None;
             for caps in re.captures_iter(text) {
-                let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
-                let cs = byte_to_char(&byte_of, m.start());
-                if cs < from || (inclusive && cs == from) {
-                    best = Some((cs, byte_to_char(&byte_of, m.end())));
+                let whole = caps.get(0).expect("group 0 always exists");
+                if whole.start() > from_byte || (!inclusive && whole.start() == from_byte) {
+                    break;
+                }
+                let (gs, ge) = reported_range(&caps);
+                if gs < from_byte || (inclusive && gs == from_byte) {
+                    best = Some((gs, ge));
                 }
             }
-            if best.is_some() {
-                return best;
+            if let Some(bytes) = best {
+                return Some(to_char_range(text, bytes));
             }
             if wrapscan {
                 let mut last = None;
                 for caps in re.captures_iter(text) {
-                    let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
-                    last = Some((
-                        byte_to_char(&byte_of, m.start()),
-                        byte_to_char(&byte_of, m.end()),
-                    ));
+                    last = Some(reported_range(&caps));
                 }
-                return last;
+                return last.map(|bytes| to_char_range(text, bytes));
             }
             None
         }
     }
-    .filter(|_| {
-        let _ = from_byte;
-        true
-    })
 }
 
 #[cfg(test)]
@@ -1010,6 +1059,48 @@ mod tests {
         o2.wrapscan = false;
         s2.set_options(o2);
         assert_eq!(s2.next("one", 0, 1), None);
+    }
+
+    #[test]
+    fn cursor_inside_match_semantics_preserved() {
+        // Byte-space search (#408) must keep the index-based
+        // semantics: a match whose reported start is at/before the
+        // cursor does not count for exclusive forward search, even
+        // when the cursor sits inside the whole match.
+        let mut o = opts();
+        o.wrapscan = false;
+        let mut s = SearchState::new(o);
+        s.set_pattern("foobar", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("foobar", 2, 1), None);
+        assert_eq!(s.next("foobarfoobar", 2, 1), Some((6, 12)));
+        // \zs trims the reported start past the cursor: the match
+        // starting before the cursor still counts (group path).
+        s.set_pattern(r"foo\zsbar", SearchDirection::Forward)
+            .unwrap();
+        assert_eq!(s.next("xxfoobar", 3, 1), Some((5, 8)));
+        // all_matches reports trimmed ranges with running char counts.
+        assert_eq!(s.all_matches("foobar foobar"), vec![(3, 6), (10, 13)]);
+        // Backward incsearch is inclusive at the origin.
+        assert_eq!(
+            s.incsearch_match("one two", 4, "two", SearchDirection::Backward),
+            Some((4, 7))
+        );
+    }
+
+    #[test]
+    fn word_at_edges_without_whole_text_copy() {
+        // Past-the-end cursor clamps to the last char (previous
+        // behaviour); a cursor on a non-word char finds nothing.
+        assert_eq!(
+            word_at("hello world", 999),
+            Some((6, 11, "world".to_string()))
+        );
+        assert_eq!(word_at("hello world", 5), None);
+        assert_eq!(word_at("", 0), None);
+        assert_eq!(
+            word_at("héllo wörld", 7),
+            Some((6, 11, "wörld".to_string()))
+        );
     }
 
     #[test]
