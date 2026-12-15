@@ -17,6 +17,18 @@ serde_json = { workspace = true }
 # Pinned: proptest 1.12+ needs Rust 1.88 (edition 2024); 1.5 is the newest
 # series compatible with the 1.83 toolchain used here and in CI images.
 proptest = { workspace = true }
+# AoC end-to-end journey (`tests/aoc_e2e.rs`): drive the neighbouring
+# public crate APIs exactly as the shell composes them. None of these
+# crates depend on kestrel-tasks, so there is no cycle.
+kestrel-buffer = { path = "../buffer" }
+kestrel-capi = { path = "../capi" }
+kestrel-editor = { path = "../editor" }
+kestrel-lsp = { path = "../lsp" }
+kestrel-project = { path = "../project" }
+kestrel-render = { path = "../render" }
+kestrel-search = { path = "../search" }
+kestrel-vim = { path = "../vim" }
+lsp-types = { workspace = true }
 
 [lints]
 workspace = true

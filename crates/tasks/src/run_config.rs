@@ -394,7 +394,8 @@ fn compiler_language_name(compiler: &str) -> &'static str {
 
 /// Plan for running the project at `root` (entry point by convention).
 ///
-/// Gradle wins for Java files: `./gradlew run -Pday=<N>` with `cwd`
+/// Gradle wins for Java files: `./gradlew run -Pday=<N>` (plain
+/// `./gradlew run` when the file carries no day number) with `cwd`
 /// set to the root so the program finds `inputs/dayNN.txt` itself —
 /// no stdin is attached (the project's `Input` helper reads the file).
 /// A marker only produces a plan when it is compatible with `file`
@@ -414,13 +415,25 @@ pub fn project_plan(
         && exists(&root.join("gradlew"))
         && (exists(&root.join("build.gradle.kts")) || exists(&root.join("build.gradle")))
     {
-        let day = file.and_then(day_number)?;
+        // With a day number the project reads it from `-Pday=<N>`;
+        // a day-less file (the `Solution.java` entry point, a helper
+        // class) still belongs to the Gradle project — running it via
+        // the JDK single-file launcher would bypass the build and
+        // its `inputs/` layout entirely. The default `run` task's own
+        // main class decides what to execute then.
+        let (label, args) = match file.and_then(day_number) {
+            Some(day) => (
+                format!("Gradle: Run day{day}"),
+                vec!["run".to_string(), format!("-Pday={day}")],
+            ),
+            None => ("Gradle: Run".to_string(), vec!["run".to_string()]),
+        };
         return Some(RunPlan {
             compile: None,
             run: RunConfig {
-                label: format!("Gradle: Run day{day}"),
+                label,
                 program: "./gradlew".to_string(),
-                args: vec!["run".to_string(), format!("-Pday={day}")],
+                args,
                 cwd: Some(root.to_path_buf()),
                 env: BTreeMap::new(),
                 stdin_file: None,
@@ -669,6 +682,34 @@ mod tests {
         );
         // Incompatible file (Python in a Gradle folder) gets no project plan.
         assert!(project_plan(Path::new("/w"), Some(Path::new("/w/day01.py")), &exists).is_none());
+    }
+
+    #[test]
+    fn gradle_project_plan_without_day_still_uses_gradle() {
+        // A day-less Java file in a Gradle root (the conventional
+        // `Solution.java` entry point) must not fall back to the JDK
+        // single-file launcher — that bypasses the build entirely.
+        let exists = exists_in(&["/w/gradlew", "/w/build.gradle"]);
+        let plan = project_plan(
+            Path::new("/w"),
+            Some(Path::new("/w/src/main/java/Solution.java")),
+            &exists,
+        )
+        .unwrap();
+        assert_eq!(plan.run.program, "./gradlew");
+        assert_eq!(plan.run.args, ["run"]);
+        assert_eq!(plan.run.label, "Gradle: Run");
+        assert_eq!(plan.run.cwd, Some(PathBuf::from("/w")));
+
+        // No file at all (run-the-project entry point) also plans Gradle.
+        let plan = project_plan(Path::new("/w"), None, &exists).unwrap();
+        assert_eq!(plan.run.args, ["run"]);
+
+        // Markerless folder: still no plan (single-file fallback owns it).
+        let never = |_: &Path| false;
+        assert!(
+            project_plan(Path::new("/w"), Some(Path::new("/w/Solution.java")), &never).is_none()
+        );
     }
 
     #[test]

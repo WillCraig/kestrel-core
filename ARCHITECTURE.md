@@ -795,7 +795,7 @@ commits. Empty results are refused (`NothingToCommit`) unless `allow_empty`. Git
 and GPG signing are **not** run/supported on iOS (no subprocesses in the sandbox);
 `head_commit`/`commit_info` read commits back through gix for the UI.
 
-### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
+### Vim engine contract (`kestrel-vim`, issues #22/#51/#52/#98)
 
 The Vim mode is layered pure functions over `&str` + char offsets, with
 one key-sequence replay engine on top:
@@ -825,7 +825,14 @@ one key-sequence replay engine on top:
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
   addresses and ranges, `:noh`. File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer.
-- `state`: `VimState` replays notation strings (`"ciwbye<Esc>"`,
+- `sneak` (#209): two-character jump (`s{aa}`/`S{aa}`, `;`/`,`
+  repeat) gated by `VimState::set_sneak` — the future `set sneak`
+  option (#96) calls it; off by default so `s`/`S` keep their
+  substitute meanings. Forward jumps are operator-inclusive,
+  backward exclusive; a find motion supersedes sneak repeat.
+- `state`: Select mode (`gh`/`gH`, `<C-G>` Visual↔Select toggle,
+  typing replaces the selection; `map_scope()` = `'s'` for `smap`
+  dispatch, #208). `VimState` replays notation strings (`"ciwbye<Esc>"`,
   `"<C-V>jld"`, `":%s/a/b/g<CR>"`) through all of the above with
   dot-repeat, macros (`q`/`@`/`@@`, budget-bounded), snapshot
   undo/redo, and block-insert replication. The editor integration
@@ -863,3 +870,14 @@ one key-sequence replay engine on top:
   parses but has no engine; wrapped-display `gj`/`gk` uses naive
   char-column segments (the shell supplies the viewport width via
   `set_wrap_width`).
+- Plugin behaviours (#98, on the same `VimState` engine):
+  `surround` — `ys{motion}{char}`/`ds{char}`/`cs{old}{new}`/visual
+  `S{char}` plus `gsa`/`gsd`/`gsr` aliases (opening-bracket targets
+  pad with spaces; cursor tracks its character); `commentary` —
+  `gcc`/`gc{motion}`/visual `gc` line toggling over the buffer's
+  `commentstring` (`VimState::set_commentstring`, default `// %s`);
+  mini.ai text objects `iq`/`aq` (any quote) and `ib`/`ab` (any
+  bracket — replaces the classic `ib`=parens alias); argtextobj
+  `ia`/`aa` (quote-aware argument splitting, `aa` takes the
+  following separator, or the preceding blanks on the last
+  argument). All four replay live against `tests/vim-corpus`.

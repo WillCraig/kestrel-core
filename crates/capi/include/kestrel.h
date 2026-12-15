@@ -127,6 +127,50 @@ typedef enum KestrelEventKind {
 } KestrelEventKind;
 
 /**
+ * Transport a remote URL needs, as returned by
+ * [`kestrel_git_transport_for_url`]. Discriminants are stable ABI.
+ */
+typedef enum KestrelGitTransport {
+  /**
+   * SSH (including scp-style `git@host:path`).
+   */
+  Ssh = 0,
+  /**
+   * HTTPS.
+   */
+  Https = 1,
+  /**
+   * Local path.
+   */
+  Local = 2,
+} KestrelGitTransport;
+
+/**
+ * How untracked files are included in [`kestrel_git_status`].
+ * Discriminants are stable ABI (append-only); the export takes the
+ * code as `i32` so unknown codes report
+ * [`KestrelStatus::InvalidArgument`] instead of being UB.
+ */
+typedef enum KestrelGitUntrackedMode {
+  /**
+   * Respect `status.showUntrackedFiles` (engine default).
+   */
+  AsConfigured = 0,
+  /**
+   * Do not report untracked files.
+   */
+  None = 1,
+  /**
+   * Report each untracked directory once.
+   */
+  Collapsed = 2,
+  /**
+   * Report every untracked file individually.
+   */
+  Files = 3,
+} KestrelGitUntrackedMode;
+
+/**
  * Error codes returned by every fallible Kestrel export.
  *
  * The discriminants are part of the stable C ABI: they are frozen once
@@ -167,6 +211,16 @@ typedef enum KestrelStatus {
    * The polled event queue was empty (see `kestrel_editor_next_event`).
    */
   NoEvent = 7,
+  /**
+   * The named path, branch or revision does not exist (git surface).
+   * Appended in the git-panel FFI; discriminants 0–7 are unchanged.
+   */
+  NotFound = 8,
+  /**
+   * A repository-relative path was invalid (absolute, `..`, empty, or
+   * into `.git/`). Appended in the git-panel FFI.
+   */
+  InvalidPath = 9,
 } KestrelStatus;
 
 /**
@@ -184,6 +238,14 @@ typedef struct KestrelBuffer KestrelBuffer;
  * calls on another handle.
  */
 typedef struct KestrelEditor KestrelEditor;
+
+/**
+ * Opaque git handle. Created by [`kestrel_git_open`] /
+ * [`kestrel_git_discover`], released by [`kestrel_git_close`]; never
+ * construct or inspect one directly. Not thread-safe: serialize
+ * calls per handle (see the module docs).
+ */
+typedef struct KestrelGit KestrelGit;
 
 /**
  * A core-owned string slice crossing the boundary.
@@ -244,6 +306,57 @@ typedef struct KestrelEvent {
    */
   struct KestrelString message;
 } KestrelEvent;
+
+/**
+ * Supplies HTTPS credentials. Called on the fetch/pull/push thread
+ * when the remote asks for authentication: return non-zero and fill
+ * `username_out` / `password_out` with core-owned strings (allocate
+ * them with `kestrel_string_clone`; the core frees them after
+ * copying) to supply credentials, or 0 to give up. `username` is
+ * null when the remote did not name one.
+ */
+typedef int32_t (*KestrelGitCredentialCallback)(void *user_data,
+                                                const char *url,
+                                                const char *username,
+                                                struct KestrelString *username_out,
+                                                struct KestrelString *password_out);
+
+/**
+ * Persists credentials the remote accepted (`store` action). All
+ * arguments are valid NUL-terminated strings for the call.
+ */
+typedef void (*KestrelGitStoreCallback)(void *user_data,
+                                        const char *url,
+                                        const char *username,
+                                        const char *password);
+
+/**
+ * Supplies an SSH private key. Return non-zero and fill `key_out`
+ * with a core-owned string holding the PEM/OpenSSH bytes (see
+ * `kestrel_string_clone`) to supply a key for `user`@`host`, or 0
+ * when no key is available.
+ */
+typedef int32_t (*KestrelGitSshKeyCallback)(void*, const char*, const char*, struct KestrelString*);
+
+/**
+ * Decides whether an SSH host key is trusted. `fingerprint` is the
+ * SHA-256 fingerprint, base64 without the `SHA256:` prefix. The
+ * first string argument is an empty username placeholder (the
+ * engine's policy trait receives no username). Return non-zero to
+ * trust. A changed host key must return 0 (hard failure, never
+ * auto-trusted).
+ */
+typedef int32_t (*KestrelGitSshHostKeyCallback)(void*,
+                                                const char*,
+                                                const char*,
+                                                uint16_t,
+                                                const char*);
+
+/**
+ * Receives coarse transport progress on the fetch/pull/push
+ * thread. `current` / `maximum` are -1 when unknown.
+ */
+typedef void (*KestrelGitProgressCallback)(void*, const char*, int64_t, int64_t);
 
 /**
  * Returns the core version as a static NUL-terminated string.
@@ -326,6 +439,26 @@ enum KestrelStatus kestrel_buffer_text(const struct KestrelBuffer *buf, struct K
  * undefined behaviour.
  */
 enum KestrelStatus kestrel_string_free(const struct KestrelString *s);
+
+/**
+ * Copies `len` bytes at `bytes` into a fresh core-owned
+ * [`KestrelString`] written to `out` (zeroed first; see
+ * [`kestrel_string_free`] for release). This is the allocation
+ * callback authors use to hand owned strings back across the
+ * boundary (e.g. filling a credential out-parameter); the core
+ * copies, so `bytes` need only outlive this call.
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] for a null `out`, or a
+ * null `bytes` with non-zero `len`.
+ *
+ * # Safety
+ * `bytes` must point at `len` readable bytes (or be null with
+ * `len == 0`, yielding an empty string), and `out` must be writable
+ * for one `KestrelString` (a null `out` is reported).
+ */
+enum KestrelStatus kestrel_string_clone(const uint8_t *bytes,
+                                        size_t len,
+                                        struct KestrelString *out);
 
 /**
  * Opens an editor over NUL-terminated UTF-8 `text` (cursor at offset 0).
@@ -509,5 +642,385 @@ enum KestrelStatus kestrel_editor_text(const struct KestrelEditor *ed, struct Ke
  * `ed` must be a live handle from `kestrel_editor_open`, or null.
  */
 size_t kestrel_editor_len_utf16(const struct KestrelEditor *ed);
+
+/**
+ * Opens the repository at `path` (a worktree root or `.git`
+ * directory; no parent walking — see [`kestrel_git_discover`] for
+ * that). Returns a handle on success (and `Ok` in `status_out` when
+ * non-null), or null with the failure in `status_out` and a message
+ * in `error_out` (both may be null to ignore; `error_out` is zeroed
+ * on entry when non-null, and the caller owns its bytes on success
+ * of the write — free with [`kestrel_string_free`](crate::kestrel_string_free)).
+ *
+ * # Safety
+ * `path` must be a valid NUL-terminated string or null (reported);
+ * non-null outs must be writable for one `KestrelStatus` /
+ * `KestrelString`.
+ */
+struct KestrelGit *kestrel_git_open(const char *path,
+                                    enum KestrelStatus *status_out,
+                                    struct KestrelString *error_out);
+
+/**
+ * Like [`kestrel_git_open`], but discovers the repository by walking
+ * up from `path` (like `git -C <dir>`), so any folder inside the
+ * worktree works.
+ *
+ * # Safety
+ * Same contract as [`kestrel_git_open`].
+ */
+struct KestrelGit *kestrel_git_discover(const char *path,
+                                        enum KestrelStatus *status_out,
+                                        struct KestrelString *error_out);
+
+/**
+ * Frees a git handle from [`kestrel_git_open`]. Null is a no-op
+ * returning `Ok`.
+ *
+ * # Safety
+ * `git` must come from `kestrel_git_open`/`kestrel_git_discover` and
+ * must not be used (or freed again) afterwards.
+ */
+enum KestrelStatus kestrel_git_close(struct KestrelGit *git);
+
+/**
+ * Writes the most recent failure message for this handle (empty when
+ * the last call succeeded) to `out`.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_git_last_error(const struct KestrelGit *git, struct KestrelString *out);
+
+/**
+ * Writes the worktree root path to `out` (empty for a bare
+ * repository).
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_git_workdir(const struct KestrelGit *git, struct KestrelString *out);
+
+/**
+ * Writes the current branch name to `out` (empty when HEAD is
+ * detached or unborn-branch naming is unavailable).
+ *
+ * # Safety
+ * Same out contract as [`kestrel_git_workdir`].
+ */
+enum KestrelStatus kestrel_git_branch_name(const struct KestrelGit *git, struct KestrelString *out);
+
+/**
+ * Writes the hex object id of HEAD to `out` (empty when HEAD is
+ * unborn or unresolvable).
+ *
+ * # Safety
+ * Same out contract as [`kestrel_git_workdir`].
+ */
+enum KestrelStatus kestrel_git_head_oid(const struct KestrelGit *git, struct KestrelString *out);
+
+/**
+ * Writes ahead/behind counts against HEAD's upstream tracking
+ * branch (as last fetched; no network is performed).
+ * `has_out` receives 1 when an upstream comparison exists, else 0
+ * with both counts 0. Non-null outs are zeroed first; a null out
+ * reports [`KestrelStatus::InvalidArgument`].
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); each out must be
+ * writable for one `u64`/`u32` (or null, reported).
+ */
+enum KestrelStatus kestrel_git_ahead_behind(struct KestrelGit *git,
+                                            uint64_t *ahead_out,
+                                            uint64_t *behind_out,
+                                            uint32_t *has_out);
+
+/**
+ * Writes the status snapshot JSON (see the module docs) to `out`.
+ * `untracked_mode` is a [`KestrelGitUntrackedMode`] code as `i32`.
+ * Runs synchronously: call off the main thread for large trees.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_git_status(struct KestrelGit *git,
+                                      int32_t untracked_mode,
+                                      struct KestrelString *out);
+
+/**
+ * Stages every path with uncommitted changes (tracked
+ * modifications/deletions and untracked files as reported by
+ * default status) in one atomic index write.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_git_stage_all(struct KestrelGit *git);
+
+/**
+ * Stages one repository-relative `path` (a missing worktree file
+ * stages its deletion).
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); `path` must be a
+ * valid NUL-terminated string (or null, reported as
+ * [`KestrelStatus::NullString`]).
+ */
+enum KestrelStatus kestrel_git_stage_file(struct KestrelGit *git, const char *path);
+
+/**
+ * Unstages one repository-relative `path` (resets its index entry
+ * to HEAD; a newly added file becomes untracked again).
+ *
+ * # Safety
+ * Same contract as [`kestrel_git_stage_file`].
+ */
+enum KestrelStatus kestrel_git_unstage_file(struct KestrelGit *git, const char *path);
+
+/**
+ * Commits the current index with `message` and writes the new commit
+ * hex id to `oid_out`. Author/committer name+email may each be null
+ * (use repository config); setting exactly one half of a pair
+ * reports [`KestrelStatus::InvalidArgument`]. `allow_empty` non-zero
+ * permits a commit whose tree equals HEAD's.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); `message` must be
+ * a valid NUL-terminated string; identity strings must be valid
+ * NUL-terminated strings or null; `oid_out` must be writable for one
+ * `KestrelString` (or null, reported — but then a successful commit's
+ * id is lost, so pass a real out).
+ */
+enum KestrelStatus kestrel_git_commit(struct KestrelGit *git,
+                                      const char *message,
+                                      const char *author_name,
+                                      const char *author_email,
+                                      const char *committer_name,
+                                      const char *committer_email,
+                                      uint32_t allow_empty,
+                                      struct KestrelString *oid_out);
+
+/**
+ * Writes the default commit-message template (comment lines the
+ * engine strips on commit) to `out`.
+ *
+ * # Safety
+ * `out` must be writable for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_git_commit_template(struct KestrelString *out);
+
+/**
+ * Writes the branches JSON array (see module docs) to `out`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_git_workdir`].
+ */
+enum KestrelStatus kestrel_git_branches(struct KestrelGit *git, struct KestrelString *out);
+
+/**
+ * Creates a local branch `name` at revision `at_rev` (null or empty
+ * = HEAD).
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); `name` must be a
+ * valid NUL-terminated string; `at_rev` must be NUL-terminated or
+ * null.
+ */
+enum KestrelStatus kestrel_git_create_branch(struct KestrelGit *git,
+                                             const char *name,
+                                             const char *at_rev);
+
+/**
+ * Checks out local branch `name` (conflict-aware: refuses when
+ * uncommitted changes would be overwritten; see the engine docs).
+ *
+ * # Safety
+ * Same string contract as [`kestrel_git_create_branch`].
+ */
+enum KestrelStatus kestrel_git_checkout_branch(struct KestrelGit *git, const char *name);
+
+/**
+ * Deletes local branch `name`. `force` non-zero deletes even when
+ * unmerged into HEAD (like `git branch -D`).
+ *
+ * # Safety
+ * Same string contract as [`kestrel_git_create_branch`].
+ */
+enum KestrelStatus kestrel_git_delete_branch(struct KestrelGit *git,
+                                             const char *name,
+                                             uint32_t force);
+
+/**
+ * Writes one page of HEAD's history (newest first) as JSON to `out`:
+ * at most `limit` commits after skipping `skip`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_git_workdir`].
+ */
+enum KestrelStatus kestrel_git_log(struct KestrelGit *git,
+                                   size_t limit,
+                                   size_t skip,
+                                   struct KestrelString *out);
+
+/**
+ * Writes the history of repository-relative `path` (commits changing
+ * it, newest first) as JSON to `out`. `rev` null/empty means `HEAD`.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); `path` must be a
+ * valid NUL-terminated string; `rev` must be NUL-terminated or null;
+ * `out` must be writable (or null, reported).
+ */
+enum KestrelStatus kestrel_git_file_history(struct KestrelGit *git,
+                                            const char *path,
+                                            const char *rev,
+                                            size_t limit,
+                                            size_t skip,
+                                            struct KestrelString *out);
+
+/**
+ * Writes the diff JSON for one repository-relative `path` to `out`
+ * (see the module docs for the shape).
+ *
+ * With `staged` non-zero the diff is HEAD → index. Otherwise it is
+ * index → worktree, where the new side is `live_text` when non-null
+ * (the editor buffer, including unsaved changes) and the on-disk
+ * worktree file otherwise (lossy UTF-8; a missing file diffs as
+ * empty). `context_lines` unchanged lines of context surround each
+ * hunk. Paths with no base blob diff against empty text, matching
+ * the gutter engine.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); `path` must be a
+ * valid NUL-terminated string; `live_text` must be NUL-terminated
+ * or null (ignored when `staged` is non-zero); `out` must be
+ * writable (or null, reported).
+ */
+enum KestrelStatus kestrel_git_diff_file(struct KestrelGit *git,
+                                         const char *path,
+                                         uint32_t staged,
+                                         const char *live_text,
+                                         size_t context_lines,
+                                         struct KestrelString *out);
+
+/**
+ * Installs the HTTPS credential callbacks (null `get` clears). The
+ * shell typically backs these with the Keychain. `user_data`
+ * pointers must stay valid while the handle is alive.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); callbacks must
+ * be valid C callbacks (or null) honoring the
+ * [`KestrelGitCredentialCallback`] contract whenever invoked.
+ */
+enum KestrelStatus kestrel_git_set_credential_callback(struct KestrelGit *git,
+                                                       KestrelGitCredentialCallback get,
+                                                       void *get_user_data,
+                                                       KestrelGitStoreCallback store,
+                                                       void *store_user_data);
+
+/**
+ * Installs the SSH callbacks (null `key` disables key supply; null
+ * `host_key` trusts nothing — every SSH operation then fails before
+ * authentication, which is the safe default).
+ *
+ * # Safety
+ * Same contract as [`kestrel_git_set_credential_callback`].
+ */
+enum KestrelStatus kestrel_git_set_ssh_callback(struct KestrelGit *git,
+                                                KestrelGitSshKeyCallback key,
+                                                void *key_user_data,
+                                                KestrelGitSshHostKeyCallback host_key,
+                                                void *host_key_user_data);
+
+/**
+ * Installs (or clears, with null) the transport progress callback.
+ *
+ * # Safety
+ * Same contract as [`kestrel_git_set_credential_callback`].
+ */
+enum KestrelStatus kestrel_git_set_progress_callback(struct KestrelGit *git,
+                                                     KestrelGitProgressCallback callback,
+                                                     void *user_data);
+
+/**
+ * Requests cancellation of the in-flight fetch/pull/push, if any.
+ * This is the one export that may be called from another thread
+ * while a transport operation runs on this handle; with nothing in
+ * flight it is a no-op and never poisons the next operation.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported). Do not race
+ * this with [`kestrel_git_close`].
+ */
+enum KestrelStatus kestrel_git_request_cancel(struct KestrelGit *git);
+
+/**
+ * Fetches from `remote` (a configured name like `"origin"`, or an
+ * ad-hoc URL when `remote_is_url` is non-zero), updating
+ * remote-tracking refs, and writes
+ * `{"received_pack": bool, "refs": [{"local_ref", "old_oid"|null,
+ * "new_oid"}]}` to `out`. Blocking: call off the main thread.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); `remote` must be
+ * a valid NUL-terminated string; `out` must be writable (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_git_fetch(struct KestrelGit *git,
+                                     const char *remote,
+                                     uint32_t remote_is_url,
+                                     struct KestrelString *out);
+
+/**
+ * Fetches from `remote`, then fast-forwards the current branch to
+ * its upstream (merge/rebase are not attempted; divergence is
+ * reported). Writes an outcome object to `out`: `up_to_date`,
+ * `fast_forwarded` (+branch/from/to), `diverged` (+ahead/behind),
+ * `no_upstream`, or `detached_head`. Blocking: call off the main
+ * thread.
+ *
+ * # Safety
+ * Same contract as [`kestrel_git_fetch`].
+ */
+enum KestrelStatus kestrel_git_pull(struct KestrelGit *git,
+                                    const char *remote,
+                                    uint32_t remote_is_url,
+                                    struct KestrelString *out);
+
+/**
+ * Pushes to `remote`. `refspec` is one refspec (`src:dst`, `src`, or
+ * `:dst` to delete; branch name, full ref, or hex oid); null or
+ * empty pushes the current branch to its upstream (or same-named
+ * branch). Writes `{"unpack_ok": bool, "pack_bytes": n, "refs":
+ * [{"ref_name", "accepted": bool, "message"|null}]}` to `out`.
+ * Blocking: call off the main thread.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); `remote` and
+ * `refspec` must be valid NUL-terminated strings (`refspec` may be
+ * null); `out` must be writable (or null, reported).
+ */
+enum KestrelStatus kestrel_git_push(struct KestrelGit *git,
+                                    const char *remote,
+                                    uint32_t remote_is_url,
+                                    const char *refspec,
+                                    struct KestrelString *out);
+
+/**
+ * Classifies `url` (a remote URL) as SSH / HTTPS / local and writes
+ * the [`KestrelGitTransport`] code to `transport_out` (zeroed first;
+ * null out reports [`KestrelStatus::InvalidArgument`]). Pure: no
+ * handle needed, so the panel can label a remote before opening a
+ * repository.
+ *
+ * # Safety
+ * `url` must be a valid NUL-terminated string (or null, reported);
+ * `transport_out` must be writable for one `u32` (or null, reported).
+ */
+enum KestrelStatus kestrel_git_transport_for_url(const char *url, uint32_t *transport_out);
 
 #endif  /* KESTREL_H */

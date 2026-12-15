@@ -413,6 +413,20 @@ mod tests {
     }
 
     #[test]
+    fn java_folds_bodies_params_and_arguments() {
+        let source = "@interface Tag {\n    String value();\n}\n\nclass Day01 {\n    Day01(\n        String name\n    ) {\n        this.name = name;\n    }\n\n    int solve(\n        String input\n    ) {\n        return compute(\n            input,\n            2);\n    }\n}\n";
+        let folds = folds_for(Language::Java, source);
+        assert_invariants(source, &folds);
+        let r = rows(&folds);
+        assert!(r.contains(&(0, 2)), "annotation body: {r:?}");
+        assert!(r.contains(&(4, 18)), "class body: {r:?}");
+        assert!(r.contains(&(5, 7)), "constructor parameters: {r:?}");
+        assert!(r.contains(&(7, 9)), "constructor body: {r:?}");
+        assert!(r.contains(&(11, 13)), "method parameters: {r:?}");
+        assert!(r.contains(&(14, 16)), "argument list: {r:?}");
+    }
+
+    #[test]
     fn single_line_constructs_do_not_fold() {
         let source = "fn f() { let x = 1; }\nfn g() {}\n";
         let folds = folds_for(Language::Rust, source);

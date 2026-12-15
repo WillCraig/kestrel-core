@@ -13,7 +13,7 @@
 //! | Clang/GCC ([`MatcherKind::Clang`]) | `file.c:3:5: error: … [-W…]`, `fatal error:`, GCC `In function` prelude lines ignored, `collect2: error: …` location-less link failures |
 //! | TypeScript ([`MatcherKind::Tsc`]) | `src/main.ts(3,5): error TS2322: …`, the `file:3:5 - error TS…` form, and `--pretty` location-then-message blocks |
 //! | Python ([`MatcherKind::Python`]) | tracebacks anchored at the innermost frame with the exception line as the message, pytest `test.py:12: SomeError` lines |
-//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame) |
+//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame), Gradle `* What went wrong:` failure blocks, Kotlin `e:`/`w:` diagnostics and DSL `Line N:` script errors, Groovy `build.gradle: N: …` errors, JUnit 5 failures anchored at the first non-framework frame |
 //!
 //! Matchers auto-detect per line, so one parser fed the default
 //! [`MatcherKind::ALL`] set handles mixed output (e.g. a Gradle build
@@ -369,6 +369,24 @@ struct JavaTrace {
     frames: Vec<(String, u32)>,
 }
 
+/// An in-flight Gradle `* What went wrong:` block.
+struct GradleBlock {
+    /// Trimmed block lines (the problem message joins them).
+    lines: Vec<String>,
+    /// Failing task from `Execution failed for task ':test'.`
+    task: Option<String>,
+}
+
+/// An in-flight JUnit 5 failure report.
+struct JunitFailure {
+    /// Test name from the header (`Day01Test > part1()`), when seen.
+    test: Option<String>,
+    /// Exception line text (assertion message), when seen.
+    exception: Option<String>,
+    /// Exception class (the FQCN heading the exception line).
+    code: Option<String>,
+}
+
 /// Streaming problem matcher. See the module docs for the invariant
 /// (chunk-split equivalence) and the shape catalogue.
 pub struct ProblemParser {
@@ -379,6 +397,10 @@ pub struct ProblemParser {
     pending_tsc: Option<(String, Option<u32>, Option<u32>)>,
     python: Option<PythonTrace>,
     java: Option<JavaTrace>,
+    gradle_block: Option<GradleBlock>,
+    junit: Option<JunitFailure>,
+    /// Kotlin DSL `Line <n>:` awaiting its caret/message line.
+    script_line: Option<u32>,
     /// Index into `problems` currently collecting rustc snippet lines.
     rust_context: Option<usize>,
     problems: Vec<Problem>,
@@ -407,6 +429,9 @@ impl ProblemParser {
             pending_tsc: None,
             python: None,
             java: None,
+            gradle_block: None,
+            junit: None,
+            script_line: None,
             rust_context: None,
             problems: Vec::new(),
         }
@@ -437,6 +462,9 @@ impl ProblemParser {
         self.pending_tsc = None;
         self.python = None;
         self.java = None;
+        self.gradle_block = None;
+        self.junit = None;
+        self.script_line = None;
         self.rust_context = None;
         self.problems.clear();
     }
@@ -488,6 +516,11 @@ impl ProblemParser {
         if let Some(trace) = self.java.take() {
             self.emit_java(trace, &mut done);
         }
+        if let Some(block) = self.gradle_block.take() {
+            self.emit_gradle_block(block, &mut done);
+        }
+        self.flush_junit(&mut done);
+        self.script_line = None;
         done
     }
 
@@ -566,6 +599,61 @@ impl ProblemParser {
         self.emit(prob, done);
     }
 
+    /// Emits a Kotlin DSL script error from its caret line
+    /// (`^ Unresolved reference: …`): location-less with the script
+    /// line recorded — the consumer resolves the build script file.
+    fn emit_script_caret(&mut self, trimmed: &str, done: &mut Vec<Problem>) {
+        let n = self.script_line.take();
+        if !self.enabled_kind(MatcherKind::Java) {
+            return;
+        }
+        let after = trimmed
+            .rsplit('^')
+            .next()
+            .map(str::trim)
+            .unwrap_or_default();
+        let message = if after.is_empty() {
+            "script compilation error".to_string()
+        } else {
+            after.to_string()
+        };
+        let mut prob = Problem::new(Severity::Error, message, MatcherKind::Java);
+        prob.line = n;
+        self.emit(prob, done);
+    }
+
+    /// Emits a collected Gradle `* What went wrong:` block as one
+    /// location-less problem (the failing task rides in `code`).
+    fn emit_gradle_block(&mut self, block: GradleBlock, done: &mut Vec<Problem>) {
+        if !self.enabled_kind(MatcherKind::Java) || block.lines.is_empty() {
+            return;
+        }
+        let mut prob = Problem::new(Severity::Error, block.lines.join(" "), MatcherKind::Java);
+        prob.code = block.task;
+        self.emit(prob, done);
+    }
+
+    /// Flushes an armed JUnit failure that never reached a user
+    /// frame: still worth one location-less problem so the failure
+    /// does not vanish. A bare test header (no exception seen) is
+    /// dropped — the Gradle summary block reports the failure.
+    fn flush_junit(&mut self, done: &mut Vec<Problem>) {
+        if let Some(j) = self.junit.take() {
+            if !self.enabled_kind(MatcherKind::Java) {
+                return;
+            }
+            if let Some(exception) = j.exception {
+                let message = match j.test {
+                    Some(test) => format!("{test}: {exception}"),
+                    None => exception,
+                };
+                let mut prob = Problem::new(Severity::Error, message, MatcherKind::Java);
+                prob.code = j.code;
+                self.emit(prob, done);
+            }
+        }
+    }
+
     /// Core per-line state machine. `raw` excludes the `\n`.
     fn process_line(&mut self, raw: &str, done: &mut Vec<Problem>) {
         let stripped = strip_ansi(raw);
@@ -585,6 +673,11 @@ impl ProblemParser {
                     self.emit_java(trace, done);
                 }
             }
+            // A blank line does not end a Gradle `* What went wrong:`
+            // block (Kotlin script-error blocks contain blanks); it
+            // ends at `* Try:` / `BUILD FAILED` / EOF (`finish`).
+            self.flush_junit(done);
+            self.script_line = None;
             self.rust_context = None;
             return;
         }
@@ -615,6 +708,109 @@ impl ProblemParser {
                 });
             }
             return;
+        }
+
+        // --- inside a JUnit failure report ------------------------------
+        if self.junit.is_some() {
+            let terminator = trimmed.starts_with("> Task")
+                || trimmed.starts_with("FAILURE:")
+                || trimmed.starts_with("BUILD ")
+                || trimmed == "* What went wrong:"
+                || is_junit_summary_line(trimmed)
+                || is_java_exception_header(line);
+            if terminator {
+                self.flush_junit(done);
+                // Fall through: the line may open a Gradle block, a
+                // stack trace, or a fresh failure below.
+            } else if let Some((class, loc)) = parse_java_frame_full(trimmed) {
+                match loc {
+                    Some((file, ln))
+                        if !is_framework_class(&class)
+                            && MatcherKind::from_extension(&file) == Some(MatcherKind::Java) =>
+                    {
+                        let j = self.junit.take().unwrap();
+                        let message = match (j.test, j.exception) {
+                            (Some(test), Some(ex)) => format!("{test}: {ex}"),
+                            (_, Some(ex)) => ex,
+                            (Some(test), None) => test,
+                            (None, None) => "JUnit failure".to_string(),
+                        };
+                        let mut prob = Problem::located(
+                            Severity::Error,
+                            message,
+                            MatcherKind::Java,
+                            file,
+                            Some(ln),
+                            None,
+                        );
+                        prob.code = j.code;
+                        self.emit(prob, done);
+                        return;
+                    }
+                    // Framework / unknown-source frame: keep waiting
+                    // for the first user frame.
+                    _ => return,
+                }
+            } else if self.junit.as_ref().is_some_and(|j| j.exception.is_none()) {
+                match parse_junit_exception(trimmed) {
+                    Some((code, message)) => {
+                        let j = self.junit.as_mut().unwrap();
+                        j.exception = Some(message);
+                        j.code = Some(code);
+                        return;
+                    }
+                    None if line.starts_with(' ') || line.starts_with('\t') => {
+                        // Indented report furniture between the header
+                        // and the exception (the console's
+                        // `MethodSource […]` line): keep waiting.
+                        return;
+                    }
+                    None => {
+                        // A fresh non-indented line with no exception
+                        // seen: drop the state silently and process
+                        // the line afresh (it may be the next test's
+                        // header or an unrelated diagnostic).
+                        self.junit = None;
+                    }
+                }
+            } else {
+                // Exception seen but the report moved on without a
+                // frame: flush location-less, then process afresh.
+                self.flush_junit(done);
+            }
+        }
+
+        // --- inside a Gradle `* What went wrong:` block -------------------
+        if self.gradle_block.is_some() {
+            if trimmed.starts_with("* Try:")
+                || trimmed.starts_with("BUILD FAILED")
+                || trimmed.starts_with("FAILURE:")
+            {
+                let block = self.gradle_block.take().unwrap();
+                self.emit_gradle_block(block, done);
+                // Fall through: `* Try:`/`BUILD FAILED` match nothing
+                // below; `FAILURE:` re-enters via its own handling.
+            } else {
+                // Kotlin DSL script errors nest inside the block:
+                // `Line 12:` + a caret line become their own problem
+                // (the block summary still carries the rest).
+                if self.script_line.is_some() && trimmed.contains('^') {
+                    self.emit_script_caret(trimmed, done);
+                    return;
+                }
+                if let Some(n) = parse_script_line(trimmed) {
+                    self.script_line = Some(n);
+                    return;
+                }
+                let block = self.gradle_block.as_mut().unwrap();
+                if block.task.is_none() {
+                    block.task = gradle_task_code(trimmed);
+                }
+                if block.lines.len() < MAX_CONTEXT_LINES {
+                    block.lines.push(trimmed.to_string());
+                }
+                return;
+            }
         }
 
         // --- inside a Java stack trace ---------------------------------
@@ -660,6 +856,31 @@ impl ProblemParser {
             });
             return;
         }
+        if trimmed == "* What went wrong:" && self.enabled_kind(MatcherKind::Java) {
+            self.gradle_block = Some(GradleBlock {
+                lines: Vec::new(),
+                task: None,
+            });
+            return;
+        }
+        if self.enabled_kind(MatcherKind::Java) {
+            if let Some(test) = parse_junit_header(line, trimmed) {
+                self.junit = Some(JunitFailure {
+                    test: Some(test),
+                    exception: None,
+                    code: None,
+                });
+                return;
+            }
+            if let Some(test) = trimmed.strip_prefix("JUnit Jupiter:") {
+                self.junit = Some(JunitFailure {
+                    test: Some(test.trim().to_string()),
+                    exception: None,
+                    code: None,
+                });
+                return;
+            }
+        }
 
         // --- rustc pending header ---------------------------------------
         if self.pending.is_some() {
@@ -687,6 +908,25 @@ impl ProblemParser {
                 return;
             }
             self.pending_tsc = None;
+        }
+
+        // --- Kotlin DSL `Line <n>:` script-error opener -------------------
+        if self.enabled_kind(MatcherKind::Java) {
+            if let Some(n) = parse_script_line(trimmed) {
+                self.script_line = Some(n);
+                return;
+            }
+        }
+
+        // --- Kotlin DSL script-error caret line -------------------------
+        if self.script_line.is_some() {
+            if trimmed.contains('^') {
+                self.emit_script_caret(trimmed, done);
+                return;
+            }
+            // The line after `Line <n>:` was not the caret line: the
+            // pending script error is stale, drop it and move on.
+            self.script_line = None;
         }
 
         // --- rustc snippet/context lines --------------------------------
@@ -745,6 +985,14 @@ impl ProblemParser {
             }
         }
 
+        // --- Kotlin `e:` / `w:` / `i:` diagnostics ------------------------
+        if self.enabled_kind(MatcherKind::Java) {
+            if let Some(prob) = parse_kotlin_diag(line) {
+                self.emit(prob, done);
+                return;
+            }
+        }
+
         // --- shared `path:line:col: severity:` shape ----------------------
         if let Some(colon) = parse_colon_diag(line) {
             let kind = colon.kind.unwrap_or_else(|| self.fallback_kind());
@@ -768,6 +1016,14 @@ impl ProblemParser {
                 }
             }
             return;
+        }
+
+        // --- Groovy DSL `build.gradle: 5: …` script errors ----------------
+        if self.enabled_kind(MatcherKind::Java) {
+            if let Some(prob) = parse_gradle_script_diag(line) {
+                self.emit(prob, done);
+                return;
+            }
         }
 
         // --- python `path.py:12: SomeError: …` (pytest short summary) -----
@@ -1234,13 +1490,228 @@ fn java_header_message(line: &str) -> String {
 /// unknown source), `Some(Some((file, line)))` for a located frame,
 /// and `None` when the line is not a frame at all.
 fn parse_java_frame(trimmed: &str) -> Option<Option<(String, u32)>> {
-    let rest = trimmed.strip_prefix("at ")?;
+    // Only the `at …` spelling counts as a frame for stack traces —
+    // a bare `pkg.Class.method(File.java:12)` line is the JUnit
+    // Platform Console's frame form, handled by the JUnit state via
+    // [`parse_java_frame_full`].
+    let (_class, loc) = parse_java_frame_full(trimmed)?;
+    if trimmed.starts_with("at ") {
+        Some(loc)
+    } else {
+        None
+    }
+}
+
+/// Parses a Java frame in either spelling — `at pkg.Class.method(…)`
+/// (daemon/Gradle traces) or the bare `pkg.Class.method(…)` form the
+/// JUnit Platform Console prints — returning `(class, location)`.
+/// `location` is `None` for native/unknown-source frames. The bare
+/// form must carry a location so stray parenthesised lines inside a
+/// JUnit report are not mistaken for frames.
+fn parse_java_frame_full(trimmed: &str) -> Option<(String, Option<(String, u32)>)> {
+    let bare = !trimmed.starts_with("at ");
+    let rest = trimmed.strip_prefix("at ").unwrap_or(trimmed);
     let open = rest.rfind('(')?;
     let inside = rest[open + 1..].strip_suffix(')')?;
-    match parse_location_suffix(inside) {
-        Some((file, Some(ln), _)) if ln > 0 && !file.is_empty() => Some(Some((file, ln))),
-        _ => Some(None),
+    let head = &rest[..open];
+    let (class, method) = head.rsplit_once('.')?;
+    if class.is_empty() || method.is_empty() || class.contains(' ') || method.contains(' ') {
+        return None;
     }
+    let loc = match parse_location_suffix(inside) {
+        Some((file, Some(ln), _)) if ln > 0 && !file.is_empty() => Some((file, ln)),
+        _ => None,
+    };
+    if bare && loc.is_none() {
+        return None;
+    }
+    Some((class.to_string(), loc))
+}
+
+/// Framework classes whose frames JUnit/Gradle prints before the
+/// user's own code; a failure anchors at the first frame that is
+/// *not* one of these.
+fn is_framework_class(class: &str) -> bool {
+    class.starts_with("org.junit.")
+        || class.starts_with("org.opentest4j.")
+        || class.starts_with("java.")
+        || class.starts_with("jdk.")
+        || class.starts_with("sun.")
+        || class.starts_with("org.gradle.")
+}
+
+/// Parses a Gradle JUnit header `Day01Test > part1() FAILED`
+/// (non-indented, contains ` > `). Returns the test name.
+fn parse_junit_header(line: &str, trimmed: &str) -> Option<String> {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    if trimmed.starts_with("> Task") {
+        return None;
+    }
+    let name = trimmed.strip_suffix(" FAILED")?;
+    if !name.contains(" > ") || name.is_empty() {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Parses a JUnit exception line (indented under the header, or the
+/// console's `=> …` form): `org.opentest4j.AssertionFailedError:
+/// expected: <42> but was: <41>`. Returns `(exception class, text)`.
+fn parse_junit_exception(trimmed: &str) -> Option<(String, String)> {
+    let text = trimmed.strip_prefix("=> ").unwrap_or(trimmed);
+    let colon = text.find(':')?;
+    let head = &text[..colon];
+    if head.is_empty()
+        || head.contains(' ')
+        || !head.contains('.')
+        || !(head.ends_with("Exception")
+            || head.ends_with("Error")
+            || head.contains("opentest4j.")
+            || head.contains("junit."))
+    {
+        return None;
+    }
+    Some((head.to_string(), text.trim_end().to_string()))
+}
+
+/// Gradle's run summary: `1 test completed, 1 failed`.
+fn is_junit_summary_line(trimmed: &str) -> bool {
+    trimmed.starts_with(|c: char| c.is_ascii_digit())
+        && trimmed.contains(" test")
+        && trimmed.contains("failed")
+}
+
+/// Extracts the failing task from a Gradle block line:
+/// `Execution failed for task ':test'.` → `:test`.
+fn gradle_task_code(line: &str) -> Option<String> {
+    let at = line.find("Execution failed for task '")? + "Execution failed for task '".len();
+    let rest = &line[at..];
+    let end = rest.find('\'')?;
+    let task = &rest[..end];
+    if task.is_empty() {
+        None
+    } else {
+        Some(task.to_string())
+    }
+}
+
+/// Parses a Kotlin compiler diagnostic:
+/// `e: file:///…/build.gradle.kts:12:5: Unresolved reference: …`
+/// (`w:` warning, `i:` info). The location may be a plain path or a
+/// `file://` URL (percent-decoded); the anchor is the
+/// `:line[:col]:` segment whose path ends in a JVM source extension.
+fn parse_kotlin_diag(line: &str) -> Option<Problem> {
+    let (severity, rest) = [
+        ("e: ", Severity::Error),
+        ("w: ", Severity::Warning),
+        ("i: ", Severity::Note),
+    ]
+    .into_iter()
+    .find_map(|(prefix, sev)| line.strip_prefix(prefix).map(|r| (sev, r)))?;
+    // Scan anchors from the right: the message itself contains
+    // colons, and `:12:` must not win over the full `:12:5:` anchor.
+    for (idx, _) in rest.match_indices(':').rev() {
+        let Some((file, ln, col)) = parse_location_suffix(&rest[..idx]) else {
+            continue;
+        };
+        let file = file
+            .strip_prefix("file://")
+            .unwrap_or(file.as_str())
+            .to_string();
+        let file = percent_decode(&file);
+        let is_jvm_source = [".kts", ".kt", ".java", ".gradle", ".scala"]
+            .iter()
+            .any(|ext| file.ends_with(ext));
+        if !is_jvm_source {
+            continue;
+        }
+        let message = rest[idx + 1..].trim();
+        if message.is_empty() {
+            return None;
+        }
+        return Some(Problem::located(
+            severity,
+            message.to_string(),
+            MatcherKind::Java,
+            file,
+            ln,
+            col,
+        ));
+    }
+    None
+}
+
+/// Minimal `%XX` percent-decoding for `file://` URL paths (Kotlin
+/// prints them percent-encoded); invalid escapes pass through
+/// verbatim, lossy on non-UTF-8 results.
+fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses a Kotlin DSL script-error opener line: `Line 12: <source>`.
+fn parse_script_line(trimmed: &str) -> Option<u32> {
+    let rest = trimmed.strip_prefix("Line ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    if !after.starts_with(':') {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Parses a Groovy DSL script error: `…/build.gradle: 5: <msg>`
+/// (the space after the first colon is kotlinc/Groovy's spelling).
+fn parse_gradle_script_diag(line: &str) -> Option<Problem> {
+    let at = line.find(".gradle")?;
+    let mut path_end = at + ".gradle".len();
+    if line[path_end..].starts_with(".kts") {
+        path_end += ".kts".len();
+    }
+    let file = line[..path_end].trim();
+    if file.is_empty() || file.contains(char::is_whitespace) && !file.contains('/') {
+        return None;
+    }
+    let rest = line[path_end..].strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let ln: u32 = digits.parse().ok()?;
+    let message = rest[digits.len()..].strip_prefix(':')?.trim();
+    if message.is_empty() || message.starts_with("error:") || message.starts_with("warning:") {
+        return None;
+    }
+    Some(Problem::located(
+        Severity::Error,
+        message.to_string(),
+        MatcherKind::Java,
+        file.to_string(),
+        Some(ln),
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -1359,6 +1830,89 @@ Exception in thread \"main\" java.lang.ArithmeticException: / by zero
 \tat aoc.Day01.solve(Day01.java:21)
 \tat aoc.Day01.run(Day01.java:9)
 \tat aoc.Day01.main(Day01.java:5)
+";
+
+    const GRADLE_COMPILE_FAILURE: &str = "\
+> Task :compileJava FAILED
+/home/dev/aoc/src/main/java/aoc/day01/Day01.java:19: error: ';' expected
+        return total
+                    ^
+/home/dev/aoc/src/main/java/aoc/day01/Day01.java:15: warning: [unchecked] unchecked call to add(E) as a member of the raw type List
+2 errors
+1 warning
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':compileJava'.
+> Compilation failed; see the compiler error output for details.
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+
+BUILD FAILED in 1s
+";
+
+    const GRADLE_JUNIT_FAILURE: &str = "\
+> Task :test
+Day01Test > part1() FAILED
+    org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
+        at org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:55)
+        at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)
+        at aoc.day01.Day01Test.part1(Day01Test.java:42)
+
+1 test completed, 1 failed
+
+> Task :test FAILED
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///home/dev/aoc/build/reports/tests/test/index.html
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+
+BUILD FAILED in 2s
+";
+
+    const JUNIT_CONSOLE: &str = "\
+JUnit Jupiter:Day01Test:part1()
+  MethodSource [className = 'aoc.day01.Day01Test', methodName = 'part1', methodParameterTypes = '']
+  => org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
+     aoc.day01.Day01Test.part1(Day01Test.java:42)
+";
+
+    const KOTLIN_DSL: &str = "\
+e: file:///Users/Will%20Craig/aoc/build.gradle.kts:12:5: Unresolved reference: repositories
+w: /Users/Will Craig/aoc/src/main/kotlin/Main.kt:3:9: parameter 'x' is never used
+";
+
+    const KOTLIN_SCRIPT: &str = "\
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Script compilation errors:
+
+  Line 12:     repositories {
+                    ^ Unresolved reference: repositories
+
+1 error
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+
+BUILD FAILED in 1s
+";
+
+    const GRADLE_SUCCESS: &str = "\
+> Task :compileJava
+> Task :test
+Day01Test > part1() PASSED
+
+BUILD SUCCESSFUL in 2s
+5 actionable tasks: 5 executed
 ";
 
     #[test]
@@ -1513,6 +2067,140 @@ Exception in thread \"main\" java.lang.ArithmeticException: / by zero
     }
 
     #[test]
+    fn gradle_failure_block_becomes_location_less_problem() {
+        let problems = parse_problems(GRADLE_COMPILE_FAILURE);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(problems[0].severity, Severity::Error);
+        assert_eq!(problems[0].line, Some(19));
+        assert_eq!(problems[1].severity, Severity::Warning);
+        let block = &problems[2];
+        assert_eq!(block.kind, MatcherKind::Java);
+        assert!(!block.has_location());
+        assert_eq!(block.code.as_deref(), Some(":compileJava"));
+        assert!(
+            block.message.contains("Compilation failed"),
+            "{}",
+            block.message
+        );
+        assert!(
+            block.message.contains("Execution failed for task"),
+            "{}",
+            block.message
+        );
+    }
+
+    #[test]
+    fn junit_gradle_failure_anchors_at_user_frame() {
+        let problems = parse_problems(GRADLE_JUNIT_FAILURE);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let p = &problems[0];
+        assert_eq!(p.kind, MatcherKind::Java);
+        assert_eq!(p.file.as_deref(), Some("Day01Test.java"));
+        assert_eq!(p.line, Some(42));
+        assert_eq!(
+            p.code.as_deref(),
+            Some("org.opentest4j.AssertionFailedError")
+        );
+        assert!(p.message.contains("Day01Test > part1()"), "{}", p.message);
+        assert!(
+            p.message.contains("expected: <42> but was: <41>"),
+            "{}",
+            p.message
+        );
+        // The Gradle summary block still surfaces, location-less.
+        assert_eq!(problems[1].code.as_deref(), Some(":test"));
+        assert!(!problems[1].has_location());
+    }
+
+    #[test]
+    fn junit_console_form_parses() {
+        let problems = parse_problems(JUNIT_CONSOLE);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let p = &problems[0];
+        assert_eq!(p.file.as_deref(), Some("Day01Test.java"));
+        assert_eq!(p.line, Some(42));
+        assert!(p.message.contains("part1"), "{}", p.message);
+        assert!(
+            p.message.contains("expected: <42> but was: <41>"),
+            "{}",
+            p.message
+        );
+    }
+
+    #[test]
+    fn junit_failure_without_user_frame_still_emits() {
+        let text = "\
+Day01Test > part2() FAILED
+    org.opentest4j.AssertionFailedError: expected: <7> but was: <6>
+        at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)
+
+BUILD FAILED in 1s
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(!problems[0].has_location());
+        assert_eq!(
+            problems[0].code.as_deref(),
+            Some("org.opentest4j.AssertionFailedError")
+        );
+        assert!(
+            problems[0].message.contains("part2"),
+            "{}",
+            problems[0].message
+        );
+    }
+
+    #[test]
+    fn kotlin_e_w_lines_parse_with_url_decoding() {
+        let problems = parse_problems(KOTLIN_DSL);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let err = &problems[0];
+        assert_eq!(err.severity, Severity::Error);
+        assert_eq!(err.kind, MatcherKind::Java);
+        assert_eq!(
+            err.file.as_deref(),
+            Some("/Users/Will Craig/aoc/build.gradle.kts")
+        );
+        assert_eq!((err.line, err.col), (Some(12), Some(5)));
+        assert_eq!(err.message, "Unresolved reference: repositories");
+        assert_eq!(problems[1].severity, Severity::Warning);
+        assert_eq!((problems[1].line, problems[1].col), (Some(3), Some(9)));
+    }
+
+    #[test]
+    fn kotlin_script_line_and_caret_parse() {
+        let problems = parse_problems(KOTLIN_SCRIPT);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let script = &problems[0];
+        assert_eq!(script.kind, MatcherKind::Java);
+        assert_eq!(script.line, Some(12));
+        assert_eq!(script.file, None);
+        assert_eq!(script.message, "Unresolved reference: repositories");
+        assert!(
+            problems[1].message.contains("Script compilation errors"),
+            "{}",
+            problems[1].message
+        );
+    }
+
+    #[test]
+    fn groovy_gradle_script_line_parses() {
+        let problems = parse_problems("/home/dev/aoc/build.gradle: 5: unexpected token: @\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(
+            problems[0].file.as_deref(),
+            Some("/home/dev/aoc/build.gradle")
+        );
+        assert_eq!(problems[0].line, Some(5));
+        assert_eq!(problems[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn gradle_success_output_is_silent() {
+        assert!(parse_problems(GRADLE_SUCCESS).is_empty());
+    }
+
+    #[test]
     fn ansi_colour_does_not_change_results() {
         let colored = "\u{1b}[1m\u{1b}[31merror\u{1b}[0m[E0308]: mismatched types\n  \u{1b}[36m-->\u{1b}[0m src/main.rs:4:13\n";
         let plain = "error[E0308]: mismatched types\n  --> src/main.rs:4:13\n";
@@ -1580,7 +2268,18 @@ Exception in thread \"main\" java.lang.ArithmeticException: / by zero
 
     #[test]
     fn streaming_chunks_equal_one_shot() {
-        for fixture in [CARGO_RUSTC, SWIFT, PYTHON_TRACEBACK, TSC_PRETTY, JAVA_TRACE] {
+        for fixture in [
+            CARGO_RUSTC,
+            SWIFT,
+            PYTHON_TRACEBACK,
+            TSC_PRETTY,
+            JAVA_TRACE,
+            GRADLE_COMPILE_FAILURE,
+            GRADLE_JUNIT_FAILURE,
+            JUNIT_CONSOLE,
+            KOTLIN_DSL,
+            KOTLIN_SCRIPT,
+        ] {
             let expected = parse_problems(fixture);
             // Awkward splits: 1 byte at a time (also splits UTF-8 in
             // GCC fixture only if fed lossily — str chunks here are

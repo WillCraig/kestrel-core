@@ -61,7 +61,8 @@ pub struct VimOptions {
     pub argtextobj: bool,
     /// `NERDTree` — accepted; the file explorer is Kestrel's own.
     pub nerdtree: bool,
-    /// `sneak` — optional two-character jump; parsed, no engine yet.
+    /// `sneak` — two-character jump (`s{aa}`/`S{aa}`); engine in
+    /// `VimState::set_sneak` (#209), synced from this option.
     pub sneak: bool,
     /// `which-key` — enable the pending-key hint popup model.
     pub which_key: bool,

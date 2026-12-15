@@ -27,7 +27,9 @@ pub use keymap::{
 pub use palette::{
     CommandPalette, MatchedField, PaletteConfig, PaletteHit, PaletteUsage, UsageRecord,
 };
-pub use registry::{Category, Command, CommandId, CommandRegistry, RegisterError};
+pub use registry::{
+    ideavim_commands, Category, Command, CommandId, CommandRegistry, RegisterError,
+};
 
 use std::fmt;
 

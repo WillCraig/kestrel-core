@@ -566,7 +566,7 @@ fn bracket_range(
 /// All matched `(open, close)` pairs of one bracket type in `chars`,
 /// using a per-type stack scan (unmatched closers are ignored), like
 /// the corpus generator's reference pairing.
-fn bracket_pairs_for(chars: &[char], open: char, close: char) -> Vec<(usize, usize)> {
+pub(crate) fn bracket_pairs_for(chars: &[char], open: char, close: char) -> Vec<(usize, usize)> {
     let mut stack: Vec<usize> = Vec::new();
     let mut pairs = Vec::new();
     for (i, &c) in chars.iter().enumerate() {

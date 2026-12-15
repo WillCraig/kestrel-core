@@ -56,7 +56,7 @@ pub const CATEGORY_ALLOWED_NEEDS: &[(&str, &[Option<&str>])] = &[
     ("visual", &[Some("52")]),
     ("search", &[Some("52")]),
     ("config", &[Some("21")]),
-    ("surround", &[Some("98")]),
+    ("surround", &[None]),
     ("commentary", &[None]),
     ("mini-ai", &[None]),
     ("argtextobj", &[None]),
@@ -190,6 +190,9 @@ pub fn mode_of(name: &str) -> Option<Mode> {
         "insert" => Some(Mode::Insert),
         "visual" => Some(Mode::Visual),
         "visual_line" => Some(Mode::VisualLine),
+        "select" => Some(Mode::Select),
+        "select_line" => Some(Mode::SelectLine),
+        "select_block" => Some(Mode::SelectBlock),
         "replace" => Some(Mode::Replace),
         _ => None,
     }

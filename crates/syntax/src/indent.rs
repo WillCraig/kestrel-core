@@ -632,6 +632,59 @@ mod tests {
     }
 
     #[test]
+    fn java_aoc_snippet_indents_and_outdents() {
+        let source = "class Day01 {\n    int solve(String input) {\n        var total = 0;\n        switch (total) {\n            case 1 -> total = 2;\n            default -> {\n            }\n        }\n        return total;\n    }\n}";
+        // After the method opener: one level past the class body.
+        let at = source.find("int solve(String input) {").unwrap() + 25;
+        assert_eq!(suggest(source, at, Language::Java), "        ");
+        // `case` lines sit at switch depth (method + switch).
+        let case_at = source.find("case 1").unwrap();
+        assert_eq!(
+            line_indent(
+                source,
+                case_at,
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            "            "
+        );
+        // The `}` closing the default block outdents to switch depth.
+        let close_at = source.find("            }\n        }").unwrap();
+        assert_eq!(
+            line_indent(
+                source,
+                close_at,
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            "            "
+        );
+        // Final class closer at column 0.
+        assert_eq!(
+            line_indent(
+                source,
+                source.len() - 1,
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            ""
+        );
+        // Text-block braces do not skew the depth.
+        let text_block =
+            "class Day01 {\n    String s = \"\"\"\n        {not code}\n        \"\"\";\n}";
+        let after = text_block.find("\"\"\";").unwrap();
+        assert_eq!(
+            line_indent(
+                text_block,
+                after,
+                Language::Java,
+                &IndentOptions::for_language(Language::Java)
+            ),
+            "    "
+        );
+    }
+
+    #[test]
     fn custom_units_are_honoured() {
         let tabs = IndentOptions::tabs();
         assert_eq!(
@@ -710,6 +763,7 @@ mod tests {
                 include_str!("../tests/fixtures/typescript.txt"),
             ),
             (Language::Blood, include_str!("../tests/fixtures/blood.txt")),
+            (Language::Java, include_str!("../tests/fixtures/java.txt")),
         ] {
             let opts = IndentOptions::for_language(language);
             for (line_no, line) in fixture.lines().enumerate() {
