@@ -1219,6 +1219,12 @@ struct WalkedPath {
     lexical: PathBuf,
     real: PathBuf,
     diverged: bool,
+    /// True when a component followed a dangling-symlink component.
+    /// The OS fails such a lookup (ENOENT), so resolution must
+    /// refuse rather than serve the lexical sibling (issue #670,
+    /// mirroring `LocalFs` issue #587). A path that merely *ends*
+    /// at the link never sets this.
+    traverses_dangling_symlink: bool,
 }
 
 impl WalkedPath {
@@ -1241,16 +1247,27 @@ impl WalkedPath {
 /// arms divergence for a following `..`); a symlinked file prefix
 /// does not — the OS would refuse to traverse through it at all,
 /// and the lexical candidate keeps the pre-existing behaviour for
-/// that corner.
+/// that corner. A *dangling* symlink prefix instead flags
+/// [`WalkedPath::traverses_dangling_symlink`] on any following
+/// component so resolution can refuse it (issue #670).
 fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
     use std::path::Component;
     let mut walked = WalkedPath {
         lexical: start.to_path_buf(),
         real: start.canonicalize().unwrap_or_else(|_| start.to_path_buf()),
         diverged: false,
+        traverses_dangling_symlink: false,
     };
     let mut last_was_dir_symlink = false;
+    // Set when the previous component was a symlink whose target
+    // does not exist (canonicalize fails while lstat still sees
+    // the link): any *further* component traverses a dangling
+    // link, which the OS refuses (issue #670).
+    let mut through_dangling_symlink = false;
     for component in raw.components() {
+        if through_dangling_symlink {
+            walked.traverses_dangling_symlink = true;
+        }
         match component {
             Component::RootDir | Component::Prefix(_) | Component::CurDir => {
                 last_was_dir_symlink = false;
@@ -1269,11 +1286,17 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
                 last_was_dir_symlink = false;
                 if let Ok(md) = std::fs::symlink_metadata(&walked.real) {
                     if md.file_type().is_symlink() {
-                        if let Ok(canonical) = walked.real.canonicalize() {
-                            if canonical.is_dir() {
-                                walked.real = canonical;
-                                last_was_dir_symlink = true;
+                        match walked.real.canonicalize() {
+                            Ok(canonical) => {
+                                if canonical.is_dir() {
+                                    walked.real = canonical;
+                                    last_was_dir_symlink = true;
+                                }
                             }
+                            // Dangling (or looping) link: lexical
+                            // paths from here on would name files
+                            // the OS never reaches.
+                            Err(_) => through_dangling_symlink = true,
                         }
                     }
                 }
@@ -1305,13 +1328,28 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
     let mut lexically_inside = false;
     if raw.is_absolute() {
         let walked = walk_components(Path::new("/"), raw);
+        if walked.traverses_dangling_symlink {
+            return Err((
+                ErrorCode::NotFound,
+                format!("path traverses a dangling symlink: {raw_path}"),
+            ));
+        }
         lexically_inside = roots.iter().any(|root| walked.lexical.starts_with(root));
         candidates.push(walked.return_path());
     } else {
+        let mut saw_dangling_symlink = false;
         for root in roots {
             let walked = walk_components(root, raw);
             if walked.lexical.starts_with(root) {
                 lexically_inside = true;
+            }
+            if walked.traverses_dangling_symlink {
+                // This root's spelling traverses a dangling link:
+                // the OS would not reach the lexical sibling, so
+                // this candidate must not be served (issue #670).
+                // Another root may still resolve cleanly.
+                saw_dangling_symlink = true;
+                continue;
             }
             let candidate = walked.return_path();
             if candidate.starts_with(root) || walked.lexical.starts_with(root) {
@@ -1319,6 +1357,12 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
             }
         }
         if candidates.is_empty() {
+            if saw_dangling_symlink {
+                return Err((
+                    ErrorCode::NotFound,
+                    format!("path traverses a dangling symlink: {raw_path}"),
+                ));
+            }
             return Err((
                 ErrorCode::Forbidden,
                 format!("path is outside the configured roots: {raw_path}"),
@@ -2878,6 +2922,55 @@ mod tests {
         assert_eq!(
             std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
             b"SUB-SECRET"
+        );
+    }
+
+    /// Regression (issue #670): traversal *through* a dangling
+    /// symlink must fail NotFound like the OS (and like LocalFs,
+    /// issue #587), not resolve to the lexical sibling — serving
+    /// `link/../secret.txt` reads the wrong file, and writing it
+    /// creates the wrong file. A path that merely *ends* at the
+    /// link keeps resolving (`#507` save refusal, `remove`).
+    #[cfg(unix)]
+    #[test]
+    fn resolve_through_dangling_symlink_is_not_found() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        root.write("secret.txt", b"ROOT-SECRET");
+        symlink("missing-target", root.0.join("link")).unwrap();
+        symlink("missing.txt", root.0.join("dangling-file")).unwrap();
+
+        let fs = daemon(&root);
+        let base = root.path_string();
+        for raw in [
+            format!("{base}/link/../secret.txt"),
+            format!("{base}/link/.."),
+            format!("{base}/link/child.txt"),
+            format!("{base}/dangling-file/../secret.txt"),
+        ] {
+            let (code, message) = fs.resolve(&raw).unwrap_err();
+            assert_eq!(code, ErrorCode::NotFound, "{raw:?}: {message}");
+        }
+        // Relative spellings refuse the same way.
+        let (code, _) = fs.resolve("link/../secret.txt").unwrap_err();
+        assert_eq!(code, ErrorCode::NotFound);
+        // Ending at the dangling link still resolves.
+        assert!(fs.resolve(&format!("{base}/link")).is_ok());
+        assert!(fs.resolve(&format!("{base}/dangling-file")).is_ok());
+
+        // The client wire path refuses too, and nothing is created
+        // at the lexical sibling or at the missing target.
+        let remote_fs = remote(&root);
+        let err = block_on(remote_fs.read(Path::new("link/../secret.txt"))).unwrap_err();
+        assert_eq!(err.kind(), FsErrorKind::NotFound, "{err:?}");
+        let err =
+            block_on(remote_fs.write_atomic(Path::new("link/../evil.txt"), b"evil")).unwrap_err();
+        assert_eq!(err.kind(), FsErrorKind::NotFound, "{err:?}");
+        assert!(!root.0.join("evil.txt").exists());
+        assert!(!root.0.join("missing-target").exists());
+        assert_eq!(
+            std::fs::read(root.0.join("secret.txt")).unwrap(),
+            b"ROOT-SECRET"
         );
     }
 
