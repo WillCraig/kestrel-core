@@ -8792,6 +8792,44 @@ BUILD FAILED in 2s\n";
     }
 
     #[test]
+    fn vim_gx_open_url_effect_through_editor_c_abi() {
+        // #740: on the editor path, `gx` mid-URL retains an
+        // `open_url` effect drained via
+        // `kestrel_editor_vim_effects`, mirroring `gf`'s
+        // `open_file` (#531).
+        let ed = unsafe { kestrel_editor_open(c"go https://example.com/day1 end".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"w".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"10l".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gx".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "go https://example.com/day1 end");
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                drained.contains("\"kind\":\"open_url\"")
+                    && drained.contains("\"url\":\"https://example.com/day1\""),
+                "{drained}"
+            );
+            // Drained: a second call is empty.
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(take_ffi_string(&out), "[]");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
     fn vim_feed_effects_survive_later_feeds_until_drained() {
         // Issue #730: `kestrel_editor_vim_feed`/`..._feed_at` used
         // to *replace* the retained effects, so feeding `:w<CR>`

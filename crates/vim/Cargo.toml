@@ -13,6 +13,13 @@ regex = { workspace = true }
 # kestrel-editor Editor as single undo transactions. Workspace-internal
 # (MIT, this repo); no new external dependencies.
 kestrel-editor = { path = "../editor" }
+# Newline indent (issue #595): `o`/`O`/insert `<CR>` reuse the
+# editor's `kestrel_syntax::indent::suggest_indent` rules directly so
+# Vim newline entry indents like the editor's own Enter. Workspace-
+# internal (MIT, this repo); kestrel-syntax depends on neither
+# kestrel-vim nor kestrel-editor, so this edge creates no cycle (the
+# editor already depends on kestrel-syntax the same way).
+kestrel-syntax = { path = "../syntax" }
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }

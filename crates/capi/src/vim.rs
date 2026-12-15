@@ -46,6 +46,9 @@
 //! the current file's directory, else the workspace root set via
 //! [`kestrel_vim_set_workspace_root`]; `raw` is the name as
 //! written, for the shell's own workspace-root fallback),
+//! `{"kind":"open_url","url":string}` (`gx` on the URL under the
+//! cursor, #740: the `scheme://…` span exactly as written; `gx`
+//! on a file name emits `open_file` above instead),
 //! `{"kind":"message","text":string}`, and
 //! `{"kind":"command","id":string}` (a Kestrel command-registry id
 //! for the shell to run: tab/window switching, `<Action>`
@@ -331,6 +334,9 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
             }),
             VimEffect::OpenFile { path, raw } => serde_json::json!({
                 "kind": "open_file", "path": path, "raw": raw,
+            }),
+            VimEffect::OpenUrl { url } => serde_json::json!({
+                "kind": "open_url", "url": url,
             }),
             VimEffect::BufferDelete { range, name, force } => {
                 buffer_delete_value(range.as_ref(), name.as_deref(), *force)
@@ -1479,6 +1485,46 @@ mod tests {
             assert_eq!(feed_json(vim, "zz"), serde_json::json!([]));
             assert_eq!(feed_json(vim, "zb"), serde_json::json!([]));
             assert_eq!(text_of(vim), "fn a() {\n    x();\n}");
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn gx_emits_open_url_effect_through_c_abi() {
+        // #740: `gx` mid-URL carries the whole `scheme://…` span
+        // as an `open_url` effect; `gx` on a file name encodes
+        // as `open_file` exactly like `gf`.
+        let vim = unsafe { kestrel_vim_new(c"go https://example.com/day1 end".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            feed_json(vim, "w");
+            feed_json(vim, "10l");
+            assert_eq!(
+                feed_json(vim, "gx"),
+                serde_json::json!([{
+                    "kind": "open_url",
+                    "url": "https://example.com/day1",
+                }])
+            );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+
+        let vim = unsafe { kestrel_vim_new(c"see Day1.java here".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_vim_set_filename(vim, c"/aoc/src/Main.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            feed_json(vim, "w");
+            assert_eq!(
+                feed_json(vim, "gx"),
+                serde_json::json!([{
+                    "kind": "open_file",
+                    "path": "/aoc/src/Day1.java",
+                    "raw": "Day1.java",
+                }])
+            );
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }

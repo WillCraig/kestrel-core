@@ -1048,7 +1048,7 @@ _ins_case("hello world", 0, ["A", "X", "X", "<Esc>"], "hello worldXX", 12, "ins-
 _ins_case("one\ntwo", 0, ["o", "X", "X", "<Esc>"], "one\nXX\ntwo", 5, "ins-o")
 _ins_case("one\ntwo", 4, ["O", "X", "X", "<Esc>"], "one\nXX\ntwo", 5, "ins-O")
 _ins_case("if x:\n    pass", 9, ["o", "y", "<Esc>"], "if x:\n    pass\n    y", 19, "ins-o-indent",
-          notes="o copies the current line's indent (autoindent)")
+          notes="o copies the current line's indent: plain statement line, and the corpus harness sets no filename/language, so the #595 editor-style opener indent for detected languages does not apply")
 _ins_case("hello world", 6, ["i", "<Esc>"], "hello world", 5, "ins-i-empty",
           notes="<Esc> steps the cursor back one even with no typing (probed against Vim 9.1)")
 _ins_case("hello world", 6, ["i", "y", "o", "u", "<CR>", "n", "o", "w", "<Esc>"], "hello you\nnowworld", 12, "ins-cr")

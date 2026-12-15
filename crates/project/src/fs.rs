@@ -1314,7 +1314,9 @@ impl Fs for FakeFs {
 /// Atomic saves write a uniquely named sibling temp file
 /// (`.kestrel-tmp-<pid>-<counter>-<name>`), fsync it, copy the existing
 /// file's permissions onto it (Unix), then rename over the target and
-/// fsync the directory. A failed save removes the temp file.
+/// fsync the directory. A failed save removes the temp file. Each save
+/// also best-effort sweeps stale crash leftovers from the destination's
+/// parent directory (issue #688; see `sweep_stale_atomic_temps`).
 ///
 /// Watching polls a recursive snapshot every 25 ms (see [`Fs::watch`]);
 /// the initial snapshot is taken synchronously before `watch` returns, so
@@ -1538,6 +1540,12 @@ impl LocalFs {
         let file_name = resolved
             .file_name()
             .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
+        // Sweep crash-leftover temps from the destination's parent
+        // directory before creating this save's temp (issue #688).
+        // Best-effort only: it never fails the save, and the sync
+        // after a successful rename also makes any sweep deletions
+        // durable.
+        sweep_stale_atomic_temps(&parent);
         // Create the temp file, skipping names a crashed earlier
         // process with this pid left behind (issue #586): the
         // counter restarts at 0 per process, so pid reuse after a
@@ -1811,6 +1819,82 @@ fn atomic_temp_name(file_name: &std::ffi::OsStr) -> String {
         name.truncate(end);
     }
     name
+}
+
+/// Minimum age before a foreign-pid atomic-save temp counts as a
+/// crash leftover eligible for the sweep (issue #688): a temp this
+/// fresh might still belong to another live process mid-save.
+const STALE_TEMP_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Parses the pid embedded in an [`atomic_temp_name`] file name
+/// (`.kestrel-tmp-<pid>-<counter>-<name>`). Returns `None` for any
+/// name that does not match the scheme exactly — prefix, numeric
+/// pid, numeric counter, and a non-empty name component — so
+/// lookalike files a user happens to own are never swept.
+fn atomic_temp_pid(file_name: &std::ffi::OsStr) -> Option<u32> {
+    let rest = file_name.to_str()?.strip_prefix(ATOMIC_TEMP_PREFIX)?;
+    let (pid, rest) = rest.split_once('-')?;
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (counter, name) = rest.split_once('-')?;
+    if counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_digit()) || name.is_empty() {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// Best-effort sweep of crash-leftover atomic-save temps in
+/// `parent` — the destination directory of one `write_atomic`
+/// save — and nowhere else (issue #688): no recursive walk, and
+/// nothing at `LocalFs::new` time. A jetsam-killed save used to
+/// leave its `.kestrel-tmp-<pid>-<counter>-<name>` temp behind
+/// forever; later saves in the same directory now reclaim it.
+///
+/// Only regular files matching the [`atomic_temp_name`] scheme
+/// whose embedded pid differs from this process's pid *and* whose
+/// mtime is older than [`STALE_TEMP_MIN_AGE`] are removed. The pid
+/// check keeps this process's own in-flight temps (including ones
+/// from concurrent saves) safe regardless of age; the age check
+/// keeps another live process's in-flight temp safe even though
+/// its pid is foreign — at the accepted cost of trusting the
+/// filesystem's mtimes (a skewed clock could make a live temp look
+/// old; no pid-liveness probing is attempted). Every error —
+/// unreadable directory, vanished entry, failed removal — is
+/// ignored: the sweep must never fail the save that triggered it.
+fn sweep_stale_atomic_temps(parent: &Path) {
+    let current_pid = std::process::id();
+    let Ok(reader) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in reader.flatten() {
+        let Some(pid) = atomic_temp_pid(&entry.file_name()) else {
+            continue;
+        };
+        if pid == current_pid {
+            continue;
+        }
+        let path = entry.path();
+        // `symlink_metadata` so a symlink named like a temp never
+        // counts as a regular file (and its target is untouched).
+        let Ok(md) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !md.is_file() {
+            continue;
+        }
+        let Ok(modified) = md.modified() else {
+            continue;
+        };
+        // A future mtime (clock skew) fails `duration_since` and is
+        // kept, exactly like a fresh one.
+        match now.duration_since(modified) {
+            Ok(age) if age > STALE_TEMP_MIN_AGE => {}
+            _ => continue,
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// Snapshots `root` keyed by path *relative* to it. The root directory
@@ -2823,6 +2907,76 @@ mod tests {
                 "stale temp {name} must be left untouched"
             );
         }
+    }
+
+    /// Issue #688: a save sweeps stale crash-leftover temps from
+    /// the destination's parent directory only — a foreign-pid temp
+    /// older than the threshold goes, while a fresh foreign temp, an
+    /// own-pid temp (however old), lookalike names, non-temp files,
+    /// and leftovers in other directories all stay, and the save
+    /// itself succeeds.
+    #[test]
+    fn localfs_write_atomic_sweeps_stale_foreign_temps_in_parent_only() {
+        fn backdate(path: &Path, when: SystemTime) {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(when))
+                .unwrap();
+        }
+
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let root = temp.path().to_path_buf();
+        let own_pid = std::process::id();
+        let foreign_pid = own_pid.wrapping_add(123_456);
+        assert_ne!(foreign_pid, own_pid);
+        let old = SystemTime::now() - Duration::from_secs(3600);
+
+        // The one file the sweep must delete: foreign pid, backdated.
+        let stale = root.join(format!(".kestrel-tmp-{foreign_pid}-0-f.txt"));
+        std::fs::write(&stale, b"crash leftover").unwrap();
+        backdate(&stale, old);
+
+        // Kept: a fresh foreign-pid temp (possibly live mid-save).
+        let fresh = root.join(format!(".kestrel-tmp-{foreign_pid}-1-f.txt"));
+        std::fs::write(&fresh, b"in flight").unwrap();
+
+        // Kept: an own-pid temp, even backdated (this process's own
+        // temps are never swept, whatever their age).
+        let own_stale = root.join(format!(".kestrel-tmp-{own_pid}-0-f.txt"));
+        std::fs::write(&own_stale, b"own stale").unwrap();
+        backdate(&own_stale, old);
+
+        // Kept: names that only look like temps (no counter segment,
+        // non-numeric pid) — the sweep matches the exact scheme.
+        let no_counter = root.join(format!(".kestrel-tmp-{foreign_pid}-f.txt"));
+        std::fs::write(&no_counter, b"not a temp").unwrap();
+        backdate(&no_counter, old);
+        let bad_pid = root.join(".kestrel-tmp-abc-0-f.txt");
+        std::fs::write(&bad_pid, b"not a temp").unwrap();
+        backdate(&bad_pid, old);
+
+        // Kept: an ordinary file in the same directory, however old.
+        let keep = root.join("keep.txt");
+        std::fs::write(&keep, b"keep me").unwrap();
+        backdate(&keep, old);
+
+        // Kept: a stale foreign temp in a *different* directory —
+        // the sweep is the destination's parent only, never a walk.
+        block_on(fs.create_dir_all(Path::new("sub"))).unwrap();
+        let elsewhere = root.join(format!("sub/.kestrel-tmp-{foreign_pid}-0-g.txt"));
+        std::fs::write(&elsewhere, b"other dir").unwrap();
+        backdate(&elsewhere, old);
+
+        // The save succeeds despite the sweep running first.
+        block_on(fs.write_atomic(Path::new("f.txt"), b"saved")).unwrap();
+        assert_eq!(block_on(fs.read(Path::new("f.txt"))).unwrap(), b"saved");
+
+        assert!(!stale.exists(), "stale foreign temp must be swept");
+        for kept in [&fresh, &own_stale, &no_counter, &bad_pid, &keep, &elsewhere] {
+            assert!(kept.exists(), "{} must be kept", kept.display());
+        }
+        assert_eq!(std::fs::read(&own_stale).unwrap(), b"own stale");
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep me");
     }
 
     #[test]
