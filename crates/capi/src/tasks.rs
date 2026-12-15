@@ -649,11 +649,15 @@ pub unsafe extern "C" fn kestrel_task_runner_start_task(
 /// run step is issued when it exits 0 (the `next` outcome of
 /// [`kestrel_task_runner_feed_frame`]); without one the run step
 /// starts immediately. `stdin` carries the puzzle-input contents
-/// when the run step names a `stdin_file` (the shell reads that
-/// file — typically `inputs/dayNN.txt` — and passes its text);
-/// it must be null when the plan carries no `stdin_file`.
-/// Missing/unexpected stdin, a malformed plan, or starting while
-/// a run is in flight is `InvalidArgument` (message in
+/// (the shell reads the run step's `stdin_file` when one is named
+/// — typically `inputs/dayNN.txt` — and passes its text); it is
+/// attached to the run step's `Exec` whenever supplied, whether
+/// or not a `stdin_file` is named (`stdin_file` only records
+/// where to read it from, issue #720). Omitting `stdin` for a
+/// plan that names one, a compile step carrying `stdin_file`, a
+/// plan that does not parse, an empty first-step program, or
+/// starting while a run is in flight is
+/// `InvalidArgument` (message in
 /// [`kestrel_task_runner_last_error`]) and changes nothing.
 /// Rerun ([`kestrel_task_runner_rerun_last`]) re-issues the plan
 /// with the same stdin.

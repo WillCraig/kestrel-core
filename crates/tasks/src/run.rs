@@ -453,8 +453,9 @@ impl TaskRunner {
         Ok(req)
     }
 
-    /// Starts one config step, supplying `stdin` contents when the
-    /// step carries a `stdin_file`.
+    /// Starts one config step, attaching `stdin` contents to its
+    /// `Exec` whenever supplied (a step carrying a `stdin_file`
+    /// requires them; see [`start_plan`](Self::start_plan)).
     pub fn start_config(
         &mut self,
         cfg: &RunConfig,
@@ -483,8 +484,14 @@ impl TaskRunner {
 
     /// Starts a plan: the compile step when present (the run step is
     /// issued from [`apply`](Self::apply) on compile success), else
-    /// the run step directly. `stdin` is the puzzle-input contents
-    /// for the run step.
+    /// the run step directly. `stdin` is attached to the run step's
+    /// `Exec` (and replayed by [`rerun_last`](Self::rerun_last))
+    /// whenever supplied, whether or not the run step names a
+    /// `stdin_file` — that field only records where the caller
+    /// should read the contents from. Supplying no `stdin` for a
+    /// step that names one is [`RunnerError::MissingStdin`]; a
+    /// compile step carrying `stdin_file` is
+    /// [`RunnerError::UnexpectedStdin`] (issue #720).
     pub fn start_plan(
         &mut self,
         plan: &RunPlan,
@@ -1149,6 +1156,81 @@ mod tests {
                 assert_eq!(stdin.as_deref(), Some("puzzle\n"));
             }
             other => panic!("expected rerun with stdin, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_stdin_attaches_even_without_stdin_file() {
+        // Issue #720: stdin supplied for a plan whose run step names
+        // no `stdin_file` is attached to the run `Exec` (and
+        // replayed), not rejected — `stdin_file` only records where
+        // the caller reads the contents from.
+        let never = |_: &std::path::Path| false;
+        let ctx = RunContext {
+            input_mode: InputMode::None,
+            ..RunContext::new("/w", "/w/Day15.java")
+        };
+        let plan = crate::run_config::single_file_plan(&ctx, &never).unwrap();
+        assert!(plan.run.stdin_file.is_none());
+        let mut runner = TaskRunner::new();
+        match runner.start_plan(&plan, Some("1 2 3\n"), 0) {
+            Ok(Request::Exec { stdin, .. }) => {
+                assert_eq!(stdin.as_deref(), Some("1 2 3\n"));
+            }
+            other => panic!("expected Exec with stdin, got {other:?}"),
+        }
+        let id = runner.active.as_ref().unwrap().id;
+        runner.apply(&Response::Exit { id, code: 0 }, 10);
+        match runner.rerun_last(100) {
+            Ok(Some(Request::Exec { stdin, .. })) => {
+                assert_eq!(stdin.as_deref(), Some("1 2 3\n"));
+            }
+            other => panic!("expected rerun with stdin, got {other:?}"),
+        }
+
+        // Compile-plan shape: stdin is held back from the compile
+        // `Exec` and attached to the run step issued on compile
+        // success — and replayed the same way by `rerun_last`.
+        let ctx = RunContext {
+            input_mode: InputMode::None,
+            ..RunContext::new("/w", "/w/day01.cpp")
+        };
+        let plan = crate::run_config::single_file_plan(&ctx, &never).unwrap();
+        assert!(plan.compile.is_some());
+        assert!(plan.run.stdin_file.is_none());
+        let compile_program = plan.compile.as_ref().unwrap().program.clone();
+        let run_program = plan.run.program.clone();
+        let mut runner = TaskRunner::new();
+        match runner.start_plan(&plan, Some("1 2 3\n"), 0) {
+            Ok(Request::Exec { program, stdin, .. }) => {
+                assert_eq!(program, compile_program);
+                assert_eq!(stdin, None);
+            }
+            other => panic!("expected compile Exec without stdin, got {other:?}"),
+        }
+        let mut now = 10;
+        for rerun in [false, true] {
+            let id = runner.active.as_ref().unwrap().id;
+            match runner.apply(&Response::Exit { id, code: 0 }, now) {
+                ApplyOutcome::Next(Request::Exec { program, stdin, .. }) => {
+                    assert_eq!(program, run_program);
+                    assert_eq!(stdin.as_deref(), Some("1 2 3\n"));
+                }
+                other => panic!("expected run Exec with stdin, got {other:?}"),
+            }
+            let id = runner.active.as_ref().unwrap().id;
+            runner.apply(&Response::Exit { id, code: 0 }, now + 10);
+            if rerun {
+                break;
+            }
+            now = 100;
+            match runner.rerun_last(now) {
+                Ok(Some(Request::Exec { program, stdin, .. })) => {
+                    assert_eq!(program, compile_program);
+                    assert_eq!(stdin, None);
+                }
+                other => panic!("expected rerun compile Exec without stdin, got {other:?}"),
+            }
         }
     }
 
