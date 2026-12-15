@@ -11,7 +11,7 @@ use kestrel_bench::workloads::{
     code_fixture, file_tree, insert_at_cursors, lines_containing, log_fixture, open_chunked,
     recorded_session, replay_typing, scroll_sweep, CodeFileKind, FUZZY_SEARCH_BUDGET,
     LARGE_CODE_LINES, LARGE_LOG_BYTES, LARGE_TREE_FILES, LOG_SEARCH_BUDGET, MULTI_CURSOR_BUDGET,
-    OPEN_LOG_BUDGET, SCROLL_SWEEP_BUDGET, TYPING_REPLAY_BUDGET,
+    OPEN_LOG_BUDGET, SCROLL_SWEEP_BUDGET, TYPING_REPLAY_BUDGET, UTF16_WRITE_BUDGET,
 };
 use kestrel_buffer::Buffer;
 use kestrel_editor::{Selection, SelectionSet};
@@ -110,6 +110,38 @@ fn log_search_bench(c: &mut Criterion) {
     });
 }
 
+/// UTF-16LE fixture with a BOM: `chars` of repeated source lines so
+/// `Buffer::load` detects Utf16Le encoding.
+fn utf16le_fixture(chars: usize) -> Vec<u8> {
+    const LINE: &str = "fn compute_value(input: i32) -> i32 { input * 2 + 1 }\n";
+    let mut text = String::with_capacity(chars + LINE.len());
+    while text.len() < chars {
+        text.push_str(LINE);
+    }
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// Encodes a 500k-char UTF-16LE buffer to a real file via
+/// `Buffer::write_to` (issue #454: this used to be one `write_all`
+/// per character — a write syscall each. A sink would let the
+/// optimizer discard the bytes and hide that cost, so the bench
+/// truncates and rewrites a temp file per iteration instead).
+fn utf16le_write_bench(c: &mut Criterion) {
+    let buffer = Buffer::load(std::io::Cursor::new(utf16le_fixture(500_000))).unwrap();
+    let path = std::env::temp_dir().join("kestrel-utf16le-write-bench.tmp");
+    c.bench_function(UTF16_WRITE_BUDGET.name, |b| {
+        b.iter(|| {
+            let mut file = std::fs::File::create(&path).unwrap();
+            buffer.write_to(&mut file).unwrap();
+        });
+    });
+    let _ = std::fs::remove_file(&path);
+}
+
 criterion_group!(
     benches,
     typing_replay_bench,
@@ -118,5 +150,6 @@ criterion_group!(
     multi_cursor_bench,
     fuzzy_search_bench,
     log_search_bench,
+    utf16le_write_bench,
 );
 criterion_main!(benches);

@@ -907,25 +907,31 @@ impl Buffer {
             }
             Encoding::Utf16Le | Encoding::Utf16Be => {
                 let big_endian = self.meta.encoding == Encoding::Utf16Be;
-                let mut buf = [0u8; 4];
+                // Batch encoded units through a scratch buffer: one
+                // write_all per char is a syscall per character
+                // against a real file (#454).
+                let mut scratch: Vec<u8> = Vec::with_capacity(8192);
                 for chunk in self.rope.chunks() {
                     for c in chunk.chars() {
                         let mut pair = [0u16; 2];
                         let len = c.len_utf16();
                         c.encode_utf16(&mut pair);
-                        let mut n = 0;
                         for &unit in &pair[..len] {
                             let bytes = if big_endian {
                                 unit.to_be_bytes()
                             } else {
                                 unit.to_le_bytes()
                             };
-                            buf[n] = bytes[0];
-                            buf[n + 1] = bytes[1];
-                            n += 2;
+                            scratch.extend_from_slice(&bytes);
                         }
-                        writer.write_all(&buf[..n])?;
+                        if scratch.len() >= 8192 {
+                            writer.write_all(&scratch)?;
+                            scratch.clear();
+                        }
                     }
+                }
+                if !scratch.is_empty() {
+                    writer.write_all(&scratch)?;
                 }
             }
         }

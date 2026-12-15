@@ -78,6 +78,12 @@ pub const LOG_SEARCH_BUDGET: BenchBudget = BenchBudget {
     name: "workloads/log_search_10mb",
     max_ns_per_iter: 50_000_000,
 };
+/// Encoding a 500k-char UTF-16LE buffer to a writer (issue #454):
+/// guards against per-character `write_all` calls regressing.
+pub const UTF16_WRITE_BUDGET: BenchBudget = BenchBudget {
+    name: "workloads/utf16le_write_500k_chars",
+    max_ns_per_iter: 50_000_000,
+};
 
 /// Every workload budget, in bench-definition order. The benches in
 /// `benches/workloads.rs` reference these constants by name, and
@@ -89,6 +95,7 @@ pub const WORKLOAD_BUDGETS: &[BenchBudget] = &[
     MULTI_CURSOR_BUDGET,
     FUZZY_SEARCH_BUDGET,
     LOG_SEARCH_BUDGET,
+    UTF16_WRITE_BUDGET,
 ];
 
 /// A programming language for [`code_fixture`].

@@ -808,3 +808,9 @@ frame_path = true
 name = "e2e/capi_vim_motion_at_5mb"
 max_ns_per_iter = 4_000_000
 frame_path = true
+
+# Issue #454: UTF-16LE write_to must batch encoded units, not one
+# write_all per character. 500k chars to a temp file.
+[[bench]]
+name = "workloads/utf16le_write_500k_chars"
+max_ns_per_iter = 50000000
