@@ -527,6 +527,28 @@ a host running **`kestrel-remote`** (macOS or Linux).
 - **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
   features multiplex over the one framed `DaemonChannel`.
 
+### Language servers over the remote protocol (`kestrel-remote::lsp`, `kestrel-lsp::remote`)
+
+- **Daemon (`LspManager`):** `LspSpawn` starts the server process on the host (`LspSpawned`, or a
+  terminal `Error`); its stdout streams back as `LspData` frames per read (no batching window —
+  every hover pays no coalescing delay) and the stream ends with exactly one `Exit` (signal deaths
+  as `128 + signo`) or `Error{cancelled}` for `Cancel`. `LspClose`/shutdown closes the server's
+  stdin first and escalates to kill after a grace period. Every hop is a bounded queue, so a slow
+  client backpressures the server itself; server stderr is drained and discarded (protocol v1 has
+  no channel for it). The daemon never parses the LSP inside the pipe.
+- **Client (`RemoteLspTransport`):** an `AsyncRead` + `AsyncWrite` byte pipe over the
+  `RemoteLspChannel` seam (per-session demux adapter in production, in-memory in tests), so
+  `kestrel-lsp`'s `LspClient` runs unchanged over a remote server. `connect` performs the
+  `LspSpawn`/`LspSpawned` handshake; a pump task moves `LspData` both ways; dropping the transport
+  drains queued writes, then sends `LspClose`. Because protocol v1 `LspData` is a JSON string, the
+  writer holds incomplete UTF-8 characters across chunks (`Utf8ChunkEncoder`) instead of mangling
+  split characters.
+- **Path/URI mapping (`UriMapping`):** optional, inside the transport. Outbound frames are
+  re-framed with URIs under the client root rewritten to the remote root (and `rootPath` paths),
+  inbound frames rewritten back, so the editor keeps its own view of the workspace while the server
+  operates on host paths. Malformed frames pass through
+  untouched (fail-open); with no mapping configured the pipe is byte-transparent.
+
 ## Language support matrix
 
 | Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |
