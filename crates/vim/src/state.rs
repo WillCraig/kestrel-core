@@ -451,6 +451,12 @@ struct SearchInput {
 /// The full Vim replay state over one buffer.
 pub struct VimState {
     text: String,
+    /// Bumped at every text mutation site (issue #410): the bridge
+    /// compares it against the version at its last sync to prove
+    /// "Vim text unchanged" in O(1) instead of copying + comparing
+    /// the whole document per feed. Wrapping arithmetic: equality
+    /// after 2^64 mutations is the only aliasing risk.
+    text_version: u64,
     cursor: usize,
     mode: crate::Mode,
     motion_ctx: MotionContext,
@@ -620,6 +626,7 @@ impl VimState {
     pub fn with_options(text: &str, search_options: SearchOptions) -> Self {
         Self {
             text: text.to_string(),
+            text_version: 0,
             cursor: 0,
             mode: crate::Mode::Normal,
             motion_ctx: MotionContext::default(),
@@ -696,6 +703,25 @@ impl VimState {
         &self.text
     }
 
+    /// Monotonic counter bumped at every text mutation (issue
+    /// #410). Two reads with no mutation in between prove the text
+    /// is byte-identical; a changed text always reads unequal
+    /// (modulo 2^64 wraparound). The bridge uses this to skip the
+    /// whole-document copy/compare on motion-only feeds.
+    pub fn text_version(&self) -> u64 {
+        self.text_version
+    }
+
+    /// Records a text mutation. Called immediately after every
+    /// `self.text` assignment or in-place edit below — a missed
+    /// call makes the bridge's unchanged-text fast path stale, so
+    /// new mutation sites must bump here (the bridge proptest
+    /// catches misses: editor text must equal Vim text after
+    /// every feed).
+    fn bump_text_version(&mut self) {
+        self.text_version = self.text_version.wrapping_add(1);
+    }
+
     /// The cursor char offset.
     pub fn cursor(&self) -> usize {
         self.cursor
@@ -745,6 +771,7 @@ impl VimState {
     pub fn replace_text(&mut self, text: &str, cursor: usize) {
         if text != self.text.as_str() {
             self.modified = true;
+            self.bump_text_version();
         }
         self.text = text.to_string();
         self.cursor = cursor.min(self.text.chars().count());
@@ -1399,6 +1426,22 @@ impl VimState {
     }
 
     fn emit_action(&mut self, action_id: &str) {
+        // Move-line actions resolve to the engine's built-in
+        // move-line (#210, issue #457): the editor has no
+        // move-lines command for the shell to fulfil, and a bare
+        // command effect would shadow the built-in `<A-j>`/`<A-k>`
+        // gestures the mapping exists to invoke.
+        match action_id {
+            "MoveLineDown" => {
+                self.do_move_line_key('j');
+                return;
+            }
+            "MoveLineUp" => {
+                self.do_move_line_key('k');
+                return;
+            }
+            _ => {}
+        }
         match action_to_command(action_id) {
             Some(info) if info.stub => {
                 self.effects.push(VimEffect::Message(format!(
@@ -1889,6 +1932,7 @@ impl VimState {
         if out.text != pre_text {
             self.push_undo_snapshot(pre_text, pre_cursor);
             self.text = out.text;
+            self.bump_text_version();
             self.modified = true;
         }
         self.cursor = out.cursor;
@@ -2179,6 +2223,7 @@ impl VimState {
         let out = toggle_comment(&self.text, self.cursor, first, last, &cs);
         if out.changed {
             self.text = out.text;
+            self.bump_text_version();
             self.cursor = out.cursor;
             self.modified = true;
             self.push_undo_snapshot_taken(pre);
@@ -2211,6 +2256,7 @@ impl VimState {
         self.mode = crate::Mode::Normal;
         if out.changed {
             self.text = out.text;
+            self.bump_text_version();
             self.modified = true;
             self.push_undo_snapshot_taken(pre);
         }
@@ -2617,6 +2663,7 @@ impl VimState {
         if new_text != self.text {
             self.push_undo();
             self.text = new_text;
+            self.bump_text_version();
             self.modified = true;
             if let Some(body) = dot_body {
                 self.last_change = Some(DotChange {
@@ -2825,6 +2872,7 @@ impl VimState {
                 .next_back()
                 .map_or(0, |(byte, _)| byte);
             self.text.drain(start..end);
+            self.bump_text_version();
             self.cursor -= 1;
         }
         self.note_insert_key(key);
@@ -2855,6 +2903,7 @@ impl VimState {
             let end = byte_of_char(&self.text, self.cursor);
             let begin = byte_of_char(&self.text, start);
             self.text.drain(begin..end);
+            self.bump_text_version();
             self.cursor = start;
         }
         self.note_insert_key(key);
@@ -2884,6 +2933,7 @@ impl VimState {
             let end = byte_of_char(&self.text, self.cursor);
             let begin = byte_of_char(&self.text, start);
             self.text.drain(begin..end);
+            self.bump_text_version();
             self.cursor = start;
         }
         self.note_insert_key(key);
@@ -2958,6 +3008,7 @@ impl VimState {
             } else {
                 self.text.push(c);
             }
+            self.bump_text_version();
             self.cursor += 1;
             self.note_insert_key(key);
             return;
@@ -2966,6 +3017,7 @@ impl VimState {
         // String::insert memmoves the tail — no Vec<char> rebuild.
         let at = byte_of_char(&self.text, self.cursor);
         self.text.insert(at, c);
+        self.bump_text_version();
         self.cursor += 1;
         self.note_insert_key(key);
     }
@@ -3041,6 +3093,9 @@ impl VimState {
                 let extra_len = char_len(&extra);
                 let at = byte_of_char(&self.text, self.cursor);
                 self.text.insert_str(at, &extra);
+                if !extra.is_empty() {
+                    self.bump_text_version();
+                }
                 self.cursor += extra_len;
             }
         }
@@ -3084,10 +3139,12 @@ impl VimState {
                 let pad = " ".repeat(block.column - (le - ls));
                 let at_byte = byte_of_char(&self.text, le);
                 self.text.insert_str(at_byte, &pad);
+                self.bump_text_version();
                 at = ls + block.column;
             }
             let at_byte = byte_of_char(&self.text, at);
             self.text.insert_str(at_byte, &block.typed);
+            self.bump_text_version();
         }
     }
 
@@ -4170,6 +4227,7 @@ impl VimState {
         let (_, register) = self.take_register();
         let out = apply_visual_operator(&self.text, &sel, Operator::Delete, self.shiftwidth);
         self.text = out.text;
+        self.bump_text_version();
         self.cursor = out.cursor;
         if out.changed {
             self.modified = true;
@@ -4693,6 +4751,7 @@ impl VimState {
         let changed = new_text != self.text;
         let pre = (self.text.clone(), self.cursor);
         self.text = new_text;
+        self.bump_text_version();
         self.cursor = new_cursor;
         if changed {
             self.modified = true;
@@ -4746,6 +4805,7 @@ impl VimState {
         self.mode = crate::Mode::Normal;
         if new_text != pre.0 {
             self.text = new_text;
+            self.bump_text_version();
             self.cursor = new_cursor;
             self.modified = true;
             self.push_undo_snapshot_taken(pre);
@@ -4803,6 +4863,9 @@ impl VimState {
         // sets it unconditionally (empty ranges included), exactly
         // like the old `out.changed || out.text != self.text` test.
         let changed = out.changed;
+        if changed {
+            self.bump_text_version();
+        }
         self.cursor = out.cursor;
         if op.modifies_text() && changed {
             self.modified = true;
@@ -5020,6 +5083,7 @@ impl VimState {
         if changed {
             self.push_undo();
             self.text.replace_range(bs..be, &mapped_text);
+            self.bump_text_version();
             self.modified = true;
             self.cursor = self
                 .cursor
@@ -5053,6 +5117,7 @@ impl VimState {
         let be = byte_of_char(&self.text, end);
         let replacement: String = std::iter::repeat_n(c, count).collect();
         self.text.replace_range(bs..be, &replacement);
+        self.bump_text_version();
         self.modified = true;
         // Cursor lands on the last replaced char.
         self.cursor = end - 1;
@@ -5176,6 +5241,7 @@ impl VimState {
         }
         self.push_undo();
         self.text = lines.join("\n");
+        self.bump_text_version();
         let new_cursor_line = map_line(cursor_lc.0);
         if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
             // Insert cursors may sit one past the last char.
@@ -5252,6 +5318,7 @@ impl VimState {
         out.extend_from_slice(&joined);
         out.extend_from_slice(&chars[delete_end..]);
         self.text = out.iter().collect();
+        self.bump_text_version();
         self.modified = true;
         self.cursor = start + joined_cursor;
         self.clamp_cursor();
@@ -5273,6 +5340,7 @@ impl VimState {
         self.push_undo();
         let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, count);
         self.text = text;
+        self.bump_text_version();
         self.cursor = cursor;
         self.modified = true;
         // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
@@ -5300,12 +5368,14 @@ impl VimState {
         // Delete selection (char/line/block), then put at its start.
         let out = apply_visual_operator(&self.text, &sel, Operator::Delete, self.shiftwidth);
         self.text = out.text;
+        self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = self.registers.get(register) {
             let after = matches!(content.kind, crate::register::RegisterKind::Charwise)
                 && matches!(sel.kind, VisualKind::Char);
             let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, 1);
             self.text = text;
+            self.bump_text_version();
             self.cursor = cursor;
         }
         self.registers
@@ -5320,6 +5390,7 @@ impl VimState {
         if let Some((text, cursor)) = self.undo_stack.pop_back() {
             self.redo_stack.push_back((self.text.clone(), self.cursor));
             self.text = text;
+            self.bump_text_version();
             self.cursor = cursor;
             self.modified = true;
             self.sync_goal();
@@ -5331,6 +5402,7 @@ impl VimState {
         if let Some((text, cursor)) = self.redo_stack.pop_back() {
             self.undo_stack.push_back((self.text.clone(), self.cursor));
             self.text = text;
+            self.bump_text_version();
             self.cursor = cursor;
             self.modified = true;
             self.sync_goal();
@@ -5670,6 +5742,7 @@ impl VimState {
         let out = apply_visual_operator(&self.text, &sel, op, self.shiftwidth);
         let changed = out.changed || out.text != self.text;
         self.text = out.text;
+        self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = out.content.clone() {
             let action = match op {
@@ -5811,6 +5884,7 @@ impl VimState {
                     out.insert(le + 1 + i, *ch);
                 }
                 self.text = out.iter().collect();
+                self.bump_text_version();
                 self.cursor = le + 1 + indent.len();
                 (self.cursor, ())
             }
@@ -5827,6 +5901,7 @@ impl VimState {
                 }
                 out.insert(ls + indent.len(), '\n');
                 self.text = out.iter().collect();
+                self.bump_text_version();
                 self.cursor = ls + indent.len();
                 (self.cursor, ())
             }

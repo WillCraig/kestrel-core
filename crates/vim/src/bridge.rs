@@ -71,6 +71,12 @@ pub struct VimBridge {
     /// the editor text is unchanged and the whole-document compare
     /// in `sync_from_editor` can be skipped (#326).
     synced_version: u64,
+    /// `VimState::text_version` at that same sync (issue #410).
+    /// Equality on the next apply — together with
+    /// `synced_version` — proves the Vim text cannot have changed
+    /// either, so motion-only feeds install selections only and
+    /// never materialize the editor document.
+    synced_text_version: u64,
 }
 
 impl VimBridge {
@@ -80,9 +86,11 @@ impl VimBridge {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
         let mut vim = VimState::new(&editor.buffer().text());
         vim.set_cursor(head);
+        let synced_text_version = vim.text_version();
         Self {
             vim,
             synced_version: editor.buffer().version(),
+            synced_text_version,
         }
     }
 
@@ -97,6 +105,7 @@ impl VimBridge {
         Self {
             vim,
             synced_version: u64::MAX,
+            synced_text_version: u64::MAX,
         }
     }
 
@@ -198,6 +207,7 @@ impl VimBridge {
         }
         // Both slow-path branches leave editor text == Vim text.
         self.synced_version = editor.buffer().version();
+        self.synced_text_version = self.vim.text_version();
     }
 
     /// Adopts an external cursor move (touch tap, IME caret move)
@@ -228,8 +238,32 @@ impl VimBridge {
     /// except that consecutive single-char insert-mode feeds group
     /// with each other exactly like typed editor input.
     pub fn sync_to_editor(&mut self, editor: &mut Editor) -> bool {
+        self.apply_to_editor(editor)
+    }
+
+    /// Applies the Vim text + selections to `editor` (see
+    /// [`sync_to_editor`](Self::sync_to_editor); returns whether
+    /// the buffer text changed).
+    ///
+    /// Fast path (issue #410): when the editor buffer version and
+    /// the Vim `text_version` both still match the last sync, the
+    /// texts are provably identical — the Vim side can only have
+    /// bumped its version by mutating, and any direct `vim_mut()`
+    /// edit bumps it too — so selections are installed directly
+    /// and the editor document is never materialized. Motion-only
+    /// feeds (the overwhelmingly common case) take this path. Any
+    /// mismatch falls back to the diffing
+    /// [`apply_vim_to_editor`].
+    fn apply_to_editor(&mut self, editor: &mut Editor) -> bool {
+        if editor.buffer().version() == self.synced_version
+            && self.vim.text_version() == self.synced_text_version
+        {
+            let _ = editor.handle(EditorCommand::SetSelections(selections_for(&self.vim)));
+            return false;
+        }
         let changed = apply_vim_to_editor(editor, &self.vim);
         self.synced_version = editor.buffer().version();
+        self.synced_text_version = self.vim.text_version();
         changed
     }
 
@@ -240,8 +274,7 @@ impl VimBridge {
     pub fn feed(&mut self, editor: &mut Editor, notation: &str) -> Vec<VimEffect> {
         self.sync_from_editor(editor);
         let effects = self.vim.feed(notation);
-        apply_vim_to_editor(editor, &self.vim);
-        self.synced_version = editor.buffer().version();
+        self.apply_to_editor(editor);
         effects
     }
 
@@ -252,8 +285,7 @@ impl VimBridge {
     pub fn feed_at(&mut self, editor: &mut Editor, notation: &str, at_ms: u64) -> Vec<VimEffect> {
         self.sync_from_editor(editor);
         let effects = self.vim.feed_at(notation, at_ms);
-        apply_vim_to_editor(editor, &self.vim);
-        self.synced_version = editor.buffer().version();
+        self.apply_to_editor(editor);
         effects
     }
 
@@ -265,8 +297,7 @@ impl VimBridge {
     pub fn poll_at(&mut self, editor: &mut Editor, at_ms: u64) -> Vec<VimEffect> {
         self.sync_from_editor(editor);
         let effects = self.vim.poll_at(at_ms);
-        apply_vim_to_editor(editor, &self.vim);
-        self.synced_version = editor.buffer().version();
+        self.apply_to_editor(editor);
         effects
     }
 }
@@ -274,7 +305,9 @@ impl VimBridge {
 /// Applies `vim`'s text + selections to `editor` as at most one undo
 /// transaction (see [`VimBridge::sync_to_editor`]). Returns whether
 /// the buffer text changed. Stateless counterpart of the bridge for
-/// shells that drive a [`VimState`] themselves.
+/// shells that drive a [`VimState`] themselves; without sync state
+/// it always materializes the editor text to diff (the bridge's
+/// version-tracked fast path is issue #410).
 pub fn apply_vim_to_editor(editor: &mut Editor, vim: &VimState) -> bool {
     // Adopt an external cursor move before diffing, so a pure-motion
     // feed starts from where the shell left the caret. Text changes
@@ -740,6 +773,49 @@ mod tests {
         assert_eq!(editor.buffer().text(), "world");
         // Idempotent once in sync.
         assert!(!apply_vim_to_editor(&mut editor, &vim));
+    }
+
+    #[test]
+    fn text_version_bumps_only_when_text_changes() {
+        // Issue #410 oracle: the bridge's unchanged-text fast path
+        // is only sound if every mutation bumps the version and
+        // non-mutations (motions, yanks, empty insert sessions)
+        // do not.
+        let mut vim = VimState::new("hello world");
+        let v0 = vim.text_version();
+        vim.feed("w");
+        assert_eq!(vim.text_version(), v0, "motion must not bump");
+        vim.feed("yiw");
+        assert_eq!(vim.text_version(), v0, "yank must not bump");
+        vim.feed("dw");
+        let v1 = vim.text_version();
+        assert_ne!(v1, v0, "delete word must bump");
+        vim.feed("u");
+        assert_ne!(vim.text_version(), v1, "undo must bump");
+        assert_eq!(vim.text(), "hello world");
+        let v2 = vim.text_version();
+        vim.feed("i");
+        vim.feed("<Esc>");
+        assert_eq!(vim.text_version(), v2, "empty insert session");
+        vim.replace_text("hello world", 0);
+        assert_eq!(vim.text_version(), v2, "replace_text same text");
+        vim.replace_text("changed", 0);
+        assert_ne!(vim.text_version(), v2, "replace_text new text");
+    }
+
+    #[test]
+    fn vim_mut_text_edit_applies_on_next_sync() {
+        // #410 contract: a text change made directly through
+        // vim_mut() bumps the version, so sync_to_editor takes
+        // the diff path instead of the unchanged fast path; once
+        // in sync the fast path reports no change.
+        let mut editor = Editor::from_text("hello world");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.vim_mut().feed("dw");
+        assert!(bridge.sync_to_editor(&mut editor));
+        assert_eq!(editor.buffer().text(), "world");
+        assert!(!bridge.sync_to_editor(&mut editor));
+        assert_eq!(editor.buffer().text(), "world");
     }
 
     #[test]
