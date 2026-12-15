@@ -488,6 +488,17 @@ impl<'a> Scanner<'a> {
                 i += 1;
                 let value_start = i;
                 while i < bytes.len() && bytes[i] != quote {
+                    // Literal '<' and line breaks cannot appear in an
+                    // attribute value (#672, fuzz-found): mutated
+                    // reports otherwise swallow following markup into
+                    // names, and the UI relies on single-line values.
+                    // Escaped forms (&lt;, &#10;) go through entity
+                    // decoding below (the &#10; case is rejected
+                    // after decoding).
+                    if bytes[i] == b'<' || bytes[i] == b'\n' || bytes[i] == b'\r' {
+                        self.pos = i;
+                        return Err(self.err("invalid character in attribute value"));
+                    }
                     i += 1;
                 }
                 if i >= bytes.len() {
@@ -495,6 +506,10 @@ impl<'a> Scanner<'a> {
                     return Err(self.err("unterminated attribute value"));
                 }
                 value = decode_entities(&self.s[value_start..i]);
+                if value.contains('\n') || value.contains('\r') {
+                    self.pos = i;
+                    return Err(self.err("invalid character in attribute value"));
+                }
                 i += 1;
             }
             attrs.push((attr_name, value));
@@ -990,6 +1005,38 @@ BUILD FAILED in 2s
   </testsuite>
 </testsuites>
 "#;
+
+    #[test]
+    fn attribute_value_with_literal_newline_or_angle_is_malformed() {
+        // Fuzz-found (#672): a mutated testcase name quote swallowed
+        // following markup (incl. literal newlines) into the name.
+        // Attribute values must be single-line and contain no
+        // literal '<'; escaped forms stay legal (covered by the
+        // JUNIT_XML fixture's &lt;42&gt; message).
+        for xml in [
+            // Literal newline inside the quoted value.
+            "<testsuite name=\"s\"><testcase name=\"a\nb\" time=\"0.1\"/></testsuite>",
+            // Literal '<' (unescaped markup) inside the value.
+            "<testsuite name=\"s\"><testcase name=\"a</testcase>\" time=\"0.1\"/></testsuite>",
+            // Newline smuggled through a character reference.
+            "<testsuite name=\"s\"><testcase name=\"a&#10;b\" time=\"0.1\"/></testsuite>",
+            // Carriage return, raw and referenced.
+            "<testsuite name=\"s\"><testcase name=\"a\rb\" time=\"0.1\"/></testsuite>",
+            "<testsuite name=\"s\"><testcase name=\"a&#xD;b\" time=\"0.1\"/></testsuite>",
+        ] {
+            assert!(
+                parse_junit_xml(xml).is_err(),
+                "must reject as malformed: {xml:?}"
+            );
+        }
+        // The fuzz artifact itself: mutated closing quote on the
+        // first testcase, so the name ran to the next quote in the
+        // document.
+        let artifact = "<testsuite name=\"aoc.day01.Day01Test\" tests=\"2\" failures=\"1\" \
+            time=\"0.3\">\n  <testcase name=\"para:57)\n</failure>\n  </testcase>\n\
+            </test time=\"0.1\"/>\n</testsuite>";
+        assert!(parse_junit_xml(artifact).is_err());
+    }
 
     #[test]
     fn console_pass_fail_skip_with_failure_detail() {
