@@ -332,6 +332,8 @@ dependencies = [
  "criterion",
  "kestrel-buffer",
  "kestrel-editor",
+ "kestrel-remote-proto",
+ "kestrel-render",
  "kestrel-search",
  "kestrel-text",
  "proptest",
@@ -394,6 +396,7 @@ dependencies = [
 name = "kestrel-remote-proto"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
 ]
@@ -401,6 +404,9 @@ dependencies = [
 [[package]]
 name = "kestrel-render"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "kestrel-search"

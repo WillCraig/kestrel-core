@@ -1,0 +1,10 @@
+{
+  "type": "search",
+  "id": 41,
+  "root": "/work/app",
+  "pattern": "fn main",
+  "regex": false,
+  "case_sensitive": true,
+  "glob": "*.rs",
+  "max_results": 100
+}

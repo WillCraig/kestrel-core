@@ -179,6 +179,7 @@ pub fn infer_frame_path(name: &str) -> bool {
                 || name.contains("display_columns")
                 || name.contains("incremental_edit")))
         || name.starts_with("render/encode")
+        || name.starts_with("render/decode")
         || name.starts_with("render/display")
         || name.contains("highlight")
         || name.starts_with("search/fuzzy")
@@ -1278,6 +1279,9 @@ mod tests {
             "index/char_to_byte_1m",
             "text/rewrap_100k_lines",
             "text/incremental_edit_100k_lines",
+            "render/decode_60_line_viewport",
+            "remote-proto/decode_exec",
+            "buffer/load_streaming_10mb",
             "movement/next_grapheme_line_sweep",
             "movement/move_down_10k_lines_mid",
             "editor/type_char_1000_cursors_100k_lines",

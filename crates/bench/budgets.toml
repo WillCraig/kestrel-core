@@ -203,10 +203,55 @@ name = "editor/undo_record_with_pruning_200"
 max_ns_per_iter = 5_000_000
 frame_path = true
 
-# -- Benches from parallel PRs not yet merged (union; keep when merging) --
-
-# Render display-list encoding — WillCraig/kestrel-core#63
+# Render display-list encode/decode (WillCraig/kestrel-core#63, merged).
+# Encode budget is verbatim from #63 (its acceptance criterion); decode
+# had no entry there — budget is ~37x the local measurement of 13.3 us.
 [[bench]]
 name = "render/encode_60_line_viewport"
-max_ms = 0.5
+# Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
+max_ns_per_iter = 500000
 frame_path = true
+
+[[bench]]
+name = "render/decode_60_line_viewport"
+max_ns_per_iter = 500000
+frame_path = true
+
+# Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
+# Whole-file loads are not frame-path work.
+[[bench]]
+name = "buffer/load_streaming_10mb"
+max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
+frame_path = false
+
+[[bench]]
+name = "buffer/load_streaming_100mb"
+max_ns_per_iter = 1000000000 # measured ~224ms for a full streaming load
+frame_path = false
+
+# Remote protocol framing (WillCraig/kestrel-core#62, merged; values
+# verbatim). Off the frame path.
+[[bench]]
+name = "remote-proto/encode_exec"
+max_ns_per_iter = 5000
+frame_path = false
+
+[[bench]]
+name = "remote-proto/decode_exec"
+max_ns_per_iter = 20000
+frame_path = false
+
+[[bench]]
+name = "remote-proto/decode_hello"
+max_ns_per_iter = 20000
+frame_path = false
+
+[[bench]]
+name = "remote-proto/decode_stream_100_frames"
+max_ns_per_iter = 500000
+frame_path = false
+
+[[bench]]
+name = "remote-proto/encode_error"
+max_ns_per_iter = 2000
+frame_path = false

@@ -9,6 +9,10 @@ publish = false
 
 [dependencies]
 
+[dev-dependencies]
+# Pinned: proptest >= 1.6 pulls transitive crates requiring Rust 1.85+;
+# the workspace builds on 1.83. Loosen once the toolchain floor rises.
+proptest = { workspace = true }
 
 [lints]
 workspace = true

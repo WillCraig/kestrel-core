@@ -23,6 +23,8 @@ kestrel-search = { path = "../search" }
 # Property tests for the gate comparators/parsers (MIT/Apache-2.0, tests only).
 proptest = { workspace = true }
 kestrel-text = { path = "../text" }
+kestrel-render = { path = "../render" }
+kestrel-remote-proto = { path = "../remote-proto" }
 
 [[bench]]
 name = "core"
@@ -34,6 +36,11 @@ harness = false
 
 [[bench]]
 name = "movement"
+harness = false
+
+
+[[bench]]
+name = "remote_proto"
 harness = false
 
 [lints]
