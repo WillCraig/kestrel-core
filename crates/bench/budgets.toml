@@ -66,3 +66,7 @@ max_ns_per_iter = 1000000000
 [[bench]]
 name = "text/incremental_edit_100k_lines"
 max_ns_per_iter = 100000000
+
+[[bench]]
+name = "editor/type_char_1000_cursors_100k_lines"
+max_ns_per_iter = 4_000_000 # measured 763-886µs mean locally (issue #4 target: <1ms)
