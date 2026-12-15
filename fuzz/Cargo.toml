@@ -126,3 +126,9 @@ name = "vim_visual"
 path = "fuzz_targets/vim_visual.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "vim_state"
+path = "fuzz_targets/vim_state.rs"
+test = false
+doc = false

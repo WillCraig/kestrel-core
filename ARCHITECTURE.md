@@ -308,3 +308,42 @@ text exactly); regions it cannot resync within the lookahead go to imara-diff's 
 algorithm. This keeps the per-keystroke path free of whole-file hashing/interning: a
 100k-line file with 100 scattered edits diffs in well under the 5 ms budget, and
 `LineDiffer::rediff` reuses hunks outside the edited line window entirely.
+
+### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
+
+The Vim mode is layered pure functions over `&str` + char offsets, with
+one key-sequence replay engine on top:
+
+- `motion` (#22): motions incl. counts, goal column, remembered find.
+- `register`: unnamed/named/numbered/small/system registers with Vim
+  routing (yank → `0`, large delete → `1`–`9` shift, small delete →
+  `-`, named yank skips `0`, `"_` black hole). With
+  `clipboard=unnamedplus` the unnamed register mirrors the system
+  clipboard through the `Clipboard` trait (the shell backs it with
+  `UIPasteboard`); reading unnamed prefers the clipboard.
+- `operator`: `d c y > < = g~ gu gU` over motions and text objects
+  (`iw/aw`, `iW/aW`, quotes, brackets, `ip/ap`), counts multiplying,
+  `cw` behaving like `ce`, `dw` never eating the newline and deleting
+  to EOL when the word motion clamps at the last word.
+- `visual`: `v`/`V`/`<C-V>` selections. Block selections are one range
+  per line (`VisualState::selections`), mapping 1:1 onto the editor's
+  multi-cursor selections; block operators apply per segment, `$`
+  stretches to EOL, `gv` reselects via (line, col) so it survives
+  indent edits.
+- `search`: `/`/`?` with Vim-regex translation to the `regex` crate
+  (magic/very-magic/very-nomagic, `\<`/` \>`, `\zs`/`\ze`, `\c`/`\C`),
+  `ignorecase`/`smartcase`/`wrapscan`/`hlsearch`/`incsearch`,
+  `n`/`N` following the last search direction (IdeaVim's LazyVim
+  remap in #96 layers on top), `*`/`#`, and search history.
+- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
+  p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
+  addresses and ranges, `:noh`. File effects are returned for the
+  shell (`ExEffect`); `:set`/options belong to #96's config layer.
+- `state`: `VimState` replays notation strings (`"ciwbye<Esc>"`,
+  `"<C-V>jld"`, `":%s/a/b/g<CR>"`) through all of the above with
+  dot-repeat, macros (`q`/`@`/`@@`, budget-bounded), snapshot
+  undo/redo, and block-insert replication. The editor integration
+  will translate its operations onto rope edits and the editor undo
+  tree; the mapping layer (#96) consumes `feed`/`feed_key` plus
+  `visual_selections()`, `search_input()`, `incsearch_preview()` and
+  the pending-operator/count status accessors.

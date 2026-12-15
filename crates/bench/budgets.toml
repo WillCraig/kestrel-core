@@ -337,3 +337,7 @@ max_ns_per_iter = 50000
 [[bench]]
 name = "vim/visual_block_delete"
 max_ns_per_iter = 100000
+
+[[bench]]
+name = "vim/keystroke_to_edit"
+max_ns_per_iter = 50000

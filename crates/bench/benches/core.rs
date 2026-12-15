@@ -24,6 +24,7 @@ use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use kestrel_vim::operator::{apply_operator_motion, Operator};
+use kestrel_vim::state::VimState;
 use kestrel_vim::visual::{apply_visual_operator, VisualKind, VisualState};
 use std::io::Cursor;
 use std::num::NonZeroUsize;
@@ -871,6 +872,14 @@ fn vim_benches(c: &mut Criterion) {
                 &mut op_ctx,
                 4,
             )
+        })
+    });
+    c.bench_function("vim/keystroke_to_edit", |b| {
+        // One Normal-mode keystroke-to-edit through the full replay
+        // engine (issue #52/#96 hot path): fresh state, feed "dw".
+        b.iter(|| {
+            let mut s = VimState::new(black_box(&small));
+            s.feed("dw").len()
         })
     });
     c.bench_function("vim/visual_block_delete", |b| {

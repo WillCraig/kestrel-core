@@ -25,6 +25,8 @@ ignore = "0.4.22"
 globset = "0.4.15"
 unicode-width = "0.2"
 unicode-segmentation = "1"
+# vim search regex (issue #52): rust-regex, MIT/Apache-2.0.
+regex = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
