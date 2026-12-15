@@ -167,6 +167,33 @@ impl AddressRange {
     }
 }
 
+/// The haystack pattern matching runs against (issue #644): the
+/// buffer text with each CRLF collapsed to LF, so a trailing `\r`
+/// reads as line ending (a dos file's `$` anchors right after the
+/// last content char) while genuine `\n`s — which patterns may span
+/// via `\n` — stay in place. Line numbering is unaffected (same
+/// `\n` count), so a match's line in the haystack is its line in
+/// the buffer.
+fn pattern_haystack(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// 0-based line index of every match start of `re` in `haystack`,
+/// in order (issue #644). `line_count` clamps a final empty match
+/// at EOF onto the last line.
+fn match_start_lines(re: &regex::Regex, haystack: &str, line_count: usize) -> Vec<usize> {
+    let last = line_count.saturating_sub(1);
+    re.find_iter(haystack)
+        .map(|m| {
+            haystack[..m.start()]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+                .min(last)
+        })
+        .collect()
+}
+
 /// The buffer's lines without terminators, for pattern addresses.
 fn buffer_lines(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
@@ -185,11 +212,16 @@ fn buffer_lines(text: &str) -> Vec<String> {
 /// success sets the search pattern (and direction), as Vim does.
 /// No match reports `E486` after a full wrap, or `E385`/`E384`
 /// ("Search hit BOTTOM/TOP") when `wrapscan` is off.
+///
+/// Matching runs over the whole buffer (issue #644), so patterns
+/// containing `\n` match across lines and resolve to the line the
+/// match starts on; see [`pattern_haystack`].
 fn pattern_address_line(
     pattern: &str,
     backward: bool,
     cursor_line: usize,
-    lines: &[String],
+    text: &str,
+    line_count: usize,
     search: &mut SearchState,
 ) -> Result<usize, String> {
     let effective = if pattern.is_empty() {
@@ -200,31 +232,35 @@ fn pattern_address_line(
     if effective.is_empty() {
         return Err("E35: No previous regular expression".into());
     }
-    let cursor_line = cursor_line.min(lines.len().saturating_sub(1));
+    let cursor_line = cursor_line.min(line_count.saturating_sub(1));
     let (found, wrapscan) = {
         let options = search.options();
         let case = case_sensitivity(&effective, &options);
         let re = compile_with_case(&effective, case)?;
         let wrapscan = options.wrapscan;
+        // Match starts in document order (lines non-decreasing), so
+        // the per-line strictly-after/before scan and its wrap are
+        // `find`/`rfind` over the start lines (issue #644).
+        let starts = match_start_lines(&re, &pattern_haystack(text), line_count);
         let found = if backward {
-            (0..cursor_line)
+            starts
+                .iter()
                 .rev()
-                .find(|&li| re.is_match(&lines[li]))
+                .copied()
+                .find(|&li| li < cursor_line)
                 .or_else(|| {
                     wrapscan
-                        .then(|| {
-                            (cursor_line..lines.len())
-                                .rev()
-                                .find(|&li| re.is_match(&lines[li]))
-                        })
+                        .then(|| starts.iter().rev().copied().find(|&li| li >= cursor_line))
                         .flatten()
                 })
         } else {
-            ((cursor_line + 1)..lines.len())
-                .find(|&li| re.is_match(&lines[li]))
+            starts
+                .iter()
+                .copied()
+                .find(|&li| li > cursor_line)
                 .or_else(|| {
                     wrapscan
-                        .then(|| (0..=cursor_line).find(|&li| re.is_match(&lines[li])))
+                        .then(|| starts.iter().copied().find(|&li| li <= cursor_line))
                         .flatten()
                 })
         };
@@ -277,6 +313,7 @@ fn pattern_address_line(
 fn resolve_expr_aware(
     expr: &LineExpr,
     cursor_line: usize,
+    text: &str,
     lines: &[String],
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
@@ -284,7 +321,8 @@ fn resolve_expr_aware(
 ) -> Result<usize, String> {
     match &expr.base {
         LineBase::Pattern { pattern, backward } => {
-            let line = pattern_address_line(pattern, *backward, cursor_line, lines, search)?;
+            let line =
+                pattern_address_line(pattern, *backward, cursor_line, text, lines.len(), search)?;
             let last = lines.len().saturating_sub(1);
             Ok((line as i64)
                 .saturating_add(expr.offset)
@@ -352,12 +390,29 @@ fn resolve_nonpattern_checked(
 fn resolve_range_aware(
     range: &AddressRange,
     cursor_line: usize,
+    text: &str,
     lines: &[String],
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
 ) -> Result<(usize, usize), String> {
-    let a = resolve_expr_aware(&range.start, cursor_line, lines, mark_lines, search, false)?;
-    let b = resolve_expr_aware(&range.end, cursor_line, lines, mark_lines, search, false)?;
+    let a = resolve_expr_aware(
+        &range.start,
+        cursor_line,
+        text,
+        lines,
+        mark_lines,
+        search,
+        false,
+    )?;
+    let b = resolve_expr_aware(
+        &range.end,
+        cursor_line,
+        text,
+        lines,
+        mark_lines,
+        search,
+        false,
+    )?;
     Ok((a.min(b), a.max(b)))
 }
 
@@ -374,7 +429,7 @@ pub(crate) fn resolve_range_lines(
 ) -> Result<(usize, usize), String> {
     let lines = buffer_lines(text);
     let cursor_line = line_of_char(text, cursor);
-    resolve_range_aware(range, cursor_line, &lines, mark_lines, search)
+    resolve_range_aware(range, cursor_line, text, &lines, mark_lines, search)
 }
 
 /// Resolves a single address (standalone pattern goto `:/pat/`)
@@ -395,6 +450,7 @@ pub(crate) fn resolve_line_lines(
     resolve_expr_aware(
         expr,
         cursor_line,
+        text,
         &lines,
         mark_lines,
         search,
@@ -1622,11 +1678,15 @@ fn execute_global(
     // Vim: `:g` sets the search pattern (probed via getreg('/')),
     // after the range has resolved (issue #599).
     let _ = search.set_pattern(&pattern_eff, SearchDirection::Forward);
+    // Candidate lines are the lines a match STARTS on, computed
+    // over the whole buffer so `\n` patterns select their start
+    // line and CRLF lines lose their `\r` for `$` (issue #644).
+    let mut has_match = vec![false; ranges0.len()];
+    for li in match_start_lines(&re, &pattern_haystack(text), ranges0.len()) {
+        has_match[li] = true;
+    }
     let matched: Vec<usize> = (first..=last)
-        .filter(|&li| {
-            let line: String = chars0[ranges0[li].0..ranges0[li].1].iter().collect();
-            re.is_match(&line) != invert
-        })
+        .filter(|&li| has_match[li] != invert)
         .collect();
     if cmd_str.trim().is_empty() {
         // Bare `:g/pat/` prints the selected lines (Vim-probed).
@@ -2697,6 +2757,67 @@ mod tests {
             out.message.as_deref(),
             Some("E384: Search hit TOP without match for: zz")
         );
+    }
+
+    #[test]
+    fn multiline_pattern_address_matches_across_lines() {
+        // Regression (issue #644): a pattern containing \n spans
+        // lines; the address is the line the match STARTS on. Per-line
+        // matching could never find it (no single line contains \n).
+        let text = "l1\nfoo\nbar\nl4";
+        let (out, _) = run_search(text, ":/foo\\nbar/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "l1\nbar\nl4");
+        // Bare goto lands at the match-start line (offset of "foo").
+        let (out, _) = run_search(text, ":/foo\\nbar/", 0, SearchOptions::default(), None);
+        assert_eq!(out.cursor, 3);
+        // Backward finds the same start line from below.
+        let (out, _) = run_search(
+            text,
+            ":?foo\\nbar?",
+            text.len(),
+            SearchOptions::default(),
+            None,
+        );
+        assert_eq!(out.cursor, 3);
+    }
+
+    #[test]
+    fn multiline_global_selects_match_start_lines() {
+        // Regression (issue #644): :g with a \n pattern selects each
+        // line a match starts on (Vim semantics), not lines that
+        // contain the whole pattern.
+        let text = "a foo\nbar x\nmid\nfoo\nbar y";
+        let (out, _) = run_search(text, ":g/foo\\nbar/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "bar x\nmid\nbar y");
+    }
+
+    #[test]
+    fn crlf_pattern_address_dollar_anchor_matches() {
+        // Regression (issue #644): in a CRLF buffer the trailing \r
+        // is line-ending, not content, so $ anchors after "foo x".
+        // Pre-fix the line text was "foo x\r" and /foo x$/ missed.
+        let text = "l1\r\nfoo x\r\nbar\r\nl4";
+        let (out, _) = run_search(text, ":/foo x$/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "l1\r\nbar\r\nl4");
+        // Backward direction honors the same anchor.
+        let (out, _) = run_search(
+            text,
+            ":?foo x$?",
+            text.len(),
+            SearchOptions::default(),
+            None,
+        );
+        assert_eq!(out.cursor, 4);
+    }
+
+    #[test]
+    fn crlf_global_dollar_anchor_matches() {
+        // Regression (issue #644): :g candidates strip the CRLF's \r
+        // the same way, so $-anchored patterns hit dos lines. The
+        // surviving bytes keep their CRLF endings exactly.
+        let text = "foo1\r\nbar\r\nfoo2\r\n";
+        let (out, _) = run_search(text, ":g/foo.$/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "bar\r\n");
     }
 
     #[test]
