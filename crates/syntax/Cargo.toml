@@ -13,6 +13,14 @@ publish = false
 # tops out at ABI 14 and refuses the grammar).
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
+# MIT grammar crates (issue #33), checked against crates.io 2026-12-15:
+# tree-sitter-swift 0.7 (alex-pinkus, MIT, grammar ABI 15),
+# tree-sitter-c 0.24 (MIT, ABI 15), tree-sitter-cpp 0.23 (MIT, ABI 14;
+# tree-sitter core 0.25 accepts ABI 13-15). All three depend only on
+# tree-sitter-language ^0.1, already in the graph via tree-sitter-rust.
+tree-sitter-swift = "0.7"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
 # MIT OR Apache-2.0: tree-sitter 0.25's QueryMatches iterator trait.
 streaming-iterator = "0.1"
 

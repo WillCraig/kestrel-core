@@ -92,7 +92,7 @@ impl Language {
 
     pub fn grammar_status(self) -> GrammarStatus {
         match self {
-            Language::Rust => GrammarStatus::Ready,
+            Language::Rust | Language::Swift | Language::C | Language::Cpp => GrammarStatus::Ready,
             Language::Blood => GrammarStatus::AwaitingUpstream,
             _ => GrammarStatus::Planned,
         }
@@ -123,13 +123,24 @@ mod tests {
 
     #[test]
     fn rust_is_ready_others_pending() {
-        assert_eq!(Language::Rust.grammar_status(), GrammarStatus::Ready);
+        for language in [Language::Rust, Language::Swift, Language::C, Language::Cpp] {
+            assert_eq!(
+                language.grammar_status(),
+                GrammarStatus::Ready,
+                "{language:?}"
+            );
+        }
         assert_eq!(
             Language::Blood.grammar_status(),
             GrammarStatus::AwaitingUpstream
         );
         for language in Language::ALL {
-            if language != Language::Rust && language != Language::Blood {
+            if language != Language::Rust
+                && language != Language::Swift
+                && language != Language::C
+                && language != Language::Cpp
+                && language != Language::Blood
+            {
                 assert_eq!(language.grammar_status(), GrammarStatus::Planned);
             }
         }
