@@ -919,6 +919,333 @@ fn word_before_start(text: &str, cursor: usize) -> usize {
     text[..start_byte].chars().count() + i
 }
 
+/// A scalar value in a `:echo` expression (issue #737): Vim's
+/// number/string/bool kinds — all the config `let` layer and
+/// `&option` lookups can produce.
+#[derive(Debug, Clone, PartialEq)]
+enum EchoValue {
+    Number(i64),
+    Text(String),
+    Bool(bool),
+}
+
+impl EchoValue {
+    fn display(&self) -> String {
+        match self {
+            EchoValue::Number(n) => n.to_string(),
+            EchoValue::Text(s) => s.clone(),
+            EchoValue::Bool(b) => {
+                if *b {
+                    "v:true".to_string()
+                } else {
+                    "v:false".to_string()
+                }
+            }
+        }
+    }
+
+    /// Vim coercion to number: strings parse a leading signed
+    /// integer (no leading digits → 0), bools are 1/0.
+    fn to_number(&self) -> i64 {
+        match self {
+            EchoValue::Number(n) => *n,
+            EchoValue::Bool(b) => i64::from(*b),
+            EchoValue::Text(s) => echo_str_to_number(s),
+        }
+    }
+}
+
+fn echo_str_to_number(s: &str) -> i64 {
+    let s = s.trim_start();
+    let (negative, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return 0;
+    }
+    let magnitude = digits.parse::<i64>().unwrap_or(i64::MAX);
+    if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    }
+}
+
+/// Recursive-descent parser for the `:echo` expression subset
+/// (issue #737), probed against Vim 9.1: string/number literals,
+/// `g:name` and bare `name` variables, `&option`, unary `-`/`+`,
+/// `*` `/` `%`, `+` `-`, and `.` concatenation (lowest
+/// precedence: `1 + 2 . 3` is `3 . 3` → `"33"`). Multiple
+/// space-separated expressions evaluate left to right and join
+/// with single spaces, like Vim. Division by zero yields
+/// ±`i64::MAX` by dividend sign and modulo by zero yields 0
+/// (both Vim-probed); other arithmetic wraps.
+struct EchoParser<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    source: String,
+    state: &'a VimState,
+}
+
+impl<'a> EchoParser<'a> {
+    fn new(text: &str, state: &'a VimState) -> Self {
+        Self {
+            chars: text.chars().collect(),
+            pos: 0,
+            source: text.to_string(),
+            state,
+        }
+    }
+
+    fn invalid(&self) -> String {
+        format!("E15: Invalid expression: {:?}", self.source)
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    fn at_end(&mut self) -> bool {
+        self.skip_ws();
+        self.pos >= self.chars.len()
+    }
+
+    /// One top-level expression: concatenation level.
+    fn parse_expr(&mut self) -> Result<EchoValue, String> {
+        let mut lhs = self.parse_arith()?;
+        loop {
+            self.skip_ws();
+            if self.peek() != Some('.') {
+                return Ok(lhs);
+            }
+            self.bump();
+            let rhs = self.parse_arith()?;
+            lhs = EchoValue::Text(format!("{}{}", lhs.display(), rhs.display()));
+        }
+    }
+
+    fn parse_arith(&mut self) -> Result<EchoValue, String> {
+        let mut lhs = self.parse_term()?;
+        loop {
+            self.skip_ws();
+            let op = match self.peek() {
+                Some(op @ ('+' | '-')) => op,
+                _ => return Ok(lhs),
+            };
+            self.bump();
+            let rhs = self.parse_term()?.to_number();
+            let l = lhs.to_number();
+            lhs = EchoValue::Number(if op == '+' {
+                l.wrapping_add(rhs)
+            } else {
+                l.wrapping_sub(rhs)
+            });
+        }
+    }
+
+    fn parse_term(&mut self) -> Result<EchoValue, String> {
+        let mut lhs = self.parse_factor()?;
+        loop {
+            self.skip_ws();
+            let op = match self.peek() {
+                Some(op @ ('*' | '/' | '%')) => op,
+                _ => return Ok(lhs),
+            };
+            self.bump();
+            let rhs = self.parse_factor()?.to_number();
+            let l = lhs.to_number();
+            lhs = EchoValue::Number(match op {
+                '*' => l.wrapping_mul(rhs),
+                '/' => {
+                    if rhs == 0 {
+                        if l < 0 {
+                            i64::MIN + 1
+                        } else {
+                            i64::MAX
+                        }
+                    } else {
+                        l.wrapping_div(rhs)
+                    }
+                }
+                _ => {
+                    if rhs == 0 {
+                        0
+                    } else {
+                        l.wrapping_rem(rhs)
+                    }
+                }
+            });
+        }
+    }
+
+    fn parse_factor(&mut self) -> Result<EchoValue, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('-') => {
+                self.bump();
+                Ok(EchoValue::Number(
+                    self.parse_factor()?.to_number().wrapping_neg(),
+                ))
+            }
+            Some('+') => {
+                self.bump();
+                Ok(EchoValue::Number(self.parse_factor()?.to_number()))
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<EchoValue, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('(') => {
+                self.bump();
+                let value = self.parse_expr()?;
+                self.skip_ws();
+                if self.bump() != Some(')') {
+                    return Err(self.invalid());
+                }
+                Ok(value)
+            }
+            Some('"') => Ok(EchoValue::Text(self.parse_double_quoted()?)),
+            Some('\'') => Ok(EchoValue::Text(self.parse_single_quoted()?)),
+            Some(c) if c.is_ascii_digit() => {
+                let mut n: i64 = 0;
+                while let Some(c) = self.peek() {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    self.bump();
+                    n = n
+                        .saturating_mul(10)
+                        .saturating_add(i64::from(c as u8 - b'0'));
+                }
+                Ok(EchoValue::Number(n))
+            }
+            Some('&') => {
+                self.bump();
+                let name = self.take_ident(false);
+                if name.is_empty() {
+                    return Err(self.invalid());
+                }
+                self.state.option_echo(&name)
+            }
+            Some(c) if c.is_alphabetic() || c == '_' => {
+                let name = self.take_ident(true);
+                self.state.variable_echo(&name)
+            }
+            _ => Err(self.invalid()),
+        }
+    }
+
+    fn take_ident(&mut self, colons: bool) -> String {
+        let mut name = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_alphanumeric() || c == '_' || (colons && c == ':') {
+                name.push(c);
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        name
+    }
+
+    /// Vim double-quoted string: `\n` `\t` `\r` `\e` `\\` `\"`
+    /// and up-to-three-digit octal escapes; any other escaped
+    /// char stands for itself (Vim-probed: `\q` → `q`).
+    fn parse_double_quoted(&mut self) -> Result<String, String> {
+        self.bump(); // opening quote
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(self.invalid()),
+                Some('"') => return Ok(out),
+                Some('\\') => match self.peek() {
+                    None => return Err(self.invalid()),
+                    Some('n') => {
+                        self.bump();
+                        out.push('\n');
+                    }
+                    Some('t') => {
+                        self.bump();
+                        out.push('\t');
+                    }
+                    Some('r') => {
+                        self.bump();
+                        out.push('\r');
+                    }
+                    Some('e') => {
+                        self.bump();
+                        out.push('\x1b');
+                    }
+                    Some('\\') => {
+                        self.bump();
+                        out.push('\\');
+                    }
+                    Some('"') => {
+                        self.bump();
+                        out.push('"');
+                    }
+                    Some('0'..='7') => {
+                        let mut value: u32 = 0;
+                        for _ in 0..3 {
+                            match self.peek() {
+                                Some(d @ '0'..='7') => {
+                                    self.bump();
+                                    value = value * 8 + (d as u32 - '0' as u32);
+                                }
+                                _ => break,
+                            }
+                        }
+                        out.push(char::from_u32(value).unwrap_or('\0'));
+                    }
+                    Some(other) => {
+                        self.bump();
+                        out.push(other);
+                    }
+                },
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
+    /// Vim single-quoted string: fully literal except `''` for
+    /// one quote (`'it''s'` → `it's`).
+    fn parse_single_quoted(&mut self) -> Result<String, String> {
+        self.bump(); // opening quote
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(self.invalid()),
+                Some('\'') => {
+                    if self.peek() == Some('\'') {
+                        self.bump();
+                        out.push('\'');
+                    } else {
+                        return Ok(out);
+                    }
+                }
+                Some(c) => out.push(c),
+            }
+        }
+    }
+}
+
 impl VimState {
     /// Creates a state over `text` with Vim-default search options and
     /// `shiftwidth` 8. The cursor starts at offset 0.
@@ -2974,7 +3301,106 @@ impl VimState {
                 self.effects.push(VimEffect::Command(id.to_string()));
                 true
             }
+            // `:undo`/`:und` and `:redo`/`:red` run the snapshot
+            // stacks directly (issue #737); Vim reports the
+            // oldest/newest-change message instead of silently
+            // doing nothing when there is nothing to undo/redo.
+            "undo" | "und" => {
+                if !args.is_empty() {
+                    self.effects.push(VimEffect::Message(format!(
+                        "E488: Trailing characters: {args}"
+                    )));
+                } else if self.undo_stack.is_empty() {
+                    self.effects
+                        .push(VimEffect::Message("Already at oldest change".into()));
+                } else {
+                    self.do_undo();
+                }
+                true
+            }
+            "redo" | "red" => {
+                if !args.is_empty() {
+                    self.effects.push(VimEffect::Message(format!(
+                        "E488: Trailing characters: {args}"
+                    )));
+                } else if self.redo_stack.is_empty() {
+                    self.effects
+                        .push(VimEffect::Message("Already at newest change".into()));
+                } else {
+                    self.do_redo();
+                }
+                true
+            }
+            // `:echo`/`:ech`: evaluate the expression subset
+            // (literals, `g:`/bare variables, `&options`,
+            // arithmetic, `.` concatenation) and show the result;
+            // bare `:echo` shows an empty line, as in Vim.
+            "echo" | "ech" => {
+                if args.is_empty() {
+                    self.effects.push(VimEffect::Message(String::new()));
+                } else {
+                    match self.eval_echo(args) {
+                        Ok(text) => self.effects.push(VimEffect::Message(text)),
+                        Err(e) => self.effects.push(VimEffect::Message(e)),
+                    }
+                }
+                true
+            }
             _ => false,
+        }
+    }
+
+    /// Evaluates a `:echo` argument string: one or more
+    /// space-separated expressions joined with single spaces
+    /// (Vim-probed). Errors come back as Vim-style messages.
+    fn eval_echo(&self, args: &str) -> Result<String, String> {
+        let mut parser = EchoParser::new(args, self);
+        let mut parts = Vec::new();
+        while !parser.at_end() {
+            parts.push(parser.parse_expr()?.display());
+        }
+        Ok(parts.join(" "))
+    }
+
+    /// `&name` in a `:echo` expression: booleans as 1/0, numeric
+    /// options as numbers, other options as their `:set` value
+    /// text; unknown options report E113, as in Vim.
+    fn option_echo(&self, name: &str) -> Result<EchoValue, String> {
+        if let Some(b) = self.options.bool_value(name) {
+            return Ok(EchoValue::Number(i64::from(b)));
+        }
+        match self.options.query_token(name) {
+            Ok(line) => {
+                let value = line.split('=').nth(1).unwrap_or("").trim();
+                match value.parse::<i64>() {
+                    Ok(n) => Ok(EchoValue::Number(n)),
+                    Err(_) => Ok(EchoValue::Text(value.to_string())),
+                }
+            }
+            Err(_) => Err(format!("E113: Unknown option: {name}")),
+        }
+    }
+
+    /// A variable name in a `:echo` expression: `v:true` /
+    /// `v:false`, otherwise a config `let` global (`g:name` and
+    /// bare `name` resolve against the same map, which keys
+    /// `g:` names stripped). Missing names report E121.
+    fn variable_echo(&self, name: &str) -> Result<EchoValue, String> {
+        match name {
+            "v:true" => return Ok(EchoValue::Bool(true)),
+            "v:false" => return Ok(EchoValue::Bool(false)),
+            _ => {}
+        }
+        let key = name.strip_prefix("g:").unwrap_or(name);
+        let value = self
+            .applied_config
+            .as_ref()
+            .and_then(|config| config.globals.get(key));
+        match value {
+            Some(crate::config::VimValue::Str(s)) => Ok(EchoValue::Text(s.clone())),
+            Some(crate::config::VimValue::Int(n)) => Ok(EchoValue::Number(*n)),
+            Some(crate::config::VimValue::Bool(b)) => Ok(EchoValue::Bool(*b)),
+            None => Err(format!("E121: Undefined variable: {name}")),
         }
     }
 

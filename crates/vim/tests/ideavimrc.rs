@@ -905,6 +905,61 @@ fn ex_buffer_window_tab_navigation() {
 }
 
 #[test]
+fn ex_undo_redo_and_empty_messages() {
+    // Issue #737: `:undo`/`:redo` run the snapshot stacks (with
+    // the `:und`/`:red` abbreviations); at the ends Vim reports
+    // a message instead of the old E492/silent no-op.
+    let mut s = shipped("abc");
+    let fx = s.feed(":undo<CR>");
+    assert_eq!(messages(&fx), vec!["Already at oldest change"]);
+    let fx = s.feed(":redo<CR>");
+    assert_eq!(messages(&fx), vec!["Already at newest change"]);
+
+    s.feed("x");
+    assert_eq!(s.text(), "bc");
+    s.feed(":undo<CR>");
+    assert_eq!(s.text(), "abc");
+    s.feed(":red<CR>");
+    assert_eq!(s.text(), "bc");
+    s.feed(":und<CR>");
+    assert_eq!(s.text(), "abc");
+
+    let fx = s.feed(":undo foo<CR>");
+    assert_eq!(messages(&fx), vec!["E488: Trailing characters: foo"]);
+    assert_eq!(s.text(), "abc");
+}
+
+#[test]
+fn ex_echo_evaluates_expressions() {
+    // Issue #737: `:echo` values probed against Vim 9.1.
+    let mut s = shipped("x");
+    let cases: [(&str, &str); 18] = [
+        (":echo 'hi there'<CR>", "hi there"),
+        (":ech \"a\" . 'b'<CR>", "ab"),
+        (":echo 1 + 2<CR>", "3"),
+        (":echo 1 + 2 . 3<CR>", "33"),
+        (":echo (1 + 2) * 3<CR>", "9"),
+        (":echo 1 2 3<CR>", "1 2 3"),
+        (":echo \"12x\" + 1<CR>", "13"),
+        (":echo 1 / 0<CR>", "9223372036854775807"),
+        (":echo 5 % 0<CR>", "0"),
+        (":echo 'it''s'<CR>", "it's"),
+        (":echo g:lazyvim_which_key<CR>", "1"),
+        (":echo &number<CR>", "1"),
+        (":echo &scrolloff<CR>", "4"),
+        (":echo &nosuchopt<CR>", "E113: Unknown option: nosuchopt"),
+        (":echo g:nope<CR>", "E121: Undefined variable: g:nope"),
+        (":echo hello<CR>", "E121: Undefined variable: hello"),
+        (":echo 1 +<CR>", "E15: Invalid expression: \"1 +\""),
+        (":echo<CR>", ""),
+    ];
+    for (keys, want) in cases {
+        let fx = s.feed(keys);
+        assert_eq!(messages(&fx), vec![want], "{keys}");
+    }
+}
+
+#[test]
 fn which_key_model_from_shipped_file() {
     let cfg = VimConfig::shipped();
     let model = &cfg.which_key;
