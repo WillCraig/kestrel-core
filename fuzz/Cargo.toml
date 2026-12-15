@@ -100,12 +100,23 @@ name = "replace_preview"
 path = "fuzz_targets/replace_preview.rs"
 
 [[bin]]
+name = "finder"
+path = "fuzz_targets/finder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "syntax_parse_highlight"
 path = "fuzz_targets/syntax_parse_highlight.rs"
 
 [[bin]]
 name = "syntax_incremental"
 path = "fuzz_targets/syntax_incremental.rs"
+
+[[bin]]
+name = "syntax_blood"
+path = "fuzz_targets/syntax_blood.rs"
 
 [[bin]]
 name = "lsp_framing"

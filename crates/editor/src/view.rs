@@ -1,0 +1,903 @@
+//! The editor view: the keystroke-to-pixel owner of buffer, selections,
+//! undo history, layout cache and (optionally) the soft-wrap map.
+//!
+//! [`Editor`] ties the merged building blocks together:
+//!
+//! - **Edits** go through the multi-cursor operations in [`crate::edit`]
+//!   ([`insert_text`](crate::edit::insert_text), backspace, paste, …),
+//!   each producing one [`Transaction`](crate::edit::Transaction) for the
+//!   whole operation.
+//! - **Undo** is a [`crate::undo::UndoTree`] over those transactions
+//!   (`EditorUndoTree`): recording a transaction makes the whole
+//!   multi-cursor operation exactly one undo step, and consecutive
+//!   typing may group further under the tree's usual rules. See the
+//!   `undo::Edit` impl for `edit::Transaction` in [`crate::edit`].
+//! - **Movement** dispatches [`Motion`](crate::movement::Motion) through
+//!   [`apply_motion`](crate::movement::apply_motion) per selection.
+//! - **Frames** are produced by [`Editor::frame`], implemented in the
+//!   sibling [`frame`](crate::frame) module. Only the visible rows are
+//!   laid out (through a [`LayoutCache`]), against the viewport given by
+//!   the shell; highlights are consumed opportunistically and never
+//!   block frame production.
+//!
+//! The editor is deliberately single-owned and `&mut`-based, matching
+//! the foreground-tree threading model in ARCHITECTURE.md: no locks are
+//! held (or needed) across frames. Background consumers work on
+//! [`Buffer::snapshot`]s obtained from [`Editor::snapshot`].
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_editor::{Buffer, Editor, EditorCommand, Viewport};
+//!
+//! let mut editor = Editor::new(Buffer::from_text("hello world"));
+//! editor
+//!     .handle(EditorCommand::InsertText("say: ".to_owned()))
+//!     .unwrap();
+//! assert_eq!(editor.buffer().text(), "say: hello world");
+//!
+//! // One undo reverts the whole insertion (and restores the cursor).
+//! editor.handle(EditorCommand::Undo).unwrap();
+//! assert_eq!(editor.buffer().text(), "hello world");
+//!
+//! let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+//! assert!(!frame.primitives.is_empty());
+//! ```
+
+use std::time::Instant;
+
+use kestrel_text::layout::{sanitize_font_size, LayoutCache, MonospaceShaper};
+use kestrel_text::wrap::{MonospaceWidth, WrapConfig, WrapMap};
+
+use crate::edit;
+use crate::frame::HighlightSpan;
+use crate::movement::{apply_motion, Motion};
+use crate::undo::{RecordOptions, UndoConfig, UndoTree};
+use crate::{Buffer, EditError, Selection, SelectionSet};
+
+/// The undo tree type backing [`Editor`]: multi-cursor transactions in,
+/// selection sets out. One node is one [`Editor::handle`] edit operation
+/// (consecutive typing transactions may group into one node).
+pub type EditorUndoTree = UndoTree<edit::Transaction, SelectionSet>;
+
+/// Default editor font size in points.
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.0;
+
+/// Configuration for an [`Editor`].
+#[derive(Debug, Clone)]
+pub struct EditorConfig {
+    /// Undo history limits and typing-group window.
+    pub undo: UndoConfig,
+    /// Whether soft wrapping is active. Wrapping needs a wrap map over
+    /// the whole document; it is built lazily on the first frame (or
+    /// rebuilt when the viewport text width changes) and then updated
+    /// incrementally per edit, so the per-keystroke path never re-wraps
+    /// the document.
+    pub wrap_enabled: bool,
+    /// Font size in points for shaping. Non-finite or non-positive
+    /// values are sanitized to the text crate's default size.
+    pub font_size: f32,
+    /// Tab stop width in display columns (minimum 1).
+    pub tab_width: usize,
+    /// Capacity of the line-layout cache, in lines. The default covers a
+    /// 60-line viewport plus scroll-back history.
+    pub layout_cache_capacity: usize,
+    /// Whether frames include the line-number gutter.
+    pub show_gutter: bool,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            undo: UndoConfig::default(),
+            wrap_enabled: false,
+            font_size: DEFAULT_EDITOR_FONT_SIZE,
+            tab_width: kestrel_text::layout::DEFAULT_TAB_WIDTH,
+            layout_cache_capacity: kestrel_text::layout::DEFAULT_LAYOUT_CACHE_CAPACITY,
+            show_gutter: true,
+        }
+    }
+}
+
+/// One command to [`Editor::handle`].
+///
+/// Text-editing commands apply at every selection as a single
+/// transaction (one undo step). Movement commands move every
+/// selection's head and collapse it to a cursor there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditorCommand {
+    /// Replace every selection with the given text (typing or IME commit).
+    InsertText(String),
+    /// Paste clipboard text at every selection (line-distributed across
+    /// cursors when the clipboard line count matches; see
+    /// [`crate::edit::paste`]). Always its own undo step.
+    Paste(String),
+    /// Delete each selection, or the grapheme before each cursor.
+    Backspace,
+    /// Delete each selection, or the grapheme after each cursor.
+    DeleteForward,
+    /// Insert a newline plus the current line's indentation at every
+    /// selection. Always its own undo step.
+    InsertNewline,
+    /// Move every selection's head by this motion, collapsing it to a
+    /// cursor. Vertical motions preserve the goal column across
+    /// consecutive commands.
+    Move(Motion),
+    /// Undo one transaction (a typing burst counts as one).
+    Undo,
+    /// Redo the most recently undone transaction.
+    Redo,
+    /// Replace the selection set (e.g. from a click or drag in the
+    /// shell). Offsets clamp into the buffer instead of erroring, so
+    /// stale UI coordinates are safe.
+    SetSelections(SelectionSet),
+}
+
+/// What [`Editor::handle`] did, for the shell's bookkeeping (e.g.
+/// clearing a dirty flag only when the buffer actually changed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandleOutcome {
+    /// Selections to display after the command.
+    pub selections: SelectionSet,
+    /// The edit transaction applied, when the command changed text.
+    /// `None` for movement, selection changes, undo/redo (whose applied
+    /// transaction is handed back through the undo tree) and no-ops.
+    pub transaction: Option<edit::Transaction>,
+    /// Whether the buffer text changed.
+    pub buffer_changed: bool,
+}
+
+/// Which per-selection ranges a text command plans (see
+/// `Editor::planned_span`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanKind {
+    /// Replace each selection (`start..end`): insert, paste, newline.
+    Replace,
+    /// Selection or the char before each cursor: backspace.
+    Backspace,
+    /// Selection or the char after each cursor: delete-forward.
+    DeleteForward,
+}
+
+/// The editor view: buffer + selections + undo + layout, producing
+/// viewport frames via [`Editor::frame`](crate::frame) (see that
+/// module). Construct with [`Editor::new`] or [`Editor::from_text`].
+pub struct Editor {
+    buffer: Buffer,
+    selections: SelectionSet,
+    undo: EditorUndoTree,
+    config: EditorConfig,
+    pub(crate) shaper: MonospaceShaper,
+    pub(crate) cache: LayoutCache,
+    wrap_map: Option<WrapMap<MonospaceWidth>>,
+    /// Text width (points, excluding gutter) the wrap map was built at.
+    wrap_text_width: f32,
+    /// Installed highlight spans, consumed by
+    /// [`Editor::frame`](crate::frame::Editor::frame). Sorted by start
+    /// via `set_highlights`.
+    pub(crate) highlights: Vec<HighlightSpan>,
+    goal_column: Option<usize>,
+    moved_since_edit: bool,
+    started: Instant,
+}
+
+impl Editor {
+    /// Creates an editor over `buffer` with [`EditorConfig::default`]
+    /// and a single cursor at offset 0.
+    pub fn new(buffer: Buffer) -> Self {
+        Self::with_config(buffer, EditorConfig::default())
+    }
+
+    /// Creates an editor over `buffer` with the given config and a
+    /// single cursor at offset 0.
+    pub fn with_config(buffer: Buffer, config: EditorConfig) -> Self {
+        let mut selections = SelectionSet::default();
+        selections.add(Selection::cursor(0));
+        let shaper = MonospaceShaper::new().with_tab_width(config.tab_width);
+        let cache = LayoutCache::with_capacity(config.layout_cache_capacity);
+        Self {
+            undo: UndoTree::with_config(selections.clone(), config.undo),
+            buffer,
+            selections,
+            config,
+            shaper,
+            cache,
+            wrap_map: None,
+            wrap_text_width: 0.0,
+            highlights: Vec::new(),
+            goal_column: None,
+            moved_since_edit: false,
+            started: Instant::now(),
+        }
+    }
+
+    /// Creates an editor holding `text`, cursor at offset 0.
+    ///
+    /// ```
+    /// use kestrel_editor::{Editor, EditorCommand};
+    ///
+    /// let mut editor = Editor::from_text("abc");
+    /// editor.handle(EditorCommand::InsertText("x".to_owned())).unwrap();
+    /// assert_eq!(editor.buffer().text(), "xabc");
+    /// ```
+    pub fn from_text(text: &str) -> Self {
+        Self::new(Buffer::from_text(text))
+    }
+
+    /// The buffer being edited.
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// The current (sorted, merged) selection set. Never empty unless
+    /// the shell explicitly set an empty set.
+    pub fn selections(&self) -> &SelectionSet {
+        &self.selections
+    }
+
+    /// The editor configuration.
+    pub fn config(&self) -> &EditorConfig {
+        &self.config
+    }
+
+    /// The retained undo history (read-only introspection for tests and
+    /// history UI; mutate it only through [`Editor::handle`], which
+    /// keeps buffer and tree in sync).
+    pub fn undo_tree(&self) -> &EditorUndoTree {
+        &self.undo
+    }
+
+    /// Whether [`EditorCommand::Undo`] would do something (a pending
+    /// typing group counts).
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    /// Whether [`EditorCommand::Redo`] would do something.
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
+    /// Commits any pending typing group as one undo step (e.g. on focus
+    /// loss). Returns the new node id when a group was committed.
+    pub fn flush_undo_group(&mut self) -> Option<crate::undo::NodeId> {
+        self.undo.flush_pending()
+    }
+
+    /// A cheap snapshot of the buffer for background consumers
+    /// (highlighting, search, git). See [`Buffer::snapshot`].
+    pub fn snapshot(&self) -> Buffer {
+        self.buffer.snapshot()
+    }
+
+    /// Applies one command: edits at all cursors as a single undoable
+    /// transaction, movement per selection, or undo/redo.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EditError`] only when a text edit's selections are out
+    /// of bounds — unreachable through the editor's own selection
+    /// handling (which clamps), but preserved from the edit layer. On
+    /// error nothing changes.
+    pub fn handle(&mut self, command: EditorCommand) -> Result<HandleOutcome, EditError> {
+        match command {
+            EditorCommand::InsertText(text) => {
+                let groupable = text.chars().count() == 1;
+                let span = self.planned_span(SpanKind::Replace);
+                self.apply_edit(
+                    move |buf, sels| edit::insert_text(buf, sels, &text),
+                    groupable,
+                    span,
+                )
+            }
+            EditorCommand::Paste(text) => {
+                let span = self.planned_span(SpanKind::Replace);
+                self.apply_edit(move |buf, sels| edit::paste(buf, sels, &text), false, span)
+            }
+            EditorCommand::Backspace => {
+                let span = self.planned_span(SpanKind::Backspace);
+                self.apply_edit(edit::backspace, true, span)
+            }
+            EditorCommand::DeleteForward => {
+                let span = self.planned_span(SpanKind::DeleteForward);
+                self.apply_edit(edit::delete_forward, true, span)
+            }
+            EditorCommand::InsertNewline => {
+                let span = self.planned_span(SpanKind::Replace);
+                self.apply_edit(edit::insert_newline, false, span)
+            }
+            EditorCommand::Move(motion) => Ok(self.apply_move(motion)),
+            EditorCommand::Undo => Ok(self.apply_undo()),
+            EditorCommand::Redo => Ok(self.apply_redo()),
+            EditorCommand::SetSelections(set) => {
+                self.selections = self.clamped(set);
+                self.moved_since_edit = true;
+                self.goal_column = None;
+                Ok(HandleOutcome {
+                    selections: self.selections.clone(),
+                    transaction: None,
+                    buffer_changed: false,
+                })
+            }
+        }
+    }
+
+    fn apply_edit<F>(
+        &mut self,
+        op: F,
+        groupable: bool,
+        span: (usize, usize),
+    ) -> Result<HandleOutcome, EditError>
+    where
+        F: FnOnce(&mut Buffer, &SelectionSet) -> Result<edit::EditOutcome, EditError>,
+    {
+        // `span` is the exact pre-edit char range this command will
+        // touch (see planned_span). Its line span tells resync_wrap how
+        // many pre-edit logical lines the splice removes; slack here
+        // would desync the wrap map (e.g. widening past a line end
+        // counts the next line as removed when an insert leaves it
+        // untouched).
+        let (lo, hi) = span;
+        let first_line_pre = self.buffer.line_of_char(lo);
+        let last_line_pre = self.buffer.line_of_char(hi);
+        let removed_lines_pre = last_line_pre + 1 - first_line_pre;
+
+        let outcome = op(&mut self.buffer, &self.selections)?;
+        self.selections = outcome.selections;
+        let transaction = outcome.transaction;
+        let changed = !transaction.is_empty();
+        if changed {
+            let now = self.now_ms();
+            let options = if groupable {
+                if self.moved_since_edit {
+                    RecordOptions::typing_after_jump()
+                } else {
+                    RecordOptions::typing()
+                }
+            } else {
+                RecordOptions::standalone()
+            };
+            let tx_for_tree = transaction.clone();
+            // Recording cannot fail here (no explicit transaction is
+            // ever left open by the editor); ignore the node id.
+            let _ = self.undo.record(
+                tx_for_tree,
+                transaction.selections_before().clone(),
+                transaction.selections_after().clone(),
+                now,
+                options,
+            );
+            self.moved_since_edit = false;
+            self.goal_column = None;
+            self.resync_wrap(
+                first_line_pre,
+                removed_lines_pre,
+                transaction
+                    .inverse_edits()
+                    .last()
+                    .map(|e| e.range.end)
+                    .unwrap_or(hi),
+            );
+        }
+        Ok(HandleOutcome {
+            selections: self.selections.clone(),
+            transaction: if changed { Some(transaction) } else { None },
+            buffer_changed: changed,
+        })
+    }
+
+    /// Exact min/max char offsets the next edit of `kind` will touch,
+    /// mirroring the per-selection ranges the edit layer plans
+    /// (backspace extends a collapsed cursor one char left,
+    /// delete-forward one char right). Used only to locate the wrap
+    /// splice's removed-line count; the edit layer recomputes the
+    /// authoritative ranges itself, and resync derives the inserted
+    /// line count from the transaction's post-edit inverse ranges.
+    /// Exactness matters at line boundaries: an insert at a line end
+    /// must not count the next line as removed, while a
+    /// delete-forward of the newline must.
+    fn planned_span(&self, kind: SpanKind) -> (usize, usize) {
+        let len = self.buffer.len_chars();
+        let (mut lo, mut hi) = (len, 0usize);
+        for sel in self.selections.as_slice() {
+            let range = match kind {
+                SpanKind::Replace => sel.start()..sel.end(),
+                SpanKind::Backspace => {
+                    if sel.start() < sel.end() {
+                        sel.start()..sel.end()
+                    } else if sel.start() > 0 {
+                        sel.start() - 1..sel.start()
+                    } else {
+                        sel.start()..sel.start()
+                    }
+                }
+                SpanKind::DeleteForward => {
+                    if sel.start() < sel.end() {
+                        sel.start()..sel.end()
+                    } else if sel.start() < len {
+                        sel.start()..sel.start() + 1
+                    } else {
+                        sel.start()..sel.start()
+                    }
+                }
+            };
+            lo = lo.min(range.start.min(len));
+            hi = hi.max(range.end.min(len));
+        }
+        if self.selections.is_empty() {
+            (0, 0)
+        } else {
+            (lo, hi)
+        }
+    }
+
+    fn apply_move(&mut self, motion: Motion) -> HandleOutcome {
+        // Movement functions are pure over &str and O(distance) after
+        // one char<->byte conversion from the window start; the editor
+        // passes the whole document (correctness first — the frame
+        // path, not movement, carries the 8 ms budget, and movement
+        // benches cover the line-window case). This allocates the
+        // document text once per move command.
+        let text = self.buffer.text();
+        let incoming_goal = self.goal_column;
+        let mut set = SelectionSet::default();
+        let mut goal = incoming_goal;
+        for sel in self.selections.as_slice() {
+            let (pos, new_goal) = apply_motion(&text, sel.head, motion, incoming_goal);
+            goal = new_goal;
+            set.add(Selection::cursor(pos.min(text.chars().count())));
+        }
+        if set.is_empty() {
+            set.add(Selection::cursor(0));
+        }
+        self.goal_column = goal;
+        self.selections = set;
+        self.moved_since_edit = true;
+        HandleOutcome {
+            selections: self.selections.clone(),
+            transaction: None,
+            buffer_changed: false,
+        }
+    }
+
+    fn apply_undo(&mut self) -> HandleOutcome {
+        match self.undo.undo() {
+            Some(step) => {
+                self.apply_step(&step);
+                HandleOutcome {
+                    selections: self.selections.clone(),
+                    transaction: None,
+                    buffer_changed: true,
+                }
+            }
+            None => HandleOutcome {
+                selections: self.selections.clone(),
+                transaction: None,
+                buffer_changed: false,
+            },
+        }
+    }
+
+    fn apply_redo(&mut self) -> HandleOutcome {
+        match self.undo.redo() {
+            Some(step) => {
+                self.apply_step(&step);
+                HandleOutcome {
+                    selections: self.selections.clone(),
+                    transaction: None,
+                    buffer_changed: true,
+                }
+            }
+            None => HandleOutcome {
+                selections: self.selections.clone(),
+                transaction: None,
+                buffer_changed: false,
+            },
+        }
+    }
+
+    /// Applies an undo-tree step's transactions to the buffer and
+    /// restores its selection. Single-transaction steps (undo/redo)
+    /// resync the wrap map with an exact splice; anything larger falls
+    /// back to re-wrapping the suffix from the first touched line.
+    fn apply_step(&mut self, step: &crate::undo::Step<edit::Transaction, SelectionSet>) {
+        let first_edit = step.edits.first().and_then(|tx| tx.edits().first());
+        let (first_line_pre, removed_lines_pre) = match first_edit {
+            Some(first) => {
+                let lo = first.range.start.min(self.buffer.len_chars());
+                let hi = step
+                    .edits
+                    .last()
+                    .and_then(|tx| tx.edits().last())
+                    .map_or(lo, |e| e.range.end.min(self.buffer.len_chars()));
+                let first_line = self.buffer.line_of_char(lo);
+                let last_line = self.buffer.line_of_char(hi);
+                (first_line, last_line + 1 - first_line)
+            }
+            None => (0, 0),
+        };
+        let single_tx = step.edits.len() == 1;
+        for tx in &step.edits {
+            tx.apply(&mut self.buffer);
+        }
+        self.selections = self.clamped(step.selection.clone());
+        self.moved_since_edit = true;
+        self.goal_column = None;
+        if self.wrap_map.is_some() {
+            if single_tx {
+                let post_end = step
+                    .edits
+                    .first()
+                    .and_then(|tx| tx.inverse_edits().last())
+                    .map_or(0, |e| e.range.end);
+                self.resync_wrap(first_line_pre, removed_lines_pre, post_end);
+            } else {
+                // Multi-transaction jump: re-wrap from the first
+                // touched line to the end of the document.
+                let map_lines = self.wrap_map.as_ref().map_or(0, |m| m.line_count());
+                let removed = map_lines.saturating_sub(first_line_pre);
+                let new_lines = self.collect_lines(first_line_pre, self.buffer.line_count());
+                if let Some(map) = &mut self.wrap_map {
+                    map.apply_edit(
+                        first_line_pre.min(map.line_count()),
+                        removed.min(map.line_count().saturating_sub(first_line_pre)),
+                        new_lines.iter().map(String::as_str),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Splices `removed_lines_pre` pre-edit logical lines starting at
+    /// `first_line_pre` out of the wrap map, replacing them with the
+    /// post-edit lines up to the line containing `post_end_char`.
+    /// No-op when wrapping is off or the map has not been built yet
+    /// (the next frame rebuilds it from the buffer).
+    fn resync_wrap(
+        &mut self,
+        first_line_pre: usize,
+        removed_lines_pre: usize,
+        post_end_char: usize,
+    ) {
+        if self.wrap_map.is_none() {
+            return;
+        }
+        let end_char = post_end_char.min(self.buffer.len_chars());
+        let last_line_post = self.buffer.line_of_char(end_char);
+        let new_lines = self.collect_lines(first_line_pre, last_line_post + 1);
+        if let Some(map) = &mut self.wrap_map {
+            let first = first_line_pre.min(map.line_count());
+            let removed = removed_lines_pre.min(map.line_count() - first);
+            map.apply_edit(first, removed, new_lines.iter().map(String::as_str));
+        }
+    }
+
+    /// Logical lines `first..end` (with terminators; the wrap map
+    /// strips them) as owned strings. Only called for the lines an edit
+    /// touched, plus the cold suffix fallback.
+    pub(crate) fn collect_lines(&self, first: usize, end: usize) -> Vec<String> {
+        let end = end.min(self.buffer.line_count());
+        let first = first.min(end);
+        (first..end).map(|i| self.buffer.line(i)).collect()
+    }
+
+    /// (Re)builds the wrap map at `text_width` points (the viewport
+    /// text width excluding the gutter) if wrapping is enabled and the
+    /// map is missing, stale-width, or line-count-desynced. Called by
+    /// [`Editor::frame`](crate::frame) — this is the only O(document)
+    /// wrap cost, paid on enable/resize, never per keystroke.
+    pub(crate) fn ensure_wrap_map(&mut self, text_width: f32) {
+        if !self.config.wrap_enabled {
+            self.wrap_map = None;
+            return;
+        }
+        let fresh = self.wrap_map.as_ref().is_some_and(|map| {
+            self.wrap_text_width.to_bits() == text_width.to_bits()
+                && map.line_count() == self.buffer.line_count()
+        });
+        if fresh {
+            return;
+        }
+        let char_advance = self.shaper.char_advance(self.config.font_size);
+        let provider = MonospaceWidth::new(
+            f64::from(char_advance),
+            f64::from(self.config.tab_width as f32 * char_advance),
+        );
+        let lines = self.collect_lines(0, self.buffer.line_count());
+        self.wrap_map = Some(WrapMap::new(
+            WrapConfig::new(f64::from(text_width.max(0.0)), provider),
+            lines.iter().map(String::as_str),
+        ));
+        self.wrap_text_width = text_width;
+    }
+
+    /// The wrap map, when wrapping is enabled and built.
+    pub(crate) fn wrap_map(&self) -> Option<&WrapMap<MonospaceWidth>> {
+        self.wrap_map.as_ref()
+    }
+
+    /// Whether soft wrapping is enabled.
+    pub fn wrap_enabled(&self) -> bool {
+        self.config.wrap_enabled
+    }
+
+    /// Enables or disables soft wrapping. Enabling takes effect on the
+    /// next frame (which builds the map at that viewport's width);
+    /// disabling drops the map immediately.
+    pub fn set_wrap_enabled(&mut self, enabled: bool) {
+        self.config.wrap_enabled = enabled;
+        if !enabled {
+            self.wrap_map = None;
+        }
+    }
+
+    /// Current font size in points (sanitized).
+    pub fn font_size(&self) -> f32 {
+        sanitize_font_size(self.config.font_size)
+    }
+
+    /// Sets the font size in points. Non-finite/non-positive values
+    /// sanitize to the default size. The layout cache is keyed by size,
+    /// so entries for the old size simply stop being hit; the wrap map
+    /// is dropped and rebuilt on the next frame.
+    pub fn set_font_size(&mut self, size: f32) {
+        self.config.font_size = sanitize_font_size(size);
+        self.wrap_map = None;
+    }
+
+    /// Lifetime layout-cache counters, for diagnostics and tests
+    /// proving only visible lines are shaped.
+    pub fn layout_cache_stats(&self) -> kestrel_text::layout::CacheStats {
+        self.cache.stats()
+    }
+
+    /// The monospace shaper (frame path only).
+    pub(crate) fn shaper(&self) -> &MonospaceShaper {
+        &self.shaper
+    }
+
+    fn clamped(&self, set: SelectionSet) -> SelectionSet {
+        let len = self.buffer.len_chars();
+        let mut out = SelectionSet::default();
+        for sel in set.as_slice() {
+            out.add(Selection {
+                anchor: sel.anchor.min(len),
+                head: sel.head.min(len),
+            });
+        }
+        out
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movement::Motion;
+
+    fn cursors(editor: &Editor) -> Vec<usize> {
+        editor
+            .selections()
+            .as_slice()
+            .iter()
+            .map(|s| s.head)
+            .collect()
+    }
+
+    #[test]
+    fn insert_at_every_cursor_is_one_undo_step() {
+        let mut editor = Editor::from_text("a b c");
+        editor
+            .handle(EditorCommand::SetSelections({
+                let mut set = SelectionSet::default();
+                for at in [0, 2, 4] {
+                    set.add(Selection::cursor(at));
+                }
+                set
+            }))
+            .unwrap();
+        let outcome = editor
+            .handle(EditorCommand::InsertText("x".to_owned()))
+            .unwrap();
+        assert_eq!(editor.buffer().text(), "xa xb xc");
+        assert!(outcome.buffer_changed);
+        assert_eq!(
+            outcome.transaction.as_ref().unwrap().edits().len(),
+            3,
+            "one edit per cursor, one transaction"
+        );
+        editor.flush_undo_group();
+        assert_eq!(editor.undo_tree().transaction_count(), 1);
+
+        // A single undo reverts all three cursors at once.
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "a b c");
+        assert_eq!(cursors(&editor), vec![0, 2, 4]);
+        assert!(!editor.can_undo());
+        assert!(editor.can_redo());
+
+        editor.handle(EditorCommand::Redo).unwrap();
+        assert_eq!(editor.buffer().text(), "xa xb xc");
+        assert_eq!(cursors(&editor), vec![1, 4, 7]);
+    }
+
+    #[test]
+    fn typing_burst_groups_until_flushed() {
+        let mut editor = Editor::from_text("");
+        for ch in ["a", "b", "c"] {
+            editor
+                .handle(EditorCommand::InsertText(ch.to_owned()))
+                .unwrap();
+        }
+        assert_eq!(editor.buffer().text(), "abc");
+        // Within the group window the burst is one pending group: one
+        // undo reverts all three keystrokes.
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "");
+        assert!(!editor.can_undo());
+
+        // After a flush, each burst is its own step.
+        editor.handle(EditorCommand::Redo).unwrap();
+        editor.flush_undo_group();
+        editor
+            .handle(EditorCommand::InsertText("d".to_owned()))
+            .unwrap();
+        editor.flush_undo_group();
+        assert_eq!(editor.undo_tree().transaction_count(), 2);
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "abc");
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "");
+    }
+
+    #[test]
+    fn paste_and_newline_are_standalone_steps() {
+        let mut editor = Editor::from_text("ab");
+        editor
+            .handle(EditorCommand::SetSelections({
+                let mut set = SelectionSet::default();
+                set.add(Selection::cursor(1));
+                set
+            }))
+            .unwrap();
+        editor
+            .handle(EditorCommand::Paste("XY".to_owned()))
+            .unwrap();
+        editor.handle(EditorCommand::InsertNewline).unwrap();
+        assert_eq!(editor.buffer().text(), "aXY\nb");
+        editor.flush_undo_group();
+        assert_eq!(editor.undo_tree().transaction_count(), 2);
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "aXYb");
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "ab");
+    }
+
+    #[test]
+    fn backspace_and_delete_forward_edit_all_cursors() {
+        let mut editor = Editor::from_text("abcd");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(2));
+        set.add(Selection::cursor(4));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.handle(EditorCommand::Backspace).unwrap();
+        assert_eq!(editor.buffer().text(), "ac");
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "abcd");
+
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(0));
+        set.add(Selection::cursor(3));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.handle(EditorCommand::DeleteForward).unwrap();
+        assert_eq!(editor.buffer().text(), "bc");
+    }
+
+    #[test]
+    fn noop_edits_are_not_recorded() {
+        let mut editor = Editor::from_text("ab");
+        // Cursor at 0: backspace deletes nothing.
+        let outcome = editor.handle(EditorCommand::Backspace).unwrap();
+        assert!(!outcome.buffer_changed);
+        assert!(outcome.transaction.is_none());
+        assert!(!editor.can_undo());
+        assert_eq!(editor.undo_tree().transaction_count(), 0);
+        // Undo/redo at the ends are harmless no-ops.
+        assert!(!editor.handle(EditorCommand::Undo).unwrap().buffer_changed);
+        assert!(!editor.handle(EditorCommand::Redo).unwrap().buffer_changed);
+    }
+
+    #[test]
+    fn movement_moves_heads_collapses_and_keeps_goal() {
+        let mut editor = Editor::from_text("long line here\nx\nanother line");
+        editor
+            .handle(EditorCommand::SetSelections({
+                let mut set = SelectionSet::default();
+                set.add(Selection { anchor: 0, head: 4 });
+                set
+            }))
+            .unwrap();
+        // Right collapses the selection to head+1 grapheme.
+        editor
+            .handle(EditorCommand::Move(Motion::GraphemeRight))
+            .unwrap();
+        assert_eq!(cursors(&editor), vec![5]);
+        // Down preserves goal column 5 (after the move right) across
+        // the short line: line 2 starts at 17, column 5 lands at 22.
+        editor.handle(EditorCommand::Move(Motion::Down)).unwrap();
+        editor.handle(EditorCommand::Move(Motion::Down)).unwrap();
+        assert_eq!(cursors(&editor), vec![22]);
+        // A horizontal motion resets the goal.
+        editor
+            .handle(EditorCommand::Move(Motion::DocumentStart))
+            .unwrap();
+        assert_eq!(cursors(&editor), vec![0]);
+    }
+
+    #[test]
+    fn set_selections_clamps_stale_offsets() {
+        let mut editor = Editor::from_text("abc");
+        let mut set = SelectionSet::default();
+        set.add(Selection {
+            anchor: 999,
+            head: 500,
+        });
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        assert_eq!(cursors(&editor), vec![3]);
+        assert_eq!(editor.selections().as_slice()[0].anchor, 3);
+    }
+
+    #[test]
+    fn undo_after_movement_restores_pre_edit_selections() {
+        let mut editor = Editor::from_text("hello");
+        editor
+            .handle(EditorCommand::InsertText("x".to_owned()))
+            .unwrap();
+        assert_eq!(cursors(&editor), vec![1]);
+        editor
+            .handle(EditorCommand::Move(Motion::DocumentEnd))
+            .unwrap();
+        assert_eq!(cursors(&editor), vec![6]);
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "hello");
+        assert_eq!(cursors(&editor), vec![0]);
+    }
+
+    #[test]
+    fn edit_after_undo_branches_instead_of_losing_redo() {
+        let mut editor = Editor::from_text("");
+        editor.handle(EditorCommand::Paste("a".to_owned())).unwrap();
+        editor.handle(EditorCommand::Undo).unwrap();
+        editor.handle(EditorCommand::Paste("b".to_owned())).unwrap();
+        // Both branches retained; redo follows the newest.
+        assert_eq!(editor.undo_tree().transaction_count(), 2);
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "");
+        editor.handle(EditorCommand::Redo).unwrap();
+        assert_eq!(editor.buffer().text(), "b");
+    }
+
+    #[test]
+    fn snapshot_is_independent_and_cheap() {
+        let mut editor = Editor::from_text("abc");
+        for _ in 0..10 {
+            let at = editor.buffer().len_chars();
+            let mut set = SelectionSet::default();
+            set.add(Selection::cursor(at));
+            editor.handle(EditorCommand::SetSelections(set)).unwrap();
+            editor
+                .handle(EditorCommand::InsertText("x".to_owned()))
+                .unwrap();
+        }
+        let snap = editor.snapshot();
+        assert_eq!(snap.edit_log_len(), 0);
+        assert_eq!(snap.text(), editor.buffer().text());
+        editor
+            .handle(EditorCommand::InsertText("y".to_owned()))
+            .unwrap();
+        assert_ne!(snap.text(), editor.buffer().text());
+    }
+}
