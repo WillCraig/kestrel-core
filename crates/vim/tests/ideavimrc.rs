@@ -919,3 +919,243 @@ fn user_config_overrides_shipped_leader() {
     assert_eq!(commands(&fx), vec!["vim.clearSearchHighlight"]);
     assert_eq!(s.mappings().leader(), &[Key::Char(',')][..]);
 }
+
+#[test]
+fn insert_ctrl_r_inserts_register_and_ctrl_o_runs_one_normal_command() {
+    // Issue #518: both keys used to fall through to literal text.
+
+    // <C-r>0 inserts the numbered yank register, inserts nothing else.
+    let mut s = shipped("hello world");
+    s.feed("yiw");
+    s.feed("A");
+    let fx = s.feed("<C-r>0");
+    assert_eq!(s.text(), "hello worldhello");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert!(fx.is_empty(), "consumed keys emit no UnconsumedKey: {fx:?}");
+    s.feed("<Esc>");
+
+    // <C-r>" inserts the unnamed register; named registers work too.
+    let mut s = shipped("alpha beta");
+    s.feed("\"ayiw");
+    s.feed("A");
+    s.feed("<C-r>a");
+    assert_eq!(s.text(), "alpha betaalpha");
+
+    // Linewise register inserts the line plus its newline verbatim.
+    let mut s = shipped("first\nsecond");
+    s.feed("yy");
+    s.feed("G");
+    s.feed("A");
+    s.feed("<C-r>0");
+    assert_eq!(s.text(), "first\nsecondfirst\n");
+
+    // Unknown register names insert nothing (and are consumed).
+    let mut s = shipped("abc");
+    s.feed("i");
+    let fx = s.feed("<C-r>~");
+    assert_eq!(s.text(), "abc");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert!(fx.is_empty(), "{fx:?}");
+    s.feed("<Esc>");
+
+    // <C-r> followed by <Esc> just leaves Insert, inserting nothing.
+    let mut s = shipped("abc");
+    s.feed("i");
+    s.feed("<C-r><Esc>");
+    assert_eq!(s.text(), "abc");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // <C-o> runs one Normal motion, then Insert resumes: no literal
+    // motion characters land in the buffer.
+    let mut s = shipped("hello world");
+    s.feed("i");
+    s.feed("<C-o>w");
+    assert_eq!(s.mode(), Mode::Insert, "<C-o>w resumes Insert");
+    assert_eq!(s.text(), "hello world", "the w was a motion, not text");
+    assert_eq!(s.cursor(), 6);
+    s.feed("X");
+    s.feed("<Esc>");
+    assert_eq!(s.text(), "hello Xworld");
+
+    // <C-o> with an operator: <C-o>dw deletes a word, resumes Insert.
+    let mut s = shipped("one two three");
+    s.feed("i");
+    s.feed("<C-o>dw");
+    assert_eq!(s.text(), "two three");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("X<Esc>");
+    assert_eq!(s.text(), "Xtwo three");
+
+    // <C-o>gg jumps to the top and resumes Insert.
+    let mut s = shipped("l1\nl2\nl3");
+    s.feed("G");
+    s.feed("i");
+    s.feed("<C-o>gg");
+    assert_eq!(s.cursor(), 0);
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("X<Esc>");
+    assert_eq!(s.text(), "Xl1\nl2\nl3");
+
+    // A <C-o> command that enters Insert itself (i) consumes the
+    // <C-o>: the next key is typed text, not another Normal motion.
+    let mut s = shipped("abc def");
+    s.feed("i");
+    s.feed("<C-o>");
+    assert_eq!(s.mode(), crate::Mode::Normal);
+    s.feed("i");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("w<Esc>");
+    assert_eq!(s.text(), "wabc def");
+
+    // <C-o><Esc> returns to Insert without side effects.
+    let mut s = shipped("abc");
+    s.feed("i");
+    s.feed("<C-o><Esc>");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert_eq!(s.text(), "abc");
+    s.feed("<Esc>");
+
+    // Undo: the <C-o> edit joins the surrounding insert session's
+    // undo unit (typing + <C-o>dw + typing undoes together).
+    let mut s = shipped("one two");
+    s.feed("i");
+    s.feed("X");
+    s.feed("<C-o>dw");
+    s.feed("Y<Esc>");
+    assert_eq!(s.text(), "XYtwo");
+    s.feed("u");
+    assert_eq!(s.text(), "one two");
+}
+
+#[test]
+fn ctrl_a_ctrl_x_increment_decrement_numbers() {
+    // Issue #517: <C-a>/<C-x> were silent no-ops.
+    let mut s = shipped("x = 41 + 1");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "x = 42 + 1");
+    assert_eq!(s.cursor(), 4, "cursor parks on the number");
+    s.feed("3<C-x>");
+    assert_eq!(s.text(), "x = 39 + 1", "count before the key applies");
+    s.feed("u");
+    assert_eq!(s.text(), "x = 42 + 1", "one undo step per invocation");
+
+    // Number after the cursor on the same line is found.
+    let mut s = shipped("n = 7");
+    s.set_cursor(0);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "n = 8");
+
+    // No number on the line: text untouched.
+    let mut s = shipped("no digits here");
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "no digits here");
+
+    // Crossing zero, negatives, and width preservation.
+    let mut s = shipped("v = 5");
+    s.set_cursor(4);
+    s.feed("<C-x>");
+    assert_eq!(s.text(), "v = 4");
+    s.feed("9<C-x>");
+    assert_eq!(s.text(), "v = -5");
+    let mut s = shipped("v = 099");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "v = 100");
+    let mut s = shipped("v = -5");
+    s.set_cursor(5);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "v = -4", "cursor on the digit keeps the sign");
+    let mut s = shipped("v = 123");
+    s.set_cursor(5);
+    s.feed("<C-a>");
+    assert_eq!(
+        s.text(),
+        "v = 124",
+        "cursor mid-number edits the whole number"
+    );
+    let mut s = shipped("v = 3-5");
+    s.set_cursor(6);
+    s.feed("<C-a>");
+    assert_eq!(
+        s.text(),
+        "v = 3-6",
+        "a digit before '-' means subtraction, not a sign"
+    );
+
+    // Hex (prefix + case + width) and octal (leading zero).
+    let mut s = shipped("m = 0x0f");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "m = 0x10");
+    let mut s = shipped("m = 0XAB");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "m = 0XAC");
+    let mut s = shipped("m = 010");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "m = 011", "leading-zero stays octal");
+    s.feed("<C-x>");
+    assert_eq!(s.text(), "m = 010");
+    s.feed("8<C-a>");
+    assert_eq!(s.text(), "m = 020");
+
+    // Visual: every selected line's first number moves together,
+    // as one undo step, and Visual is exited.
+    let mut s = shipped("a = 1\nb = 2\nc = 3");
+    s.feed("Vj");
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "a = 2\nb = 3\nc = 3");
+    assert_eq!(s.mode(), Mode::Normal);
+    s.feed("u");
+    assert_eq!(s.text(), "a = 1\nb = 2\nc = 3");
+
+    // Dot-repeat reapplies at the next number.
+    let mut s = shipped("x = 10\ny = 20");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    s.feed("j.");
+}
+
+#[test]
+fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
+    // Issue #516: with `set mini-ai` shipped, `ib`/`ab` mean any
+    // bracket, but the classic `iB`/`aB` must remain the brace
+    // objects (they silently cancelled before).
+    let mut s = shipped("a { b c } d");
+    s.set_cursor(5);
+    s.feed("ciB");
+    assert_eq!(s.text(), "a {} d", "ciB clears the brace interior");
+    s.feed("x<Esc>");
+    assert_eq!(s.text(), "a {x} d");
+
+    let mut s = shipped("a { b c } d");
+    s.set_cursor(5);
+    s.feed("daB");
+    assert_eq!(s.text(), "a  d", "daB removes braces too");
+
+    let mut s = shipped("f(a, {b, c}) g");
+    s.set_cursor(8);
+    s.feed("diB");
+    assert_eq!(s.text(), "f(a, {}) g", "iB is braces, not any-bracket");
+
+    // Visual form selects the brace interior, in both mini-ai modes.
+    let mut s = shipped("a { b c } d");
+    s.set_cursor(5);
+    s.feed("viB");
+    assert_eq!(s.visual_selections(), vec![3..8]);
+
+    let mut s = VimState::new("a { b c } d");
+    s.set_cursor(5);
+    s.feed("diB");
+    assert_eq!(s.text(), "a {} d", "iB works with mini-ai off too");
+
+    // Dot-repeat of a brace-object change replays as i{.
+    let mut s = shipped("{a} {b} {c}");
+    s.set_cursor(1);
+    s.feed("ciBX<Esc>");
+    s.set_cursor(5);
+    s.feed(".");
+    assert_eq!(s.text(), "{X} {X} {c}");
+}

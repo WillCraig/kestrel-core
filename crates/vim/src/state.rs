@@ -57,6 +57,10 @@
 
 use crate::commentary::{toggle_comment, CommentString};
 use crate::config::{Diagnostic, VimConfig};
+use crate::easymotion::{
+    candidates as easymotion_candidates, valid_target as easymotion_valid_target, EasymotionBegin,
+    EasymotionCandidate, EasymotionKind,
+};
 use crate::ex::{execute_ex, parse_ex, AddressRange, ExCommand, ExContext, ExEffect};
 use crate::keymap_vim::{
     action_to_command, Mapping, MappingTable, RhsToken, SCOPE_INSERT, SCOPE_NORMAL, SCOPE_OPERATOR,
@@ -375,6 +379,9 @@ struct PendingFind {
     kind: FindOf,
     op: Option<OpCtx>,
     motion_count: Option<usize>,
+    /// Plug-origin `(easymotion-f)` jump (#473): completion offers
+    /// labels instead of landing first-match when labels are active.
+    easymotion: bool,
 }
 
 /// Pending mark jump (`'a` / `` `a `` typed, name still to come).
@@ -394,6 +401,9 @@ struct PendingSneak {
     buf: String,
     op: Option<OpCtx>,
     motion_count: Option<usize>,
+    /// Plug-origin `(easymotion-s)` jump (#473): completion offers
+    /// labels instead of landing first-match when labels are active.
+    easymotion: bool,
 }
 
 /// The last completed sneak jump, for `;`/`,` repeat (#209).
@@ -401,6 +411,23 @@ struct PendingSneak {
 struct LastSneak {
     backward: bool,
     target: String,
+}
+
+/// A pending easymotion label choice (issue #473): every match of
+/// `target` ahead of the cursor carries a label and the next
+/// keypress(es) resolve one. `op` is the operator captured when the
+/// session began (`d<Plug>(easymotion-s)…`), if any; `body_after`
+/// is the dot-repeat motion body skeleton (e.g. `saa`) with the
+/// typed label appended at resolution.
+#[derive(Debug, Clone)]
+struct PendingEasymotion {
+    kind: EasymotionKind,
+    target: String,
+    candidates: Vec<EasymotionCandidate>,
+    /// Label prefix typed so far (two-char labels narrow stepwise).
+    typed: String,
+    op: Option<OpCtx>,
+    body_after: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -509,6 +536,12 @@ pub struct VimState {
     sneak_enabled: bool,
     pending_sneak: Option<PendingSneak>,
     last_sneak: Option<LastSneak>,
+    /// Easymotion label overlay opt-in (#473): when on, a typed
+    /// forward sneak gesture labels every match instead of landing
+    /// on the first. API-level only — the `set easymotion` option
+    /// belongs to the #460 plug-mapping work.
+    easymotion_overlay: bool,
+    pending_easymotion: Option<PendingEasymotion>,
     pending_search: Option<SearchInput>,
     pending_ex: Option<String>,
     /// The pending ex prompt was opened from Visual (`'<,'>`
@@ -525,6 +558,14 @@ pub struct VimState {
     pending_register_name: bool,
     pending_macro: Option<MacroKind>,
     pending_replace: bool,
+    /// Insert `<C-r>` typed, awaiting the register-name key (#518).
+    pending_insert_register: bool,
+    /// Insert `<C-o>` typed: the next Normal command runs, then
+    /// Insert resumes (#518).
+    insert_normal_once: bool,
+    /// Set on the `<C-o>` key itself so the resume check cannot fire
+    /// before any Normal command has run (#518).
+    ctrl_o_fresh: bool,
     insert_session: Option<InsertSession>,
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
@@ -682,6 +723,8 @@ impl VimState {
             sneak_enabled: false,
             pending_sneak: None,
             last_sneak: None,
+            easymotion_overlay: false,
+            pending_easymotion: None,
             pending_search: None,
             pending_ex: None,
             pending_ex_from_visual: false,
@@ -690,6 +733,9 @@ impl VimState {
             pending_register_name: false,
             pending_macro: None,
             pending_replace: false,
+            pending_insert_register: false,
+            insert_normal_once: false,
+            ctrl_o_fresh: false,
             insert_session: None,
             last_change: None,
             last_substitute: None,
@@ -813,6 +859,7 @@ impl VimState {
         self.pending_find = None;
         self.pending_textobj = None;
         self.pending_sneak = None;
+        self.pending_easymotion = None;
         self.pending_search = None;
         self.pending_ex = None;
         self.pending_ex_from_visual = false;
@@ -938,6 +985,210 @@ impl VimState {
     /// Whether the sneak motion currently owns `s`/`S`.
     pub fn sneak_enabled(&self) -> bool {
         self.sneak_enabled
+    }
+
+    /// Opts in/out of the easymotion label overlay (#473): when on,
+    /// a typed forward sneak gesture (`s{aa}`, sneak enabled)
+    /// labels every match and waits for a label keypress instead of
+    /// landing on the first match. Backward sneak, sneak repeats
+    /// (`;`/`,`), and surround (`ys…s`) keep first-match semantics,
+    /// and counts are superseded by the labels. This API opt-in
+    /// also labels `<Plug>(easymotion-…)` jumps; `set easymotion`
+    /// (#460) activates plug-jump labels on its own. Turning it
+    /// off drops any pending label session.
+    pub fn set_easymotion_overlay(&mut self, on: bool) {
+        self.easymotion_overlay = on;
+        if !on {
+            self.pending_easymotion = None;
+        }
+    }
+
+    /// Whether the easymotion label overlay is opted in (#473).
+    pub fn easymotion_overlay_enabled(&self) -> bool {
+        self.easymotion_overlay
+    }
+
+    /// Whether a completed jump offers easymotion labels (#473):
+    /// the API overlay opt-in labels typed sneak jumps and
+    /// `<Plug>(easymotion-…)` jumps alike; `set easymotion`
+    /// additionally activates labels for plug-origin jumps. With
+    /// neither, plug jumps keep the #460 first-match landing.
+    fn easymotion_labels_active(&self, plug_origin: bool) -> bool {
+        self.easymotion_overlay || (plug_origin && self.options.easymotion)
+    }
+
+    /// Whether an easymotion label choice is pending (the shell
+    /// should draw [`Self::easymotion_labels`] and route the next
+    /// keypress as a label).
+    pub fn easymotion_pending(&self) -> bool {
+        self.pending_easymotion.is_some()
+    }
+
+    /// The currently offered easymotion labels (empty when no
+    /// session is pending), narrowed by any label prefix already
+    /// typed. Offsets are char offsets for the shell overlay.
+    pub fn easymotion_labels(&self) -> Vec<EasymotionCandidate> {
+        match &self.pending_easymotion {
+            Some(session) => session
+                .candidates
+                .iter()
+                .filter(|c| c.label.starts_with(&session.typed))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Begins an easymotion label session for `target` ahead of the
+    /// cursor (#473) — the entry point the `(easymotion-s)` /
+    /// `(easymotion-f)` plug routing (and the C API) call once the
+    /// target characters are known. A pending operator
+    /// (`pending_operator`, e.g. after feeding `d`) is captured and
+    /// applied to the resolved candidate; typed counts are dropped
+    /// in favour of the labels. With several matches the session
+    /// pends for a label keypress ([`EasymotionBegin::Pending`]);
+    /// with exactly one the jump/operator runs immediately
+    /// ([`EasymotionBegin::Jumped`]); with none (or an invalid
+    /// target length, which changes nothing) it is
+    /// [`EasymotionBegin::NoMatch`].
+    pub fn begin_easymotion(&mut self, kind: EasymotionKind, target: &str) -> EasymotionBegin {
+        if !easymotion_valid_target(kind, target) {
+            return EasymotionBegin::NoMatch;
+        }
+        let op = self.pending_operator.take();
+        let body_after = match kind {
+            EasymotionKind::TwoChar => format!("s{target}"),
+            EasymotionKind::OneChar => format!("f{target}"),
+        };
+        self.begin_easymotion_inner(kind, target, op, body_after)
+    }
+
+    /// Shared session start for [`Self::begin_easymotion`] and the
+    /// typed-sneak overlay hook in `complete_sneak`.
+    fn begin_easymotion_inner(
+        &mut self,
+        kind: EasymotionKind,
+        target: &str,
+        op: Option<OpCtx>,
+        body_after: String,
+    ) -> EasymotionBegin {
+        self.cancel_pending_counts();
+        let candidates = easymotion_candidates(&self.text, self.cursor, target, kind);
+        match candidates.len() {
+            0 => EasymotionBegin::NoMatch,
+            1 => {
+                let offset = candidates[0].offset;
+                self.resolve_easymotion(kind, target, offset, "", op, &body_after);
+                EasymotionBegin::Jumped
+            }
+            _ => {
+                self.pending_easymotion = Some(PendingEasymotion {
+                    kind,
+                    target: target.to_string(),
+                    candidates,
+                    typed: String::new(),
+                    op,
+                    body_after,
+                });
+                EasymotionBegin::Pending
+            }
+        }
+    }
+
+    /// Lands (or operates to) the chosen candidate. Operator ranges
+    /// mirror the sneak/find motions: forward and inclusive of the
+    /// whole target (both chars for `s`, the char for `f`). A
+    /// two-char resolution records the jump for `;` repeat exactly
+    /// like a sneak landing (#473); one-char leaves find repeat
+    /// untouched.
+    fn resolve_easymotion(
+        &mut self,
+        kind: EasymotionKind,
+        target: &str,
+        offset: usize,
+        typed_label: &str,
+        op: Option<OpCtx>,
+        body_after: &str,
+    ) {
+        if kind == EasymotionKind::TwoChar {
+            self.last_sneak = Some(LastSneak {
+                backward: false,
+                target: target.to_string(),
+            });
+        }
+        if let Some(op_ctx) = op {
+            let chars_len = self.text.chars().count();
+            let range = OpRange {
+                start: self.cursor,
+                end: (offset + target.chars().count()).min(chars_len),
+                kind: RangeKind::Charwise,
+            };
+            let body = format!("{}{}{}", op_ctx.op.keys(), body_after, typed_label);
+            self.execute_operator(
+                op_ctx.op,
+                range,
+                op_ctx.register,
+                DotParts {
+                    prefix: op_ctx.prefix_keys.clone(),
+                    count: op_ctx.op_count,
+                    body_after: body,
+                },
+            );
+            return;
+        }
+        self.cursor = offset;
+        self.sync_goal();
+    }
+
+    /// Consumes label keypresses while an easymotion session is
+    /// pending (#473): a label character narrows/resolves, `<Esc>`
+    /// cancels back to the pre-gesture state, and anything else
+    /// (including an unknown label) cancels and swallows the key —
+    /// the cursor and any captured operator simply drop.
+    fn dispatch_easymotion_input(&mut self, key: Key) {
+        let mut session = self.pending_easymotion.take().unwrap();
+        match key {
+            Key::Esc | Key::Ctrl('c') => {
+                self.cancel_pending_counts();
+            }
+            Key::Char(c) => {
+                session.typed.push(c);
+                let narrowed: Vec<EasymotionCandidate> = session
+                    .candidates
+                    .iter()
+                    .filter(|cand| cand.label.starts_with(&session.typed))
+                    .cloned()
+                    .collect();
+                if narrowed.is_empty() {
+                    self.cancel_pending_counts();
+                    return;
+                }
+                if narrowed.len() == 1 && narrowed[0].label == session.typed {
+                    let candidate = narrowed.into_iter().next().unwrap();
+                    let PendingEasymotion {
+                        kind,
+                        target,
+                        typed,
+                        op,
+                        body_after,
+                        ..
+                    } = session;
+                    self.resolve_easymotion(
+                        kind,
+                        &target,
+                        candidate.offset,
+                        &typed,
+                        op,
+                        &body_after,
+                    );
+                    return;
+                }
+                self.pending_easymotion = Some(session);
+            }
+            _ => {
+                self.cancel_pending_counts();
+            }
+        }
     }
 
     /// Whether `set easymotion` is in force (#460). The option is
@@ -1298,6 +1549,52 @@ impl VimState {
         std::mem::take(&mut self.effects)
     }
 
+    /// Insert `<C-o>` (#518): once the single Normal command it
+    /// started has completed (nothing pending, still Normal mode), resume
+    /// Insert. A command that itself entered Insert/Visual consumes
+    /// the `<C-o>` instead. Runs at the end of each top-level key
+    /// (`feed_keys` batches bypass `feed_key`), but not while a
+    /// mapping/macro/dot expansion is replaying keys recursively,
+    /// so an expansion cannot resume Insert mid-sequence.
+    fn maybe_resume_insert_after_ctrl_o(&mut self) {
+        if !self.insert_normal_once
+            || self.mapping_depth > 0
+            || self.macro_depth > 0
+            || self.dot_depth > 0
+        {
+            return;
+        }
+        if self.ctrl_o_fresh {
+            self.ctrl_o_fresh = false;
+            return;
+        }
+        if self.mode != crate::Mode::Normal {
+            self.insert_normal_once = false;
+            return;
+        }
+        let busy = self.pending_operator.is_some()
+            || self.pending_plugin_op.is_some()
+            || self.pending_surround.is_some()
+            || self.pending_sneak.is_some()
+            || self.pending_replace
+            || self.pending_ctrl_w
+            || self.pending_z
+            || self.pending_gs
+            || self.pending_g
+            || self.pending_register_name
+            || self.pending_macro.is_some()
+            || self.pending_find.is_some()
+            || self.pending_textobj.is_some()
+            || self.pending_search.is_some()
+            || self.pending_ex.is_some()
+            || self.count.is_some()
+            || !self.mapping_buffer.is_empty();
+        if !busy {
+            self.insert_normal_once = false;
+            self.mode = crate::Mode::Insert;
+        }
+    }
+
     /// Feeds one key as of `at_ms` on the fake clock.
     pub fn feed_key_at(&mut self, key: Key, at_ms: u64) -> Vec<VimEffect> {
         self.now_ms = at_ms;
@@ -1338,6 +1635,7 @@ impl VimState {
             }
         }
         self.feed_mapped(key);
+        self.maybe_resume_insert_after_ctrl_o();
     }
 
     /// Whether mappings must not intercept this key: data-entry
@@ -1349,6 +1647,7 @@ impl VimState {
             || self.pending_ex.is_some()
             || self.pending_macro.is_some()
             || self.pending_register_name
+            || self.pending_easymotion.is_some()
             || self.pending_find.is_some()
             || self.pending_textobj.is_some()
             || self.pending_replace
@@ -1358,6 +1657,7 @@ impl VimState {
             || self.pending_ctrl_w
             || self.pending_z
             || self.pending_gs
+            || self.pending_insert_register
             || self
                 .insert_session
                 .as_ref()
@@ -1573,12 +1873,13 @@ impl VimState {
                 self.pending_surround = Some(SurroundPending::ChangeOld);
             }
             // Easymotion entry points (#460): resolve through the
-            // existing pending-sneak / pending-find machinery
-            // (first-match landing, like sneak; the label overlay
-            // is a separate open item). Unlike the surround plugs
-            // these are not gated on `set easymotion`: mapping a
-            // `<Plug>` is itself the opt-in, and the option is
-            // accepted/stored for configs that set it. A pending
+            // existing pending-sneak / pending-find machinery.
+            // Completion labels every match instead of landing
+            // first-match when labels are active (`set easymotion`
+            // or the API overlay, #473); otherwise first-match
+            // landing, like sneak. Unlike the surround plugs
+            // resolution itself is not gated on `set easymotion`:
+            // mapping a `<Plug>` is itself the opt-in. A pending
             // surround operator keeps its pending state instead.
             "(easymotion-s)" => {
                 if self.pending_operator_surround_active() {
@@ -1593,6 +1894,7 @@ impl VimState {
                         buf: String::new(),
                         op,
                         motion_count,
+                        easymotion: true,
                     });
                 }
             }
@@ -1608,6 +1910,7 @@ impl VimState {
                         kind: FindOf::ToNext,
                         op,
                         motion_count,
+                        easymotion: true,
                     });
                 }
             }
@@ -1696,6 +1999,12 @@ impl VimState {
         }
         if self.pending_sneak.is_some() {
             self.dispatch_sneak_input(key);
+            return;
+        }
+        // Easymotion label choice (#473): label characters are data,
+        // like find/sneak target chars — mappings must not see them.
+        if self.pending_easymotion.is_some() {
+            self.dispatch_easymotion_input(key);
             return;
         }
         // Arrow/Home/End keys are motions outside Insert: in Normal
@@ -2446,6 +2755,7 @@ impl VimState {
                         kind,
                         op: None,
                         motion_count: self.count.take(),
+                        easymotion: false,
                     });
                 }
                 Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
@@ -2951,6 +3261,22 @@ impl VimState {
     // -- insert / replace ------------------------------------------------
 
     fn dispatch_insert(&mut self, key: Key) {
+        // `<C-r>{reg}` (#518): the key after `<C-r>` names the register
+        // literally (mappings bypassed, see `mapping_bypass`).
+        if self.pending_insert_register {
+            self.pending_insert_register = false;
+            match key {
+                Key::Char(c) => {
+                    self.insert_register_text(c);
+                    return;
+                }
+                Key::Esc | Key::Ctrl('c') => {
+                    self.leave_insert();
+                    return;
+                }
+                _ => return,
+            }
+        }
         match key {
             Key::Esc | Key::Ctrl('c') => self.leave_insert(),
             Key::Enter => {
@@ -2967,6 +3293,24 @@ impl VimState {
             Key::Ctrl('h') => self.insert_backspace(key),
             Key::Ctrl('w') => self.insert_delete_word_before(key),
             Key::Ctrl('u') => self.insert_delete_to_line_start(key),
+            // `<C-r>{reg}` (#518): insert a register's contents.
+            Key::Ctrl('r') => {
+                self.pending_insert_register = true;
+            }
+            // `<C-o>` (#518): run one Normal command, then resume
+            // Insert (see `maybe_resume_insert_after_ctrl_o`). Block
+            // insert sessions keep the #352 unconsumed behaviour.
+            Key::Ctrl('o')
+                if self.mode == crate::Mode::Insert
+                    && !self
+                        .insert_session
+                        .as_ref()
+                        .is_some_and(|s| s.block.is_some()) =>
+            {
+                self.insert_normal_once = true;
+                self.ctrl_o_fresh = true;
+                self.mode = crate::Mode::Normal;
+            }
             Key::Ctrl(c) => {
                 // Not core-inserted (completion keys the shell owns,
                 // `<C-^>`, …): surface the key instead of silently
@@ -3072,6 +3416,32 @@ impl VimState {
             self.cursor = start;
         }
         self.note_insert_key(key);
+    }
+
+    /// `<C-r>{reg}` in Insert (#518): insert the named register's
+    /// contents at the cursor. Linewise contents gain their trailing
+    /// newline (Vim inserts the stored lines verbatim); blockwise
+    /// rows insert verbatim separated by newlines. Unknown register
+    /// names and empty registers insert nothing. The inserted text
+    /// flows through `insert_char`, so block-insert sessions collect
+    /// it and dot-repeat replays the inserted text.
+    fn insert_register_text(&mut self, name: char) {
+        let Some(reg) = RegisterName::from_char(name) else {
+            return;
+        };
+        let Some(content) = self.registers.get(reg) else {
+            return;
+        };
+        let mut text = content.text.clone();
+        if content.kind == crate::register::RegisterKind::Linewise
+            && !text.is_empty()
+            && !text.ends_with('\n')
+        {
+            text.push('\n');
+        }
+        for ch in text.chars() {
+            self.insert_char(ch, Key::Char(ch));
+        }
     }
 
     /// Arrow/Home/End cursor movement in Insert/Replace: moves the
@@ -3377,18 +3747,34 @@ impl VimState {
         if let Some(find) = self.pending_find.take() {
             match key {
                 Key::Char(c) => {
-                    let motion = match find.kind {
-                        FindOf::ToNext => Motion::FindChar(c),
-                        FindOf::ToPrev => Motion::FindCharBackward(c),
-                        FindOf::TillNext => Motion::TillChar(c),
-                        FindOf::TillPrev => Motion::TillCharBackward(c),
-                    };
-                    let spec = MotionSpec {
-                        motion,
-                        count: find.motion_count.and_then(NonZeroUsize::new),
-                    };
-                    self.pending_operator = find.op;
-                    self.complete_motion(spec);
+                    // Easymotion-f plug jump (#473): offer labels
+                    // instead of landing on the first match when
+                    // labels are active.
+                    if find.easymotion
+                        && matches!(find.kind, FindOf::ToNext)
+                        && self.easymotion_labels_active(true)
+                    {
+                        let target = c.to_string();
+                        self.begin_easymotion_inner(
+                            EasymotionKind::OneChar,
+                            &target,
+                            find.op,
+                            format!("f{target}"),
+                        );
+                    } else {
+                        let motion = match find.kind {
+                            FindOf::ToNext => Motion::FindChar(c),
+                            FindOf::ToPrev => Motion::FindCharBackward(c),
+                            FindOf::TillNext => Motion::TillChar(c),
+                            FindOf::TillPrev => Motion::TillCharBackward(c),
+                        };
+                        let spec = MotionSpec {
+                            motion,
+                            count: find.motion_count.and_then(NonZeroUsize::new),
+                        };
+                        self.pending_operator = find.op;
+                        self.complete_motion(spec);
+                    }
                 }
                 Key::Esc | Key::Ctrl('c') => {
                     self.cancel_pending();
@@ -3491,6 +3877,8 @@ impl VimState {
                 self.count = None;
                 self.do_redo();
             }
+            Key::Ctrl('a') => self.do_add_subtract(1),
+            Key::Ctrl('x') => self.do_add_subtract(-1),
             Key::Ctrl('d') => self.do_page(true),
             Key::Ctrl('u') => self.do_page(false),
             Key::Ctrl('f') => self.do_page_full(true),
@@ -3523,6 +3911,7 @@ impl VimState {
                 buf: String::new(),
                 op: None,
                 motion_count: self.count.take(),
+                easymotion: false,
             });
             return;
         }
@@ -3571,6 +3960,7 @@ impl VimState {
                     kind,
                     op: None,
                     motion_count: self.count.take(),
+                    easymotion: false,
                 });
             }
             'd' | 'c' | 'y' | '>' | '<' | '=' | '~' => {
@@ -3831,6 +4221,7 @@ impl VimState {
                     kind,
                     op,
                     motion_count: self.count.take(),
+                    easymotion: false,
                 });
             }
             Key::Char('i') | Key::Char('a') => {
@@ -3883,6 +4274,7 @@ impl VimState {
                     buf: String::new(),
                     op,
                     motion_count: self.count.take(),
+                    easymotion: false,
                 });
             }
             Key::Char(c) if (c == ';' || c == ',') && self.last_sneak.is_some() => {
@@ -3974,17 +4366,33 @@ impl VimState {
         if let Some(find) = self.pending_find.take() {
             match key {
                 Key::Char(c) => {
-                    let motion = match find.kind {
-                        FindOf::ToNext => Motion::FindChar(c),
-                        FindOf::ToPrev => Motion::FindCharBackward(c),
-                        FindOf::TillNext => Motion::TillChar(c),
-                        FindOf::TillPrev => Motion::TillCharBackward(c),
-                    };
-                    let spec = MotionSpec {
-                        motion,
-                        count: find.motion_count.and_then(NonZeroUsize::new),
-                    };
-                    self.complete_motion(spec);
+                    // Easymotion-f plug jump (#473): offer labels
+                    // instead of landing on the first match when
+                    // labels are active.
+                    if find.easymotion
+                        && matches!(find.kind, FindOf::ToNext)
+                        && self.easymotion_labels_active(true)
+                    {
+                        let target = c.to_string();
+                        self.begin_easymotion_inner(
+                            EasymotionKind::OneChar,
+                            &target,
+                            find.op,
+                            format!("f{target}"),
+                        );
+                    } else {
+                        let motion = match find.kind {
+                            FindOf::ToNext => Motion::FindChar(c),
+                            FindOf::ToPrev => Motion::FindCharBackward(c),
+                            FindOf::TillNext => Motion::TillChar(c),
+                            FindOf::TillPrev => Motion::TillCharBackward(c),
+                        };
+                        let spec = MotionSpec {
+                            motion,
+                            count: find.motion_count.and_then(NonZeroUsize::new),
+                        };
+                        self.complete_motion(spec);
+                    }
                 }
                 _ => self.cancel_visual_pending(),
             }
@@ -4124,6 +4532,8 @@ impl VimState {
                     self.mode = select_mode_of(v.kind);
                 }
             }
+            Key::Ctrl('a') => self.do_add_subtract(1),
+            Key::Ctrl('x') => self.do_add_subtract(-1),
             Key::Alt(c) => self.do_move_line_key(c),
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
@@ -4188,6 +4598,7 @@ impl VimState {
                     buf: String::new(),
                     op: None,
                     motion_count: self.count.take(),
+                    easymotion: false,
                 });
             }
             ';' | ',' if self.last_sneak.is_some() => {
@@ -4213,6 +4624,7 @@ impl VimState {
                     kind,
                     op: None,
                     motion_count: self.count.take(),
+                    easymotion: false,
                 });
             }
             'i' | 'a' => {
@@ -4435,6 +4847,7 @@ impl VimState {
                     pending.op,
                     pending.motion_count,
                     true,
+                    pending.easymotion,
                 );
             }
             Key::Backspace => {
@@ -4456,7 +4869,7 @@ impl VimState {
             return;
         };
         let backward = last.backward ^ reverse;
-        self.complete_sneak(last.target, backward, op, motion_count, false);
+        self.complete_sneak(last.target, backward, op, motion_count, false, false);
     }
 
     /// Lands (or operates to) the sneak target. Forward jumps are
@@ -4469,9 +4882,25 @@ impl VimState {
         op: Option<OpCtx>,
         motion_count: Option<usize>,
         record: bool,
+        easymotion_origin: bool,
     ) {
         let op_count = op.as_ref().and_then(|o| o.op_count);
         let total = multiply_counts(op_count, motion_count).unwrap_or(1);
+        // Easymotion label overlay (#473): a forward sneak gesture
+        // (typed with the API overlay opted in, or a
+        // `<Plug>(easymotion-s)` jump with `set easymotion` / the
+        // API overlay active) labels every match and waits for a
+        // label keypress. Repeats (`record` false), backward jumps
+        // and surround operators keep first-match landing; counts
+        // are superseded by the labels.
+        if record
+            && !backward
+            && self.easymotion_labels_active(easymotion_origin)
+            && op.as_ref().is_none_or(|o| o.surround.is_none())
+        {
+            self.begin_easymotion_inner(EasymotionKind::TwoChar, &target, op, format!("s{target}"));
+            return;
+        }
         let Some(start) = sneak_target(&self.text, self.cursor, &target, backward, total) else {
             self.cancel_pending_counts();
             return;
@@ -5481,6 +5910,79 @@ impl VimState {
         });
     }
 
+    /// `<C-a>`/`<C-x>` (issue #517): add/subtract `count` to the
+    /// first number at or after the cursor on the cursor line (in
+    /// Visual, the first number on each selected line). Numbers may
+    /// be decimal, `0x` hex, or leading-`0` octal, optionally
+    /// negative; the digit width (and hex case) is preserved. No
+    /// number on the line: no-op, as Vim's beep leaves the text.
+    fn do_add_subtract(&mut self, sign: i64) {
+        let typed_count = self.count.take();
+        let delta =
+            i128::from(typed_count.unwrap_or(1).min(i32::MAX as usize) as i32) * i128::from(sign);
+        let _ = self.take_register();
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
+        if ranges.is_empty() {
+            return;
+        }
+        // (first_line, last_line, search_from for the first line)
+        let (first_line, last_line, first_from) = if self.visual.is_some() {
+            let sels = self.visual_selections();
+            let start = sels.first().map_or(self.cursor, |r| r.start);
+            let end = sels
+                .last()
+                .map_or(self.cursor + 1, |r| r.end.max(r.start + 1));
+            (
+                line_of(&chars, start).min(ranges.len() - 1),
+                line_of(&chars, end.saturating_sub(1)).min(ranges.len() - 1),
+                start,
+            )
+        } else {
+            let li = line_of(&chars, self.cursor).min(ranges.len() - 1);
+            (li, li, self.cursor)
+        };
+        // Collect edits on the original chars, then apply bottom-up.
+        let mut edits: Vec<(usize, usize, Vec<char>, usize)> = Vec::new();
+        for (off, &(ls, le)) in ranges[first_line..=last_line].iter().enumerate() {
+            let from = if off == 0 { first_from.max(ls) } else { ls };
+            if let Some(edit) = add_subtract_edit(&chars, ls, le, from, delta) {
+                edits.push(edit);
+            }
+        }
+        if edits.is_empty() {
+            return;
+        }
+        let was_visual = self.visual;
+        self.push_undo();
+        let mut out = chars;
+        let mut first_start = edits[0].3;
+        for (bs, be, replacement, num_start) in edits.into_iter().rev() {
+            let _: Vec<char> = out.splice(bs..be, replacement).collect();
+            first_start = num_start;
+        }
+        self.text = out.iter().collect();
+        self.bump_text_version();
+        self.modified = true;
+        self.cursor = first_start;
+        if let Some(v) = was_visual {
+            self.note_last_visual(&v);
+            self.exit_visual();
+        }
+        self.clamp_cursor();
+        self.last_change = Some(DotChange {
+            prefix: String::new(),
+            count: typed_count,
+            body: if sign > 0 {
+                "<C-a>".into()
+            } else {
+                "<C-x>".into()
+            },
+            insert: String::new(),
+            enter_insert: false,
+        });
+    }
+
     fn do_put(&mut self, after: bool) {
         let count = self.count.take().unwrap_or(1);
         let (prefix, register) = self.take_register();
@@ -6149,6 +6651,7 @@ impl VimState {
         self.pending_textobj = None;
         self.pending_gs_surround = false;
         self.pending_sneak = None;
+        self.pending_easymotion = None;
         self.pending_replace = false;
         self.register_prefix = None;
         self.pending_plugin_op = None;
@@ -6159,6 +6662,7 @@ impl VimState {
 
     fn cancel_visual_pending(&mut self) {
         self.pending_sneak = None;
+        self.pending_easymotion = None;
         self.pending_find = None;
         self.pending_mark = None;
         self.pending_set_mark = false;
@@ -6210,6 +6714,114 @@ impl VimState {
             self.motion_ctx.goal_column = GoalColumn::Column(col);
         }
     }
+}
+
+/// Finds the first number in `chars[from..le]` (within the line
+/// starting at `ls`) and returns `(replace_start, replace_end,
+/// replacement, number_start)` for `value + delta`: decimal, `0x`
+/// hex or leading-`0` octal, with an optional `-` directly before
+/// the digits (not preceded by another digit). Digit width and hex
+/// case are preserved. Returns `None` when the line holds no number
+/// at/after `from` or the value overflows `i128`.
+#[allow(clippy::too_many_lines)]
+fn add_subtract_edit(
+    chars: &[char],
+    ls: usize,
+    le: usize,
+    from: usize,
+    delta: i128,
+) -> Option<(usize, usize, Vec<char>, usize)> {
+    let mut i = from.max(ls);
+    while i < le {
+        let c = chars[i];
+        let negative = c == '-'
+            && i + 1 < le
+            && chars[i + 1].is_ascii_digit()
+            && (i == ls || !chars[i - 1].is_ascii_digit());
+        if !negative && !c.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // The cursor may sit inside the number: extend the digit run
+        // backwards to its start, then reclaim a qualifying `-`.
+        let mut ds = if negative { i + 1 } else { i };
+        while ds > ls && chars[ds - 1].is_ascii_digit() {
+            ds -= 1;
+        }
+        let negative = negative
+            || (ds > ls
+                && chars[ds - 1] == '-'
+                && (ds - 1 == ls || !chars[ds - 2].is_ascii_digit()));
+        let start = if negative { ds - 1 } else { ds };
+        // Hex: 0x<hexdigits> (prefix case preserved).
+        if chars[ds] == '0'
+            && ds + 2 < le
+            && (chars[ds + 1] == 'x' || chars[ds + 1] == 'X')
+            && chars[ds + 2].is_ascii_hexdigit()
+        {
+            let mut end = ds + 2;
+            while end < le && chars[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            let digits: String = chars[ds + 2..end].iter().collect();
+            let magnitude = i128::from_str_radix(&digits, 16).ok()?;
+            let value = if negative { -magnitude } else { magnitude };
+            let new = value.checked_add(delta)?;
+            let upper = digits.chars().any(|d| d.is_ascii_uppercase());
+            let mut body = format_radix(new.unsigned_abs(), 16, end - (ds + 2));
+            if upper {
+                body = body.to_ascii_uppercase();
+            }
+            let mut replacement: Vec<char> = Vec::new();
+            if new < 0 {
+                replacement.push('-');
+            }
+            replacement.push(chars[ds]);
+            replacement.push(chars[ds + 1]);
+            replacement.extend(body.chars());
+            return Some((start, end, replacement, start));
+        }
+        let mut end = ds;
+        while end < le && chars[end].is_ascii_digit() {
+            end += 1;
+        }
+        let digits: String = chars[ds..end].iter().collect();
+        let width = end - ds;
+        let octal = width > 1
+            && digits.starts_with('0')
+            && digits.chars().all(|d| ('0'..='7').contains(&d));
+        let radix = if octal { 8 } else { 10 };
+        let magnitude = i128::from_str_radix(&digits, radix).ok()?;
+        let value = if negative { -magnitude } else { magnitude };
+        let new = value.checked_add(delta)?;
+        let body = format_radix(new.unsigned_abs(), radix, width);
+        let mut replacement: Vec<char> = Vec::new();
+        if new < 0 {
+            replacement.push('-');
+        }
+        replacement.extend(body.chars());
+        return Some((start, end, replacement, start));
+    }
+    None
+}
+
+/// Formats `value` in `radix`, left-padded with `0` to `width`.
+fn format_radix(value: u128, radix: u32, width: usize) -> String {
+    let mut s = String::new();
+    let mut v = value;
+    loop {
+        let digit = char::from_digit((v % u128::from(radix)) as u32, radix).expect("radix digit");
+        s.push(digit);
+        v /= u128::from(radix);
+        if v == 0 {
+            break;
+        }
+    }
+    let mut out: String = s.chars().rev().collect();
+    while out.len() < width {
+        out.insert(0, '0');
+    }
+    out
 }
 
 fn line_col_of(text: &str, pos: usize) -> (usize, usize) {

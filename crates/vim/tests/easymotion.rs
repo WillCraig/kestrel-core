@@ -80,8 +80,11 @@ fn parenthesised_plug_tokenises() {
 #[test]
 fn easymotion_s_is_the_two_char_sneak_jump() {
     let mut s = easymotion("hello world hello");
-    // Shipped-config leader is a space.
+    // Shipped-config leader is a space. With `set easymotion` the
+    // jump offers labels (#473); label `a` is the first match.
     s.feed(" flo");
+    assert!(s.easymotion_pending());
+    s.feed("a");
     assert_eq!(s.cursor(), 3);
     // Repeat machinery is shared with sneak: `;` jumps again.
     s.feed(";");
@@ -89,13 +92,19 @@ fn easymotion_s_is_the_two_char_sneak_jump() {
 }
 
 #[test]
-fn easymotion_s_honours_count_and_operators() {
+fn easymotion_s_labels_supersede_count_and_operators() {
+    // Labels supersede counts (#473): `2<leader>flo` offers the
+    // label choice; label `s` is the second match.
     let mut s = easymotion("hello world hello");
     s.feed("2 flo");
-    assert_eq!(s.cursor(), 15, "count before the mapping reaches the jump");
+    assert!(s.easymotion_pending());
+    s.feed("s");
+    assert_eq!(s.cursor(), 15);
 
+    // Single match: the operator applies immediately, no label needed.
     let mut s = easymotion("hello world");
     s.feed("d flo");
+    assert!(!s.easymotion_pending());
     assert_eq!(s.text(), " world");
     assert_eq!(s.cursor(), 0);
 }
@@ -104,6 +113,8 @@ fn easymotion_s_honours_count_and_operators() {
 fn easymotion_s_extends_visual_selection() {
     let mut s = easymotion("hello world hello");
     s.feed("v flo");
+    assert!(s.easymotion_pending());
+    s.feed("a");
     assert_eq!(s.visual_selections(), vec![0..4]);
 }
 
@@ -111,10 +122,14 @@ fn easymotion_s_extends_visual_selection() {
 fn easymotion_f_is_the_one_char_forward_find() {
     let mut s = easymotion("hello world");
     s.feed(" el");
-    assert_eq!(s.cursor(), 2, "f lands on the next l");
+    assert!(s.easymotion_pending());
+    s.feed("a");
+    assert_eq!(s.cursor(), 2, "label a lands on the next l");
 
     let mut s = easymotion("hello world");
     s.feed("d el");
+    assert!(s.easymotion_pending());
+    s.feed("a");
     assert_eq!(s.text(), "lo world", "operator + find is inclusive");
 }
 

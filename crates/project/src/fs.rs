@@ -573,7 +573,11 @@ pub trait Fs: Send + Sync {
     ///   converted, so a CRLF file stays CRLF.
     /// * The parent directory must already exist.
     /// * Existing permissions are preserved across the save; a new file
-    ///   gets the backend's default mode.
+    ///   gets the backend's default mode. An existing file with no
+    ///   write permission bit (`0o444`-style read-only files) refuses
+    ///   the save with [`FsErrorKind::PermissionDenied`] and is left
+    ///   untouched — `chmod -w` is the user's "do not touch" signal,
+    ///   so a rename over it must not silently clobber it (issue #504).
     /// * Readers observe either the complete old contents or the complete
     ///   new contents, never a mixture.
     /// * Fails with [`FsErrorKind::IsDirectory`] when `path` is a directory.
@@ -939,6 +943,17 @@ impl FakeFs {
                             ));
                         }
                         Some(existing) => {
+                            // A read-only file (no write bit anywhere)
+                            // refuses the save untouched (issue #504):
+                            // the in-memory twin of the rename-over-a-
+                            // 0o444-file clobber LocalFs must not do.
+                            if existing.mode & 0o222 == 0 {
+                                return Err(FsError::new(
+                                    FsErrorKind::PermissionDenied,
+                                    path,
+                                    "path is a read-only file",
+                                ));
+                            }
                             let mode = existing.mode;
                             *tick += 1;
                             children.insert(
@@ -1381,7 +1396,22 @@ impl LocalFs {
                     "path is a directory",
                 ));
             }
-            Ok(md) => Some(mode_of(&md)),
+            Ok(md) => {
+                let mode = mode_of(&md);
+                // A read-only file refuses the save untouched
+                // (issue #504). Without this check the rename below
+                // would happily replace a 0o444 file (rename needs
+                // only a writable directory) while preserving its
+                // read-only mode on the clobbered content.
+                if mode & 0o222 == 0 {
+                    return Err(FsError::new(
+                        FsErrorKind::PermissionDenied,
+                        path,
+                        "path is a read-only file",
+                    ));
+                }
+                Some(mode)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(FsError::with_path(e, path)),
         };
@@ -1754,6 +1784,25 @@ mod tests {
             expected = b"yz";
             let md = block_on(fs.metadata(p("a/b/hello.txt"))).unwrap();
             assert_eq!(md.permissions & 0o777, 0o600);
+        }
+
+        // A read-only file refuses the save and keeps its bytes
+        // (issue #504): rename-over-a-0o444-file must not clobber it.
+        if set_mode(p("a/b/hello.txt"), 0o444) {
+            assert_eq!(
+                err_kind(
+                    block_on(fs.write_atomic(p("a/b/hello.txt"), b"clobber")),
+                    "write read-only file"
+                ),
+                FsErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                block_on(fs.read(p("a/b/hello.txt"))).unwrap(),
+                expected,
+                "read-only file must be untouched by the refused save"
+            );
+            // Restore a writable mode for the steps below.
+            assert!(set_mode(p("a/b/hello.txt"), 0o644));
         }
 
         // Binary data round-trips; invalid UTF-8 is an InvalidData error
