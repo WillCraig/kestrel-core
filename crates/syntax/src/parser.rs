@@ -285,6 +285,15 @@ impl Parser {
     /// Parses `source`, reusing `old_tree` for an incremental reparse when
     /// given. A `None` old tree means a full parse.
     ///
+    /// If `old_tree` contains `ERROR` (or `MISSING`) nodes, it is not
+    /// reused: tree-sitter resumes error recovery from the old tree's
+    /// parse stack, which can produce a different tree from a fresh
+    /// parse of the same text (issue #128). Falling back to a full parse
+    /// in that case keeps the invariant that an incremental reparse
+    /// always produces exactly the tree a fresh parse produces, at the
+    /// cost of a full parse only while the document is in a broken
+    /// state. Error-free old trees are always reused.
+    ///
     /// `source` may be arbitrary bytes, including invalid UTF-8: untrusted
     /// file contents must never panic the engine. Syntactically invalid
     /// input still yields a tree (with `ERROR` nodes); inspect it with
@@ -310,9 +319,17 @@ impl Parser {
         source: &[u8],
         old_tree: Option<&SyntaxTree>,
     ) -> Result<SyntaxTree, SyntaxError> {
+        // Issue #128: an old tree with ERROR nodes must not be reused.
+        // tree-sitter would resume its error-recovery stack from that
+        // tree and can then produce a different tree than a fresh parse
+        // of `source` (same S-expression and highlighting are part of
+        // the contract callers rely on). A full parse is slower, but
+        // only broken documents pay it, and only until an edit makes
+        // the document parse cleanly again.
+        let reusable = old_tree.filter(|tree| !tree.has_error());
         let tree = self
             .inner
-            .parse(source, old_tree.map(|tree| tree.tree_sitter_tree()))
+            .parse(source, reusable.map(|tree| tree.tree_sitter_tree()))
             .ok_or(SyntaxError::ParseFailed)?;
         Ok(SyntaxTree { inner: tree })
     }
@@ -544,6 +561,65 @@ mod tests {
             let highlighter = LanguageRegistry::builtin()
                 .highlighter(Language::Rust)
                 .unwrap();
+            assert_eq!(
+                highlighter.highlight_all(&incremental, new_source.as_bytes()),
+                highlighter.highlight_all(&fresh, new_source.as_bytes()),
+                "highlight mismatch for {new_source:?}"
+            );
+        }
+    }
+
+    /// Regression tests for issue #128: edits applied to a tree that
+    /// already contains `ERROR` nodes used to produce a different tree
+    /// than a fresh parse (tree-sitter resumed the old error-recovery
+    /// stack and kept stale structure spanning the edit). The first
+    /// case is the minimized proptest failure from the issue: the
+    /// incremental tree kept nested `index_expression`s where a fresh
+    /// parse produces a flat `ERROR` of literals. The fallback in
+    /// [`Parser::parse`] must make every case match a fresh parse.
+    #[test]
+    fn incremental_reparse_after_error_matches_fresh_parse() {
+        let mut parser = rust_parser();
+        let highlighter = LanguageRegistry::builtin()
+            .highlighter(Language::Rust)
+            .unwrap();
+        let cases: &[(&str, Range<usize>, &str)] = &[
+            // Issue #128 minimized case: "(" replaced by '"' after an
+            // unterminated string/index expression.
+            ("\"\"[0[\"f]] (", 10..11, "\""),
+            // Insertion just past the end of the ERROR node (after
+            // trailing whitespace), still at the end of the old tree.
+            ("\"\"[0[\"f]]( ", 11..11, "\""),
+            // Edit inside the call wrapping the error, past the small
+            // inner ERROR node but before the MISSING node.
+            ("\"\"[0[\"f]]()", 10..10, "\""),
+            // Same family with an identifier base expression.
+            ("a[0[\"f]] (", 9..10, "\""),
+            // Edit that *fixes* the old error: the result must still be
+            // the fresh-parse tree (now error-free).
+            ("fn f() { let s = \"abc; }", 17..17, "\""),
+        ];
+        for (old_source, range, inserted) in cases {
+            let mut tree = parser.parse_str(old_source, None).unwrap();
+            assert!(
+                tree.has_error(),
+                "fixture must start broken: {old_source:?}"
+            );
+            tree.edit_for_replacement(old_source.as_bytes(), range.clone(), inserted.as_bytes());
+            let new_source = format!(
+                "{}{}{}",
+                &old_source[..range.start],
+                inserted,
+                &old_source[range.end..]
+            );
+            let incremental = parser.parse_str(&new_source, Some(&tree)).unwrap();
+            let fresh = parser.parse_str(&new_source, None).unwrap();
+            assert_eq!(
+                incremental.to_sexp(),
+                fresh.to_sexp(),
+                "old={old_source:?} range={range:?} inserted={inserted:?} new={new_source:?}"
+            );
+            assert_eq!(incremental.has_error(), fresh.has_error());
             assert_eq!(
                 highlighter.highlight_all(&incremental, new_source.as_bytes()),
                 highlighter.highlight_all(&fresh, new_source.as_bytes()),
