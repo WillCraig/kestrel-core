@@ -899,12 +899,33 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
 
 /// Writes `data` to `resolved` through a sibling temp file + rename,
 /// preserving an existing file's permissions exactly like `LocalFs`.
+/// Like `LocalFs` (issue #504), an existing read-only file refuses
+/// the write untouched (issue #562): the rename would otherwise
+/// happily replace a `0o444` file, since rename needs only a
+/// writable directory. The io `PermissionDenied` maps to
+/// `ErrorCode::Forbidden` on the wire via `io_error_code`.
 fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     let parent = resolved
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     #[cfg(unix)]
     let existing_mode = std::fs::metadata(resolved).ok().map(|md| mode_of(&md));
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        if mode & 0o222 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path is a read-only file",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    if std::fs::metadata(resolved).is_ok_and(|md| md.is_file() && md.permissions().readonly()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "path is a read-only file",
+        ));
+    }
     let file_name = resolved
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
@@ -2598,6 +2619,61 @@ mod tests {
                 error.message()
             );
         }
+    }
+
+    /// Regression (issue #562): the daemon's atomic writer used to
+    /// rename over a read-only file happily, where LocalFs/FakeFs
+    /// refuse with PermissionDenied (#504). The daemon now refuses
+    /// daemon-side (io PermissionDenied -> wire Forbidden) and the
+    /// file is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_atomic_write_refuses_readonly_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempRoot::new();
+        root.write("gen.txt", b"generated");
+        std::fs::set_permissions(
+            root.0.join("gen.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+
+        // Daemon level: one terminal Forbidden error, no Ack.
+        let fs = daemon(&root);
+        let (tx, rx) = collector();
+        assert!(fs.handle(
+            &Request::FsWrite {
+                id: 61,
+                path: format!("{}/gen.txt", root.path_string()),
+                data: "CLOBBERED".to_string(),
+                atomic: true,
+            },
+            &tx
+        ));
+        let frames = until(&rx, 61, |frames| {
+            frames.last().is_some_and(Response::is_terminal)
+        });
+        assert_eq!(frames.len(), 1);
+        assert_eq!(error_parts(&frames[0]).0, ErrorCode::Forbidden);
+        assert_eq!(std::fs::read(root.0.join("gen.txt")).unwrap(), b"generated");
+
+        // Client level: the write fails and the bytes survive. (The
+        // wire Forbidden surfaces as OutsideRoot through the
+        // client's existing code mapping — protocol v1 has no
+        // PermissionDenied error code.)
+        let fs = remote(&root);
+        assert!(block_on(fs.write_atomic(Path::new("gen.txt"), b"CLOBBERED")).is_err());
+        assert_eq!(std::fs::read(root.0.join("gen.txt")).unwrap(), b"generated");
+
+        // Once writable again, the same write succeeds and the mode
+        // is preserved (writable bits back, contents replaced).
+        std::fs::set_permissions(
+            root.0.join("gen.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        block_on(fs.write_atomic(Path::new("gen.txt"), b"updated")).unwrap();
+        assert_eq!(std::fs::read(root.0.join("gen.txt")).unwrap(), b"updated");
     }
 
     #[test]
