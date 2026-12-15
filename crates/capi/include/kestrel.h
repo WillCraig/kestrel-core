@@ -1603,6 +1603,67 @@ enum KestrelStatus kestrel_lsp_launch_plan_with_settings(const char *path,
                                                          struct KestrelString *out);
 
 /**
+ * Writes what to probe on the daemon host before spawning the
+ * language server for the file at `path` (issue #300): either
+ * JSON `null` (no server serves the path, Blood, or settings
+ * disable the language — nothing to launch) or
+ * `{server_id, language, candidates, configured_command,
+ * probe_program, probe_args}`. `candidates` lists the registry
+ * executables in preference order. When
+ * `languages.<language>.lsp.command` is configured,
+ * `configured_command` carries it (trimmed) and
+ * `probe_program`/`probe_args` are `null`/empty: the configured
+ * command launches verbatim, so the shell skips the probe
+ * round-trip. Otherwise `probe_program`/`probe_args` are the
+ * invocation to run on the host (over the remote protocol's
+ * capability-gated `Exec`); feed its collected stdout back as
+ * `probe_output` to [`kestrel_lsp_launch_plan_with_probe`] before
+ * spawning. `settings_json` follows
+ * [`kestrel_lsp_launch_plan_with_settings`] (null/empty means
+ * defaults; malformed reports [`KestrelStatus::InvalidArgument`]
+ * with `out` zeroed).
+ *
+ * # Safety
+ * `path`/`settings_json` must be valid NUL-terminated UTF-8 or
+ * null (`settings_json` only); `out` must be writable (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_lsp_probe_request(const char *path,
+                                             const char *settings_json,
+                                             struct KestrelString *out);
+
+/**
+ * Probe-aware sibling of [`kestrel_lsp_launch_plan_with_settings`]:
+ * same JSON shape and `null` semantics, additionally constrained
+ * by `probe_output` — the stdout collected from running the
+ * [`kestrel_lsp_probe_request`] probe invocation on the daemon
+ * host (issue #300). `probe_output` null means no probe was
+ * performed and the result is identical to
+ * [`kestrel_lsp_launch_plan_with_settings`] (blind registry
+ * default). A non-null `probe_output` — including the empty
+ * string a probe that found nothing produces — restricts the
+ * command to the candidates the probe confirmed on the host: the
+ * first available candidate wins, and when none is available the
+ * plan is JSON `null` (do not spawn; the shell distinguishes
+ * "not installed on the host" from "no server" because
+ * `kestrel_lsp_probe_request` returned non-null for the same
+ * path/settings). A settings-configured command still always
+ * wins over the probe. Malformed settings JSON reports
+ * [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * # Safety
+ * `path`/`root`/`settings_json`/`probe_output` must be valid
+ * NUL-terminated UTF-8 or null (`root`/`settings_json`/
+ * `probe_output` only); `out` must be writable (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_lsp_launch_plan_with_probe(const char *path,
+                                                      const char *root,
+                                                      const char *settings_json,
+                                                      const char *probe_output,
+                                                      struct KestrelString *out);
+
+/**
  * Creates a task runner (no run in flight, nothing run yet).
  *
  * # Safety
