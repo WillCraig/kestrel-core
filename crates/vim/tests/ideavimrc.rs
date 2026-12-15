@@ -482,6 +482,55 @@ fn surround_ys_cs_ds_visual_and_aliases() {
 }
 
 #[test]
+fn surround_tag_single_feed_and_attributes() {
+    // Issue #630: the whole tag gesture in ONE feed must behave
+    // exactly like the same keys split across feeds (`ysiw` then
+    // `tspan>`), and the tag input may carry attributes. (The
+    // marker is the `t` after the motion: `ysiw` + `t` + tag + `>`.)
+    let mut s = shipped("hello world");
+    let effects = s.feed(concat!("ysiw", "t", "span>"));
+    assert!(messages(&effects).is_empty(), "{effects:?}");
+    assert_eq!(s.text(), "<span>hello</span> world");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = shipped("hello world");
+    let effects = s.feed(concat!("ysiw", "t", "span class=\"x\">"));
+    assert!(messages(&effects).is_empty(), "{effects:?}");
+    assert_eq!(s.text(), "<span class=\"x\">hello</span> world");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // The `gsa` alias in a single feed, attributes included.
+    let mut s = shipped("hello world");
+    s.feed(concat!("gsaiw", "t", "span class=\"x\">"));
+    assert_eq!(s.text(), "<span class=\"x\">hello</span> world");
+
+    // Split feeds with attributes reach the same text.
+    let mut s = shipped("hello world");
+    s.feed("ysiw");
+    s.feed("tspan class=\"x\">");
+    assert_eq!(s.text(), "<span class=\"x\">hello</span> world");
+
+    // `cs` to an attributed tag, and from a tag to one, single feed.
+    let mut s = shipped("\"hi\" ok");
+    s.set_cursor(1);
+    let effects = s.feed(concat!("cs\"t", "span class=\"x\">"));
+    assert!(messages(&effects).is_empty(), "{effects:?}");
+    assert_eq!(s.text(), "<span class=\"x\">hi</span> ok");
+
+    let mut s = shipped("<div>hi</div> ok");
+    s.set_cursor(6);
+    s.feed(concat!("cst", "span class=\"x\">"));
+    assert_eq!(s.text(), "<span class=\"x\">hi</span> ok");
+
+    // Visual `S{t}` in a single feed, attributes included.
+    let mut s = shipped("hello world");
+    let effects = s.feed(concat!("viwSt", "span id=\"y\">"));
+    assert!(messages(&effects).is_empty(), "{effects:?}");
+    assert_eq!(s.text(), "<span id=\"y\">hello</span> world");
+    assert_eq!(s.mode(), Mode::Normal);
+}
+
+#[test]
 fn surround_bbra_alias_replay() {
     // Issue #458: b/B/r/a alias ), }, ], > (documented
     // vim-surround targets/replacements) through the shipped
@@ -518,6 +567,12 @@ fn surround_plugin_without_mappings_fallback() {
     s.load_ideavimrc("set surround\n");
     s.feed("viwS\"");
     assert_eq!(s.text(), "\"hello\" world");
+    // Issue #630: tag targets on the fallback path too, in one feed.
+    let mut s = VimState::new("hello world");
+    s.load_ideavimrc("set surround\n");
+    s.feed(concat!("ysiw", "t", "span class=\"x\">"));
+    assert_eq!(s.text(), "<span class=\"x\">hello</span> world");
+    assert_eq!(s.mode(), Mode::Normal);
 }
 
 #[test]

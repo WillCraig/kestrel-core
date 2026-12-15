@@ -415,12 +415,22 @@ enum SurroundState {
     /// Motion done; awaiting the target delimiter character.
     /// `body_after` is the dot-repeat body up to the target (`ysiw`).
     AddAwaitChar { range: OpRange, body_after: String },
+    /// Motion done, `t` typed; collecting the tag input (`span`,
+    /// `span class="x"`) up to `>` (#630).
+    AddAwaitTag {
+        range: OpRange,
+        body_after: String,
+        buf: String,
+    },
     /// `ds`/`gsd` seen; awaiting the delimiter to remove.
     DeleteAwaitChar,
     /// `cs`/`gsr` seen; awaiting the old delimiter.
     ChangeAwaitOld,
     /// Old delimiter captured; awaiting the new one.
     ChangeAwaitNew { old: char },
+    /// `t` typed for the new target; collecting its tag input up to
+    /// `>` (#630). `old == 't'` means the old target is a tag pair.
+    ChangeAwaitNewTag { old: char, buf: String },
 }
 
 /// Pending `f`/`F`/`t`/`T` find.
@@ -1966,6 +1976,14 @@ impl VimState {
             || self.pending_g
             || self.pending_plugin_op.is_some()
             || self.pending_surround.is_some()
+            // Typed-path tag collection (`ys…t{tag}>`, #630): the tag
+            // input is data (spaces, quotes, …), never a mapping.
+            || matches!(
+                self.pending_operator
+                    .as_ref()
+                    .and_then(|o| o.surround.as_ref()),
+                Some(SurroundState::AddAwaitTag { .. } | SurroundState::ChangeAwaitNewTag { .. })
+            )
             || self.pending_ctrl_w
             || self.pending_z
             || self.pending_gs
@@ -3389,7 +3407,7 @@ impl VimState {
                 }
                 Key::Char('>') | Key::Enter => {
                     self.pending_surround = None;
-                    if plugins::valid_tag_name(&buf) {
+                    if plugins::valid_tag_input(&buf) {
                         self.wrap_visual_selection(&SurroundTarget::Tag(buf));
                     } else {
                         self.effects
@@ -3488,15 +3506,17 @@ impl VimState {
     }
 
     fn finish_surround_tag(&mut self, job: SurroundJob, name: &str) {
-        if !plugins::valid_tag_name(name) {
+        // The collected input may carry attributes (`span
+        // class="x"`, #630); only its first word is the tag name.
+        let Some((_, full)) = plugins::tag_input_parts(name) else {
             self.effects
                 .push(VimEffect::Message(format!("Invalid tag name: {name}")));
             return;
-        }
-        let target = SurroundTarget::Tag(name.to_string());
+        };
+        let target = SurroundTarget::Tag(full.to_string());
         match job {
             SurroundJob::WrapRange { start, end, dot } => {
-                let dot_body = dot.map(|base| format!("{base}t{name}>"));
+                let dot_body = dot.map(|base| format!("{base}t{full}>"));
                 match plugins::wrap_range(&self.text, start, end, &target) {
                     Some(new_text) => {
                         self.apply_surround_text(new_text, dot_body);
@@ -3510,7 +3530,7 @@ impl VimState {
                 }
             }
             SurroundJob::ChangeNew { old } => {
-                let dot_body = format!("cs{old}t{name}>");
+                let dot_body = format!("cs{old}t{full}>");
                 self.execute_surround_change(old, &target, Some(dot_body));
             }
         }
@@ -4935,6 +4955,20 @@ impl VimState {
     }
 
     fn dispatch_operator_pending(&mut self, key: Key) {
+        // Typed-path tag collection (`ys…t{tag}>`, `cs…t{tag}>`,
+        // #630): every character (spaces and quotes included) is tag
+        // input until `>`/`Enter` finishes it. This must run before
+        // the digit/motion handling below, which would otherwise
+        // read tag characters as counts or motions.
+        if matches!(
+            self.pending_operator
+                .as_ref()
+                .and_then(|o| o.surround.as_ref()),
+            Some(SurroundState::AddAwaitTag { .. } | SurroundState::ChangeAwaitNewTag { .. })
+        ) {
+            self.dispatch_surround_tag_input(key);
+            return;
+        }
         // Surround gestures awaiting their delimiter character
         // consume any character key literally (`ys…{char}`,
         // `ds{char}`, `cs{old}{new}`).
@@ -5116,7 +5150,14 @@ impl VimState {
         if self.pending_visual_surround {
             self.pending_visual_surround = false;
             if let Key::Char(c) = key {
-                self.do_visual_surround(c);
+                if c == 't' {
+                    // Typed-path Visual `S{t}`: collect the tag input
+                    // (`span`, `span class="x"`) up to `>` (#630),
+                    // through the same reader the `<Plug>` path uses.
+                    self.pending_surround = Some(SurroundPending::VisualTag { buf: String::new() });
+                } else {
+                    self.do_visual_surround(c);
+                }
             }
             return;
         }
@@ -6088,10 +6129,43 @@ impl VimState {
         match op_ctx.surround {
             Some(SurroundState::ChangeAwaitOld) => {
                 let mut op_ctx = op_ctx;
-                op_ctx.surround = Some(SurroundState::ChangeAwaitNew { old: c });
+                // `cst{tag}>`: the old target is a tag pair and the
+                // collected input names the new tag (#630), matching
+                // the `<Plug>` path's `ChangeOld` handling.
+                op_ctx.surround = Some(if c == 't' {
+                    SurroundState::ChangeAwaitNewTag {
+                        old: 't',
+                        buf: String::new(),
+                    }
+                } else {
+                    SurroundState::ChangeAwaitNew { old: c }
+                });
                 self.pending_operator = Some(op_ctx);
             }
             Some(SurroundState::DeleteAwaitChar) => {
+                if c == 't' {
+                    // `dst`: delete the surrounding tag pair (#630).
+                    let target = SurroundTarget::Tag(String::new());
+                    let Some(pair) = plugins::find_surrounding(&self.text, self.cursor, &target)
+                    else {
+                        self.cancel_pending_counts();
+                        return;
+                    };
+                    let Some(text) = plugins::delete_surrounding(&self.text, self.cursor, &target)
+                    else {
+                        self.cancel_pending_counts();
+                        return;
+                    };
+                    let cursor = self.plug_surround_cursor(&pair, 0, 0, false);
+                    self.finish_surround(
+                        text,
+                        cursor,
+                        op_ctx.prefix_keys.clone(),
+                        op_ctx.op_count,
+                        format!("ds{c}"),
+                    );
+                    return;
+                }
                 let chars = to_chars(&self.text);
                 let Some(pair) = surround_pair(&chars, self.cursor, c) else {
                     self.cancel_pending_counts();
@@ -6107,6 +6181,17 @@ impl VimState {
                 );
             }
             Some(SurroundState::ChangeAwaitNew { old }) => {
+                if c == 't' {
+                    // `cs{old}t{tag}>`: collect the new tag input
+                    // instead of changing to a literal `t` pair.
+                    let mut op_ctx = op_ctx;
+                    op_ctx.surround = Some(SurroundState::ChangeAwaitNewTag {
+                        old,
+                        buf: String::new(),
+                    });
+                    self.pending_operator = Some(op_ctx);
+                    return;
+                }
                 let chars = to_chars(&self.text);
                 let Some(pair) = surround_pair(&chars, self.cursor, old) else {
                     self.cancel_pending_counts();
@@ -6121,7 +6206,23 @@ impl VimState {
                     format!("cs{old}{c}"),
                 );
             }
-            Some(SurroundState::AddAwaitChar { range, body_after }) => {
+            Some(SurroundState::AddAwaitChar {
+                ref range,
+                ref body_after,
+            }) => {
+                if c == 't' {
+                    // `ys…t{tag}>`: collect the tag input instead of
+                    // wrapping with a literal `t` pair (#630).
+                    let tag_state = SurroundState::AddAwaitTag {
+                        range: *range,
+                        body_after: body_after.clone(),
+                        buf: String::new(),
+                    };
+                    let mut op_ctx = op_ctx;
+                    op_ctx.surround = Some(tag_state);
+                    self.pending_operator = Some(op_ctx);
+                    return;
+                }
                 let (text, cursor) = add_surround(&self.text, range.start, range.end, c);
                 let body = format!("{body_after}{c}");
                 self.finish_surround(
@@ -6131,6 +6232,115 @@ impl VimState {
                     op_ctx.op_count,
                     body,
                 );
+            }
+            _ => self.cancel_pending(),
+        }
+    }
+
+    /// Collects a typed-path tag input (`AddAwaitTag` /
+    /// `ChangeAwaitNewTag`, #630): characters accumulate until
+    /// `>`/`Enter` finishes the gesture. Mirrors the `<Plug>` path's
+    /// `SurroundPending::Tag` arm.
+    fn dispatch_surround_tag_input(&mut self, key: Key) {
+        let Some(mut op_ctx) = self.pending_operator.take() else {
+            return;
+        };
+        let buf = match &mut op_ctx.surround {
+            Some(SurroundState::AddAwaitTag { buf, .. })
+            | Some(SurroundState::ChangeAwaitNewTag { buf, .. }) => buf,
+            _ => {
+                self.pending_operator = Some(op_ctx);
+                return;
+            }
+        };
+        enum TagKey {
+            Cancel,
+            Finish(String),
+            Keep,
+        }
+        let action = match key {
+            Key::Esc | Key::Ctrl('c') => TagKey::Cancel,
+            Key::Char('>') | Key::Enter => TagKey::Finish(std::mem::take(buf)),
+            Key::Backspace => {
+                buf.pop();
+                TagKey::Keep
+            }
+            Key::Char(c) => {
+                buf.push(c);
+                TagKey::Keep
+            }
+            _ => TagKey::Keep,
+        };
+        match action {
+            TagKey::Cancel => self.cancel_pending(),
+            TagKey::Finish(input) => self.finish_surround_tag_typed(op_ctx, &input),
+            TagKey::Keep => self.pending_operator = Some(op_ctx),
+        }
+    }
+
+    /// Finishes a typed-path tag gesture once its input is complete
+    /// (`>`/`Enter` typed, #630). Tag delimiters and pair location
+    /// come from [`crate::plugins`], the `<Plug>` path's machinery
+    /// (multi-char delimiters cannot ride `surround`'s single-char
+    /// pair edits); cursor mapping follows the typed path's
+    /// first-content-char convention for adds and the shared
+    /// [`Self::plug_surround_cursor`] tracking for changes.
+    fn finish_surround_tag_typed(&mut self, op_ctx: OpCtx, input: &str) {
+        let OpCtx {
+            op_count,
+            prefix_keys,
+            surround,
+            ..
+        } = op_ctx;
+        let Some((_, full)) = plugins::tag_input_parts(input) else {
+            self.effects
+                .push(VimEffect::Message(format!("Invalid tag name: {input}")));
+            self.cancel_pending();
+            return;
+        };
+        let full = full.to_string();
+        let target = SurroundTarget::Tag(full.clone());
+        match surround {
+            Some(SurroundState::AddAwaitTag {
+                range, body_after, ..
+            }) => {
+                let Some(new_text) =
+                    plugins::wrap_range(&self.text, range.start, range.end, &target)
+                else {
+                    self.cancel_pending();
+                    return;
+                };
+                let open_len = plugins::target_delimiters(&target)
+                    .map_or(0, |(open, _, _)| open.chars().count());
+                let body = format!("{body_after}t{full}>");
+                self.finish_surround(
+                    new_text,
+                    range.start + open_len,
+                    prefix_keys,
+                    op_count,
+                    body,
+                );
+            }
+            Some(SurroundState::ChangeAwaitNewTag { old, .. }) => {
+                let old_target = Self::surround_target_for_char(old);
+                let Some(pair) = plugins::find_surrounding(&self.text, self.cursor, &old_target)
+                else {
+                    self.cancel_pending();
+                    return;
+                };
+                let Some(new_text) =
+                    plugins::change_surrounding(&self.text, self.cursor, &old_target, &target)
+                else {
+                    self.cancel_pending();
+                    return;
+                };
+                let (open_len, close_len, pad) = plugins::target_delimiters(&target)
+                    .map_or((0, 0, false), |(o, c, p)| {
+                        (o.chars().count(), c.chars().count(), p)
+                    });
+                let cursor = self.plug_surround_cursor(&pair, open_len, close_len, pad);
+                let body = format!("cs{old}t{full}>");
+                self.finish_surround(new_text, cursor, prefix_keys, op_count, body);
             }
             _ => self.cancel_pending(),
         }
@@ -8483,6 +8693,16 @@ mod tests {
         s
     }
 
+    fn messages_of(effects: &[VimEffect]) -> Vec<&str> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                VimEffect::Message(m) => Some(m.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn replay_change_and_dot() {
         let mut s = st("hello world\nfoo bar baz");
@@ -9347,6 +9567,87 @@ mod tests {
         s.set_cursor(5);
         s.feed("ds\"");
         assert_eq!(s.text(), "say hello there");
+    }
+
+    #[test]
+    fn replay_surround_tag_typed_path() {
+        // Issue #630: on the built-in operator path (`set surround`
+        // with no `<Plug>` mappings) `t` after the motion used to
+        // wrap with a literal `t` pair and mangle the rest of the
+        // feed. The whole gesture in a single feed must read the
+        // tag (including attributes) up to `>`, like split feeds do.
+        let mut s = stp("say hello there friend");
+        s.set_cursor(4);
+        let effects = s.feed(concat!("ysiw", "t", "span>"));
+        assert!(messages_of(&effects).is_empty(), "{effects:?}");
+        assert_eq!(s.text(), "say <span>hello</span> there friend");
+        assert_eq!(s.cursor(), 10, "cursor parks on the first content char");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+
+        let mut s = stp("say hello there friend");
+        s.set_cursor(4);
+        let effects = s.feed(concat!("ysiw", "t", "span class=\"x\">"));
+        assert!(messages_of(&effects).is_empty(), "{effects:?}");
+        assert_eq!(s.text(), "say <span class=\"x\">hello</span> there friend");
+        assert_eq!(s.cursor(), 20, "cursor parks on the first content char");
+
+        // Split feeds reach the same result.
+        let mut s = stp("hello world");
+        s.feed("ysiw");
+        s.feed("tspan>");
+        assert_eq!(s.text(), "<span>hello</span> world");
+
+        // `cs{old}t{tag}>` and `cst{tag}>` (old target is a tag).
+        let mut s = stp("\"hi\" ok");
+        s.set_cursor(1);
+        s.feed(concat!("cs\"t", "span class=\"x\">"));
+        assert_eq!(s.text(), "<span class=\"x\">hi</span> ok");
+        assert_eq!(s.cursor(), 16);
+        let mut s = stp("<div>hi</div> ok");
+        s.set_cursor(6);
+        s.feed(concat!("cst", "span>"));
+        assert_eq!(s.text(), "<span>hi</span> ok");
+        assert_eq!(s.cursor(), 7);
+
+        // `dst` deletes a tag pair (attributed opener included).
+        let mut s = stp("<div>hi</div> ok");
+        s.set_cursor(6);
+        s.feed("dst");
+        assert_eq!(s.text(), "hi ok");
+        assert_eq!(s.cursor(), 1);
+        let mut s = stp("<span class=\"x\">hi</span> ok");
+        s.set_cursor(17);
+        s.feed("dst");
+        assert_eq!(s.text(), "hi ok");
+
+        // Visual `S{t}` (typed path) collects the tag input too.
+        let mut s = stp("hello world");
+        let effects = s.feed(concat!("viwSt", "span class=\"x\">"));
+        assert!(messages_of(&effects).is_empty(), "{effects:?}");
+        assert_eq!(s.text(), "<span class=\"x\">hello</span> world");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+
+        // Dot-repeat replays the typed tag gesture.
+        let mut s = stp("hello world\nfoo bar baz");
+        s.feed(concat!("ysiw", "t", "span>"));
+        assert_eq!(s.text(), "<span>hello</span> world\nfoo bar baz");
+        s.feed("j.");
+        assert_eq!(
+            s.text(),
+            "<span>hello</span> world\nfoo <span>bar</span> baz"
+        );
+
+        // An invalid tag input is refused without touching the text.
+        let mut s = stp("hello world");
+        let effects = s.feed("ysiwtoops<>");
+        assert_eq!(messages_of(&effects), vec!["Invalid tag name: oops<"]);
+        assert_eq!(s.text(), "hello world");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+
+        // Esc cancels a pending tag without edits.
+        let mut s = stp("hello world");
+        s.feed(concat!("ysiw", "t", "span<Esc>"));
+        assert_eq!(s.text(), "hello world");
     }
 
     #[test]

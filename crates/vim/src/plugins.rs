@@ -234,7 +234,9 @@ pub fn toggle_comment_lines(
 pub enum SurroundTarget {
     /// A single delimiter char (`"`, `(`, `)`, `'`, …).
     Single(char),
-    /// A tag pair (`<div>…</div>`).
+    /// A tag pair (`<div>…</div>`), holding the typed tag input:
+    /// the tag name plus optional attributes (`span`, `span
+    /// class="x"`). The closing delimiter uses the name only.
     Tag(String),
 }
 
@@ -267,13 +269,33 @@ fn pair_for_char(c: char) -> Option<(String, String, bool)> {
 pub(crate) fn target_delimiters(target: &SurroundTarget) -> Option<(String, String, bool)> {
     match target {
         SurroundTarget::Single(c) => pair_for_char(*c),
-        SurroundTarget::Tag(name) => {
-            if !valid_tag_name(name) {
-                return None;
-            }
-            Some((format!("<{name}>"), format!("</{name}>"), false))
+        SurroundTarget::Tag(input) => {
+            let (name, full) = tag_input_parts(input)?;
+            Some((format!("<{full}>"), format!("</{name}>"), false))
         }
     }
+}
+
+/// Splits a typed tag input (`span`, `span class="x"`) into its tag
+/// name and its full trimmed text. `None` when the name is not a
+/// plausible tag name ([`valid_tag_name`]) or the input contains a
+/// delimiter/newline a typed tag can never legitimately carry.
+pub fn tag_input_parts(input: &str) -> Option<(&str, &str)> {
+    let full = input.trim();
+    if full.is_empty() || full.contains(['<', '>', '\n', '\r']) {
+        return None;
+    }
+    let name = full.split_whitespace().next()?;
+    if !valid_tag_name(name) {
+        return None;
+    }
+    Some((name, full))
+}
+
+/// Whether `input` is a plausible typed tag (`span`,
+/// `span class="x"`).
+pub fn valid_tag_input(input: &str) -> bool {
+    tag_input_parts(input).is_some()
 }
 
 /// Whether `name` is a plausible tag name (`div`, `my-element`, …).
@@ -662,6 +684,58 @@ mod tests {
             "<span>hi</span>"
         );
         assert!(delete_surrounding("no quotes", 1, &SurroundTarget::Single('"')).is_none());
+    }
+
+    #[test]
+    fn surround_tag_input_with_attributes() {
+        // Issue #630: the typed tag input may carry attributes; the
+        // closing delimiter still uses the bare tag name.
+        assert_eq!(
+            target_delimiters(&SurroundTarget::Tag("span".into())),
+            Some(("<span>".into(), "</span>".into(), false))
+        );
+        assert_eq!(
+            target_delimiters(&SurroundTarget::Tag("span class=\"x\"".into())),
+            Some(("<span class=\"x\">".into(), "</span>".into(), false))
+        );
+        assert_eq!(
+            tag_input_parts("  span class=\"x\"  "),
+            Some(("span", "span class=\"x\""))
+        );
+        assert!(valid_tag_input("span class=\"x\""));
+        assert!(!valid_tag_input(""));
+        assert!(!valid_tag_input("1span"));
+        assert!(!valid_tag_input("span <b>"));
+        assert_eq!(
+            wrap_range(
+                "hello world",
+                0,
+                5,
+                &SurroundTarget::Tag("span class=\"x\"".into())
+            )
+            .unwrap(),
+            "<span class=\"x\">hello</span> world"
+        );
+        assert_eq!(
+            change_surrounding(
+                "<div>hi</div>",
+                6,
+                &SurroundTarget::Tag("div".into()),
+                &SurroundTarget::Tag("span class=\"x\"".into())
+            )
+            .unwrap(),
+            "<span class=\"x\">hi</span>"
+        );
+        // Deleting a tag pair whose opener carries attributes.
+        assert_eq!(
+            delete_surrounding(
+                "<span class=\"x\">hi</span> ok",
+                16,
+                &SurroundTarget::Tag("span".into())
+            )
+            .unwrap(),
+            "hi ok"
+        );
     }
 
     #[test]
