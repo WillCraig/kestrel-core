@@ -1,0 +1,20 @@
+# Performance budgets for the criterion benches in this crate.
+#
+# ARCHITECTURE.md: CI fails if any bench exceeds its budget, and PRs are
+# gated on >5% regressions for frame-path benches once that gate lands.
+# Until the gate exists, this file is the record of the budgets the benches
+# are held to on GitHub-hosted runners: `max_ms` is wall time for one
+# criterion iteration on a shared ubuntu-latest runner, set with generous
+# headroom over measured M-series/local numbers (see the PR that last
+# updated it). Tighten as the gating harness lands.
+#
+#   name     bench function name as reported by criterion
+#   max_ms   maximum acceptable wall time per iteration, milliseconds
+
+[[bench]]
+name = "text/rewrap_100k_lines"
+max_ms = 1000.0
+
+[[bench]]
+name = "text/incremental_edit_100k_lines"
+max_ms = 100.0

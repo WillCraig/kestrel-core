@@ -1,4 +1,11 @@
-//! Text layout: display columns, tab expansion and (later) shaping and line wrapping.
+//! Text layout: display columns, tab expansion, soft wrapping and (later)
+//! shaping.
+
+pub mod wrap;
+
+pub use wrap::{
+    wrap_line, CharWidth, ColumnWidth, MonospaceWidth, Segment, WidthProvider, WrapConfig, WrapMap,
+};
 
 /// Display width of "line" in columns, expanding tabs to "tab_width" stops.
 ///

@@ -9,6 +9,11 @@ publish = false
 
 [dependencies]
 
+[dev-dependencies]
+# Property tests for WrapMap invariants (partition, mapping, incremental
+# edits). MIT/Apache-2.0, dev-only: not shipped in the library.
+proptest = "1"
+
 
 [lints]
 workspace = true

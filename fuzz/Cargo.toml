@@ -1,0 +1,22 @@
+[package]
+name = "kestrel-text-fuzz"
+description = "cargo-fuzz targets for kestrel-text (not part of the workspace build)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+kestrel-text = { path = "../crates/text" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
+
+[profile.release]
+debug = 1
