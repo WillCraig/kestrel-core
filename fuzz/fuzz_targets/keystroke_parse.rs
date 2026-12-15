@@ -26,18 +26,6 @@ use kestrel_commands::{Keystroke, Modifiers};
 use kestrel_vim::{transition, Mode};
 use libfuzzer_sys::fuzz_target;
 
-const MODES: [Mode; 9] = [
-    Mode::Normal,
-    Mode::Insert,
-    Mode::Visual,
-    Mode::VisualLine,
-    Mode::VisualBlock,
-    Mode::Select,
-    Mode::SelectLine,
-    Mode::SelectBlock,
-    Mode::Replace,
-];
-
 /// The documented `kestrel_vim::transition` table, restated
 /// independently so the harness checks the engine against it.
 /// Exhaustive over `Mode` on purpose: see the module docs.
@@ -172,7 +160,7 @@ fuzz_target!(|data: &[u8]| {
         trimmed.as_str(),
         "",
     ];
-    for mode in MODES {
+    for mode in Mode::ALL {
         for key in &keys {
             assert_eq!(
                 transition(mode, key),
