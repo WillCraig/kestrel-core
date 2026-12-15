@@ -1,0 +1,31 @@
+import Foundation
+
+// Day 1: total lengths of non-empty lines
+struct Counter {
+    var value: Int = 0
+    mutating func addAll(_ lines: [String]) {
+        for line in lines where !line.isEmpty {
+            value += line.count
+        }
+    }
+}
+
+let limit: Int = 42
+@available(macOS 13, *)
+func solve(path: String) -> Int {
+    let lines = try! String(contentsOfFile: path, encoding: .utf8)
+        .split(separator: "\n", omittingEmptySubsequences: false)
+    var total = 0
+    let counter = Counter()
+    counter.addAll(lines.map(String.init))
+    total = counter.value
+    print("total=\(total)\n")
+    if total > limit && total != 0 {
+        return total
+    }
+    return -1
+}
+
+let answer: Int? = solve(path: "input.txt")
+let done: Bool = answer != nil
+let fallback = answer ?? 0

@@ -263,11 +263,11 @@ a host running **`kestrel-remote`** (macOS or Linux).
 
 | Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |
 |---|---|---|---|
-| Swift | tree-sitter-swift (alex-pinkus, MIT) | sourcekit-lsp | `swift build` / `swift run` / xcodebuild |
+| Swift | tree-sitter-swift 0.7 (alex-pinkus, MIT) — wired, hand-written query | sourcekit-lsp | `swift build` / `swift run` / xcodebuild |
 | Blood | *none yet* — slot reserved, compiler not public | TBD (blood-lang.org) | TBD |
 | Rust | tree-sitter-rust (MIT) | rust-analyzer | `cargo build/run/test` |
-| C++ | tree-sitter-cpp (MIT) | clangd | CMake / make / custom |
-| C | tree-sitter-c (MIT) | clangd | make / custom |
+| C++ | tree-sitter-cpp 0.23 (MIT) — wired, hand-written query | clangd | CMake / make / custom |
+| C | tree-sitter-c 0.24 (MIT) — wired, hand-written query | clangd | make / custom |
 | Python | tree-sitter-python (MIT) | pyright or basedpyright / pylsp | `python` / `pytest` |
 | TypeScript | tree-sitter-typescript (MIT) | typescript-language-server | `node` / `bun` / `npm run` |
 

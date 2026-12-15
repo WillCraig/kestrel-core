@@ -59,5 +59,9 @@ harness = false
 name = "diff"
 harness = false
 
+[[bench]]
+name = "syntax_highlight"
+harness = false
+
 [lints]
 workspace = true

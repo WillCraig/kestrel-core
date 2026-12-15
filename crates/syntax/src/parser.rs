@@ -448,11 +448,14 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_has_rust_only() {
+    fn builtin_registry_has_ready_languages() {
         let registry = LanguageRegistry::builtin();
         assert!(registry.is_registered(Language::Rust));
-        assert!(!registry.is_registered(Language::Swift));
-        assert_eq!(registry.len(), 1);
+        assert!(registry.is_registered(Language::Swift));
+        assert!(registry.is_registered(Language::C));
+        assert!(registry.is_registered(Language::Cpp));
+        assert!(!registry.is_registered(Language::Python));
+        assert_eq!(registry.len(), 4);
         let definition = registry.get(Language::Rust).unwrap();
         assert_eq!(definition.language(), Language::Rust);
         assert_eq!(definition.name(), "Rust");
@@ -462,10 +465,15 @@ mod tests {
                 .map(|d| d.language()),
             Some(Language::Rust)
         );
-        assert_eq!(registry.definition_for_path("main.swift"), None);
         assert_eq!(
-            registry.parser(Language::Swift).map(|_| ()),
-            Err(SyntaxError::UnknownLanguage(Language::Swift))
+            registry
+                .definition_for_path("main.swift")
+                .map(|d| d.language()),
+            Some(Language::Swift)
+        );
+        assert_eq!(
+            registry.parser(Language::Python).map(|_| ()),
+            Err(SyntaxError::UnknownLanguage(Language::Python))
         );
     }
 
