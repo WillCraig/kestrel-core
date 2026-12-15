@@ -206,7 +206,7 @@ use kestrel_syntax::{
     ByteEdit, CancellationToken, CommitOutcome, IncrementalSession, Language, LanguageRegistry,
     Parser, ReparseJob, ReparseResult,
 };
-use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
+use kestrel_tasks::problems::{MatcherKind, Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
 use kestrel_theme::Theme;
 use kestrel_vim::bridge::VimBridge;
@@ -215,8 +215,8 @@ use kestrel_vim::state::VimEffect;
 use kestrel_vim::Mode;
 
 use crate::{
-    guard, guard_status, json_out, owned_string, string_free_impl, text_checked, KestrelStatus,
-    KestrelString,
+    guard, guard_status, json_out, owned_string, required_string, string_free_impl, text_checked,
+    KestrelStatus, KestrelString,
 };
 
 /// Maximum queued events; pushing past the cap drops the oldest event.
@@ -2373,11 +2373,41 @@ fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
             // jj, smartcase, plugin gates), not Vim defaults. The
             // shell can replace it via `kestrel_editor_vim_load_ideavimrc`.
             bridge.vim_mut().load_shipped_ideavimrc();
+            bridge.sync_display_options(&mut state.editor);
             state.vim = Some(bridge);
         }
     } else {
         state.vim = None;
         state.vim_effects.clear();
+    }
+    KestrelStatus::Ok
+}
+
+/// Which display option a `kestrel_editor_set_*` export toggles
+/// (issue #519): soft wrap, gutter presence, or the gutter
+/// numbering mode.
+enum DisplayOption {
+    Wrap,
+    ShowGutter,
+    AbsoluteLineNumbers,
+    RelativeLineNumbers,
+}
+
+fn set_display_option_impl(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+    option: DisplayOption,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let on = enabled != 0;
+    match option {
+        DisplayOption::Wrap => state.editor.set_wrap_enabled(on),
+        DisplayOption::ShowGutter => state.editor.set_show_gutter(on),
+        DisplayOption::AbsoluteLineNumbers => state.editor.set_absolute_line_numbers(on),
+        DisplayOption::RelativeLineNumbers => state.editor.set_relative_line_numbers(on),
     }
     KestrelStatus::Ok
 }
@@ -2554,6 +2584,7 @@ fn vim_load_ideavimrc_impl(
         return KestrelStatus::InvalidArgument;
     };
     let diagnostics = bridge.vim_mut().load_ideavimrc(&text);
+    bridge.sync_display_options(&mut state.editor);
     let value = crate::vim::diagnostics_value(&diagnostics);
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { json_out(out, &value) }
@@ -2576,6 +2607,7 @@ fn vim_load_shipped_ideavimrc_impl(
         return KestrelStatus::InvalidArgument;
     };
     let diagnostics = bridge.vim_mut().load_shipped_ideavimrc();
+    bridge.sync_display_options(&mut state.editor);
     let value = crate::vim::diagnostics_value(&diagnostics);
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { json_out(out, &value) }
@@ -3265,6 +3297,127 @@ pub unsafe extern "C" fn kestrel_editor_set_selection_line_col(
     })
 }
 
+/// Parses one runner-shaped problem object back into a [`Problem`]
+/// for [`EditorState::push_problems`]. Returns `None` on any
+/// malformed field (the whole push then refuses). `kind`/`code`/
+/// `context` are carried for completeness but `push_problems`
+/// does not consume them; an absent or unrecognized `kind` maps
+/// to `MatcherKind::Clang` rather than failing shell-built JSON.
+fn problem_from_value(value: &serde_json::Value) -> Option<Problem> {
+    let severity = match value["severity"].as_str()? {
+        "error" => ProblemSeverity::Error,
+        "warning" => ProblemSeverity::Warning,
+        "note" => ProblemSeverity::Note,
+        _ => return None,
+    };
+    let file = match &value["file"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        _ => return None,
+    };
+    let coord = |field: &str| -> Option<Option<u32>> {
+        match &value[field] {
+            serde_json::Value::Null => Some(None),
+            serde_json::Value::Number(n) => {
+                n.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some)
+            }
+            _ => None,
+        }
+    };
+    let kind = match value["kind"].as_str() {
+        Some("rust") => MatcherKind::Rust,
+        Some("swift") => MatcherKind::Swift,
+        Some("tsc") => MatcherKind::Tsc,
+        Some("python") => MatcherKind::Python,
+        Some("java") => MatcherKind::Java,
+        _ => MatcherKind::Clang,
+    };
+    Some(Problem {
+        severity,
+        message: value["message"].as_str().unwrap_or_default().to_string(),
+        file,
+        line: coord("line")?,
+        col: coord("col")?,
+        code: value["code"].as_str().map(str::to_string),
+        kind,
+        context: Vec::new(),
+    })
+}
+
+/// Queues runner problems as `Diagnostic` editor events (issue
+/// #514): `problems_json` is the JSON array
+/// [`kestrel_task_runner_problems`](crate::tasks::kestrel_task_runner_problems)
+/// writes (or a finished summary's `problems`), `root` the
+/// workspace root problem paths resolve against. Each problem
+/// becomes one `Diagnostic` event (see
+/// [`EditorState::push_problems`]): path resolved root-relative,
+/// 1-based line/char-column converted to 0-based line + UTF-16
+/// column — measured against this editor's buffer when the
+/// resolved path matches the editor's Vim filename, else the
+/// char-column fallback. Drain with
+/// [`kestrel_editor_next_event`]. Malformed JSON (not an array, a
+/// bad severity/coordinate) is `InvalidArgument` and queues
+/// nothing.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported); the strings
+/// must be valid NUL-terminated UTF-8 (or null, likewise reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_push_problems_json(
+    ed: *mut KestrelEditor,
+    problems_json: *const c_char,
+    root: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(text) = (unsafe { required_string(problems_json) }) else {
+            return if problems_json.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(root) = (unsafe { required_string(root) }) else {
+            return if root.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let parsed: Result<Vec<serde_json::Value>, _> = serde_json::from_str(&text);
+        let Ok(entries) = parsed else {
+            return KestrelStatus::InvalidArgument;
+        };
+        let mut problems = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            match problem_from_value(entry) {
+                Some(problem) => problems.push(problem),
+                None => return KestrelStatus::InvalidArgument,
+            }
+        }
+        // Measure columns against this editor's buffer only when the
+        // resolved path names this editor's file (its Vim filename).
+        let buffer = state.editor.snapshot();
+        let filename = state
+            .vim
+            .as_ref()
+            .and_then(|bridge| bridge.vim().filename())
+            .map(str::to_string);
+        let buffer_for = |path: &str| -> Option<Buffer> {
+            let name = filename.as_deref()?;
+            let suffix = format!("/{path}");
+            (name == path || name.ends_with(&suffix)).then(|| buffer.clone())
+        };
+        state.push_problems(&problems, &root, &[], &buffer_for);
+        KestrelStatus::Ok
+    })
+}
+
 /// Writes the editor's full text as a core-owned [`KestrelString`] to
 /// `out` (save/export path). Same ownership and error rules as
 /// `kestrel_buffer_text`: on entry `*out` is zeroed, and on success the
@@ -3505,6 +3658,68 @@ pub unsafe extern "C" fn kestrel_editor_vim_enabled(ed: *const KestrelEditor) ->
         unsafe { state_ref(ed) }.map_or(0, |s| i32::from(s.vim.is_some()))
     })
     .unwrap_or(0)
+}
+
+/// Enables (`enabled != 0`) or disables soft wrapping on the editor
+/// (issue #519). Enabling takes effect on the next
+/// [`kestrel_frame`] (the wrap map builds at that viewport's width);
+/// disabling drops it immediately. The Vim path needs no shell
+/// call: `<leader>uw` / `:set wrap` sync through the bridge.
+/// Reports [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_wrap_enabled(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| set_display_option_impl(ed, enabled, DisplayOption::Wrap))
+}
+
+/// Shows (`enabled != 0`) or hides the line-number gutter on the
+/// editor (issue #519); takes effect on the next frame (the text
+/// origin shifts by the gutter width). Reports
+/// [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_show_gutter(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| set_display_option_impl(ed, enabled, DisplayOption::ShowGutter))
+}
+
+/// Sets absolute gutter numbers (Vim `number`, issue #519): with
+/// relative numbers on, the cursor line shows its absolute number
+/// when this is set and `0` when it is clear. Reports
+/// [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_absolute_line_numbers(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| set_display_option_impl(ed, enabled, DisplayOption::AbsoluteLineNumbers))
+}
+
+/// Sets relative gutter numbers (Vim `relativenumber`, issue
+/// #519): lines other than the cursor line show their distance
+/// from it. Takes effect on the next frame. Reports
+/// [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_relative_line_numbers(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| set_display_option_impl(ed, enabled, DisplayOption::RelativeLineNumbers))
 }
 
 /// Feeds one Vim notation sequence (`"dw"`, `"ciwbye<Esc>"`, `"."`)
@@ -5148,6 +5363,80 @@ mod tests {
             assert_eq!((anchor, head), (6, 6));
             assert_eq!(
                 kestrel_editor_set_selection_line_col(std::ptr::null_mut(), 1, 1),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn push_problems_json_queues_diagnostics_with_converted_columns() {
+        // Issue #514: runner problem JSON → editor Diagnostic events.
+        // Line 2 is `x😀yz`; problem col 3 (chars) is `y`, whose
+        // UTF-16 column is 3 (x=1 unit, 😀=2 units).
+        let ed = unsafe { kestrel_editor_open(c"ab\nx\u{1F600}yz\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_set_filename(ed, c"/aoc/src/Day15.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+            let problems = r#"[
+                {"severity":"error","message":"';' expected","file":"/aoc/src/Day15.java","line":2,"col":3,"code":null,"kind":"java","context":[]},
+                {"severity":"warning","message":"elsewhere","file":"src/Other.java","line":1,"col":2,"code":null,"kind":"java","context":[]},
+                {"severity":"note","message":"no place","file":null,"line":null,"col":null,"code":null,"kind":"rust","context":[]}
+            ]"#;
+            let cs = |text: &str| CString::new(text).unwrap();
+            assert_eq!(
+                kestrel_editor_push_problems_json(ed, cs(problems).as_ptr(), cs("/aoc").as_ptr()),
+                KestrelStatus::Ok
+            );
+            let first = ffi_next_event(ed).expect("first diagnostic");
+            assert_eq!(first.0, KestrelEventKind::Diagnostic);
+            assert_eq!(first.1, 1, "error severity code");
+            assert_eq!(first.3, 1, "0-based line");
+            assert_eq!(
+                first.4, 3,
+                "char col 3 measured as UTF-16 against the buffer"
+            );
+            assert_eq!(first.5, "';' expected");
+            assert_eq!(first.6, "src/Day15.java", "root-relative resolved path");
+            let second = ffi_next_event(ed).expect("second diagnostic");
+            assert_eq!(second.0, KestrelEventKind::Diagnostic);
+            assert_eq!(second.1, 2, "warning severity code");
+            assert_eq!(second.4, 1, "other file: char-column fallback (col 2 -> 1)");
+            assert_eq!(second.6, "src/Other.java");
+            let third = ffi_next_event(ed).expect("location-less diagnostic");
+            assert_eq!((third.3, third.4), (0, 0));
+            assert_eq!(third.6, "");
+            assert!(ffi_next_event(ed).is_none());
+
+            // Malformed payloads refuse and queue nothing.
+            for bad in [
+                "{oops",
+                r#"{"severity":"error"}"#,
+                r#"[{"severity":"fatal","message":"x"}]"#,
+                r#"[{"severity":"error","message":"x","line":"two"}]"#,
+            ] {
+                assert_eq!(
+                    kestrel_editor_push_problems_json(ed, cs(bad).as_ptr(), cs("/aoc").as_ptr()),
+                    KestrelStatus::InvalidArgument,
+                    "payload {bad}"
+                );
+                assert!(ffi_next_event(ed).is_none(), "nothing queued for {bad}");
+            }
+            assert_eq!(
+                kestrel_editor_push_problems_json(ed, std::ptr::null(), c"/aoc".as_ptr()),
+                KestrelStatus::NullString
+            );
+            assert_eq!(
+                kestrel_editor_push_problems_json(
+                    std::ptr::null_mut(),
+                    cs("[]").as_ptr(),
+                    cs("/aoc").as_ptr()
+                ),
                 KestrelStatus::NullHandle
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
@@ -7801,6 +8090,62 @@ BUILD FAILED in 2s\n";
                 kestrel_editor_vim_load_shipped_ideavimrc(std::ptr::null_mut(), &mut out),
                 KestrelStatus::NullHandle
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn display_option_exports_and_vim_toggle_sync() {
+        // Issue #519: the shipped toggles (<leader>uw/ul/uL) must
+        // reach the EditorConfig the frame renderer reads, and the
+        // shell must have direct C exports for the same switches.
+        let ed = unsafe { kestrel_editor_open(c"l1\nl2\nl3".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Null-handle reporting for every new export.
+            for status in [
+                kestrel_editor_set_wrap_enabled(std::ptr::null_mut(), 1),
+                kestrel_editor_set_show_gutter(std::ptr::null_mut(), 1),
+                kestrel_editor_set_absolute_line_numbers(std::ptr::null_mut(), 1),
+                kestrel_editor_set_relative_line_numbers(std::ptr::null_mut(), 1),
+            ] {
+                assert_eq!(status, KestrelStatus::NullHandle);
+            }
+
+            // Enabling Vim loads the shipped config (nowrap, number
+            // + relativenumber) and syncs it onto the editor.
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            let config = |ed: *mut KestrelEditor| {
+                state_ref(ed).expect("live editor").editor.config().clone()
+            };
+            let cfg = config(ed);
+            assert!(!cfg.wrap_enabled, "shipped nowrap");
+            assert!(cfg.show_gutter && cfg.absolute_line_numbers && cfg.relative_line_numbers);
+
+            // <leader>uw through the editor Vim feed flips wrap in
+            // the render config (not just VimOptions).
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c" uw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert!(config(ed).wrap_enabled, "<leader>uw reached EditorConfig");
+
+            // Direct exports flip individual switches.
+            assert_eq!(kestrel_editor_set_wrap_enabled(ed, 0), KestrelStatus::Ok);
+            assert!(!config(ed).wrap_enabled);
+            assert_eq!(
+                kestrel_editor_set_relative_line_numbers(ed, 0),
+                KestrelStatus::Ok
+            );
+            assert!(!config(ed).relative_line_numbers);
+            assert_eq!(kestrel_editor_set_show_gutter(ed, 0), KestrelStatus::Ok);
+            assert!(!config(ed).show_gutter);
+            assert_eq!(
+                kestrel_editor_set_absolute_line_numbers(ed, 0),
+                KestrelStatus::Ok
+            );
+            assert!(!config(ed).absolute_line_numbers);
+
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

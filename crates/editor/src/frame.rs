@@ -743,6 +743,30 @@ impl Editor {
         }
     }
 
+    /// The gutter text for `line` (0-based logical line): absolute
+    /// by default; with relative numbers, the distance from the
+    /// cursor (primary selection head) line, except the cursor line
+    /// itself, which shows its absolute number (`number` on) or `0`
+    /// (`number` off) — Vim semantics.
+    fn gutter_number_text(&self, line: usize) -> String {
+        if !self.config().relative_line_numbers {
+            return (line + 1).to_string();
+        }
+        let cursor_line = self.primary_selection().map_or(line, |s| {
+            self.buffer()
+                .line_of_char(s.head.min(self.buffer().len_chars()))
+        });
+        if line == cursor_line {
+            if self.config().absolute_line_numbers {
+                (line + 1).to_string()
+            } else {
+                "0".to_string()
+            }
+        } else {
+            line.abs_diff(cursor_line).to_string()
+        }
+    }
+
     /// Emits one gutter line number as a single glyph run, right-aligned
     /// in the gutter.
     fn push_line_number(
@@ -754,7 +778,7 @@ impl Editor {
         theme: &FrameTheme,
     ) {
         let font = FontKey::monospace();
-        let number = (row.logical_line + 1).to_string();
+        let number = self.gutter_number_text(row.logical_line);
         let font_size = self.font_size();
         let laid = self.cache.layout(&number, &font, font_size, &self.shaper);
         let pad = self.char_advance() * 0.5;
@@ -915,6 +939,54 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn relative_line_numbers_render_distances_from_cursor_line() {
+        // Issue #519: relativenumber had no rendering at all.
+        let gutter_texts = |editor: &mut Editor| -> Vec<String> {
+            let frame = editor.frame(&Viewport::new(0, 4, 400.0));
+            frame
+                .primitives
+                .iter()
+                .filter_map(|p| match p {
+                    EncodedPrimitive::GlyphRun { glyphs, rgba, .. }
+                        if *rgba == FrameTheme::default().gutter_foreground =>
+                    {
+                        Some(
+                            glyphs
+                                .iter()
+                                .map(|g| char::from_u32(g.glyph_id).unwrap_or('?'))
+                                .collect(),
+                        )
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let text = "l1\nl2\nl3\nl4";
+        let mut editor = Editor::from_text(text);
+        // Cursor on line 2 (index 1).
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(4));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+
+        // Absolute (defaults): 1,2,3,4.
+        assert_eq!(gutter_texts(&mut editor), vec!["1", "2", "3", "4"]);
+
+        // Relative + absolute (`number` + `relativenumber`): cursor
+        // line absolute, others distances.
+        editor.set_relative_line_numbers(true);
+        assert_eq!(gutter_texts(&mut editor), vec!["1", "2", "1", "2"]);
+
+        // Relative only: cursor line shows 0.
+        editor.set_absolute_line_numbers(false);
+        assert_eq!(gutter_texts(&mut editor), vec!["1", "0", "1", "2"]);
+
+        // Hidden gutter: no number runs at all.
+        editor.set_show_gutter(false);
+        assert!(gutter_texts(&mut editor).is_empty());
+        assert_eq!(editor.gutter_width(), 0.0);
     }
 
     #[test]

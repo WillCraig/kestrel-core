@@ -1388,6 +1388,21 @@ impl LocalFs {
             }
             Err(e) => return Err(FsError::with_path(e, path)),
         }
+        // A dangling symlink at the target (issue #507): resolve()
+        // canonicalises existing targets away, so the resolved path
+        // can only still *be* a symlink when its target is missing.
+        // Renaming over it would destroy the link and leave the
+        // target nonexistent; refuse and let the shell offer
+        // Save-As elsewhere instead.
+        if let Ok(md) = std::fs::symlink_metadata(&resolved) {
+            if md.file_type().is_symlink() {
+                return Err(FsError::new(
+                    FsErrorKind::InvalidPath,
+                    path,
+                    "path is a dangling symlink",
+                ));
+            }
+        }
         let existing_mode = match std::fs::metadata(&resolved) {
             Ok(md) if md.is_dir() => {
                 return Err(FsError::new(
@@ -1415,28 +1430,25 @@ impl LocalFs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(FsError::with_path(e, path)),
         };
-        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         let file_name = resolved
             .file_name()
             .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-        let temp_name = format!(
-            "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-            file_name.to_string_lossy()
-        );
-        let temp = parent.join(temp_name);
+        let temp = parent.join(atomic_temp_name(&file_name));
         let write_result: Result<(), std::io::Error> = (|| {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp)?;
-            file.write_all(data)?;
-            file.sync_all()?;
+            // Apply the preserved permissions *before* writing any
+            // content (issue #506): chmodding after write+fsync left
+            // the new contents of a possibly 0o600 file sitting
+            // world-readable (default umask mode) in between.
             #[cfg(unix)]
             if let Some(mode) = existing_mode {
                 file.set_permissions(std::fs::Permissions::from_mode(mode))?;
             }
+            file.write_all(data)?;
+            file.sync_all()?;
             drop(file);
             std::fs::rename(&temp, &resolved)?;
             Ok(())
@@ -1596,6 +1608,32 @@ const ATOMIC_TEMP_PREFIX: &str = ".kestrel-tmp-";
 
 fn own_temp_prefix() -> String {
     format!("{ATOMIC_TEMP_PREFIX}{}-", std::process::id())
+}
+
+/// Builds a unique sibling temp file name for an atomic save:
+/// `{prefix}<pid>-<counter>-<name>`, with the filename component
+/// truncated so the whole name stays within 200 bytes (issue #505).
+/// Appending pid+counter+name verbatim pushed a 240-char filename
+/// past the 255-byte `NAME_MAX`, making such files unsavable
+/// (`ENAMETOOLONG` on every save). The name component is purely
+/// diagnostic — uniqueness comes from pid+counter — so truncation
+/// loses nothing.
+fn atomic_temp_name(file_name: &std::ffi::OsStr) -> String {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut name = format!(
+        "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        file_name.to_string_lossy()
+    );
+    if name.len() > 200 {
+        let mut end = 200;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
 }
 
 /// Snapshots `root` keyed by path *relative* to it. The root directory
@@ -2125,6 +2163,51 @@ mod tests {
             std::fs::read(outside.path().join("secret.txt")).unwrap(),
             b"secret"
         );
+    }
+
+    #[test]
+    fn localfs_save_long_filename_at_name_max() {
+        // Regression (issue #505): the temp name used to append the
+        // full filename past NAME_MAX, so a 255-byte filename could
+        // never be saved. The temp name is now truncated to fit.
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let name = format!("{}.txt", "a".repeat(251));
+        assert_eq!(name.len(), 255);
+        block_on(fs.write_atomic(Path::new(&name), b"data")).unwrap();
+        assert_eq!(block_on(fs.read(Path::new(&name))).unwrap(), b"data");
+        // Shorter overwrite replaces exactly; no temp litter remains.
+        block_on(fs.write_atomic(Path::new(&name), b"x")).unwrap();
+        assert_eq!(block_on(fs.read(Path::new(&name))).unwrap(), b"x");
+        let names = entry_names(&fs, Path::new("."));
+        assert_eq!(names, [name]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_save_dangling_symlink_refuses_and_preserves_link() {
+        // Regression (issue #507): saving through a dangling symlink
+        // used to replace the link itself with a regular file.
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        std::os::unix::fs::symlink("missing-target.txt", temp.path().join("link.txt")).unwrap();
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link.txt"), b"data")),
+                "save through dangling symlink"
+            ),
+            FsErrorKind::InvalidPath
+        );
+        let md = std::fs::symlink_metadata(temp.path().join("link.txt")).unwrap();
+        assert!(
+            md.file_type().is_symlink(),
+            "link must survive the refused save"
+        );
+        assert!(
+            !temp.path().join("missing-target.txt").exists(),
+            "no target file may be created"
+        );
+        assert_eq!(entry_names(&fs, Path::new(".")), ["link.txt"]);
     }
 
     #[test]

@@ -513,7 +513,10 @@ advertised.
   0-based line + UTF-16 column (measured against the resolved file's buffer
   when supplied), maps Error/Warning/Note → 1/2/3, and queues location-less
   problems at line/col 0; `push_response`/`push_run_summary` stream daemon
-  `Output` chunks and the exit notification as `TaskOutput` events.
+  `Output` chunks and the exit notification as `TaskOutput` events. From the
+  shell, runner problems reach the queue via `kestrel_editor_push_problems_json`
+  (issue #514; column measurement uses this editor's buffer when the resolved
+  path matches its Vim filename, else the char-column fallback).
   File bytes cross length-prefixed (issue #342): `kestrel_editor_open_bytes` loads through
   `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
@@ -1114,4 +1117,13 @@ one key-sequence replay engine on top:
   emits a `VimEffect::UnconsumedKey` (JSON `unconsumed_key` +
   `last_unconsumed_key` in the status JSON), and the editor-path
   feeds return the appended `KestrelStatus::Unconsumed` so the
-  shell can fall back to its own handling for that key.
+  shell can fall back to its own handling for that key. Display
+  options sync from `VimOptions` onto the editor on every apply
+  and after ideavimrc loads (#519): `wrap` → `set_wrap_enabled`,
+  `number`/`relativenumber` → gutter presence plus absolute/
+  relative gutter numbering (relative shows distances, the cursor
+  line absolute or `0`), so `<leader>uw`/`ul`/`uL` and `:set`
+  toggles change the next frame; the shell can also drive the
+  same switches directly via `kestrel_editor_set_wrap_enabled` /
+  `..._set_show_gutter` / `..._set_absolute_line_numbers` /
+  `..._set_relative_line_numbers`.
