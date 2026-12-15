@@ -18,6 +18,7 @@ toml = "0.8"
 # Used by benches/ and the lib unit test, not by the gate binary.
 kestrel-buffer = { path = "../buffer" }
 criterion = { workspace = true }
+kestrel-editor = { path = "../editor" }
 kestrel-search = { path = "../search" }
 # Property tests for the gate comparators/parsers (MIT/Apache-2.0, tests only).
 proptest = { workspace = true }
@@ -29,6 +30,10 @@ harness = false
 
 [[bench]]
 name = "wrap"
+harness = false
+
+[[bench]]
+name = "movement"
 harness = false
 
 [lints]

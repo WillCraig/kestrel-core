@@ -165,6 +165,8 @@ pub fn infer_frame_path(name: &str) -> bool {
         return rest.starts_with("insert") || rest.contains("edit");
     }
     name.starts_with("index/")
+        || name.starts_with("movement/")
+        || name.starts_with("editor/")
         || name.starts_with("text/layout")
         || name.starts_with("text/hit_test")
         || (name.starts_with("text/")
@@ -1249,6 +1251,10 @@ mod tests {
             "index/char_to_byte_1m",
             "text/rewrap_100k_lines",
             "text/incremental_edit_100k_lines",
+            "movement/next_grapheme_line_sweep",
+            "movement/move_down_10k_lines_mid",
+            "editor/type_char_1000_cursors_100k_lines",
+            "editor/undo_record_typing_100",
             "text/column_mapping_mixed_line",
             "text/display_columns_100k_mixed_lines",
             // Benches added by parallel PRs #59, #61 and #63.

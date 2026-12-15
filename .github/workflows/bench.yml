@@ -72,7 +72,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/head-target
         run: |
           # Keep the --bench list in sync with [[bench]] targets in crates/bench/Cargo.toml.
-          cargo bench -p kestrel-bench --bench core --bench wrap -- \
+          cargo bench -p kestrel-bench --bench core --bench wrap --bench movement -- \
             --sample-size 20 --measurement-time 3 --warm-up-time 1 \
             --save-baseline gate-head
           rm -rf head-criterion
@@ -89,7 +89,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/base-target
         run: |
-          cargo bench -p kestrel-bench --bench core --bench wrap -- \
+          cargo bench -p kestrel-bench --bench core --bench wrap --bench movement -- \
             --sample-size 20 --measurement-time 3 --warm-up-time 1 \
             --save-baseline gate-base
           rm -rf "$GITHUB_WORKSPACE/base-criterion"

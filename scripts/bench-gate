@@ -3,9 +3,9 @@
 #
 # Examples:
 #   # Compare the PR head against main, both benched locally:
-#   cargo bench -p kestrel-bench --bench core --bench wrap -- --save-baseline gate-head
+#   cargo bench -p kestrel-bench --bench core --bench wrap --bench movement -- --save-baseline gate-head
 #   cp -r target/criterion head-criterion
-#   cargo bench -p kestrel-bench --bench core --bench wrap -- --save-baseline gate-base
+#   cargo bench -p kestrel-bench --bench core --bench wrap --bench movement -- --save-baseline gate-base
 #   cp -r target/criterion base-criterion
 #   scripts/bench-gate --base base-criterion --head head-criterion
 #
