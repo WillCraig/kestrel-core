@@ -1,5 +1,8 @@
 //! `:` ex commands: parsing and execution for the common set
-//! (`:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags, `:<line>`, `:noh`).
+//! (`:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags, `:<line>`, `:noh`,
+//! `:d`, `:g`/`:v` with pure-ex inner commands, and `:normal` parsing —
+//! `:normal` and `:g` with a `:normal` inner run in the VimState replay
+//! layer, which feeds keys; [`execute_ex`] reports those as E492).
 //!
 //! Execution is split from I/O the way the rest of the engine is:
 //! [`execute_ex`] transforms the buffer text/cursor and the
@@ -48,7 +51,7 @@
 //! assert_eq!(out.substituted, 2);
 //! ```
 
-use crate::register::splice;
+use crate::register::{splice, RegisterName};
 use crate::search::{
     case_sensitivity, compile_with_case, CaseSensitivity, SearchDirection, SearchState,
 };
@@ -227,6 +230,39 @@ pub enum ExCommand {
         /// Bare `:s` with no delimiter: repeat the last substitution.
         repeat_last: bool,
     },
+    /// `:d`, `:{range}d`, `:d {register}` — delete whole lines.
+    /// Execution reports the deleted linewise text (and register)
+    /// in [`ExOutcome::deleted`] for the caller to store.
+    Delete {
+        /// Address range; `None` means the cursor line.
+        range: Option<AddressRange>,
+        /// Register named after the command (`:d a`, `:d "a`);
+        /// `None` routes like an unnamed large delete.
+        register: Option<RegisterName>,
+    },
+    /// `:g/pat/cmd`, `:v/pat/cmd` (and `:g!/pat/cmd`): run `cmd`
+    /// on every matching (or, when `invert`, non-matching) line
+    /// inside `range` (whole buffer when `None`).
+    Global {
+        /// Restricting address range.
+        range: Option<AddressRange>,
+        /// The pattern (empty = last search pattern).
+        pattern: String,
+        /// `:v` / `:g!` — select non-matching lines.
+        invert: bool,
+        /// The command to run per selected line (empty = print).
+        cmd: String,
+    },
+    /// `:normal {keys}` — execute `keys` as Normal-mode input on
+    /// each line of `range`. Parsed here, executed by the
+    /// `VimState` replay layer ([`execute_ex`] reports it as
+    /// unknown, like `:set`).
+    Normal {
+        /// Address range; `None` means the cursor line.
+        range: Option<AddressRange>,
+        /// The keystrokes, verbatim after the command name.
+        keys: String,
+    },
     /// `:<line>` (also `:$`, `:.`, `:+n` …): go to a line.
     GotoLine(LineExpr),
     /// `:noh`, `:nohlsearch`.
@@ -261,6 +297,7 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
         Some(n) => (n, true),
         None => (name, false),
     };
+    let raw_args = args;
     let args = args.trim();
     Ok(match name {
         "w" | "write" => ExCommand::Write {
@@ -283,6 +320,22 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
         },
         "noh" | "nohlsearch" => ExCommand::NoHighlight,
         "s" | "substitute" => parse_substitute(range, args)?,
+        "d" | "del" | "delete" => parse_delete(range, args)?,
+        "g" | "global" => parse_global(range, args, force)?,
+        "v" | "vglobal" => parse_global(range, args, true)?,
+        "norm" | "normal" => {
+            // Blanks after the command name are separator, not
+            // keys (probed: `:normal  ix` inserts at column 0);
+            // the rest is verbatim, trailing blanks included.
+            let keys = raw_args.trim_start();
+            if keys.is_empty() {
+                return Err("E471: Argument required: normal".into());
+            }
+            ExCommand::Normal {
+                range,
+                keys: keys.to_string(),
+            }
+        }
         other => ExCommand::Unknown {
             name: other.to_string(),
         },
@@ -502,6 +555,67 @@ fn parse_substitute(range: Option<AddressRange>, args: &str) -> Result<ExCommand
     })
 }
 
+fn parse_delete(range: Option<AddressRange>, args: &str) -> Result<ExCommand, String> {
+    let args = args.trim();
+    let register = if args.is_empty() {
+        None
+    } else {
+        // `:d a` and `:d "a` both name the register (probed).
+        let name = args.strip_prefix('"').unwrap_or(args);
+        let mut chars = name.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => match RegisterName::from_char(c) {
+                Some(reg) => Some(reg),
+                None => return Err(format!("E354: Invalid register name: '{c}'")),
+            },
+            _ => return Err(format!("E488: Trailing characters: {args}")),
+        }
+    };
+    Ok(ExCommand::Delete { range, register })
+}
+
+/// Parses `:g{delim}{pat}{delim}{cmd}` / `:v…` bodies. The command
+/// after the second delimiter is verbatim (it may contain the
+/// delimiter, e.g. an inner `:s/a/b/`); a missing second delimiter
+/// means an empty command (print the matching lines).
+fn parse_global(
+    range: Option<AddressRange>,
+    args: &str,
+    invert: bool,
+) -> Result<ExCommand, String> {
+    let args = args.trim_start();
+    let (delim, body) = match args.chars().next() {
+        Some(c) if !c.is_ascii_alphanumeric() && c != ' ' && c != '\\' => {
+            (c, &args[c.len_utf8()..])
+        }
+        _ => return Err("E146: Regular expressions can't be delimited by letters".into()),
+    };
+    let mut pattern = String::new();
+    let mut cmd = String::new();
+    let mut found_second = false;
+    let mut it = body.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' && it.peek() == Some(&delim) {
+            pattern.push(delim);
+            it.next();
+        } else if c == delim {
+            found_second = true;
+            break;
+        } else {
+            pattern.push(c);
+        }
+    }
+    if found_second {
+        cmd = it.collect();
+    }
+    Ok(ExCommand::Global {
+        range,
+        pattern,
+        invert,
+        cmd,
+    })
+}
+
 /// What the shell must do after an ex command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExEffect {
@@ -561,6 +675,10 @@ pub struct ExOutcome {
     pub substituted: usize,
     /// The raw `:s` body to remember for a later bare `:s`.
     pub last_substitute: Option<String>,
+    /// Lines deleted by `:d` (or the last `:d` inside a `:g`):
+    /// `(register, linewise text without trailing newline)` for
+    /// the caller to store with large-delete routing.
+    pub deleted: Option<(RegisterName, String)>,
 }
 
 impl ExOutcome {
@@ -572,6 +690,7 @@ impl ExOutcome {
             message: None,
             substituted: 0,
             last_substitute: None,
+            deleted: None,
         }
     }
 }
@@ -664,6 +783,23 @@ pub fn execute_ex(
             message: Some(format!("E492: Not an editor command: {name}")),
             ..ExOutcome::unchanged(text, cursor)
         },
+        ExCommand::Delete { range, register } => {
+            execute_delete(text, cursor, *range, *register, ctx)
+        }
+        ExCommand::Global {
+            range,
+            pattern,
+            invert,
+            cmd,
+        } => execute_global(
+            text, cursor, search, *range, pattern, *invert, cmd, ctx, confirm,
+        ),
+        ExCommand::Normal { .. } => ExOutcome {
+            // Executed by the VimState replay layer (it feeds keys);
+            // direct execute_ex callers must route through it.
+            message: Some("E492: Not an editor command: normal".into()),
+            ..ExOutcome::unchanged(text, cursor)
+        },
         ExCommand::Substitute {
             range,
             pattern,
@@ -682,6 +818,201 @@ pub fn execute_ex(
             ctx,
             confirm,
         ),
+    }
+}
+
+/// `:d`: removes whole lines (with their terminators; deleting
+/// through EOF also removes the preceding newline so the buffer
+/// does not sprout a phantom trailing line). The deleted text is
+/// reported linewise in [`ExOutcome::deleted`]; storing it (the
+/// numbered-register shift included) is the caller's register
+/// routing, matching the VimState `:d` path.
+fn execute_delete(
+    text: &str,
+    cursor: usize,
+    range: Option<AddressRange>,
+    register: Option<RegisterName>,
+    ctx: &ExContext<'_>,
+) -> ExOutcome {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let cur_line = line_of(&chars, cursor);
+    let (first, last) = match range {
+        Some(r) => match r.resolve(cur_line, ranges.len(), ctx.marks) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return ExOutcome {
+                    message: Some(e),
+                    ..ExOutcome::unchanged(text, cursor)
+                };
+            }
+        },
+        None => (cur_line, cur_line),
+    };
+    let deleted_text: Vec<String> = (first..=last)
+        .map(|li| chars[ranges[li].0..ranges[li].1].iter().collect())
+        .collect();
+    let (mut start, mut end) = (ranges[first].0, ranges[last].1);
+    if last == ranges.len() - 1 {
+        if first > 0 {
+            start -= 1; // eat the preceding newline
+        }
+    } else {
+        end += 1; // eat the last deleted line's newline
+    }
+    let mut new_chars = chars;
+    splice(&mut new_chars, start..end, &[]);
+    let new_ranges = line_ranges(&new_chars);
+    let li = first.min(new_ranges.len() - 1);
+    ExOutcome {
+        text: new_chars.iter().collect(),
+        cursor: first_nonblank(&new_chars, new_ranges[li]),
+        deleted: Some((
+            register.unwrap_or(RegisterName::Unnamed),
+            deleted_text.join("\n"),
+        )),
+        ..ExOutcome::unchanged(text, cursor)
+    }
+}
+
+/// `:g` / `:v` over pure ex inner commands, recursing through
+/// [`execute_ex`] per selected line (cursor to column 0 first,
+/// line numbers tracked across edits). Inner `:normal`/`:g`
+/// commands are declined with E492: the VimState layer intercepts
+/// those before calling `execute_ex`. Inner `E###` errors are
+/// suppressed and processing continues, as probed in Vim.
+#[allow(clippy::too_many_arguments)]
+fn execute_global(
+    text: &str,
+    cursor: usize,
+    search: &mut SearchState,
+    range: Option<AddressRange>,
+    pattern: &str,
+    invert: bool,
+    cmd_str: &str,
+    ctx: &ExContext<'_>,
+    confirm: &mut dyn FnMut(usize, &str, &str) -> bool,
+) -> ExOutcome {
+    let pattern_eff = if pattern.is_empty() {
+        search.pattern().to_string()
+    } else {
+        pattern.to_string()
+    };
+    if pattern_eff.is_empty() {
+        return ExOutcome {
+            message: Some("E35: No previous regular expression".into()),
+            ..ExOutcome::unchanged(text, cursor)
+        };
+    }
+    let case = case_sensitivity(&pattern_eff, &search.options());
+    let re = match compile_with_case(&pattern_eff, case) {
+        Ok(re) => re,
+        Err(e) => {
+            return ExOutcome {
+                message: Some(e),
+                ..ExOutcome::unchanged(text, cursor)
+            };
+        }
+    };
+    // Vim: `:g` sets the search pattern (probed via getreg('/')).
+    let _ = search.set_pattern(&pattern_eff, SearchDirection::Forward);
+    let chars0: Vec<char> = text.chars().collect();
+    let ranges0 = line_ranges(&chars0);
+    let (first, last) = match range {
+        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return ExOutcome {
+                    message: Some(e),
+                    ..ExOutcome::unchanged(text, cursor)
+                };
+            }
+        },
+        None => (0, ranges0.len() - 1),
+    };
+    let matched: Vec<usize> = (first..=last)
+        .filter(|&li| {
+            let line: String = chars0[ranges0[li].0..ranges0[li].1].iter().collect();
+            re.is_match(&line) != invert
+        })
+        .collect();
+    if cmd_str.trim().is_empty() {
+        // Bare `:g/pat/` prints the selected lines (Vim-probed).
+        let lines: Vec<String> = matched
+            .iter()
+            .map(|&li| chars0[ranges0[li].0..ranges0[li].1].iter().collect())
+            .collect();
+        let new_cursor = matched.last().map(|&li| ranges0[li].0).unwrap_or(cursor);
+        return ExOutcome {
+            cursor: new_cursor,
+            message: if lines.is_empty() {
+                None
+            } else {
+                Some(lines.join("\n"))
+            },
+            ..ExOutcome::unchanged(text, cursor)
+        };
+    }
+    let inner = match parse_ex(cmd_str) {
+        Ok(c) => c,
+        Err(e) => {
+            return ExOutcome {
+                message: Some(e),
+                ..ExOutcome::unchanged(text, cursor)
+            };
+        }
+    };
+    match &inner {
+        ExCommand::Normal { .. } => {
+            return ExOutcome {
+                message: Some("E492: Not an editor command: normal".into()),
+                ..ExOutcome::unchanged(text, cursor)
+            };
+        }
+        ExCommand::Global { .. } => {
+            return ExOutcome {
+                message: Some("E492: Not an editor command: global".into()),
+                ..ExOutcome::unchanged(text, cursor)
+            };
+        }
+        _ => {}
+    }
+    let mut cur_text = text.to_string();
+    let mut cur_cursor = cursor;
+    let mut effects: Vec<ExEffect> = Vec::new();
+    let mut deleted: Option<(RegisterName, String)> = None;
+    let mut last_substitute: Option<String> = None;
+    let mut delta: i64 = 0;
+    for &li in &matched {
+        let chars: Vec<char> = cur_text.chars().collect();
+        let ranges = line_ranges(&chars);
+        if ranges.is_empty() {
+            break;
+        }
+        let target = (li as i64 + delta).clamp(0, ranges.len() as i64 - 1) as usize;
+        let before_lines = ranges.len() as i64;
+        let out = execute_ex(&cur_text, ranges[target].0, search, &inner, ctx, confirm);
+        cur_text = out.text;
+        cur_cursor = out.cursor;
+        effects.extend(out.effects);
+        if out.deleted.is_some() {
+            deleted = out.deleted;
+        }
+        if out.last_substitute.is_some() {
+            last_substitute = out.last_substitute;
+        }
+        let now_lines = cur_text.bytes().filter(|&b| b == b'\n').count() as i64 + 1;
+        delta += now_lines - before_lines;
+    }
+    let final_chars: Vec<char> = cur_text.chars().collect();
+    ExOutcome {
+        text: cur_text,
+        cursor: clamp_normal_cursor(&final_chars, cur_cursor),
+        effects,
+        message: None,
+        substituted: 0,
+        last_substitute,
+        deleted,
     }
 }
 
@@ -864,6 +1195,7 @@ fn execute_substitute(
         message,
         substituted,
         last_substitute: Some(remember),
+        deleted: None,
     }
 }
 
@@ -1338,5 +1670,145 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn delete_parses_and_executes() {
+        assert!(matches!(
+            parse_ex(":2d").unwrap(),
+            ExCommand::Delete { register: None, .. }
+        ));
+        assert!(matches!(
+            parse_ex(":d a").unwrap(),
+            ExCommand::Delete {
+                register: Some(RegisterName::Named('a')),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_ex(":d \"a").unwrap(),
+            ExCommand::Delete {
+                register: Some(RegisterName::Named('a')),
+                ..
+            }
+        ));
+        // Middle line: text, cursor on the following line, payload.
+        let out = run("one\ntwo\nthree", ":2d");
+        assert_eq!(out.text, "one\nthree");
+        assert_eq!(out.cursor, 4);
+        assert_eq!(
+            out.deleted,
+            Some((RegisterName::Unnamed, "two".to_string()))
+        );
+        // Last line: no phantom trailing newline left behind.
+        let out = run("one\ntwo\nthree", ":3d");
+        assert_eq!(out.text, "one\ntwo");
+        assert_eq!(out.deleted.unwrap().1, "three");
+        // Whole buffer.
+        let out = run("one\ntwo", ":%d");
+        assert_eq!(out.text, "");
+        assert_eq!(out.deleted.unwrap().1, "one\ntwo");
+        // Range delete joins payload lines without trailing newline.
+        let out = run("a\nb\nc\nd", ":2,3d");
+        assert_eq!(out.text, "a\nd");
+        assert_eq!(out.deleted.unwrap().1, "b\nc");
+    }
+
+    #[test]
+    fn global_parses() {
+        assert!(matches!(
+            parse_ex(":g/foo/d").unwrap(),
+            ExCommand::Global {
+                pattern: p,
+                invert: false,
+                cmd: c,
+                ..
+            } if p == "foo" && c == "d"
+        ));
+        assert!(matches!(
+            parse_ex(":v/foo/d").unwrap(),
+            ExCommand::Global { invert: true, .. }
+        ));
+        assert!(matches!(
+            parse_ex(":g!/foo/d").unwrap(),
+            ExCommand::Global { invert: true, .. }
+        ));
+        // Inner command keeps its own delimiters.
+        assert!(matches!(
+            parse_ex(":g/foo/s/a/b/g").unwrap(),
+            ExCommand::Global { cmd: c, .. } if c == "s/a/b/g"
+        ));
+        // Escaped delimiter inside the pattern.
+        assert!(matches!(
+            parse_ex(r":g/foo\/x/d").unwrap(),
+            ExCommand::Global { pattern: p, .. } if p == "foo/x"
+        ));
+        // Letter/space delimiters are E146 (Vim-probed wording).
+        assert_eq!(
+            parse_ex(":g foo d").unwrap_err(),
+            "E146: Regular expressions can't be delimited by letters"
+        );
+        assert!(matches!(
+            parse_ex(":1,2g/foo/d").unwrap(),
+            ExCommand::Global { range: Some(_), .. }
+        ));
+    }
+
+    #[test]
+    fn global_executes_pure_inner() {
+        let out = run("foo1\nbar\nfoo2", ":g/foo/s/foo/FOO/g");
+        assert_eq!(out.text, "FOO1\nbar\nFOO2");
+        assert_eq!(out.cursor, 9); // last matched line, column 0
+        let out = run("foo1\nbar\nfoo2", ":v/foo/d");
+        assert_eq!(out.text, "foo1\nfoo2");
+        assert_eq!(out.deleted, Some((RegisterName::Unnamed, "bar".into())));
+        let out = run("foo1\nbar\nfoo2", ":g!/foo/d");
+        assert_eq!(out.text, "foo1\nfoo2");
+        // A typed range restricts the candidate lines (probed).
+        let out = run("foo1\nfoo2\nfoo3", ":1,2g/foo/d");
+        assert_eq!(out.text, "foo3");
+        let out = run("foo1\nfoo2\nfoo3", ":2,3g/foo/d");
+        assert_eq!(out.text, "foo1");
+        // Inner errors are suppressed; later lines still process.
+        let out = run("foobar\nfoo\nbarfoo", ":g/foo/s/bar/XX/");
+        assert_eq!(out.text, "fooXX\nfoo\nXXfoo");
+        assert_eq!(out.message, None);
+    }
+
+    #[test]
+    fn global_empty_cmd_prints() {
+        let out = run("foo1\nbar\nfoo2", ":g/foo/");
+        assert_eq!(out.text, "foo1\nbar\nfoo2");
+        assert_eq!(out.message.as_deref(), Some("foo1\nfoo2"));
+        assert_eq!(out.cursor, 9);
+        let out = run("foo1\nbar", ":g/zzz/");
+        assert_eq!(out.message, None);
+        assert_eq!(out.cursor, 0);
+    }
+
+    #[test]
+    fn normal_parses_and_execute_ex_declines() {
+        assert!(matches!(
+            parse_ex(":2normal A!").unwrap(),
+            ExCommand::Normal {
+                keys: k,
+                ..
+            } if k == "A!"
+        ));
+        // Separator blanks are not keys; inner blanks survive.
+        assert!(matches!(
+            parse_ex(":normal  ix").unwrap(),
+            ExCommand::Normal { keys: k, .. } if k == "ix"
+        ));
+        assert_eq!(
+            parse_ex(":normal").unwrap_err(),
+            "E471: Argument required: normal"
+        );
+        let out = run("aa", ":normal A!");
+        assert_eq!(out.text, "aa");
+        assert_eq!(
+            out.message.as_deref(),
+            Some("E492: Not an editor command: normal")
+        );
     }
 }
