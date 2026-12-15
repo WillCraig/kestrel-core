@@ -15,7 +15,9 @@
 //!   under, so [`crate::workspace_configuration_response`] can resolve
 //!   them from `kestrel-settings`.
 //!
-//! [`ServerRegistry::builtin`] covers all seven launch languages. Blood
+//! [`ServerRegistry::builtin`] covers all seven launch languages
+//! (TypeScript including its `Tsx` variant, which `kestrel-syntax`
+//! models as a separate [`Language`]). Blood
 //! is the reserved TBD slot: its compiler is not public yet, so its
 //! definition is [`ServerAvailability::AwaitingUpstream`] and building a
 //! launch plan for it returns `None`.
@@ -480,6 +482,20 @@ impl ServerRegistry {
                     configuration_section: "typescript",
                     availability: ServerAvailability::Ready,
                 },
+                // TSX is its own Language variant in kestrel-syntax
+                // (separate tree-sitter grammar) but the same server:
+                // documents sync as typescriptreact.
+                ServerDefinition {
+                    id: "typescript-language-server",
+                    language: Language::Tsx,
+                    language_ids: &["typescriptreact"],
+                    command_candidates: &["typescript-language-server"],
+                    default_args: &["--stdio"],
+                    root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
+                    initialization_options_json: "",
+                    configuration_section: "typescript",
+                    availability: ServerAvailability::Ready,
+                },
             ],
         }
     }
@@ -839,7 +855,7 @@ mod tests {
     #[test]
     fn default_commands_and_args_per_language() {
         let registry = ServerRegistry::builtin();
-        let cases: [(Language, &str, &[&str]); 6] = [
+        let cases: [(Language, &str, &[&str]); 7] = [
             (Language::Swift, "sourcekit-lsp", &[]),
             (Language::Rust, "rust-analyzer", &[]),
             (Language::Cpp, "clangd", &[]),
@@ -850,6 +866,7 @@ mod tests {
                 "typescript-language-server",
                 &["--stdio"],
             ),
+            (Language::Tsx, "typescript-language-server", &["--stdio"]),
         ];
         for (language, command, args) in cases {
             let definition = registry.for_language(language).unwrap();
@@ -909,15 +926,25 @@ mod tests {
             ts.language_id_for_path(Path::new("src/app.ts")),
             Some("typescript")
         );
-        assert_eq!(
-            ts.language_id_for_path(Path::new("src/app.tsx")),
-            Some("typescriptreact")
-        );
-        assert_eq!(
-            ts.language_id_for_path(Path::new("src/app.TSX")),
-            Some("typescriptreact")
-        );
         assert_eq!(ts.language_id_for_path(Path::new("src/main.rs")), None);
+        // `.tsx` is its own Language variant served by the same server.
+        let tsx = registry.for_language(Language::Tsx).unwrap();
+        assert_eq!(
+            tsx.language_id_for_path(Path::new("src/app.tsx")),
+            Some("typescriptreact")
+        );
+        assert_eq!(
+            tsx.language_id_for_path(Path::new("src/app.TSX")),
+            Some("typescriptreact")
+        );
+        assert_eq!(tsx.language_id_for_path(Path::new("src/app.ts")), None);
+        assert_eq!(
+            registry
+                .for_path(Path::new("src/app.tsx"))
+                .unwrap()
+                .language,
+            Language::Tsx
+        );
     }
 
     #[test]
