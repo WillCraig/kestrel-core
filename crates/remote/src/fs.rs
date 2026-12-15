@@ -697,10 +697,20 @@ impl DaemonFs {
                 Err((code, message)) => return error_response(id, code, message),
             }
         } else {
-            // Same read-only refusal as the atomic path (issue
-            // #562): as root, std::fs::write would happily truncate
-            // a chmod-w file.
-            refuse_if_readonly(&resolved).and_then(|()| std::fs::write(&resolved, data.as_bytes()))
+            // Same target resolution as the atomic path (issue
+            // #717): write through a live in-root symlink to its
+            // canonical target (re-checked against the roots, so a
+            // link swapped in after `resolve` cannot smuggle the
+            // write outside), but refuse a dangling final symlink
+            // instead of following it and creating its (possibly
+            // outside-root) target. Same read-only refusal as the
+            // atomic path (issue #562): as root, std::fs::write
+            // would happily truncate a chmod-w file.
+            match atomic_write_target(&self.roots, &resolved, raw_path) {
+                Ok(target) => refuse_if_readonly(&target)
+                    .and_then(|()| std::fs::write(&target, data.as_bytes())),
+                Err((code, message)) => return error_response(id, code, message),
+            }
         };
         match result {
             Ok(()) => Response::Ack { id },
@@ -899,6 +909,33 @@ impl DaemonFs {
                         ErrorCode::AlreadyExists,
                         format!("destination already exists: {raw_to}"),
                     );
+                }
+                // Overwriting a dangling symlink must refuse
+                // (issue #717): std::fs::copy would follow the
+                // link and create its target, possibly outside
+                // the roots — the plain-write analogue of the
+                // atomic path's #568 refusal.
+                if refuse_dangling_symlink(&to).is_err() {
+                    return error_response(
+                        id,
+                        ErrorCode::InvalidInput,
+                        format!("destination is a dangling symlink: {raw_to}"),
+                    );
+                }
+                // A non-regular destination (FIFO/socket/device)
+                // refuses instead of blocking in fs::copy's open,
+                // and a read-only destination gets the write
+                // paths' #562 refusal (fs::copy would truncate it
+                // when the daemon runs as root).
+                if std::fs::metadata(&to).is_ok_and(|md| !md.is_file()) {
+                    return error_response(
+                        id,
+                        ErrorCode::InvalidInput,
+                        format!("destination is not a regular file: {raw_to}"),
+                    );
+                }
+                if let Err(error) = refuse_if_readonly(&to) {
+                    return io_error_response_v2(id, &error);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1518,6 +1555,27 @@ fn atomic_write_target(
         )),
         Err(e) => Err((io_error_code(&e), e.to_string())),
     }
+}
+
+/// Refuses a dangling final-component symlink (issue #717),
+/// mirroring `atomic_write_target`'s refusal on the atomic write
+/// path (issue #568) and `LocalFs` (#507): following operations
+/// (`std::fs::write`, `std::fs::copy`) would otherwise create the
+/// link's target wherever it points, outside the roots included.
+/// A live symlink passes — writes through it stay contained
+/// because resolution already canonical-checked the target.
+fn refuse_dangling_symlink(resolved: &Path) -> io::Result<()> {
+    let is_dangling = std::fs::symlink_metadata(resolved)
+        .map(|md| md.file_type().is_symlink())
+        .unwrap_or(false)
+        && std::fs::metadata(resolved).is_err();
+    if is_dangling {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is a dangling symlink",
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses to overwrite an existing regular file with no write bit
@@ -2813,6 +2871,149 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["pipe"], "no temp litter from refused writes");
+    }
+
+    /// Regression (issue #717): a plain (non-atomic) FsWrite
+    /// through a dangling final symlink used to follow the link
+    /// and create its target — outside the roots when the link
+    /// pointed there — because only the atomic flavour refused
+    /// dangling links (#568). FsCopy overwrite onto a dangling
+    /// destination had the same escape via std::fs::copy.
+    #[cfg(unix)]
+    #[test]
+    fn plain_write_and_copy_refuse_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        let outside = TempRoot::new();
+        let outside_target = outside.0.join("escaped.txt");
+        symlink(&outside_target, root.0.join("dangle.txt")).unwrap();
+        root.write("src.txt", b"copy-me");
+        symlink(outside.0.join("escaped2.txt"), root.0.join("dangle2.txt")).unwrap();
+        // A dangling link whose target would land *inside* the
+        // root refuses too (atomic-flavour parity, #568/#507).
+        symlink(root.0.join("missing.txt"), root.0.join("dangle3.txt")).unwrap();
+
+        let fs = daemon(&root);
+        let (tx, rx) = collector();
+        let base = root.path_string();
+        for (id, name, atomic) in [
+            (1, "dangle.txt", false),
+            (2, "dangle.txt", true),
+            (3, "dangle3.txt", false),
+        ] {
+            let req = Request::FsWrite {
+                id,
+                path: format!("{base}/{name}"),
+                data: "pwned".to_string(),
+                atomic,
+            };
+            assert!(fs.handle(&req, &tx));
+            let (code, message) = error_parts(&next_response(&rx));
+            assert_eq!(code, ErrorCode::InvalidInput, "{message}");
+        }
+        assert!(
+            !outside_target.exists(),
+            "outside target must not be created"
+        );
+        assert!(!root.0.join("missing.txt").exists());
+
+        // FsCopy overwrite onto a dangling destination refuses
+        // and creates nothing on either side of the link.
+        let resp = daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 4,
+                path: format!("{base}/src.txt"),
+                to: format!("{base}/dangle2.txt"),
+                overwrite: true,
+            },
+        );
+        let (code, message) = error_parts(&resp);
+        assert_eq!(code, ErrorCode::InvalidInput, "{message}");
+        assert!(!outside.0.join("escaped2.txt").exists());
+
+        // A *live* symlink still works on the plain flavour: the
+        // write lands on the (contained) target and the link is
+        // preserved.
+        root.write("real.txt", b"old");
+        symlink(root.0.join("real.txt"), root.0.join("live.txt")).unwrap();
+        let req = Request::FsWrite {
+            id: 5,
+            path: format!("{base}/live.txt"),
+            data: "through".to_string(),
+            atomic: false,
+        };
+        assert!(fs.handle(&req, &tx));
+        assert!(matches!(next_response(&rx), Response::Ack { id: 5 }));
+        assert_eq!(std::fs::read(root.0.join("real.txt")).unwrap(), b"through");
+        assert!(root
+            .0
+            .join("live.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// Regression (issue #717): FsCopy overwrite applies the
+    /// write paths' destination refusals — a read-only regular
+    /// destination (#562 parity; fs::copy truncates it when the
+    /// daemon runs as root) and a non-regular destination (a
+    /// FIFO would block fs::copy's open forever).
+    #[cfg(unix)]
+    #[test]
+    fn copy_overwrite_refuses_readonly_and_nonregular_destinations() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let root = TempRoot::new();
+        root.write("src.txt", b"copy-me");
+        root.write("readonly.txt", b"keep me");
+        std::fs::set_permissions(
+            root.0.join("readonly.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(root.0.join("pipe"))
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let fs = daemon(&root);
+        let base = root.path_string();
+        let copy_to = |id: u64, name: &str| {
+            daemon_call(
+                &fs,
+                &Request::FsCopy {
+                    id,
+                    path: format!("{base}/src.txt"),
+                    to: format!("{base}/{name}"),
+                    overwrite: true,
+                },
+            )
+        };
+
+        let (code, message) = error_parts(&copy_to(1, "readonly.txt"));
+        assert_eq!(code, ErrorCode::PermissionDenied, "{message}");
+        assert_eq!(
+            std::fs::read(root.0.join("readonly.txt")).unwrap(),
+            b"keep me"
+        );
+
+        let (code, message) = error_parts(&copy_to(2, "pipe"));
+        assert_eq!(code, ErrorCode::InvalidInput, "{message}");
+        assert!(root
+            .0
+            .join("pipe")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_fifo());
+
+        // Restore writability so TempRoot cleanup cannot fail.
+        let _ = std::fs::set_permissions(
+            root.0.join("readonly.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        );
     }
 
     fn daemon(root: &TempRoot) -> Arc<DaemonFs> {
