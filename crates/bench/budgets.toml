@@ -682,6 +682,18 @@ max_ns_per_iter = 10000000
 [[bench]]
 name = "tasks/feed_problems_streaming_256kib"
 max_ns_per_iter = 10000000
+
+# Test-result parsers (issue #316): 200-case JUnit XML (20 suites,
+# 20 failures with stack traces) and the matching Gradle console
+# events. Measured ~92µs / ~51µs (criterion --quick, cloud VM);
+# budgets leave ~10x headroom for shared CI runners.
+[[bench]]
+name = "tasks/parse_junit_xml_200_cases"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "tasks/parse_gradle_console_200_cases"
+max_ns_per_iter = 500000
 [[bench]]
 name = "vim/feed_dia"
 max_ns_per_iter = 50000
