@@ -4771,6 +4771,15 @@ impl VimState {
                     self.cancel_pending();
                 }
             }
+            'p' | 'P' => {
+                // `gp`/`gP`: put like `p`/`P` but leave the cursor
+                // after the pasted text (#695). No operator form.
+                if self.pending_operator.is_none() {
+                    self.do_put_inner(c == 'p', true, if c == 'p' { "gp" } else { "gP" });
+                } else {
+                    self.cancel_pending();
+                }
+            }
             'J' => self.do_join(true),
             'U' | 'u' | '~' | 'q' => {
                 // Reached only with an operator pending (handled
@@ -6699,24 +6708,57 @@ impl VimState {
     }
 
     fn do_put(&mut self, after: bool) {
+        self.do_put_inner(after, false, if after { "p" } else { "P" });
+    }
+
+    /// `p`/`P` (`cursor_after` false) and `gp`/`gP` (true, #695):
+    /// the latter leave the cursor after the pasted text — for
+    /// charwise content one past `apply_put`'s last-pasted-char
+    /// landing spot, for linewise content at the start of the line
+    /// following the inserted block (or of the last inserted line
+    /// when the block lands at EOF), probed against Vim 9.1.
+    /// Blockwise puts keep `apply_put`'s cursor.
+    fn do_put_inner(&mut self, after: bool, cursor_after: bool, body: &str) {
         let count = self.count.take().unwrap_or(1);
         let (prefix, register) = self.take_register();
         let Some(content) = self.registers.get(register) else {
             return;
         };
+        let cur_line = line_of_char(&self.text, self.cursor);
+        let rows = content.rows().len().max(1);
         self.push_undo();
-        let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, count);
+        let (text, put_cursor) = apply_put(&self.text, self.cursor, &content, after, count);
+        let cursor = if !cursor_after {
+            put_cursor
+        } else {
+            match content.kind {
+                crate::register::RegisterKind::Charwise => put_cursor + 1,
+                crate::register::RegisterKind::Linewise => {
+                    let first = if after { cur_line + 1 } else { cur_line };
+                    let after_line = first + rows * count;
+                    let last_line = line_of_char(&text, char_len(&text));
+                    let li = if after_line <= last_line {
+                        after_line
+                    } else {
+                        (after_line - 1).min(last_line)
+                    };
+                    line_range_by_index_char(&text, li).0
+                }
+                crate::register::RegisterKind::Blockwise { .. } => put_cursor,
+            }
+        };
         self.assign_text(text);
         self.bump_text_version();
         self.cursor = cursor;
         self.modified = true;
-        // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
-        // the named register at repeat time, and a count before `.`
-        // replaces the original count (handled by `do_dot`).
+        // `p`/`P`/`gp`/`gP` are dot-repeatable changes (Vim): replay
+        // re-reads the named register at repeat time, and a count
+        // before `.` replaces the original count (handled by
+        // `do_dot`).
         self.last_change = Some(DotChange {
             prefix,
             count: Some(count),
-            body: if after { "p".into() } else { "P".into() },
+            body: body.into(),
             insert: String::new(),
             enter_insert: false,
         });
@@ -8284,6 +8326,44 @@ mod tests {
         assert_eq!(s.text(), "");
         s.feed("vp");
         assert_eq!(s.text(), "xy");
+    }
+
+    #[test]
+    fn replay_gp_gP_put_with_cursor_after_text() {
+        // #695 (probed against Vim 9.1): `gp` pastes after the
+        // cursor, `gP` before it, and both leave the cursor after
+        // the pasted text instead of on its last char.
+        let mut s = st("hello world");
+        s.feed("ywgp");
+        assert_eq!(s.text(), "hhello ello world");
+        assert_eq!(s.cursor(), 7);
+
+        let mut s = st("hello world");
+        s.set_cursor(6);
+        s.feed("yiwgP");
+        assert_eq!(s.text(), "hello worldworld");
+        assert_eq!(s.cursor(), 11);
+
+        // Counts repeat the paste; dot-repeat replays `gp`.
+        let mut s = st("hello world");
+        s.feed("yw3gp");
+        assert_eq!(s.text(), "hhello hello hello ello world");
+        assert_eq!(s.cursor(), 19);
+        let mut s = st("hello world");
+        s.feed("ywgp.");
+        assert_eq!(s.text(), "hhello ehello llo world");
+
+        // Linewise: cursor lands on the line after the inserted
+        // block (or the last inserted line at EOF).
+        let mut s = st("aaa\nbbb");
+        s.feed("yyGgp");
+        assert_eq!(s.text(), "aaa\nbbb\naaa");
+        assert_eq!(s.cursor(), 8);
+        let mut s = st("aaa\nbbb");
+        s.feed("jyy");
+        s.feed("gggP");
+        assert_eq!(s.text(), "bbb\naaa\nbbb");
+        assert_eq!(s.cursor(), 4);
     }
 
     #[test]
