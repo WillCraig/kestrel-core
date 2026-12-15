@@ -13,7 +13,7 @@
 //! | Clang/GCC ([`MatcherKind::Clang`]) | `file.c:3:5: error: … [-W…]`, `fatal error:`, GCC `In function` prelude lines ignored, `collect2: error: …` location-less link failures |
 //! | TypeScript ([`MatcherKind::Tsc`]) | `src/main.ts(3,5): error TS2322: …`, the `file:3:5 - error TS…` form, and `--pretty` location-then-message blocks |
 //! | Python ([`MatcherKind::Python`]) | tracebacks anchored at the innermost frame with the exception line as the message, pytest `test.py:12: SomeError` lines |
-//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame), Gradle `* What went wrong:` failure blocks, Kotlin `e:`/`w:` diagnostics and DSL `Line N:` script errors, Groovy `build.gradle: N: …` errors (including the quoted `build file '…': N: … @ line N, column C` form and `* Where:` headers), JUnit 5 failures anchored at the first non-framework frame, plus Gradle's short console form (`<Exception> at File.java:N`, no frames) |
+//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame; bare `printStackTrace()` headers included, #398), Gradle `* What went wrong:` failure blocks, Kotlin `e:`/`w:` diagnostics and DSL `Line N:` script errors, Groovy `build.gradle: N: …` errors (including the quoted `build file '…': N: … @ line N, column C` form and `* Where:` headers), JUnit 5 failures anchored at the first non-framework frame, plus Gradle's short console form (`<Exception> at File.java:N`, no frames) |
 //!
 //! Matchers auto-detect per line, so one parser fed the default
 //! [`MatcherKind::ALL`] set handles mixed output (e.g. a Gradle build
@@ -373,6 +373,11 @@ struct JavaTrace {
     /// `(file, line)` per located `at …(File.java:N)` frame, throw
     /// site first.
     frames: Vec<(String, u32)>,
+    /// Opened by a bare `printStackTrace()` header rather than
+    /// `Exception in thread …` / `Caused by:` (#398): the bare
+    /// shape is heuristic, so a frameless bare trace is dropped
+    /// instead of surfacing as a location-less problem.
+    bare: bool,
 }
 
 /// An in-flight Gradle `* What went wrong:` block.
@@ -526,7 +531,11 @@ impl ProblemParser {
             self.emit_python(trace, None, &mut done);
         }
         if let Some(trace) = self.java.take() {
-            self.emit_java(trace, &mut done);
+            // A bare header that never collected a frame was a
+            // stray mention, not a failure (#398).
+            if !(trace.bare && trace.frames.is_empty()) {
+                self.emit_java(trace, &mut done);
+            }
         }
         if let Some(block) = self.gradle_block.take() {
             self.emit_gradle_block(block, &mut done);
@@ -744,6 +753,11 @@ impl ProblemParser {
                 || trimmed == "* What went wrong:"
                 || is_junit_summary_line(trimmed)
                 || is_java_exception_header(line);
+            // A bare exception header is deliberately NOT a JUnit
+            // terminator (#398): unindented JUnit reports print the
+            // exception line at column 0, where the bare shape
+            // would claim it and anchor at the first (framework)
+            // frame instead of the JUnit state's first user frame.
             if terminator {
                 self.flush_junit(done);
                 // Fall through: the line may open a Gradle block, a
@@ -878,18 +892,22 @@ impl ProblemParser {
                 }
                 return;
             }
-            let restarting = is_java_exception_header(line);
+            let strong_header = is_java_exception_header(line);
+            let restarting = strong_header || is_bare_java_exception_header(line);
             let trace = self.java.take().unwrap();
-            if !trace.frames.is_empty() || !restarting {
+            if !trace.frames.is_empty() || (!restarting && !trace.bare) {
                 self.emit_java(trace, done);
             } else {
                 // Header with no frames yet, immediately superseded by
-                // another header (chained `Caused by:`): drop it.
+                // another header (chained `Caused by:`): drop it. A
+                // bare header that produced no frames before ordinary
+                // output resumed is dropped the same way (#398).
             }
             if restarting {
                 self.java = Some(JavaTrace {
                     header: java_header_message(line),
                     frames: Vec::new(),
+                    bare: !strong_header,
                 });
                 return;
             }
@@ -906,10 +924,14 @@ impl ProblemParser {
             });
             return;
         }
-        if is_java_exception_header(line) && self.enabled_kind(MatcherKind::Java) {
+        let strong_header = is_java_exception_header(line);
+        if (strong_header || is_bare_java_exception_header(line))
+            && self.enabled_kind(MatcherKind::Java)
+        {
             self.java = Some(JavaTrace {
                 header: java_header_message(line),
                 frames: Vec::new(),
+                bare: !strong_header,
             });
             return;
         }
@@ -1539,6 +1561,36 @@ fn is_java_exception_header(line: &str) -> bool {
     line.starts_with("Exception in thread")
         || line.starts_with("Caused by:")
         || line.starts_with("Error in thread")
+}
+
+/// Whether a line is a bare `Throwable.printStackTrace()` header —
+/// `com.example.FailureException: message`, or the class name
+/// alone (#398). The JVM prints no `Exception in thread` prefix for
+/// caught exceptions, so without this shape the wrapper trace (and
+/// its anchoring frame) was dropped entirely.
+///
+/// Deliberately strict, since ordinary output lines must not open
+/// a trace: column 0 (indented lines are frames or report
+/// furniture), and the head before the first `:` is a dotted
+/// class-shaped name ending in `Exception`/`Error`/`Throwable`.
+/// Log lines fail on the spaces in their head; `path.java:14:
+/// error:` fails on the `/` and the `.java` ending.
+fn is_bare_java_exception_header(line: &str) -> bool {
+    if line.chars().next().is_none_or(|c| c.is_whitespace()) {
+        return false;
+    }
+    let head = match line.find(':') {
+        Some(at) => &line[..at],
+        None => line.trim_end(),
+    };
+    head.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && head.contains('.')
+        && (head.ends_with("Exception") || head.ends_with("Error") || head.ends_with("Throwable"))
+        && head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'))
 }
 
 /// The message for a Java trace: the header minus `Caused by: `.
@@ -2434,6 +2486,99 @@ BUILD SUCCESSFUL in 2s
             trace[0].message
         );
         assert_eq!(trace[0].kind, MatcherKind::Java);
+    }
+
+    #[test]
+    fn bare_print_stack_trace_header_anchors_wrapper_and_cause() {
+        // `printStackTrace()` prints a bare FQCN header (no
+        // `Exception in thread`): both the wrapper and its
+        // `Caused by:` chain anchor at their first frames (#398).
+        let text = "\
+java.lang.RuntimeException: wrapper
+\tat aoc.Day01.run(Day01.java:9)
+Caused by: java.io.IOException: disk
+\tat aoc.Day01.solve(Day01.java:21)
+\t... 1 more
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].file.as_deref(), Some("Day01.java"));
+        assert_eq!(problems[0].line, Some(9));
+        assert_eq!(problems[0].message, "java.lang.RuntimeException: wrapper");
+        assert_eq!(problems[0].kind, MatcherKind::Java);
+        assert_eq!(problems[1].file.as_deref(), Some("Day01.java"));
+        assert_eq!(problems[1].line, Some(21));
+        assert_eq!(problems[1].message, "java.io.IOException: disk");
+
+        // Bare header with no chain: one anchored problem, also
+        // when the header carries no `: message` suffix.
+        let text = "\
+aoc.Day01$BadInputException
+\tat aoc.Day01.solve(Day01.java:33)
+\tat aoc.Day01.main(Day01.java:5)
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].line, Some(33));
+        assert_eq!(problems[0].message, "aoc.Day01$BadInputException");
+    }
+
+    #[test]
+    fn unindented_junit_report_still_anchors_at_user_frame() {
+        // Some emitters print the JUnit exception line at column
+        // 0, where it also matches the bare-header shape (#398).
+        // The JUnit state must keep priority: anchor at the first
+        // user frame, not the framework frame a bare trace would
+        // pick.
+        let text = "\
+Day01Test > part1() FAILED
+org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
+at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)
+at aoc.day01.Day01Test.part1(Day01Test.java:10)
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].file.as_deref(), Some("Day01Test.java"));
+        assert_eq!(problems[0].line, Some(10));
+    }
+
+    #[test]
+    fn bare_exception_mentions_without_frames_stay_silent() {
+        // A stray class-name mention followed by ordinary output
+        // must not surface as a location-less problem (#398).
+        let text = "\
+com.example.SomeExceptionalHandler helps parsing
+BUILD SUCCESSFUL in 2s
+";
+        assert!(
+            parse_problems(text).is_empty(),
+            "{:?}",
+            parse_problems(text)
+        );
+        // `ExceptionalHandler` fails the suffix rule; a real bare
+        // header at EOF with no frames is dropped too.
+        let text = "java.lang.IllegalStateException: never thrown\n";
+        assert!(parse_problems(text).is_empty());
+        // Ordinary lookalikes: log lines (spaces in the head),
+        // javac lines, and non-dotted Python-style headers.
+        for text in [
+            "2026-12-15 INFO  com.example.FailureException - retrying\n",
+            "/home/dev/aoc/Day01.java:14: error: ';' expected\n",
+            "ZeroDivisionError: division by zero\n",
+            "FAILURE: Build failed with an exception.\n",
+        ] {
+            let problems = parse_problems(text);
+            assert!(
+                problems
+                    .iter()
+                    .all(|p| p.kind != MatcherKind::Java || p.file.is_some()),
+                "{text:?} -> {problems:?}"
+            );
+        }
+        // …and the javac line still parses as its own diagnostic.
+        let problems = parse_problems("/home/dev/aoc/Day01.java:14: error: ';' expected\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].line, Some(14));
     }
 
     #[test]
