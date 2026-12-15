@@ -886,7 +886,14 @@ one key-sequence replay engine on top:
   remap in #96 layers on top), `*`/`#`, and search history.
 - `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
-  addresses and ranges, `:noh`. File effects are returned for the
+  addresses and ranges, `:noh`, `:d[elete] [reg]` (whole-line delete;
+  the linewise content rides back in `ExOutcome::deleted` for the
+  caller to store — unnamed + numbered shift like a large delete,
+  plus any explicit register, #418) and `:p[rint]`. `:g[lobal][!]` /
+  `:v[global]` and `:normal[!]` (#418) parse in `ex` but execute at
+  the `VimState` layer (inner `|`-chained ex commands recurse through
+  `run_ex`, `:normal` feeds keys per line by line number, `:normal!`
+  bypasses mappings), with one undo snapshot per whole range. File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer
   (bare `:set` lists current values and `:set opt?` queries one
   option, #353).

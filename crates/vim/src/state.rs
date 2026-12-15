@@ -53,7 +53,7 @@
 
 use crate::commentary::{toggle_comment, CommentString};
 use crate::config::{Diagnostic, VimConfig};
-use crate::ex::{execute_ex, parse_ex, ExContext, ExEffect};
+use crate::ex::{execute_ex, parse_ex, split_ex_commands, ExCommand, ExContext, ExEffect};
 use crate::keymap_vim::{
     action_to_command, Mapping, MappingTable, RhsToken, SCOPE_INSERT, SCOPE_NORMAL, SCOPE_OPERATOR,
     SCOPE_SELECT, SCOPE_VISUAL,
@@ -65,8 +65,11 @@ use crate::operator::{
 };
 use crate::options::VimOptions;
 use crate::plugins::{self, SurroundTarget};
-use crate::register::{apply_put, Action, RegisterName, Registers};
-use crate::search::{word_at, word_search_pattern, SearchDirection, SearchOptions, SearchState};
+use crate::register::{apply_put, Action, RegisterContent, RegisterName, Registers};
+use crate::search::{
+    case_sensitivity, compile_with_case, word_at, word_search_pattern, SearchDirection,
+    SearchOptions, SearchState,
+};
 use crate::sneak::sneak_target;
 use crate::surround::{
     add_surround, change_surround, delete_surround, surround_lines, surround_pair,
@@ -472,6 +475,14 @@ pub struct VimState {
     last_sneak: Option<LastSneak>,
     pending_search: Option<SearchInput>,
     pending_ex: Option<String>,
+    /// Depth of `:g`/`:normal` range execution (#418): while > 0,
+    /// inner operations do not push their own undo snapshots — the
+    /// whole range is one undo unit, pushed by the outermost
+    /// executor when it finishes.
+    ex_undo_suppress: usize,
+    /// `:normal!` is executing its keys: mappings are bypassed
+    /// (`mapping_bypass`) for the duration.
+    normal_raw: bool,
     pending_register_name: bool,
     pending_macro: Option<MacroKind>,
     pending_replace: bool,
@@ -623,6 +634,8 @@ impl VimState {
             last_sneak: None,
             pending_search: None,
             pending_ex: None,
+            ex_undo_suppress: 0,
+            normal_raw: false,
             pending_register_name: false,
             pending_macro: None,
             pending_replace: false,
@@ -1206,7 +1219,8 @@ impl VimState {
     /// target chars, plugin operators, `<C-w>`/`z`/`gs` second chars)
     /// consume keys literally.
     fn mapping_bypass(&self) -> bool {
-        self.pending_search.is_some()
+        self.normal_raw
+            || self.pending_search.is_some()
             || self.pending_ex.is_some()
             || self.pending_macro.is_some()
             || self.pending_register_name
@@ -1773,6 +1787,28 @@ impl VimState {
                 return;
             }
         };
+        // `:g`/`:v` and `:normal` execute here, where keys can be
+        // fed and ex commands recursed into (#418); every other
+        // command goes through the pure `execute_ex`.
+        match &cmd {
+            ExCommand::Global {
+                range,
+                pattern,
+                command,
+                invert,
+            } => {
+                let (range, pattern, command, invert) =
+                    (*range, pattern.clone(), command.clone(), *invert);
+                self.execute_global(range, &pattern, &command, invert);
+                return;
+            }
+            ExCommand::Normal { range, keys, raw } => {
+                let (range, keys, raw) = (*range, keys.clone(), *raw);
+                self.execute_normal_ex(range, &keys, raw);
+                return;
+            }
+            _ => {}
+        }
         let pre_text = self.text.clone();
         let pre_cursor = self.cursor;
         let ctx = ExContext {
@@ -1796,6 +1832,9 @@ impl VimState {
         self.confirmations = confirmations;
         self.registers
             .set_search_text(self.search.pattern().to_string());
+        if let Some((reg, content)) = out.deleted.clone() {
+            self.store_ex_deleted(reg, content);
+        }
         if out.text != pre_text {
             self.push_undo_snapshot(pre_text, pre_cursor);
             self.text = out.text;
@@ -1824,6 +1863,211 @@ impl VimState {
         if let Some(msg) = out.message {
             self.effects.push(VimEffect::Message(msg));
         }
+    }
+
+    /// Stores `:d` output the way Vim's ex delete does (probed,
+    /// #418): the content always lands in the unnamed register and
+    /// shifts the numbered `1`–`9` stack like a large delete, in
+    /// addition to any explicit register (`:d a` sets `a`, `"`, and
+    /// `1`); the black hole swallows it entirely.
+    fn store_ex_deleted(&mut self, reg: RegisterName, content: RegisterContent) {
+        if reg == RegisterName::BlackHole {
+            return;
+        }
+        self.registers
+            .store(reg, content.clone(), Action::Delete, true);
+        if reg != RegisterName::Unnamed {
+            self.registers
+                .store(RegisterName::Unnamed, content, Action::Delete, true);
+        }
+    }
+
+    /// Runs an inner `:g` command string: `|`-chained ex commands
+    /// (split command-aware by [`split_ex_commands`]), each through
+    /// the full `run_ex` path so `:d` register stores, `:normal`
+    /// key feeding and nested `:g` recursion all apply.
+    fn run_ex_inner(&mut self, command: &str) {
+        for segment in split_ex_commands(command) {
+            if segment.trim().is_empty() {
+                continue;
+            }
+            // Untrimmed: a trailing space can be `:normal` insert text.
+            self.run_ex(&segment);
+        }
+    }
+
+    /// `:g[lobal][!]/pat/cmd` and `:v[global]/pat/cmd` (#418).
+    ///
+    /// Semantics (probed against Vim 9.1): the cursor is placed at
+    /// column 0 of each matching line before `cmd` runs; a command
+    /// that deletes its line leaves the next line shifted into that
+    /// index, so the scan re-examines it (consecutive matches all
+    /// delete); the range end tracks line-count changes so lines
+    /// inserted by `cmd` inside the range are not mistaken for the
+    /// original end. An empty `cmd` prints the matching lines. The
+    /// whole command is one undo unit.
+    fn execute_global(
+        &mut self,
+        range: Option<crate::ex::AddressRange>,
+        pattern_in: &str,
+        command: &str,
+        invert: bool,
+    ) {
+        let pattern = if pattern_in.is_empty() {
+            self.search.pattern().to_string()
+        } else {
+            pattern_in.to_string()
+        };
+        if pattern.is_empty() {
+            self.effects.push(VimEffect::Message(
+                "E35: No previous regular expression".into(),
+            ));
+            return;
+        }
+        let case = case_sensitivity(&pattern, &self.search.options());
+        let re = match compile_with_case(&pattern, case) {
+            Ok(re) => re,
+            Err(e) => {
+                self.effects.push(VimEffect::Message(e));
+                return;
+            }
+        };
+        // Vim: the `:g` pattern becomes the last search pattern.
+        let _ = self.search.set_pattern(&pattern, SearchDirection::Forward);
+        self.registers.set_search_text(pattern);
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
+        let cur_line = line_of(&chars, self.cursor);
+        let (first, last0) = match range {
+            Some(r) => r.resolve(cur_line, ranges.len()),
+            None => (0, ranges.len() - 1),
+        };
+        let pre = (self.text.clone(), self.cursor);
+        let is_print = command.trim().is_empty();
+        self.ex_undo_suppress += 1;
+        self.key_budget = self
+            .key_budget
+            .max(100_000)
+            .saturating_add((last0 - first + 1).saturating_mul(64));
+        let mut last = last0 as i64;
+        let mut idx = first;
+        let mut printed: Vec<String> = Vec::new();
+        while (idx as i64) <= last {
+            let line_count = self.text.matches('\n').count() + 1;
+            if idx >= line_count {
+                break;
+            }
+            let (ls, le) = line_range_by_index_char(&self.text, idx);
+            let line_text = slice_char_range(&self.text, ls..le);
+            if re.is_match(&line_text) == invert {
+                idx += 1;
+                continue;
+            }
+            // Matched: cursor to column 0 of the candidate line.
+            self.cursor = ls;
+            self.sync_goal();
+            if is_print {
+                printed.push(line_text);
+                idx += 1;
+                continue;
+            }
+            let pre_count = line_count as i64;
+            self.run_ex_inner(command);
+            let post_count = (self.text.matches('\n').count() + 1) as i64;
+            last += post_count - pre_count;
+            let post_line = line_of_char(&self.text, self.cursor) as i64;
+            idx = ex_next_line_index(idx, pre_count, post_count, post_line);
+        }
+        self.ex_undo_suppress -= 1;
+        if !printed.is_empty() {
+            let msg = printed.join("\n");
+            self.effects.push(VimEffect::Message(msg));
+        }
+        if self.text != pre.0 {
+            self.modified = true;
+            self.push_undo_snapshot(pre.0, pre.1);
+        }
+        self.clamp_cursor();
+        self.sync_goal();
+    }
+
+    /// `:normal[!] {keys}` (#418).
+    ///
+    /// Semantics (probed against Vim 9.1): the keys run on each
+    /// line *number* in the range (the cursor line with no range),
+    /// starting at column 0 — deletions and insertions by the keys
+    /// shift which text a later line number lands on, exactly as
+    /// Vim's number-based iteration does (`:1,2normal dd` on
+    /// `a`/`b`/`c` leaves `b`). Insert mode left open at the end of
+    /// the keys is ended per line (Esc semantics). The whole
+    /// command is one undo unit.
+    fn execute_normal_ex(&mut self, range: Option<crate::ex::AddressRange>, keys: &str, raw: bool) {
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
+        let cur_line = line_of(&chars, self.cursor);
+        let (first, last) = match range {
+            Some(r) => r.resolve(cur_line, ranges.len()),
+            None => (cur_line, cur_line),
+        };
+        let pre = (self.text.clone(), self.cursor);
+        let parsed = parse_keys(keys);
+        let prev_raw = std::mem::replace(&mut self.normal_raw, raw);
+        self.ex_undo_suppress += 1;
+        self.key_budget = self
+            .key_budget
+            .max(100_000)
+            .saturating_add((last - first + 1).saturating_mul(parsed.len() + 4));
+        for target in first..=last {
+            let line_count = self.text.matches('\n').count() + 1;
+            let clamped = target.min(line_count - 1);
+            self.cursor = line_range_by_index_char(&self.text, clamped).0;
+            self.sync_goal();
+            self.cancel_pending();
+            self.pending_ex = None;
+            self.pending_search = None;
+            self.mapping_buffer.clear();
+            for key in &parsed {
+                if self.key_budget == 0 {
+                    break;
+                }
+                self.feed_key_inner(*key);
+            }
+            // End of this line's keys: flush any buffered mapping
+            // prefix (unmapped, as on timeout), then close out any
+            // mode the keys left open so the next line starts clean.
+            if !self.mapping_buffer.is_empty() {
+                self.flush_mapping_buffer();
+            }
+            if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
+                self.leave_insert();
+            } else if matches!(
+                self.mode,
+                crate::Mode::Visual
+                    | crate::Mode::VisualLine
+                    | crate::Mode::VisualBlock
+                    | crate::Mode::Select
+                    | crate::Mode::SelectLine
+                    | crate::Mode::SelectBlock
+            ) {
+                self.exit_visual();
+            }
+            self.cancel_pending();
+            self.pending_ex = None;
+            self.pending_search = None;
+            self.clamp_cursor();
+            self.sync_goal();
+            if self.key_budget == 0 {
+                break;
+            }
+        }
+        self.ex_undo_suppress -= 1;
+        self.normal_raw = prev_raw;
+        if self.text != pre.0 {
+            self.modified = true;
+            self.push_undo_snapshot(pre.0, pre.1);
+        }
+        self.clamp_cursor();
+        self.sync_goal();
     }
 
     // -- config-layer commands (window keys, gs aliases) -----------------
@@ -5349,11 +5593,17 @@ impl VimState {
         // start_insert_session snapshots current (post-o/O) text; the
         // undo entry above already holds pre-entry text, so clear the
         // session snapshot duplication by popping our just-pushed
-        // entry into the session.
-        let undo_entry = self
-            .undo_stack
-            .pop_back()
-            .unwrap_or_else(|| (self.text.clone(), self.cursor));
+        // entry into the session. Inside a suppressed `:g`/`:normal`
+        // range `push_undo` was a no-op, so popping would steal an
+        // older entry — snapshot the current text instead (the range
+        // executor owns the undo unit).
+        let undo_entry = if self.ex_undo_suppress > 0 {
+            (self.text.clone(), self.cursor)
+        } else {
+            self.undo_stack
+                .pop_back()
+                .unwrap_or_else(|| (self.text.clone(), self.cursor))
+        };
         self.insert_session = Some(InsertSession {
             dot: Some(dot),
             undo_snapshot: undo_entry,
@@ -5457,6 +5707,11 @@ impl VimState {
     }
 
     fn push_undo_snapshot_taken(&mut self, snap: (String, usize)) {
+        // Inside a `:g`/`:normal` range the outermost executor
+        // pushes one snapshot for the whole range (#418).
+        if self.ex_undo_suppress > 0 {
+            return;
+        }
         self.undo_stack.push_back(snap);
         if self.undo_stack.len() > 1000 {
             // O(1) eviction (#375): `Vec::remove(0)` memmoved the
@@ -5479,6 +5734,20 @@ impl VimState {
         if self.motion_ctx.goal_column != GoalColumn::EndOfLine {
             self.motion_ctx.goal_column = GoalColumn::Column(col);
         }
+    }
+}
+
+/// Where a `:g` scan continues after the inner command ran on line
+/// `idx` (#418): if the command deleted lines and the cursor sits on
+/// the line that shifted into `idx`, that line is unexamined — scan
+/// it next; otherwise continue after the cursor's line.
+fn ex_next_line_index(idx: usize, pre_count: i64, post_count: i64, post_line: i64) -> usize {
+    if post_count < pre_count && post_line == idx as i64 {
+        idx
+    } else if post_line >= idx as i64 {
+        (post_line + 1) as usize
+    } else {
+        idx + 1
     }
 }
 
@@ -5840,6 +6109,205 @@ mod tests {
         s.feed(":noh<CR>");
         assert!(!s.search().highlight_active());
         assert_eq!(s.search().pattern(), "one");
+    }
+
+    #[test]
+    fn global_delete_invert_and_range() {
+        let mut s = st("TODO a\nkeep\nTODO b\nkeep2");
+        s.feed(":%g/TODO/d<CR>");
+        assert_eq!(s.text(), "keep\nkeep2");
+        assert_eq!(s.cursor(), 5);
+        assert_eq!(s.search().pattern(), "TODO");
+        let one = s.registers().get(RegisterName::Numbered(1)).unwrap();
+        assert_eq!(one.text, "TODO b");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "TODO b"
+        );
+
+        // Consecutive matches all delete (the scan re-examines the
+        // line that shifts into a deleted line's index).
+        let mut s = st("TODO a\nTODO b\nTODO c\nkeep");
+        s.feed(":%g/TODO/d<CR>");
+        assert_eq!(s.text(), "keep");
+        assert_eq!(
+            s.registers().get(RegisterName::Numbered(1)).unwrap().text,
+            "TODO c"
+        );
+
+        let mut s = st("TODO a\nkeep\nTODO b");
+        s.feed(":v/TODO/d<CR>");
+        assert_eq!(s.text(), "TODO a\nTODO b");
+        let mut s = st("TODO a\nkeep");
+        s.feed(":g!/TODO/d<CR>");
+        assert_eq!(s.text(), "TODO a");
+
+        // A typed range limits the scan to those lines.
+        let mut s = st("TODO a\nTODO b\nTODO c");
+        s.feed(":1,2g/TODO/d<CR>");
+        assert_eq!(s.text(), "TODO c");
+    }
+
+    #[test]
+    fn global_print_substitute_and_pipe_chain() {
+        // Empty command prints the matching lines; cursor ends on
+        // the last matching line at column 0.
+        let mut s = st("TODO a\nkeep\nTODO b");
+        let fx = s.feed(":g/TODO/<CR>");
+        assert_eq!(s.text(), "TODO a\nkeep\nTODO b");
+        assert!(fx
+            .iter()
+            .any(|e| *e == VimEffect::Message("TODO a\nTODO b".into())));
+        assert_eq!(s.cursor(), 12);
+
+        // Inner `:s` lands the cursor on the last substituted line.
+        let mut s = st("  foo a\nbar\n  foo b");
+        s.feed(":g/foo/s/foo/FOO/<CR>");
+        assert_eq!(s.text(), "  FOO a\nbar\n  FOO b");
+        assert_eq!(s.cursor(), 14);
+
+        // `|` chains inner ex commands.
+        let mut s = st("foo a\nfoo b");
+        s.feed(":g/foo/s/foo/bar/|s/bar/baz/<CR>");
+        assert_eq!(s.text(), "baz a\nbaz b");
+
+        // Empty pattern reuses the last search pattern.
+        let mut s = st("foo a\nbar");
+        s.feed("/foo<CR>");
+        s.feed(":g//d<CR>");
+        assert_eq!(s.text(), "bar");
+
+        // No match: buffer and cursor untouched, no error.
+        let mut s = st("a\nb");
+        s.feed("j:g/zzz/d<CR>");
+        assert_eq!(s.text(), "a\nb");
+        assert_eq!(s.cursor(), 2);
+    }
+
+    #[test]
+    fn global_and_normal_are_one_undo_unit() {
+        let mut s = st("TODO a\nkeep\nTODO b");
+        s.feed(":g/TODO/d<CR>");
+        assert_eq!(s.text(), "keep");
+        s.feed("u");
+        assert_eq!(s.text(), "TODO a\nkeep\nTODO b");
+
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":%normal A!<CR>");
+        assert_eq!(s.text(), "one!\ntwo!\nthree!");
+        s.feed("u");
+        assert_eq!(s.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn normal_command_per_line() {
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":%normal A!<CR>");
+        assert_eq!(s.text(), "one!\ntwo!\nthree!");
+        assert_eq!(s.cursor(), 15);
+
+        // Keys start at column 0 of the addressed line.
+        let mut s = st("  bb\n  cc");
+        s.feed(":2normal ix<CR>");
+        assert_eq!(s.text(), "  bb\nx  cc");
+        assert_eq!(s.cursor(), 5);
+
+        let mut s = st("aa bb\ncc dd");
+        s.feed(":%normal dw<CR>");
+        assert_eq!(s.text(), "bb\ndd");
+
+        // A trailing space in the keys is inserted text.
+        let mut s = st("a\nb");
+        s.feed(":%normal I// <CR>");
+        assert_eq!(s.text(), "// a\n// b");
+    }
+
+    #[test]
+    fn normal_iterates_by_line_number_like_vim() {
+        // Vim executes `:normal` on line numbers in the range, so
+        // deletions shift what later numbers hit: deleting lines
+        // 1..3 of a/b/c/d leaves `b` (probed).
+        let mut s = st("a\nb\nc\nd");
+        s.feed(":1,3normal dd<CR>");
+        assert_eq!(s.text(), "b");
+
+        // Lines inserted by the keys are themselves landed on by
+        // later line numbers in the range (probed).
+        let mut s = st("a\nb\nc");
+        s.feed(":1,2normal oNEW<CR>");
+        assert_eq!(s.text(), "a\nNEW\nNEW\nb\nc");
+        assert_eq!(s.cursor(), 8);
+    }
+
+    #[test]
+    fn normal_bang_bypasses_mappings() {
+        let mut s = st("aa bb\ncc dd");
+        s.load_ideavimrc("nmap x dw\n");
+        s.feed(":normal x<CR>");
+        assert_eq!(s.text(), "bb\ncc dd");
+
+        let mut s = st("aa bb\ncc dd");
+        s.load_ideavimrc("nmap x dw\n");
+        s.feed(":normal! x<CR>");
+        assert_eq!(s.text(), "a bb\ncc dd");
+    }
+
+    #[test]
+    fn ex_delete_stores_linewise_registers() {
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":d<CR>");
+        assert_eq!(s.text(), "two\nthree");
+        assert_eq!(s.cursor(), 0);
+        let one = s.registers().get(RegisterName::Numbered(1)).unwrap();
+        assert_eq!(one.text, "one");
+        assert_eq!(one.kind, crate::register::RegisterKind::Linewise);
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "one"
+        );
+        assert!(s.registers().get(RegisterName::Yank0).is_none());
+
+        // `:d a` sets `a`, the unnamed register, and shifts `1`.
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":d a<CR>");
+        assert_eq!(
+            s.registers().get(RegisterName::Named('a')).unwrap().text,
+            "one"
+        );
+        assert_eq!(
+            s.registers().get(RegisterName::Numbered(1)).unwrap().text,
+            "one"
+        );
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "one"
+        );
+
+        // Black hole stores nothing anywhere.
+        let mut s = st("one\ntwo");
+        s.feed(":d _<CR>");
+        assert_eq!(s.text(), "two");
+        assert!(s.registers().get(RegisterName::Numbered(1)).is_none());
+        assert!(s.registers().get(RegisterName::Unnamed).is_none());
+
+        // Cursor lands on the first non-blank of the replacement line.
+        let mut s = st("one\ntwo\n  three");
+        s.feed("j:d<CR>");
+        assert_eq!(s.text(), "one\n  three");
+        assert_eq!(s.cursor(), 6);
+    }
+
+    #[test]
+    fn ex_print_command() {
+        let mut s = st("one\ntwo\nthree");
+        let fx = s.feed(":2p<CR>");
+        assert!(fx.iter().any(|e| *e == VimEffect::Message("two".into())));
+        assert_eq!(s.cursor(), 4);
+        let fx = s.feed(":1,2p<CR>");
+        assert!(fx
+            .iter()
+            .any(|e| *e == VimEffect::Message("one\ntwo".into())));
+        assert_eq!(s.cursor(), 4);
     }
 
     #[test]
