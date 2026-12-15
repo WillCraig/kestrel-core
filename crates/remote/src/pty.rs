@@ -382,20 +382,16 @@ pub fn validate_size(cols: u16, rows: u16) -> Result<(), PtyError> {
 /// portable-pty, or `None` when the name is not recognised.
 ///
 /// portable-pty derives the name with `strsignal`, whose spelling varies
-/// by platform, so three forms are accepted: the glibc/BSD description
-/// ("Hangup", "Terminated", …), the canonical `SIG…` name ("SIGHUP",
-/// "SIGTERM", …), and portable-pty's own `"Signal {n}"` fallback when
-/// `strsignal` returns null (the number there is the child's real
-/// signo, so it is trusted verbatim). Description and `SIG…` forms are
-/// limited to signals 1–15, whose numbers agree on Linux and macOS —
-/// e.g. SIGUSR1 is 10 on Linux but 30 on macOS, so its *name* forms stay
-/// deliberately unmapped (the numeric `"Signal 30"` form still works).
+/// by platform (including composite forms like `"SIGHUP: Hangup"`), so
+/// matching is by case-insensitive substring on the canonical `SIG…`
+/// name or the description keyword, plus portable-pty's own
+/// `"Signal {n}"` fallback when `strsignal` returns null (the number
+/// there is the child's real signo, so it is trusted verbatim). The
+/// name forms are limited to signals 1–15, whose numbers agree on
+/// Linux and macOS — e.g. SIGUSR1 is 10 on Linux but 30 on macOS, so
+/// its *name* forms stay deliberately unmapped (the numeric
+/// `"Signal 30"` form still works).
 pub fn signal_number(name: &str) -> Option<i32> {
-    // Some platforms report "SIGHUP: Hangup"; retry on the suffix.
-    let name = match name.rsplit_once(": ") {
-        Some((_, suffix)) => suffix,
-        None => name,
-    };
     if let Some(rest) = name.strip_prefix("Signal ") {
         return rest
             .trim()
@@ -403,29 +399,66 @@ pub fn signal_number(name: &str) -> Option<i32> {
             .ok()
             .filter(|n| (1..=64).contains(n));
     }
-    let number = match name {
-        "Hangup" | "SIGHUP" => 1,
-        "Interrupt" | "SIGINT" => 2,
-        "Quit" | "SIGQUIT" => 3,
-        "Illegal instruction" | "SIGILL" => 4,
-        "Trace/breakpoint trap" | "Trace/BPT trap" | "SIGTRAP" => 5,
-        "Aborted" | "Abort trap" | "SIGABRT" | "SIGIOT" => 6,
-        "Bus error" | "SIGBUS" => 7,
-        "Floating point exception" | "SIGFPE" => 8,
-        "Killed" | "SIGKILL" => 9,
-        "Segmentation fault" | "SIGSEGV" => 11,
-        "Broken pipe" | "SIGPIPE" => 13,
-        "Alarm clock" | "SIGALRM" => 14,
-        "Terminated" | "SIGTERM" => 15,
-        _ => return None,
-    };
-    Some(number)
+    // Spellings vary by platform and are sometimes composite
+    // ("SIGHUP: Hangup", "Hangup (SIGHUP)", ...), so match canonical
+    // SIG... tokens and description keywords as case-insensitive
+    // substrings. The stable 1-15 set has no substring collisions
+    // between distinct signals.
+    let upper = name.to_ascii_uppercase();
+    const CANONICAL: [(&str, i32); 14] = [
+        ("SIGHUP", 1),
+        ("SIGINT", 2),
+        ("SIGQUIT", 3),
+        ("SIGILL", 4),
+        ("SIGTRAP", 5),
+        ("SIGABRT", 6),
+        ("SIGIOT", 6),
+        ("SIGBUS", 7),
+        ("SIGFPE", 8),
+        ("SIGKILL", 9),
+        ("SIGSEGV", 11),
+        ("SIGPIPE", 13),
+        ("SIGALRM", 14),
+        ("SIGTERM", 15),
+    ];
+    for (token, number) in CANONICAL {
+        if upper.contains(token) {
+            return Some(number);
+        }
+    }
+    const DESCRIPTION: [(&str, i32); 13] = [
+        ("HANGUP", 1),
+        ("INTERRUPT", 2),
+        ("QUIT", 3),
+        ("ILLEGAL", 4),
+        ("TRAP", 5),
+        ("ABORT", 6),
+        ("BUS ERROR", 7),
+        ("FLOATING", 8),
+        ("KILLED", 9),
+        ("SEGMENTATION", 11),
+        ("BROKEN PIPE", 13),
+        ("ALARM", 14),
+        ("TERMINATED", 15),
+    ];
+    for (token, number) in DESCRIPTION {
+        if upper.contains(token) {
+            return Some(number);
+        }
+    }
+    None
 }
 
 /// Maps a portable-pty child status onto the wire `Exit.code`: the exit
 /// code normally, or `128 + signo` for a signal-killed child (see the
 /// module docs).
 pub fn exit_code_for_status(status: &portable_pty::ExitStatus) -> i32 {
+    #[cfg(test)]
+    eprintln!(
+        "exit_code_for_status: signal={:?} exit_code={}",
+        status.signal(),
+        status.exit_code()
+    );
     match status.signal() {
         None => i32::try_from(status.exit_code()).unwrap_or(-1),
         Some(name) => match signal_number(name) {
@@ -1288,6 +1321,9 @@ mod tests {
         assert_eq!(signal_number("SIGHUP"), Some(1));
         assert_eq!(signal_number("SIGTERM"), Some(15));
         assert_eq!(signal_number("SIGHUP: Hangup"), Some(1));
+        assert_eq!(signal_number("Hangup (SIGHUP)"), Some(1));
+        assert_eq!(signal_number("hangup"), Some(1));
+        assert_eq!(signal_number("SIGTERM: Terminated"), Some(15));
         // portable-pty's numeric fallback carries the real signo.
         assert_eq!(signal_number("Signal 1"), Some(1));
         assert_eq!(signal_number("Signal 15"), Some(15));
@@ -1604,10 +1640,11 @@ mod tests {
                 )
                 .unwrap();
             let frames = collect_until(&rx, 2, is_terminal);
-            assert!(matches!(
-                frames.last(),
-                Some(Response::Exit { id: 2, code: 143 })
-            ));
+            assert!(
+                matches!(frames.last(), Some(Response::Exit { id: 2, code: 143 })),
+                "expected Exit 143, got {:?}",
+                frames.last()
+            );
         }
 
         #[test]
