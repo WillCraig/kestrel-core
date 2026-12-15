@@ -652,6 +652,8 @@ enum KestrelStatus kestrel_editor_close(struct KestrelEditor *ed);
  * and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
  * event is queued iff the command changed the text. Any explicit
  * command ends an IME composition (the composed text stays).
+ * While Vim is enabled, Undo/Redo route through the Vim bridge
+ * (`u` / `<C-r>`, issue #467) instead of the editor undo tree.
  *
  * # Safety
  * `ed` must be a live handle (or null, reported); `text` must be a
