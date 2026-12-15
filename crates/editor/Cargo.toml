@@ -9,6 +9,23 @@ publish = false
 
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
+# Frame pipeline (issue #54): layout/shaping/wrap for the visible lines.
+kestrel-text = { path = "../text" }
+# Frame pipeline: the encoded display list the shell walks (issue #25).
+kestrel-render = { path = "../render" }
+# Frame pipeline: default palette for backgrounds, selections and carets.
+kestrel-theme = { path = "../theme" }
+# Frame pipeline: consume syntax highlight spans (byte ranges + Scope)
+# without the shell hand-converting them (see Editor::set_syntax_highlights).
+kestrel-syntax = { path = "../syntax" }
+# Extended grapheme clusters (UAX #29) for cursor movement. MIT OR Apache-2.0.
+unicode-segmentation = { workspace = true }
+# Regex find/replace in `find` (issue #55). MIT OR Apache-2.0.
+regex = { workspace = true }
+
+[dev-dependencies]
+# Property tests for edit and movement invariants (MIT/Apache-2.0).
+proptest = { workspace = true }
 
 [lints]
 workspace = true

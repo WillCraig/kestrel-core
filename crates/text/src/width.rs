@@ -89,6 +89,33 @@ pub fn grapheme_width(grapheme: &str) -> usize {
     UnicodeWidthStr::width(grapheme)
 }
 
+/// Display width in columns of a single scalar value, measured exactly as
+/// [`grapheme_width`] measures a one-scalar grapheme.
+///
+/// This is the per-character entry point for callers whose API is
+/// scalar-based (the wrap providers in [`crate::wrap`]): a wide CJK or
+/// emoji scalar is 2, a combining mark or control scalar (including
+/// `'\t'`, whose line-based advance is a tab stop, not an intrinsic
+/// width) is 0, and ordinary scalars are 1. Multi-scalar graphemes
+/// measured scalar-by-scalar can sum to more than [`grapheme_width`] of
+/// the whole cluster (a ZWJ sequence's scalars are each wide); callers
+/// that need cluster-exact widths should segment graphemes and call
+/// [`grapheme_width`] per cluster, as the shaper does.
+///
+/// ```
+/// use kestrel_text::width::char_grapheme_width;
+///
+/// assert_eq!(char_grapheme_width('a'), 1);
+/// assert_eq!(char_grapheme_width('中'), 2);
+/// assert_eq!(char_grapheme_width('\u{301}'), 0);
+/// assert_eq!(char_grapheme_width('\t'), 0);
+/// ```
+#[must_use]
+pub fn char_grapheme_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    grapheme_width(ch.encode_utf8(&mut buf))
+}
+
 /// Total display width of `line` in columns, expanding tabs to `tab_width`
 /// stops.
 ///

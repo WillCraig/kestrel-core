@@ -15,7 +15,7 @@ kestrel-buffer = { path = "../buffer" }
 
 [dev-dependencies]
 # Property tests for the FFI error/round-trip invariants (MIT/Apache-2.0).
-proptest = "1"
+proptest = { workspace = true }
 
 [lints]
 workspace = true

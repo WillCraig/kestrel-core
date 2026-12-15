@@ -1,0 +1,6 @@
+{
+  "type": "pty_resize",
+  "id": 11,
+  "cols": 80,
+  "rows": 24
+}
