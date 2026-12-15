@@ -23,6 +23,9 @@ kestrel-theme = { path = "../theme" }
 kestrel-settings = { path = "../settings" }
 kestrel-remote = { path = "../remote" }
 proptest = { workspace = true }
+kestrel-syntax = { path = "../syntax" }
+kestrel-lsp = { path = "../lsp" }
+kestrel-git = { path = "../git" }
 
 [[bench]]
 name = "core"
@@ -53,6 +56,11 @@ harness = false
 
 [[bench]]
 name = "workloads"
+harness = false
+
+
+[[bench]]
+name = "diff"
 harness = false
 
 [lints]
