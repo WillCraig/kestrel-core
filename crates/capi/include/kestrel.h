@@ -807,6 +807,41 @@ enum KestrelStatus kestrel_editor_vim_load_ideavimrc(struct KestrelEditor *ed,
 enum KestrelStatus kestrel_editor_vim_effects(struct KestrelEditor *ed, struct KestrelString *out);
 
 /**
+ * Writes the Vim status JSON for the status line — the same shape
+ * as [`crate::vim::kestrel_vim_status`] (mode, cursor, modified,
+ * pending operator/count, search input + incsearch preview, ex
+ * input, visual selections, pending mapping, show-mode/cmd,
+ * sneak/wrap/clock fields, which-key delay, and the additive
+ * `options` object with number/relativenumber/wrap/scrolloff/
+ * sidescrolloff/timeout/timeoutlen/which_key). Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
+ * or `out` is null (#349).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must
+ * be writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_status(struct KestrelEditor *ed, struct KestrelString *out);
+
+/**
+ * Writes which-key hints for the currently buffered mapping
+ * prefix (leader-level hints when nothing is buffered) as a JSON
+ * array — the same shape as
+ * [`crate::vim::kestrel_vim_which_key_hints`]: `[{"name",
+ * "keys_display", "description", "hidden": bool, "is_group":
+ * bool, "next_key": string}]`. Empty when `which-key` is off or
+ * no config declared hints. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
+ * or `out` is null (#349).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must
+ * be writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_which_key_hints(struct KestrelEditor *ed,
+                                                      struct KestrelString *out);
+
+/**
  * Like [`kestrel_editor_vim_feed`], but sets the Vim engine clock
  * to `at_ms` (the shell's monotonic input timestamp) first, so
  * mapping timeouts (`timeoutlen`) apply (#307). Pair with
