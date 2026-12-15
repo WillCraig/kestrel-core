@@ -1151,6 +1151,122 @@ mod tests {
         assert_eq!(common_suffix_len(b"hij", b"abcdefghij"), 3);
     }
 
+    /// Runs `keys` through a bridge over `text` (cursor seeded at
+    /// `cursor`) and returns (final buffer text, editor cursor).
+    fn crlf_run(text: &str, keys: &str, cursor: usize) -> (String, usize) {
+        let mut editor = Editor::from_text(text);
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(cursor));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, keys);
+        (
+            editor.buffer().text().to_string(),
+            editor.selections().as_slice()[0].head,
+        )
+    }
+
+    #[test]
+    fn crlf_end_of_line_motions_and_inserts_never_split_the_pair() {
+        // Regression (#639): `$`/`A`/`a` used to land on/after the
+        // `'\r'`, so `A!` produced "ab\r!\n". The CRLF pair is the
+        // line ending: cursor lands on the last real char, inserts
+        // land before the `'\r'`.
+        let t = "ab\r\ncd\r\n";
+        assert_eq!(crlf_run(t, "$", 0).1, 1, "$ lands on b");
+        assert_eq!(crlf_run(t, "$ll", 0).1, 1, "l cannot cross onto \\r");
+        assert_eq!(crlf_run(t, "lll", 0).1, 1);
+        assert_eq!(crlf_run(t, "<End>", 0).1, 1);
+        assert_eq!(crlf_run(t, "j$", 0).1, 5, "j$ lands on d");
+        assert_eq!(crlf_run(t, "2$", 0).1, 5);
+        assert_eq!(crlf_run(t, "A!<Esc>", 0).0, "ab!\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "$aX<Esc>", 0).0, "abX\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "$i!<Esc>", 0).0, "a!b\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "i<End>!<Esc>", 0).0, "ab!\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "oX<Esc>", 0).0, "ab\r\nX\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "OX<Esc>", 0).0, "X\r\nab\r\ncd\r\n");
+    }
+
+    #[test]
+    fn crlf_operators_stop_before_the_cr() {
+        // Regression (#639): charwise operators to/at EOL delete
+        // real chars only; the `'\r'` survives as the (now empty)
+        // line's ending. `dd` still eats the whole CRLF line.
+        let t = "ab\r\ncd\r\n";
+        assert_eq!(crlf_run(t, "$x", 0).0, "a\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "3lx", 0).0, "a\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "$D", 0).0, "a\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "D", 0).0, "\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "lD", 0).0, "a\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "d$", 0).0, "\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "c$X<Esc>", 0).0, "X\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "v$x", 0).0, "\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "v$d", 0).0, "\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "dw", 1).0, "a\r\ncd\r\n", "dw on last char");
+        assert_eq!(crlf_run(t, "cwX<Esc>", 1).0, "aX\r\n");
+        assert_eq!(crlf_run(t, "diw", 1).0, "\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "daw", 1).0, "\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "dd", 0).0, "cd\r\n", "dd eats the CRLF");
+        assert_eq!(crlf_run(t, "$~", 0).0, "aB\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "$rX", 0).0, "aX\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "2rX", 0).0, "XX\r\ncd\r\n");
+        // Overshooting counts still cover the real chars (#693 path).
+        assert_eq!(crlf_run(t, "y2lx", 0).0, "b\r\ncd\r\n");
+    }
+
+    #[test]
+    fn crlf_word_motions_skip_the_cr() {
+        // Regression (#639): `w` used to land on the `'\r'` as its
+        // own punctuation word; `e`/`b`/`ge` now skip it like any
+        // line ending.
+        let t = "ab\r\ncd\r\n";
+        assert_eq!(crlf_run(t, "w", 0).1, 4, "w crosses to c");
+        assert_eq!(crlf_run(t, "e", 0).1, 1);
+        assert_eq!(crlf_run(t, "$e", 0).1, 5, "e from b reaches d, not \\r");
+        assert_eq!(crlf_run(t, "Gge", 0).1, 5);
+        assert_eq!(crlf_run(t, "dw", 0).0, "\r\ncd\r\n");
+    }
+
+    #[test]
+    fn crlf_empty_content_line_behaves_like_empty_line() {
+        // Regression (#639): a `"\r\n"` line has no content chars —
+        // `$` parks at its start, inserts land before the `'\r'`,
+        // charwise ops no-op, `o` opens a fresh CRLF line.
+        let t = "\r\nab\r\n";
+        assert_eq!(crlf_run(t, "$", 0).1, 0);
+        assert_eq!(crlf_run(t, "A!<Esc>", 0).0, "!\r\nab\r\n");
+        assert_eq!(crlf_run(t, "a!<Esc>", 0).0, "!\r\nab\r\n");
+        assert_eq!(crlf_run(t, "x", 0).0, t);
+        assert_eq!(crlf_run(t, "diw", 0).0, t);
+        assert_eq!(crlf_run(t, "dd", 0).0, "ab\r\n");
+        assert_eq!(crlf_run(t, "oX<Esc>", 0).0, "\r\nX\r\nab\r\n");
+        // `w` stops on the empty line (its start), like LF.
+        assert_eq!(crlf_run("ab\r\n\r\ncd\r\n", "w", 0).1, 4);
+        assert_eq!(crlf_run("ab\r\n\r\ncd\r\n", "ww", 0).1, 6);
+    }
+
+    #[test]
+    fn cr_at_eof_without_lf_stays_content() {
+        // Regression (#639 boundary): only a `'\r'` immediately
+        // before `'\n'` is ending, not content. A trailing `'\r'`
+        // at EOF keeps the pre-fix (unix-ff) behaviour.
+        assert_eq!(crlf_run("ab\r", "$", 0).1, 2);
+        assert_eq!(crlf_run("ab\r", "A!<Esc>", 0).0, "ab\r!");
+        assert_eq!(crlf_run("ab\r\ncd", "GA!<Esc>", 0).0, "ab\r\ncd!");
+    }
+
+    #[test]
+    fn crlf_block_visual_to_eol_stops_before_cr() {
+        // Regression (#639): blockwise `$` segments end at the
+        // content end, so the `'\r'`s survive a block delete.
+        let t = "ab\r\ncd\r\n";
+        assert_eq!(crlf_run(t, "<C-v>$d", 0).0, "\r\ncd\r\n");
+        assert_eq!(crlf_run(t, "<C-v>$jd", 0).0, "\r\n\r\n");
+        assert_eq!(crlf_run(t, "<C-v>j$d", 0).0, "\r\n\r\n");
+        // Plain column-0 block deletes just the first chars (LF parity).
+        assert_eq!(crlf_run(t, "<C-v>jd", 0).0, "b\r\nd\r\n");
+    }
+
     #[test]
     fn bridge_over_dirty_editor_seeds_modified() {
         // Regression (#729): a bridge created over an editor that
