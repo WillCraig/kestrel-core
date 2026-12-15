@@ -59,7 +59,9 @@
 //! [`kestrel_editor_vim_feed_at`] / [`kestrel_editor_vim_poll_at`] carry
 //! the shell's monotonic clock for `timeoutlen` expiry, and
 //! [`kestrel_editor_vim_set_filename`] supplies the commentstring
-//! derivation input (issue #307).
+//! derivation input (issue #307), and
+//! [`kestrel_editor_vim_set_clipboard_callbacks`] bridges
+//! `clipboard=unnamedplus` to the shell pasteboard (#350).
 //! Cursor/visual selections are readable through the ordinary
 //! selection exports. While Vim is enabled, undo goes through Vim
 //! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
@@ -108,7 +110,7 @@
 //! ```
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -1297,6 +1299,39 @@ fn vim_effects_impl(ed: *mut KestrelEditor, out: *mut KestrelString) -> KestrelS
     unsafe { json_out(out, &value) }
 }
 
+fn vim_set_clipboard_callbacks_impl(
+    ed: *mut KestrelEditor,
+    get: crate::vim::KestrelVimClipboardGetCallback,
+    get_user_data: *mut c_void,
+    set: crate::vim::KestrelVimClipboardSetCallback,
+    set_user_data: *mut c_void,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    if get.is_none() && set.is_none() {
+        bridge
+            .vim_mut()
+            .registers_mut()
+            .set_clipboard(Box::new(kestrel_vim::register::InMemoryClipboard::new()));
+    } else {
+        bridge
+            .vim_mut()
+            .registers_mut()
+            .set_clipboard(Box::new(crate::vim::ClipboardBridge {
+                get,
+                get_data: get_user_data,
+                set,
+                set_data: set_user_data,
+            }));
+    }
+    KestrelStatus::Ok
+}
+
 fn vim_feed_at_impl(ed: *mut KestrelEditor, notation: *const c_char, at_ms: u64) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -1831,6 +1866,34 @@ pub unsafe extern "C" fn kestrel_editor_vim_effects(
     out: *mut KestrelString,
 ) -> KestrelStatus {
     guard_status(|| vim_effects_impl(ed, out))
+}
+
+/// Installs pasteboard callbacks for `clipboard=unnamedplus`
+/// routing on the editor's Vim engine (null callbacks restore
+/// the engine's in-memory clipboard). Same callback contracts
+/// as [`crate::vim::kestrel_vim_set_clipboard_callbacks`]:
+/// user-data pointers must stay valid while Vim mode is
+/// enabled on this editor (disabling Vim drops the bridge and
+/// its callbacks), callbacks run on the feeding thread, and
+/// without `unnamedplus` in force they are dormant. The
+/// installed backend survives bridge reseeds from external
+/// edits (#350). Reports [`KestrelStatus::InvalidArgument`]
+/// when Vim mode is disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported); callbacks
+/// must be valid C callbacks (or null) honouring the
+/// [`crate::vim::KestrelVimClipboardGetCallback`] /
+/// [`crate::vim::KestrelVimClipboardSetCallback`] contracts.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_clipboard_callbacks(
+    ed: *mut KestrelEditor,
+    get: crate::vim::KestrelVimClipboardGetCallback,
+    get_user_data: *mut c_void,
+    set: crate::vim::KestrelVimClipboardSetCallback,
+    set_user_data: *mut c_void,
+) -> KestrelStatus {
+    guard_status(|| vim_set_clipboard_callbacks_impl(ed, get, get_user_data, set, set_user_data))
 }
 
 /// Like [`kestrel_editor_vim_feed`], but sets the Vim engine clock
@@ -3161,6 +3224,139 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
             assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
             assert_eq!(take_ffi_string(&out), "[]");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_clipboard_callbacks_through_c_abi() {
+        // #350: clipboard=unnamedplus (shipped config) reaches the
+        // shell pasteboard on the editor path, and the installed
+        // backend survives an external-edit reseed.
+        struct FfiClipboard {
+            stored: String,
+            sets: usize,
+        }
+        unsafe extern "C" fn ffi_clip_get(data: *mut c_void, out: *mut KestrelString) -> i32 {
+            let clip = unsafe { &mut *(data as *mut FfiClipboard) };
+            if clip.stored.is_empty() {
+                0
+            } else {
+                let status = unsafe {
+                    crate::kestrel_string_clone(clip.stored.as_ptr(), clip.stored.len(), out)
+                };
+                (status == KestrelStatus::Ok) as i32
+            }
+        }
+        unsafe extern "C" fn ffi_clip_set(
+            data: *mut c_void,
+            text: *const c_char,
+            _kind: i32,
+            _width: usize,
+        ) {
+            let clip = unsafe { &mut *(data as *mut FfiClipboard) };
+            clip.sets += 1;
+            clip.stored = unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned();
+        }
+
+        let ed = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed.is_null());
+        let mut clip = FfiClipboard {
+            stored: String::new(),
+            sets: 0,
+        };
+        unsafe {
+            // Disabled / null errors.
+            assert_eq!(
+                kestrel_editor_vim_set_clipboard_callbacks(
+                    ed,
+                    Some(ffi_clip_get),
+                    &mut clip as *mut FfiClipboard as *mut c_void,
+                    Some(ffi_clip_set),
+                    &mut clip as *mut FfiClipboard as *mut c_void,
+                ),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_clipboard_callbacks(
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null_mut(),
+                ),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_set_clipboard_callbacks(
+                    ed,
+                    Some(ffi_clip_get),
+                    &mut clip as *mut FfiClipboard as *mut c_void,
+                    Some(ffi_clip_set),
+                    &mut clip as *mut FfiClipboard as *mut c_void,
+                ),
+                KestrelStatus::Ok
+            );
+
+            // Yank mirrors to the (test) pasteboard.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"yiw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(clip.stored, "hello");
+            assert!(clip.sets >= 1);
+
+            // Unnamed reads prefer pasteboard content: seed it, put it.
+            clip.stored = "seeded".to_string();
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"p".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert!(
+                ffi_editor_text(ed).contains("seeded"),
+                "{}",
+                ffi_editor_text(ed)
+            );
+
+            // External edit + feed reseeds the bridge; the backend
+            // must survive (yank reaches the pasteboard again).
+            clip.stored = "seeded".to_string();
+            let sets_before = clip.sets;
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"yiw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert!(
+                clip.sets > sets_before,
+                "yank after reseed reached pasteboard"
+            );
+            assert_ne!(clip.stored, "seeded");
+
+            // Null callbacks restore the in-memory clipboard.
+            assert_eq!(
+                kestrel_editor_vim_set_clipboard_callbacks(
+                    ed,
+                    None,
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null_mut(),
+                ),
+                KestrelStatus::Ok
+            );
+            let sets_before = clip.sets;
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"yiw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(clip.sets, sets_before);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
