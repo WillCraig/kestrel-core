@@ -1028,7 +1028,17 @@ one key-sequence replay engine on top:
   File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer
   (bare `:set` lists current values and `:set opt?` queries one
-  option, #353).
+  option, #353). `gf`/`gF` (#531) return `VimEffect::OpenFile
+  { path, raw }`: the file name under the cursor (Vim `isfname`
+  chars, so `src/Main.java` comes back whole) resolved lexically
+  against the current file's directory, else the workspace root
+  (`VimState::set_workspace_root`, C API
+  `kestrel_vim_set_workspace_root` /
+  `kestrel_editor_vim_set_workspace_root`); `raw` is the name as
+  written for the shell's workspace-root fallback, `~/…` passes
+  through for the shell to expand, and no name under the cursor
+  yields an `E447` message. The shell opens `path` (same plumbing
+  as `:e`) and reports open failures itself.
 - `sneak` (#209): two-character jump (`s{aa}`/`S{aa}`, `;`/`,`
   repeat) gated by `VimState::set_sneak` — the future `set sneak`
   option (#96) calls it; off by default so `s`/`S` keep their

@@ -36,6 +36,11 @@
 //! `{"kind":"quit"}`,
 //! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null}`,
 //! `{"kind":"edit","path":string|null,"force":bool}`,
+//! `{"kind":"open_file","path":string,"raw":string}` (`gf` on the
+//! file name under the cursor, #531: `path` is resolved against
+//! the current file's directory, else the workspace root set via
+//! [`kestrel_vim_set_workspace_root`]; `raw` is the name as
+//! written, for the shell's own workspace-root fallback),
 //! `{"kind":"message","text":string}`, and
 //! `{"kind":"command","id":string}` (a Kestrel command-registry id
 //! for the shell to run: tab/window switching, `<Action>`
@@ -307,6 +312,9 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
             }),
             VimEffect::Edit { path, force } => serde_json::json!({
                 "kind": "edit", "path": path, "force": force,
+            }),
+            VimEffect::OpenFile { path, raw } => serde_json::json!({
+                "kind": "open_file", "path": path, "raw": raw,
             }),
             VimEffect::BufferDelete { range, name, force } => {
                 buffer_delete_value(range.as_ref(), name.as_deref(), *force)
@@ -994,6 +1002,38 @@ pub unsafe extern "C" fn kestrel_vim_set_filename(
     })
 }
 
+/// Sets the workspace root used to resolve `gf` file names when
+/// the current file has no directory component (#531). An empty
+/// string clears it.
+///
+/// # Safety
+/// `vim` must be a live handle (or null, reported); `root` must be
+/// a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_set_workspace_root(
+    vim: *mut KestrelVim,
+    root: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(vim) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `root` NUL-terminated or null.
+        let Ok(root) = (unsafe { required_string(root) }) else {
+            state.last_error = "workspace root is null or not UTF-8".to_string();
+            return if root.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        state.state.set_workspace_root(root);
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
 /// Sets the `>`/`<` shift width in columns (engine clamps to ≥ 1).
 ///
 /// # Safety
@@ -1329,6 +1369,58 @@ mod tests {
     fn json_of(out: &KestrelString) -> serde_json::Value {
         let text = unsafe { take_string(out) };
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("bad JSON {text:?}: {e}"))
+    }
+
+    #[test]
+    fn gf_emits_open_file_effect_through_c_abi() {
+        // #531: `gf` carries the file name under the cursor as an
+        // `open_file` effect, resolved against the current file's
+        // directory; the workspace-root setter is the fallback
+        // when the buffer has no filename.
+        let vim = unsafe { kestrel_vim_new(c"see Main.java here".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_vim_set_workspace_root(std::ptr::null_mut(), c"/aoc".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_vim_set_workspace_root(vim, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            assert_eq!(
+                kestrel_vim_set_filename(vim, c"/aoc/src/Day01.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            feed_json(vim, "w");
+            assert_eq!(
+                feed_json(vim, "gf"),
+                serde_json::json!([{
+                    "kind": "open_file",
+                    "path": "/aoc/src/Main.java",
+                    "raw": "Main.java",
+                }])
+            );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+
+        let vim = unsafe { kestrel_vim_new(c"inputs/day15.txt".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_vim_set_workspace_root(vim, c"/aoc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                feed_json(vim, "gf"),
+                serde_json::json!([{
+                    "kind": "open_file",
+                    "path": "/aoc/inputs/day15.txt",
+                    "raw": "inputs/day15.txt",
+                }])
+            );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
     }
 
     fn feed_json(vim: *mut KestrelVim, notation: &str) -> serde_json::Value {

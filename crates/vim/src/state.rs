@@ -244,6 +244,25 @@ pub enum VimEffect {
         /// `!` discards changes.
         force: bool,
     },
+    /// `gf`/`gF` — open the file named under the cursor (#531).
+    /// The engine never touches the filesystem: it extracts the
+    /// file name at the cursor and resolves it lexically, and the
+    /// shell opens the result (reporting its own error when the
+    /// file does not exist, like Vim's `E447`).
+    OpenFile {
+        /// Lexically resolved path: the raw name joined onto the
+        /// current file's directory, else onto the workspace root
+        /// ([`VimState::set_workspace_root`]), else as written
+        /// (`./` stripped). Absolute names are normalised and
+        /// `~`/`~/…` names pass through for the shell to expand.
+        path: String,
+        /// The file name exactly as written under the cursor,
+        /// before resolution. The shell can join this onto the
+        /// workspace root itself when `path` does not open (e.g.
+        /// a project-relative mention seen from a file in a
+        /// subdirectory).
+        raw: String,
+    },
     /// `:bd[elete]` — delete a buffer (#532). The target is carried
     /// verbatim for the shell, which owns the buffer list: `range`
     /// is the leading buffer-number address (`:2bd`, `:%bd`), `name`
@@ -606,6 +625,9 @@ pub struct VimState {
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
     filename: Option<String>,
+    /// Workspace root joined onto relative `gf` names when the
+    /// current file has no directory component (#531).
+    workspace_root: Option<String>,
     /// commentstring for gcc/gc (#98); default from the file name.
     commentstring: String,
     commentstring_explicit: bool,
@@ -782,6 +804,7 @@ impl VimState {
             last_change: None,
             last_substitute: None,
             filename: None,
+            workspace_root: None,
             commentstring: "// %s".to_string(),
             commentstring_explicit: false,
             modified: false,
@@ -1115,6 +1138,16 @@ impl VimState {
                 format!("{} %s {}", syn.prefix, syn.suffix)
             };
         }
+    }
+
+    /// Sets the workspace root used to resolve `gf` file names
+    /// when the current file has no directory component (issue
+    /// #531). An empty string clears it. The root is only joined
+    /// lexically — no filesystem access happens in the engine;
+    /// the shell opens (or reports) the resulting path.
+    pub fn set_workspace_root(&mut self, root: impl Into<String>) {
+        let root = root.into();
+        self.workspace_root = if root.is_empty() { None } else { Some(root) };
     }
 
     /// Sets the `>`/`<` shift width in columns (Vim default 8).
@@ -1479,6 +1512,11 @@ impl VimState {
     /// The buffer filename set via [`Self::set_filename`], if any.
     pub fn filename(&self) -> Option<&str> {
         self.filename.as_deref()
+    }
+
+    /// The workspace root set via [`Self::set_workspace_root`], if any.
+    pub fn workspace_root(&self) -> Option<&str> {
+        self.workspace_root.as_deref()
     }
 
     /// Whether the commentstring was set explicitly (vs derived
@@ -4376,6 +4414,29 @@ impl VimState {
         }
     }
 
+    /// `gf`/`gF` (#531): emit [`VimEffect::OpenFile`] for the file
+    /// name under the cursor, resolved against the current file's
+    /// directory (else the workspace root). With no file name
+    /// under the cursor, emit Vim's `E447` message instead of the
+    /// old silent no-op. The shell opens the path and reports
+    /// open failures itself.
+    fn do_gf(&mut self) {
+        self.count = None;
+        match filename_at_cursor(&self.text, self.cursor) {
+            Some(raw) => {
+                let path = resolve_open_file_path(
+                    &raw,
+                    self.filename.as_deref(),
+                    self.workspace_root.as_deref(),
+                );
+                self.effects.push(VimEffect::OpenFile { path, raw });
+            }
+            None => self.effects.push(VimEffect::Message(
+                "E447: Can't find file under cursor".into(),
+            )),
+        }
+    }
+
     fn dispatch_g_normal(&mut self, key: Key) {
         self.pending_g = false;
         let Key::Char(c) = key else {
@@ -4407,6 +4468,14 @@ impl VimState {
                 self.count = None;
                 self.effects
                     .push(VimEffect::Command("buffer.previousTab".into()));
+                return;
+            }
+            'f' | 'F' if self.pending_operator.is_none() => {
+                // `gf`/`gF`: open the file named under the cursor
+                // (#531). Not an operator motion — with an operator
+                // pending (`dgf`) this arm is skipped and the
+                // fallthrough below cancels, as before.
+                self.do_gf();
                 return;
             }
             'j' => {
@@ -4830,6 +4899,12 @@ impl VimState {
                     'u' => self.do_visual_operator(Operator::Lowercase),
                     'U' => self.do_visual_operator(Operator::Uppercase),
                     '~' => self.do_visual_operator(Operator::ToggleCase),
+                    'f' | 'F' => {
+                        // Visual `gf`: leave Visual and open the
+                        // file under the cursor (#531, like `gq`).
+                        self.exit_visual();
+                        self.do_gf();
+                    }
                     'c' if self.options.commentary => {
                         self.do_visual_commentary();
                     }
@@ -7184,6 +7259,110 @@ impl VimState {
 /// case are preserved. Returns `None` when the line holds no number
 /// at/after `from` or the value overflows `i128`.
 #[allow(clippy::too_many_lines)]
+/// Whether `c` may appear in a file name under the cursor for
+/// `gf` (Vim's default `isfname` set: alphanumerics plus
+/// `/ . - _ + , $ % ~ =`).
+fn is_fname_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '+' | ',' | '$' | '%' | '~' | '=')
+}
+
+/// The file name at `cursor` (char offset) for `gf`: the maximal
+/// run of [`is_fname_char`] around the cursor, or `None` when the
+/// cursor is not on a file-name character (whitespace, brackets,
+/// quotes, …). Separators like `/` and `.` are file-name chars,
+/// so `src/Main.java` and `./inputs/day15.txt` come back whole —
+/// unlike [`crate::search::word_at`], which stops at both.
+fn filename_at_cursor(text: &str, cursor: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let cur = *chars.get(cursor)?;
+    if !is_fname_char(cur) {
+        return None;
+    }
+    let mut start = cursor;
+    while start > 0 && is_fname_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = cursor + 1;
+    while end < chars.len() && is_fname_char(chars[end]) {
+        end += 1;
+    }
+    let token: String = chars[start..end].iter().collect();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Lexically normalises a `/`-separated path: empty and `.`
+/// segments drop, `..` pops the previous segment (never above
+/// the root of an absolute path; a leading `..` of a relative
+/// path is kept). No filesystem access — symlinks are the
+/// shell's problem, as with `:e`.
+fn normalize_path_lexical(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(out.last(), Some(&"..")) || (out.is_empty() && !absolute) {
+                    out.push("..");
+                } else {
+                    out.pop();
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    let mut normalized = if absolute {
+        "/".to_string()
+    } else {
+        String::new()
+    };
+    normalized.push_str(&out.join("/"));
+    if normalized.is_empty() {
+        ".".to_string()
+    } else {
+        normalized
+    }
+}
+
+/// Resolves a raw `gf` file name (issue #531): absolute names
+/// normalise in place and `~/…` names pass through untouched for
+/// the shell to expand; relative names join onto the current
+/// file's directory when it has one, else onto the workspace
+/// root, else stay as written (`./` stripped by normalisation).
+fn resolve_open_file_path(
+    raw: &str,
+    current: Option<&str>,
+    workspace_root: Option<&str>,
+) -> String {
+    if raw == "~" || raw.starts_with("~/") {
+        return raw.to_string();
+    }
+    if raw.starts_with('/') {
+        return normalize_path_lexical(raw);
+    }
+    let base = current
+        .and_then(|cur| cur.rsplit_once('/').map(|(dir, _)| dir))
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| dir.to_string())
+        .or_else(|| match current {
+            // Current file at a filesystem root (`/Day.java`):
+            // its directory is `/`, which the filter above drops
+            // as empty-looking only for the no-slash case.
+            Some(cur) if cur.starts_with('/') => Some("/".to_string()),
+            _ => workspace_root
+                .filter(|root| !root.is_empty())
+                .map(str::to_string),
+        });
+    match base {
+        Some(base) => normalize_path_lexical(&format!("{}/{raw}", base.trim_end_matches('/'))),
+        None => normalize_path_lexical(raw),
+    }
+}
+
 fn add_subtract_edit(
     chars: &[char],
     ls: usize,
@@ -8320,6 +8499,173 @@ mod tests {
         s.feed(">>");
         assert_eq!(s.text().len(), 1025);
         assert!(s.text().ends_with('x'));
+    }
+
+    #[test]
+    fn gf_opens_file_under_cursor() {
+        // Issue #531: `gf` on `Main.java` in running text emits a
+        // path-carrying OpenFile effect (previously: silence).
+        let mut s = st("see Main.java here");
+        s.feed("w");
+        let effects = s.feed("gf");
+        assert_eq!(
+            effects,
+            vec![VimEffect::OpenFile {
+                path: "Main.java".to_string(),
+                raw: "Main.java".to_string(),
+            }]
+        );
+        assert_eq!(s.text(), "see Main.java here");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn gf_resolves_against_current_file_dir() {
+        let mut s = st("open Helper.java now");
+        s.set_filename("/aoc/src/Day01.java");
+        s.feed("w");
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::OpenFile {
+                path: "/aoc/src/Helper.java".to_string(),
+                raw: "Helper.java".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gf_resolves_dotdot_against_current_dir() {
+        let mut s = st("../shared/Input.java is input");
+        s.set_filename("/aoc/src/Day01.java");
+        // Cursor starts on the `.` of `../…`.
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::OpenFile {
+                path: "/aoc/shared/Input.java".to_string(),
+                raw: "../shared/Input.java".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gf_falls_back_to_workspace_root() {
+        let mut s = st("read inputs/day15.txt");
+        s.set_workspace_root("/aoc");
+        assert_eq!(s.workspace_root(), Some("/aoc"));
+        s.feed("w");
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::OpenFile {
+                path: "/aoc/inputs/day15.txt".to_string(),
+                raw: "inputs/day15.txt".to_string(),
+            }]
+        );
+        // An empty root clears it; the raw name passes through
+        // (with `./` stripped by normalisation).
+        s.set_workspace_root("");
+        assert_eq!(s.workspace_root(), None);
+        let mut s = st("./inputs/day15.txt");
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::OpenFile {
+                path: "inputs/day15.txt".to_string(),
+                raw: "./inputs/day15.txt".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gf_current_file_without_dir_uses_workspace_root() {
+        // `build.gradle` (no directory component) + a mention of a
+        // project-relative path: the workspace root wins.
+        let mut s = st("src/Day01.java is main");
+        s.set_filename("build.gradle");
+        s.set_workspace_root("/aoc");
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::OpenFile {
+                path: "/aoc/src/Day01.java".to_string(),
+                raw: "src/Day01.java".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gf_absolute_and_tilde_names() {
+        // Absolute names normalise in place…
+        let mut s = st("/aoc/src/../Day.java");
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::OpenFile {
+                path: "/aoc/Day.java".to_string(),
+                raw: "/aoc/src/../Day.java".to_string(),
+            }]
+        );
+        // …and `~/…` passes through for the shell to expand.
+        let mut s = st("~/notes.txt");
+        s.set_filename("/aoc/Day01.java");
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::OpenFile {
+                path: "~/notes.txt".to_string(),
+                raw: "~/notes.txt".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gf_without_file_under_cursor_says_e447() {
+        // On punctuation/whitespace (and in an empty buffer) `gf`
+        // reports Vim's E447 instead of silently doing nothing.
+        let mut s = st("hello (world)");
+        s.feed("f(");
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::Message(
+                "E447: Can't find file under cursor".to_string()
+            )]
+        );
+        let mut s = st("");
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::Message(
+                "E447: Can't find file under cursor".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn gf_is_not_an_operator_motion_and_gf_capital_works() {
+        // `dgf` cancels (no deletion, no OpenFile)…
+        let mut s = st("see Main.java here");
+        s.feed("w");
+        let effects = s.feed("dgf");
+        assert_eq!(s.text(), "see Main.java here");
+        assert!(effects.is_empty(), "got {effects:?}");
+        // …`gF` opens like `gf`, and a count is accepted.
+        assert_eq!(
+            s.feed("2gF"),
+            vec![VimEffect::OpenFile {
+                path: "Main.java".to_string(),
+                raw: "Main.java".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gf_in_visual_exits_visual_and_opens() {
+        let mut s = st("see Main.java here");
+        s.feed("w");
+        s.feed("v");
+        assert_eq!(s.mode(), crate::Mode::Visual);
+        assert_eq!(
+            s.feed("gf"),
+            vec![VimEffect::OpenFile {
+                path: "Main.java".to_string(),
+                raw: "Main.java".to_string(),
+            }]
+        );
+        assert_eq!(s.mode(), crate::Mode::Normal);
     }
 
     #[test]
