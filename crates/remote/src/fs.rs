@@ -1,7 +1,8 @@
 //! Remote filesystem, watching and search (issue #49).
 //!
-//! Two halves share the one protocol-v1 message set from
-//! `kestrel-remote-proto`:
+//! Two halves share the one protocol message set from
+//! `kestrel-remote-proto` (the v1 operations plus, since protocol v2 /
+//! issue #515, the filesystem mutations below):
 //!
 //! * **Daemon side** — [`DaemonFs`] answers the `Fs*` and `Search`
 //!   requests. Every path is resolved against the daemon's configured
@@ -29,11 +30,17 @@
 //!
 //! * File contents are text: a read of non-UTF-8 bytes and a write of
 //!   non-UTF-8 bytes fail rather than corrupting data silently.
-//! * There are no `create_dir_all` / `rename` / `remove` messages, so
-//!   the corresponding [`Fs`] methods on [`RemoteFs`] return
-//!   [`FsErrorKind::Other`] saying so, instead of pretending over a
-//!   channel that cannot express them. Creating a directory on the host
-//!   is a future protocol-major item (tracked as a gap in the PR).
+//! * `create_dir_all` / `rename` / `remove` (and the client-only
+//!   [`RemoteFs::copy`]) ride the protocol-v2 mutations `FsCreateDir` /
+//!   `FsRename` / `FsRemove` / `FsCopy` (issue #515): they require a
+//!   session negotiated at protocol ≥ 2 with the `FsMutate` capability,
+//!   both of which the daemon enforces before dispatch. Against a
+//!   protocol-v1 daemon/session they fail instead of pretending over a
+//!   channel that cannot express them — a v1 client simply never sends
+//!   them, and keeps working unchanged. `FsCopy` is the one genuinely
+//!   new capability beyond the [`Fs`] trait: it duplicates a file
+//!   host-side (byte-exact, binary-safe) so the "new day" template
+//!   gesture never ships the file to the iPad and back.
 //! * `FsStat` does not follow symlinks (per the protocol), so
 //!   [`RemoteFs::metadata`] resolves a symlink with one follow-up list
 //!   probe to honour the [`Fs`] trait's "symlinks followed" contract.
@@ -152,6 +159,45 @@ fn io_error_code(error: &io::Error) -> ErrorCode {
         io::ErrorKind::InvalidInput => ErrorCode::InvalidInput,
         _ => ErrorCode::Io,
     }
+}
+
+/// Maps an I/O error from a protocol-v2 mutation (`FsCopy`/`FsRename`/
+/// `FsCreateDir`/`FsRemove`) onto its `(code, message)` pair.
+///
+/// Unlike [`io_error_code`], permission failures keep their precise
+/// v2 [`ErrorCode::PermissionDenied`] (v1 keeps reporting them as
+/// `Forbidden`, its only such code), and the directory-shaped kinds
+/// become `InvalidInput` with the same lowercase phrasing the client
+/// mapper already recognises ("path is a directory", …) instead of
+/// depending on the host OS's error text, which differs in capitalisation
+/// and wording between Linux and macOS.
+fn io_error_parts_v2(error: &io::Error) -> (ErrorCode, String) {
+    match error.kind() {
+        io::ErrorKind::NotFound => (ErrorCode::NotFound, error.to_string()),
+        io::ErrorKind::PermissionDenied => (
+            ErrorCode::PermissionDenied,
+            format!("permission denied: {error}"),
+        ),
+        io::ErrorKind::AlreadyExists => {
+            (ErrorCode::AlreadyExists, format!("already exists: {error}"))
+        }
+        io::ErrorKind::IsADirectory => (ErrorCode::InvalidInput, "path is a directory".to_string()),
+        io::ErrorKind::NotADirectory => (
+            ErrorCode::InvalidInput,
+            "path is not a directory".to_string(),
+        ),
+        io::ErrorKind::DirectoryNotEmpty => (
+            ErrorCode::InvalidInput,
+            "directory is not empty".to_string(),
+        ),
+        io::ErrorKind::InvalidInput => (ErrorCode::InvalidInput, error.to_string()),
+        _ => (ErrorCode::Io, error.to_string()),
+    }
+}
+
+fn io_error_response_v2(id: u64, error: &io::Error) -> Response {
+    let (code, message) = io_error_parts_v2(error);
+    error_response(id, code, message)
 }
 
 /// Lexically normalises a path: `.` dropped, `..` pops one component
@@ -320,6 +366,37 @@ impl DaemonFs {
             }
             Request::FsStat { id, path } => {
                 send_response(tx, self.stat_response(*id, path));
+                true
+            }
+            // Protocol-v2 mutations (issue #515). The binary's dispatch
+            // loop refuses these on a session negotiated below protocol
+            // 2 or without `FsMutate` before they reach here; direct
+            // `DaemonFs::handle` callers (tests, embedding) get the
+            // operations themselves.
+            Request::FsCopy {
+                id,
+                path,
+                to,
+                overwrite,
+            } => {
+                send_response(tx, self.copy_response(*id, path, to, *overwrite));
+                true
+            }
+            Request::FsRename {
+                id,
+                path,
+                to,
+                overwrite,
+            } => {
+                send_response(tx, self.rename_response(*id, path, to, *overwrite));
+                true
+            }
+            Request::FsCreateDir { id, path, all } => {
+                send_response(tx, self.create_dir_response(*id, path, *all));
+                true
+            }
+            Request::FsRemove { id, path } => {
+                send_response(tx, self.remove_response(*id, path));
                 true
             }
             Request::FsWatch {
@@ -682,6 +759,271 @@ impl DaemonFs {
                 modified_unix_secs: modified_unix_secs(&metadata),
                 readonly,
             },
+        }
+    }
+
+    /// Whether `resolved` is one of the served roots itself (compared
+    /// on canonical forms so alias spellings of a root also count).
+    fn is_root(&self, resolved: &Path) -> bool {
+        match canonical_form(resolved) {
+            Some(canonical) => self.roots.contains(&canonical),
+            None => self.roots.contains(&resolved.to_path_buf()),
+        }
+    }
+
+    /// Shared destination-parent check for the v2 mutations: the parent
+    /// must exist and be a directory (mutations never create parents
+    /// implicitly — `FsCreateDir` is the explicit operation for that).
+    fn parent_error(&self, id: u64, resolved: &Path, raw_path: &str) -> Option<Response> {
+        let parent = resolved.parent()?;
+        match std::fs::metadata(parent) {
+            Ok(metadata) if metadata.is_dir() => None,
+            Ok(_) => Some(error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!("parent is not a directory: {raw_path}"),
+            )),
+            Err(error) => Some(io_error_response_v2(id, &error)),
+        }
+    }
+
+    fn copy_response(&self, id: u64, raw_from: &str, raw_to: &str, overwrite: bool) -> Response {
+        let from = match self.resolve(raw_from) {
+            Ok(resolved) => resolved,
+            Err((code, message)) => return error_response(id, code, message),
+        };
+        let to = match self.resolve(raw_to) {
+            Ok(resolved) => resolved,
+            Err((code, message)) => return error_response(id, code, message),
+        };
+        if from == to {
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!("source and destination are the same path: {raw_from}"),
+            );
+        }
+        // The source must be an existing regular file. `metadata`
+        // follows a symlink source (its target's bytes are copied);
+        // directories are refused: moving a tree is `FsRename`'s job.
+        let source = match std::fs::metadata(&from) {
+            Ok(metadata) => metadata,
+            Err(error) => return io_error_response_v2(id, &error),
+        };
+        if source.is_dir() {
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!("copy source is a directory: {raw_from}"),
+            );
+        }
+        if !source.is_file() {
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!("copy source is not a regular file: {raw_from}"),
+            );
+        }
+        match std::fs::symlink_metadata(&to) {
+            Ok(_) => {
+                if std::fs::metadata(&to).is_ok_and(|md| md.is_dir()) {
+                    return error_response(
+                        id,
+                        ErrorCode::InvalidInput,
+                        format!("destination is a directory: {raw_to}"),
+                    );
+                }
+                if !overwrite {
+                    return error_response(
+                        id,
+                        ErrorCode::AlreadyExists,
+                        format!("destination already exists: {raw_to}"),
+                    );
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return io_error_response_v2(id, &error),
+        }
+        if let Some(error) = self.parent_error(id, &to, raw_to) {
+            return error;
+        }
+        // `fs::copy` is byte-exact (binary-safe) and truncates an
+        // existing destination, keeping its permissions; a read-only
+        // destination fails with PermissionDenied for non-root users.
+        match std::fs::copy(&from, &to) {
+            Ok(_) => Response::Ack { id },
+            Err(error) => io_error_response_v2(id, &error),
+        }
+    }
+
+    fn rename_response(&self, id: u64, raw_from: &str, raw_to: &str, overwrite: bool) -> Response {
+        let from = match self.resolve(raw_from) {
+            Ok(resolved) => resolved,
+            Err((code, message)) => return error_response(id, code, message),
+        };
+        let to = match self.resolve(raw_to) {
+            Ok(resolved) => resolved,
+            Err((code, message)) => return error_response(id, code, message),
+        };
+        if self.is_root(&from) || self.is_root(&to) {
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                "cannot rename the root directory".to_string(),
+            );
+        }
+        // Renaming a path onto itself is a no-op success when it
+        // exists (mirroring `LocalFs::rename`), NotFound otherwise.
+        if from == to {
+            return match std::fs::symlink_metadata(&from) {
+                Ok(_) => Response::Ack { id },
+                Err(error) => io_error_response_v2(id, &error),
+            };
+        }
+        let source = match std::fs::symlink_metadata(&from) {
+            Ok(metadata) => metadata,
+            Err(error) => return io_error_response_v2(id, &error),
+        };
+        let source_is_dir = source.is_dir();
+        if source_is_dir && to.starts_with(&from) {
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!("cannot move a directory into itself: {raw_to}"),
+            );
+        }
+        if let Some(error) = self.parent_error(id, &to, raw_to) {
+            return error;
+        }
+        match std::fs::symlink_metadata(&to) {
+            Ok(dest) => {
+                if !overwrite {
+                    return error_response(
+                        id,
+                        ErrorCode::AlreadyExists,
+                        format!("destination already exists: {raw_to}"),
+                    );
+                }
+                // Overwrite follows the usual rename kind rules,
+                // decided lstat-wise here so the outcome does not
+                // depend on platform `rename(2)` error texts.
+                let dest_is_dir = dest.is_dir();
+                match (source_is_dir, dest_is_dir) {
+                    (false, true) => {
+                        return error_response(
+                            id,
+                            ErrorCode::InvalidInput,
+                            format!("destination is a directory: {raw_to}"),
+                        );
+                    }
+                    (true, false) => {
+                        return error_response(
+                            id,
+                            ErrorCode::InvalidInput,
+                            format!("destination is not a directory: {raw_to}"),
+                        );
+                    }
+                    (true, true) => {
+                        let non_empty = std::fs::read_dir(&to)
+                            .map(|mut entries| {
+                                entries.next().transpose().is_ok_and(|e| e.is_some())
+                            })
+                            .unwrap_or(false);
+                        if non_empty {
+                            return error_response(
+                                id,
+                                ErrorCode::InvalidInput,
+                                format!("destination directory is not empty: {raw_to}"),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return io_error_response_v2(id, &error),
+        }
+        match std::fs::rename(&from, &to) {
+            Ok(()) => Response::Ack { id },
+            Err(error) => io_error_response_v2(id, &error),
+        }
+    }
+
+    fn create_dir_response(&self, id: u64, raw_path: &str, all: bool) -> Response {
+        let resolved = match self.resolve(raw_path) {
+            Ok(resolved) => resolved,
+            Err((code, message)) => return error_response(id, code, message),
+        };
+        if all {
+            // `mkdir -p`: an existing directory is success, an existing
+            // non-directory is the failure worth naming precisely.
+            if let Ok(metadata) = std::fs::metadata(&resolved) {
+                if metadata.is_dir() {
+                    return Response::Ack { id };
+                }
+                return error_response(
+                    id,
+                    ErrorCode::InvalidInput,
+                    format!("path is not a directory: {raw_path}"),
+                );
+            }
+            return match std::fs::create_dir_all(&resolved) {
+                Ok(()) => Response::Ack { id },
+                Err(error) => io_error_response_v2(id, &error),
+            };
+        }
+        if std::fs::symlink_metadata(&resolved).is_ok() {
+            return error_response(
+                id,
+                ErrorCode::AlreadyExists,
+                format!("path already exists: {raw_path}"),
+            );
+        }
+        if let Some(error) = self.parent_error(id, &resolved, raw_path) {
+            return error;
+        }
+        match std::fs::create_dir(&resolved) {
+            Ok(()) => Response::Ack { id },
+            Err(error) => io_error_response_v2(id, &error),
+        }
+    }
+
+    fn remove_response(&self, id: u64, raw_path: &str) -> Response {
+        let resolved = match self.resolve(raw_path) {
+            Ok(resolved) => resolved,
+            Err((code, message)) => return error_response(id, code, message),
+        };
+        if self.is_root(&resolved) {
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                "cannot remove the root directory".to_string(),
+            );
+        }
+        let metadata = match std::fs::symlink_metadata(&resolved) {
+            Ok(metadata) => metadata,
+            Err(error) => return io_error_response_v2(id, &error),
+        };
+        let result = if metadata.is_dir() {
+            // Only the empty directory: check before `remove_dir` so
+            // the failure message is ours, not the OS's.
+            let non_empty = std::fs::read_dir(&resolved)
+                .map(|mut entries| entries.next().transpose().is_ok_and(|e| e.is_some()))
+                .unwrap_or(false);
+            if non_empty {
+                return error_response(
+                    id,
+                    ErrorCode::InvalidInput,
+                    format!("directory is not empty: {raw_path}"),
+                );
+            }
+            std::fs::remove_dir(&resolved)
+        } else {
+            std::fs::remove_file(&resolved)
+        };
+        match result {
+            Ok(()) => Response::Ack { id },
+            Err(error) => io_error_response_v2(id, &error),
         }
     }
 
@@ -1484,8 +1826,14 @@ fn map_daemon_error(code: ErrorCode, message: &str, path: &Path) -> FsError {
         // message, like the InvalidInput cases below.
         ErrorCode::Forbidden if message.contains("read-only") => FsErrorKind::PermissionDenied,
         ErrorCode::Forbidden => FsErrorKind::OutsideRoot,
+        // Protocol v2 (issue #515): the mutation operations report
+        // these precisely instead of folding them into Forbidden/Other.
+        ErrorCode::AlreadyExists => FsErrorKind::AlreadyExists,
+        ErrorCode::PermissionDenied => FsErrorKind::PermissionDenied,
         ErrorCode::InvalidInput => {
-            if message.contains("is a directory") {
+            if message.contains("not empty") {
+                FsErrorKind::DirectoryNotEmpty
+            } else if message.contains("is a directory") {
                 FsErrorKind::IsDirectory
             } else if message.contains("not a directory") {
                 FsErrorKind::NotADirectory
@@ -1623,16 +1971,22 @@ impl<L: RemoteLink> RemoteFs<L> {
         }
     }
 
-    /// The [`FsError`] for operations protocol v1 cannot express.
-    fn unsupported(path: &Path, operation: &str) -> FsError {
-        FsError::new(
-            FsErrorKind::Other,
-            path.to_path_buf(),
-            format!(
-                "{operation} is not expressible in remote protocol v1 \
-                 (no such message); it needs a future protocol major"
-            ),
-        )
+    /// One unary mutation round trip answered by `Ack` (the protocol-v2
+    /// `FsCopy`/`FsRename`/`FsCreateDir`/`FsRemove` operations),
+    /// turning the reply into the trait's `Result`, anchored at `path`
+    /// for errors. A daemon that answered `UnsupportedProtocol` (a
+    /// v1-negotiated session asked for a v2 mutation) surfaces through
+    /// [`map_daemon_error`] as [`FsErrorKind::Other`] carrying the
+    /// daemon's own explanation.
+    fn ack_call(&self, req: &Request, path: &Path, operation: &str) -> Result<(), FsError> {
+        match self.call(req, path)? {
+            Response::Ack { .. } => Ok(()),
+            other => Err(FsError::new(
+                FsErrorKind::Other,
+                path.to_path_buf(),
+                format!("unexpected response to {operation}: {other:?}"),
+            )),
+        }
     }
 
     fn read_inner(&self, path: &Path) -> Result<Vec<u8>, FsError> {
@@ -1818,6 +2172,80 @@ impl<L: RemoteLink> RemoteFs<L> {
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
+    }
+
+    fn create_dir_all_inner(&self, path: &Path) -> Result<(), FsError> {
+        let remote = self.remote_path(path)?;
+        self.ack_call(
+            &Request::FsCreateDir {
+                id: self.alloc_id(),
+                path: remote,
+                all: true,
+            },
+            path,
+            "FsCreateDir",
+        )
+    }
+
+    fn rename_inner(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        let remote_from = self.remote_path(from)?;
+        let remote_to = self.remote_path(to)?;
+        // The [`Fs::rename`] contract replaces an existing destination
+        // (subject to the daemon's kind rules), hence `overwrite`.
+        self.ack_call(
+            &Request::FsRename {
+                id: self.alloc_id(),
+                path: remote_from,
+                to: remote_to,
+                overwrite: true,
+            },
+            from,
+            "FsRename",
+        )
+    }
+
+    fn remove_inner(&self, path: &Path) -> Result<(), FsError> {
+        let remote = self.remote_path(path)?;
+        self.ack_call(
+            &Request::FsRemove {
+                id: self.alloc_id(),
+                path: remote,
+            },
+            path,
+            "FsRemove",
+        )
+    }
+
+    /// Duplicates the regular file at `from` to `to` on the host
+    /// (protocol v2 `FsCopy`, issue #515) — byte-exact and server-side,
+    /// so the bytes never cross the wire. This is *not* part of the
+    /// [`Fs`] trait (which has no copy operation); it exists for
+    /// gestures like duplicating yesterday's Advent of Code solution as
+    /// today's template.
+    ///
+    /// The source must be an existing regular file (a symlink source
+    /// is followed); a directory source fails with
+    /// [`FsErrorKind::IsDirectory`]. The destination's parent must
+    /// already exist. With `overwrite: false` an existing destination
+    /// fails with [`FsErrorKind::AlreadyExists`] and is left untouched;
+    /// with `true` an existing file is replaced.
+    ///
+    /// Requires a daemon session negotiated at protocol ≥ 2 with the
+    /// `FsMutate` capability (see the module docs); against a
+    /// protocol-v1 session the daemon refuses the operation.
+    pub fn copy(&self, from: &Path, to: &Path, overwrite: bool) -> Result<(), FsError> {
+        let remote_from = self.remote_path(from)?;
+        let remote_to = self.remote_path(to)?;
+        self.ack_call(
+            &Request::FsCopy {
+                id: self.alloc_id(),
+                path: remote_from,
+                to: remote_to,
+                overwrite,
+            },
+            from,
+            "FsCopy",
+        )
     }
 
     fn watch_inner(&self, path: &Path) -> Result<WatchStream, FsError> {
@@ -2024,15 +2452,15 @@ impl<L: RemoteLink> Fs for RemoteFs<L> {
     }
 
     fn create_dir_all<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
-        Box::pin(async move { Err(Self::unsupported(path, "create_dir_all")) })
+        Box::pin(async move { self.create_dir_all_inner(path) })
     }
 
-    fn rename<'a>(&'a self, from: &'a Path, _to: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
-        Box::pin(async move { Err(Self::unsupported(from, "rename")) })
+    fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.rename_inner(from, to) })
     }
 
     fn remove<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
-        Box::pin(async move { Err(Self::unsupported(path, "remove")) })
+        Box::pin(async move { self.remove_inner(path) })
     }
 
     fn watch<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<WatchStream, FsError>> {
@@ -2841,19 +3269,22 @@ mod tests {
         let error = block_on(fs.write_atomic(Path::new("nope/x.txt"), b"x")).unwrap_err();
         assert_eq!(error.kind(), FsErrorKind::NotFound);
 
-        // The three operations protocol v1 cannot express say so.
-        for error in [
-            block_on(fs.create_dir_all(Path::new("new-dir"))).unwrap_err(),
-            block_on(fs.rename(Path::new("src/main.rs"), Path::new("src/other.rs"))).unwrap_err(),
-            block_on(fs.remove(Path::new("src/main.rs"))).unwrap_err(),
-        ] {
-            assert_eq!(error.kind(), FsErrorKind::Other);
-            assert!(
-                error.message().contains("protocol v1"),
-                "{}",
-                error.message()
-            );
-        }
+        // Protocol v2 (issue #515): the operations protocol v1 could
+        // not express now ride the FsMutate mutations end to end.
+        block_on(fs.create_dir_all(Path::new("new-dir/sub"))).unwrap();
+        assert!(
+            block_on(fs.metadata(Path::new("new-dir/sub")))
+                .unwrap()
+                .is_dir
+        );
+        block_on(fs.rename(Path::new("src/main.rs"), Path::new("src/other.rs"))).unwrap();
+        assert!(!block_on(fs.exists(Path::new("src/main.rs"))));
+        assert_eq!(
+            block_on(fs.read(Path::new("src/other.rs"))).unwrap(),
+            b"fn main() {}\r\n"
+        );
+        block_on(fs.remove(Path::new("src/other.rs"))).unwrap();
+        assert!(!block_on(fs.exists(Path::new("src/other.rs"))));
     }
 
     /// Regression (issue #568): a daemon atomic save through a
@@ -2975,6 +3406,639 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             FsErrorKind::OutsideRoot
+        );
+    }
+
+    /// One daemon request over a fresh collector channel.
+    fn daemon_call(fs: &Arc<DaemonFs>, req: &Request) -> Response {
+        let (tx, rx) = collector();
+        assert!(fs.handle(req, &tx), "daemon did not consume {req:?}");
+        next_response(&rx)
+    }
+
+    fn abs(root: &TempRoot, relative: &str) -> String {
+        format!("{}/{}", root.path_string(), relative)
+    }
+
+    #[test]
+    fn daemon_fs_copy_v2_is_byte_exact_and_server_side() {
+        let root = TempRoot::new();
+        // Binary bytes included: unlike FsRead/FsWrite (text only), a
+        // server-side copy must not care about encoding.
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        root.write("inputs/day14.txt", &bytes);
+        let fs = daemon(&root);
+        let resp = daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 61,
+                path: abs(&root, "inputs/day14.txt"),
+                to: abs(&root, "inputs/day15.txt"),
+                overwrite: false,
+            },
+        );
+        assert_eq!(resp, Response::Ack { id: 61 });
+        assert_eq!(
+            std::fs::read(root.0.join("inputs/day15.txt")).unwrap(),
+            bytes
+        );
+        // The source is untouched (copy, not rename).
+        assert_eq!(
+            std::fs::read(root.0.join("inputs/day14.txt")).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn daemon_fs_copy_v2_error_paths() {
+        let root = TempRoot::new();
+        root.write("src/Day14.java", b"day14\n");
+        root.write("src/Day15.java", b"existing day15\n");
+        std::fs::create_dir_all(root.0.join("inputs")).unwrap();
+        let fs = daemon(&root);
+
+        // Missing source.
+        let (code, _) = error_parts(&daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 62,
+                path: abs(&root, "src/Nope.java"),
+                to: abs(&root, "src/X.java"),
+                overwrite: false,
+            },
+        ));
+        assert_eq!(code, ErrorCode::NotFound);
+
+        // Existing destination without overwrite: refused, untouched.
+        let (code, message) = error_parts(&daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 63,
+                path: abs(&root, "src/Day14.java"),
+                to: abs(&root, "src/Day15.java"),
+                overwrite: false,
+            },
+        ));
+        assert_eq!(code, ErrorCode::AlreadyExists);
+        assert!(message.contains("already exists"), "{message}");
+        assert_eq!(
+            std::fs::read(root.0.join("src/Day15.java")).unwrap(),
+            b"existing day15\n"
+        );
+
+        // With overwrite the destination is replaced.
+        let resp = daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 64,
+                path: abs(&root, "src/Day14.java"),
+                to: abs(&root, "src/Day15.java"),
+                overwrite: true,
+            },
+        );
+        assert_eq!(resp, Response::Ack { id: 64 });
+        assert_eq!(
+            std::fs::read(root.0.join("src/Day15.java")).unwrap(),
+            b"day14\n"
+        );
+
+        // Destination is a directory.
+        let (code, message) = error_parts(&daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 65,
+                path: abs(&root, "src/Day14.java"),
+                to: abs(&root, "inputs"),
+                overwrite: true,
+            },
+        ));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("is a directory"), "{message}");
+
+        // Source is a directory: copy is files-only.
+        let (code, message) = error_parts(&daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 66,
+                path: abs(&root, "inputs"),
+                to: abs(&root, "src/copy-of-inputs"),
+                overwrite: false,
+            },
+        ));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("is a directory"), "{message}");
+
+        // Missing destination parent (no implicit mkdir).
+        let (code, _) = error_parts(&daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 67,
+                path: abs(&root, "src/Day14.java"),
+                to: abs(&root, "newdir/Day15.java"),
+                overwrite: false,
+            },
+        ));
+        assert_eq!(code, ErrorCode::NotFound);
+        assert!(!root.0.join("newdir").exists());
+
+        // Outside the root on either side.
+        for to in ["/etc/passwd".to_string(), abs(&root, "../escape.txt")] {
+            let (code, _) = error_parts(&daemon_call(
+                &fs,
+                &Request::FsCopy {
+                    id: 68,
+                    path: abs(&root, "src/Day14.java"),
+                    to,
+                    overwrite: false,
+                },
+            ));
+            assert_eq!(code, ErrorCode::Forbidden);
+        }
+        let (code, _) = error_parts(&daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 69,
+                path: "/etc/../etc/passwd".to_string(),
+                to: abs(&root, "src/X.java"),
+                overwrite: false,
+            },
+        ));
+        assert_eq!(code, ErrorCode::Forbidden);
+
+        // Same source and destination.
+        let (code, message) = error_parts(&daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 70,
+                path: abs(&root, "src/Day14.java"),
+                to: abs(&root, "src/Day14.java"),
+                overwrite: true,
+            },
+        ));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("same path"), "{message}");
+    }
+
+    #[test]
+    fn daemon_fs_rename_v2() {
+        let root = TempRoot::new();
+        root.write("src/a.txt", b"a\n");
+        root.write("src/b.txt", b"b\n");
+        root.write("dir/inner.txt", b"inner\n");
+        std::fs::create_dir_all(root.0.join("empty")).unwrap();
+        std::fs::create_dir_all(root.0.join("nonempty")).unwrap();
+        root.write("nonempty/keep.txt", b"keep\n");
+        let fs = daemon(&root);
+        let rename = |id: u64, from: String, to: String, overwrite: bool| {
+            daemon_call(
+                &fs,
+                &Request::FsRename {
+                    id,
+                    path: from,
+                    to,
+                    overwrite,
+                },
+            )
+        };
+
+        // File rename: source gone, content moved.
+        assert_eq!(
+            rename(71, abs(&root, "src/a.txt"), abs(&root, "src/a2.txt"), false),
+            Response::Ack { id: 71 }
+        );
+        assert!(!root.0.join("src/a.txt").exists());
+        assert_eq!(std::fs::read(root.0.join("src/a2.txt")).unwrap(), b"a\n");
+
+        // Existing destination without overwrite: refused, untouched.
+        let (code, _) = error_parts(&rename(
+            72,
+            abs(&root, "src/a2.txt"),
+            abs(&root, "src/b.txt"),
+            false,
+        ));
+        assert_eq!(code, ErrorCode::AlreadyExists);
+        assert_eq!(std::fs::read(root.0.join("src/b.txt")).unwrap(), b"b\n");
+
+        // With overwrite a file replaces a file.
+        assert_eq!(
+            rename(73, abs(&root, "src/a2.txt"), abs(&root, "src/b.txt"), true),
+            Response::Ack { id: 73 }
+        );
+        assert_eq!(std::fs::read(root.0.join("src/b.txt")).unwrap(), b"a\n");
+
+        // Directory rename carries its contents.
+        assert_eq!(
+            rename(74, abs(&root, "dir"), abs(&root, "dir2"), false),
+            Response::Ack { id: 74 }
+        );
+        assert_eq!(
+            std::fs::read(root.0.join("dir2/inner.txt")).unwrap(),
+            b"inner\n"
+        );
+
+        // Kind mismatches under overwrite.
+        let (code, message) = error_parts(&rename(
+            75,
+            abs(&root, "src/b.txt"),
+            abs(&root, "dir2"),
+            true,
+        ));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("is a directory"), "{message}");
+        let (code, message) = error_parts(&rename(
+            76,
+            abs(&root, "dir2"),
+            abs(&root, "src/b.txt"),
+            true,
+        ));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("not a directory"), "{message}");
+
+        // Directory onto a non-empty directory; onto an empty one is ok.
+        let (code, message) = error_parts(&rename(
+            77,
+            abs(&root, "dir2"),
+            abs(&root, "nonempty"),
+            true,
+        ));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("not empty"), "{message}");
+        assert_eq!(
+            rename(78, abs(&root, "dir2"), abs(&root, "empty"), true),
+            Response::Ack { id: 78 }
+        );
+        assert_eq!(
+            std::fs::read(root.0.join("empty/inner.txt")).unwrap(),
+            b"inner\n"
+        );
+
+        // Missing source / missing destination parent.
+        let (code, _) = error_parts(&rename(
+            79,
+            abs(&root, "src/nope.txt"),
+            abs(&root, "src/x.txt"),
+            false,
+        ));
+        assert_eq!(code, ErrorCode::NotFound);
+        let (code, _) = error_parts(&rename(
+            80,
+            abs(&root, "src/b.txt"),
+            abs(&root, "nodir/x.txt"),
+            false,
+        ));
+        assert_eq!(code, ErrorCode::NotFound);
+
+        // Into its own subtree, and renaming the root itself.
+        std::fs::create_dir_all(root.0.join("empty/sub")).unwrap();
+        let (code, message) = error_parts(&rename(
+            81,
+            abs(&root, "empty"),
+            abs(&root, "empty/sub/moved"),
+            false,
+        ));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("into itself"), "{message}");
+        let (code, message) = error_parts(&rename(
+            82,
+            root.path_string(),
+            abs(&root, "moved-root"),
+            true,
+        ));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("root"), "{message}");
+
+        // Outside the root on either side.
+        let (code, _) = error_parts(&rename(83, abs(&root, "src/b.txt"), "/tmp/x".into(), false));
+        assert_eq!(code, ErrorCode::Forbidden);
+        let (code, _) = error_parts(&rename(
+            84,
+            "/etc/passwd".into(),
+            abs(&root, "src/x.txt"),
+            false,
+        ));
+        assert_eq!(code, ErrorCode::Forbidden);
+    }
+
+    #[test]
+    fn daemon_fs_create_dir_v2() {
+        let root = TempRoot::new();
+        root.write("file.txt", b"x\n");
+        let fs = daemon(&root);
+        let create = |id: u64, path: String, all: bool| {
+            daemon_call(&fs, &Request::FsCreateDir { id, path, all })
+        };
+
+        // Single mkdir with an existing parent.
+        assert_eq!(
+            create(90, abs(&root, "inputs"), false),
+            Response::Ack { id: 90 }
+        );
+        assert!(root.0.join("inputs").is_dir());
+
+        // Single mkdir onto an existing path: AlreadyExists (dir or file).
+        let (code, _) = error_parts(&create(91, abs(&root, "inputs"), false));
+        assert_eq!(code, ErrorCode::AlreadyExists);
+        let (code, _) = error_parts(&create(92, abs(&root, "file.txt"), false));
+        assert_eq!(code, ErrorCode::AlreadyExists);
+
+        // Single mkdir with a missing parent: NotFound, nothing created.
+        let (code, _) = error_parts(&create(93, abs(&root, "a/b/c"), false));
+        assert_eq!(code, ErrorCode::NotFound);
+        assert!(!root.0.join("a").exists());
+
+        // mkdir -p creates the chain and is idempotent on directories.
+        assert_eq!(
+            create(94, abs(&root, "a/b/c"), true),
+            Response::Ack { id: 94 }
+        );
+        assert!(root.0.join("a/b/c").is_dir());
+        assert_eq!(
+            create(95, abs(&root, "a/b/c"), true),
+            Response::Ack { id: 95 }
+        );
+        assert_eq!(create(96, abs(&root, "a"), true), Response::Ack { id: 96 });
+
+        // mkdir -p through (or onto) a file fails as not-a-directory.
+        let (code, message) = error_parts(&create(97, abs(&root, "file.txt/sub"), true));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("not a directory"), "{message}");
+
+        // Outside the root.
+        let (code, _) = error_parts(&create(98, "/tmp/kestrel-escape".into(), true));
+        assert_eq!(code, ErrorCode::Forbidden);
+        let (code, _) = error_parts(&create(99, abs(&root, "../escape"), true));
+        assert_eq!(code, ErrorCode::Forbidden);
+    }
+
+    #[test]
+    fn daemon_fs_remove_v2() {
+        let root = TempRoot::new();
+        root.write("src/a.txt", b"a\n");
+        root.write("src/b.txt", b"b\n");
+        root.write("full/inner.txt", b"inner\n");
+        std::fs::create_dir_all(root.0.join("empty")).unwrap();
+        let fs = daemon(&root);
+        let remove = |id: u64, path: String| daemon_call(&fs, &Request::FsRemove { id, path });
+
+        // File and empty directory.
+        assert_eq!(
+            remove(100, abs(&root, "src/a.txt")),
+            Response::Ack { id: 100 }
+        );
+        assert!(!root.0.join("src/a.txt").exists());
+        assert_eq!(remove(101, abs(&root, "empty")), Response::Ack { id: 101 });
+        assert!(!root.0.join("empty").exists());
+
+        // Non-empty directory: refused, contents survive.
+        let (code, message) = error_parts(&remove(102, abs(&root, "full")));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("not empty"), "{message}");
+        assert!(root.0.join("full/inner.txt").exists());
+
+        // Missing path, the root itself, and escapes.
+        let (code, _) = error_parts(&remove(103, abs(&root, "src/a.txt")));
+        assert_eq!(code, ErrorCode::NotFound);
+        let (code, message) = error_parts(&remove(104, root.path_string()));
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("root"), "{message}");
+        let (code, _) = error_parts(&remove(105, "/etc/passwd".into()));
+        assert_eq!(code, ErrorCode::Forbidden);
+    }
+
+    #[test]
+    fn io_error_parts_v2_maps_kinds_precisely() {
+        // Deterministic permission/exists coverage independent of the
+        // test runner's privileges (the live permission tests below
+        // probe-and-skip when running as root).
+        let mk = |kind: io::ErrorKind| io::Error::from(kind);
+        assert_eq!(
+            io_error_parts_v2(&mk(io::ErrorKind::NotFound)).0,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            io_error_parts_v2(&mk(io::ErrorKind::PermissionDenied)).0,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            io_error_parts_v2(&mk(io::ErrorKind::AlreadyExists)).0,
+            ErrorCode::AlreadyExists
+        );
+        assert_eq!(
+            io_error_parts_v2(&mk(io::ErrorKind::IsADirectory)),
+            (ErrorCode::InvalidInput, "path is a directory".to_string())
+        );
+        assert_eq!(
+            io_error_parts_v2(&mk(io::ErrorKind::NotADirectory)),
+            (
+                ErrorCode::InvalidInput,
+                "path is not a directory".to_string()
+            )
+        );
+        assert_eq!(
+            io_error_parts_v2(&mk(io::ErrorKind::DirectoryNotEmpty)),
+            (
+                ErrorCode::InvalidInput,
+                "directory is not empty".to_string()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_fs_v2_permission_denied_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempRoot::new();
+        root.write("src/a.txt", b"a\n");
+        root.write("ro.txt", b"read only\n");
+        let fs = daemon(&root);
+
+        // Copying over a read-only destination (overwrite) is denied.
+        // Root bypasses mode bits, so a successful Ack means this
+        // runner cannot exercise the denial — probe and stop rather
+        // than fail spuriously.
+        std::fs::set_permissions(
+            root.0.join("ro.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        let resp = daemon_call(
+            &fs,
+            &Request::FsCopy {
+                id: 110,
+                path: abs(&root, "src/a.txt"),
+                to: abs(&root, "ro.txt"),
+                overwrite: true,
+            },
+        );
+        std::fs::set_permissions(
+            root.0.join("ro.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        match resp {
+            Response::Ack { .. } => return,
+            Response::Error { code, .. } => assert_eq!(code, ErrorCode::PermissionDenied),
+            other => panic!("expected PermissionDenied error, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(root.0.join("ro.txt")).unwrap(),
+            b"read only\n"
+        );
+
+        // Creating inside a read-only directory is denied too.
+        std::fs::create_dir_all(root.0.join("locked")).unwrap();
+        std::fs::set_permissions(
+            root.0.join("locked"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let resp = daemon_call(
+            &fs,
+            &Request::FsCreateDir {
+                id: 111,
+                path: abs(&root, "locked/sub"),
+                all: false,
+            },
+        );
+        std::fs::set_permissions(
+            root.0.join("locked"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        match resp {
+            // Root runners bypass mode bits: nothing left to assert.
+            Response::Ack { .. } => {}
+            Response::Error { code, .. } => assert_eq!(code, ErrorCode::PermissionDenied),
+            other => panic!("expected PermissionDenied error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_fs_v2_mutations_roundtrip_and_error_kinds() {
+        let root = TempRoot::new();
+        root.write("src/Day14.java", b"class Day14 {}\n");
+        let fs = remote(&root);
+        let p = Path::new;
+
+        // create_dir_all (mkdir -p) over the wire, idempotent.
+        block_on(fs.create_dir_all(p("inputs/2026"))).unwrap();
+        block_on(fs.create_dir_all(p("inputs/2026"))).unwrap();
+        assert!(block_on(fs.metadata(p("inputs/2026"))).unwrap().is_dir);
+        // Through a file: NotADirectory, like the local backends.
+        assert_eq!(
+            block_on(fs.create_dir_all(p("src/Day14.java/sub")))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotADirectory
+        );
+
+        // Server-side copy: the Day15 template without shipping bytes.
+        fs.copy(p("src/Day14.java"), p("src/Day15.java"), false)
+            .unwrap();
+        assert_eq!(
+            block_on(fs.read(p("src/Day15.java"))).unwrap(),
+            b"class Day14 {}\n"
+        );
+        // Existing destination without overwrite.
+        assert_eq!(
+            fs.copy(p("src/Day14.java"), p("src/Day15.java"), false)
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::AlreadyExists
+        );
+        // Overwrite replaces.
+        block_on(fs.write_atomic(p("src/Day14.java"), b"class Day14 { int x; }\n")).unwrap();
+        fs.copy(p("src/Day14.java"), p("src/Day15.java"), true)
+            .unwrap();
+        assert_eq!(
+            block_on(fs.read(p("src/Day15.java"))).unwrap(),
+            b"class Day14 { int x; }\n"
+        );
+        // Missing source / missing destination parent / directory source.
+        assert_eq!(
+            fs.copy(p("src/Nope.java"), p("src/X.java"), false)
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            fs.copy(p("src/Day14.java"), p("nodir/X.java"), false)
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            fs.copy(p("inputs"), p("src/X.java"), false)
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::IsDirectory
+        );
+        // Escapes are refused client-side before anything is sent.
+        assert_eq!(
+            fs.copy(p("src/Day14.java"), p("../escape.java"), false)
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::OutsideRoot
+        );
+
+        // Trait rename replaces an existing file (its contract).
+        block_on(fs.rename(p("src/Day15.java"), p("src/Day14.java"))).unwrap();
+        assert!(!block_on(fs.exists(p("src/Day15.java"))));
+        assert_eq!(
+            block_on(fs.rename(p("src/missing.java"), p("src/Y.java")))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            block_on(fs.rename(p("../outside"), p("src/Y.java")))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::OutsideRoot
+        );
+
+        // Trait remove: file and empty dir; non-empty and missing fail.
+        assert_eq!(
+            block_on(fs.remove(p("inputs"))).unwrap_err().kind(),
+            FsErrorKind::DirectoryNotEmpty
+        );
+        block_on(fs.remove(p("inputs/2026"))).unwrap();
+        block_on(fs.remove(p("inputs"))).unwrap();
+        block_on(fs.remove(p("src/Day14.java"))).unwrap();
+        assert!(!block_on(fs.exists(p("src/Day14.java"))));
+        assert_eq!(
+            block_on(fs.remove(p("src/Day14.java"))).unwrap_err().kind(),
+            FsErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_fs_v2_permission_denied_maps_to_kind() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempRoot::new();
+        root.write("src/a.txt", b"a\n");
+        root.write("ro.txt", b"read only\n");
+        std::fs::set_permissions(
+            root.0.join("ro.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        let fs = remote(&root);
+        let result = fs.copy(Path::new("src/a.txt"), Path::new("ro.txt"), true);
+        std::fs::set_permissions(
+            root.0.join("ro.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        match result {
+            // Root runners bypass mode bits and cannot exercise this.
+            Ok(()) => return,
+            Err(error) => assert_eq!(error.kind(), FsErrorKind::PermissionDenied),
+        }
+        assert_eq!(
+            std::fs::read(root.0.join("ro.txt")).unwrap(),
+            b"read only\n"
         );
     }
 

@@ -3,8 +3,11 @@
 //! A frame-bridge over `kestrel-remote-proto` for everything the
 //! shell does against a remote workspace over one framed connection:
 //! the `Hello` handshake, `FsRead`/`FsWrite`/`FsList`/`FsStat`,
-//! `FsWatch` subscriptions, host-side `Search`, `Cancel`, and the
-//! language-server pipe primitives (`LspSpawn`/`LspData`/
+//! the protocol-v2 filesystem mutations `FsCopy`/`FsRename`/
+//! `FsCreateDir`/`FsRemove` (issue #515; gated on the negotiated
+//! protocol being ≥ 2 with the `fs_mutate` capability — see the
+//! builders), `FsWatch` subscriptions, host-side `Search`, `Cancel`,
+//! and the language-server pipe primitives (`LspSpawn`/`LspData`/
 //! `LspClose`). Like [`crate::tasks`], the engine performs no I/O:
 //! builders allocate a request id and return the encoded frame to
 //! send; [`kestrel_remote_feed_frame`] routes each incoming frame by
@@ -175,6 +178,12 @@ pub struct KestrelRemoteWorkspace {
     events: VecDeque<Value>,
     event_callback: KestrelRemoteEventCallback,
     event_user_data: *mut c_void,
+    /// Protocol major negotiated by the session's `Pong`, once one has
+    /// been fed; `None` before (builders then stay permissive, like
+    /// every other builder here — the daemon enforces its own gate).
+    negotiated_protocol: Option<u32>,
+    /// Whether the negotiated set carried `fs_mutate` (protocol v2).
+    negotiated_fs_mutate: bool,
 }
 
 /// Receives one queued event's JSON bytes synchronously on the
@@ -382,6 +391,7 @@ fn capabilities_value(caps: &Capabilities) -> Value {
         "fs_write": caps.fs_write,
         "fs_watch": caps.fs_watch,
         "search": caps.search,
+        "fs_mutate": caps.fs_mutate,
     })
 }
 
@@ -402,6 +412,7 @@ fn parse_capabilities(text: &str) -> Result<Capabilities, String> {
         fs_write: flag("fs_write"),
         fs_watch: flag("fs_watch"),
         search: flag("search"),
+        fs_mutate: flag("fs_mutate"),
     })
 }
 
@@ -499,6 +510,8 @@ pub unsafe extern "C" fn kestrel_remote_workspace_new() -> *mut KestrelRemoteWor
             events: VecDeque::new(),
             event_callback: None,
             event_user_data: std::ptr::null_mut(),
+            negotiated_protocol: None,
+            negotiated_fs_mutate: false,
         }))
     })
     .unwrap_or(std::ptr::null_mut())
@@ -584,9 +597,14 @@ pub unsafe extern "C" fn kestrel_remote_set_event_callback(
 /// Builds the session-opening `Hello` frame. `version` is the
 /// client implementation string (for daemon logs). `capabilities`
 /// is a JSON object (`exec`, `pty`, `lsp`, `fs_read`, `fs_write`,
-/// `fs_watch`, `search`; missing/non-bool fields are false) or null
-/// for this surface's set: exec, lsp, fs_read, fs_write, fs_watch,
-/// search (pty is owned by the terminal surface, not advertised).
+/// `fs_watch`, `search`, `fs_mutate`; missing/non-bool fields are
+/// false) or null for this surface's set: exec, lsp, fs_read,
+/// fs_write, fs_watch, search, fs_mutate (pty is owned by the
+/// terminal surface, not advertised). The frame asks for protocol
+/// 2 (`PROTOCOL_VERSION`); a v1 daemon refuses that loudly, and a
+/// v2 daemon answers a v1 client's Hello at protocol 1 — either way
+/// the negotiated major/capabilities arrive back in the `pong`
+/// event and gate the v2 filesystem builders below.
 ///
 /// # Safety
 /// `ws` must be a live handle (or null, reported); string arguments
@@ -637,6 +655,7 @@ pub unsafe extern "C" fn kestrel_remote_hello(
                 fs_write: true,
                 fs_watch: true,
                 search: true,
+                fs_mutate: true,
             },
         };
         let id = alloc_id(state);
@@ -827,6 +846,241 @@ pub unsafe extern "C" fn kestrel_remote_fs_stat(
         };
         let id = alloc_id(state);
         let request = Request::FsStat { id, path };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Reads one required C string argument for a builder, recording the
+/// sticky error the way the pattern-built exports do.
+///
+/// # Safety
+/// Same string contract as [`kestrel_remote_hello`].
+unsafe fn builder_string(
+    state: &mut KestrelRemoteWorkspace,
+    ptr: *const c_char,
+    label: &str,
+) -> Result<String, KestrelStatus> {
+    // SAFETY: caller guarantees the string contract.
+    match unsafe { required_string(ptr) } {
+        Ok(text) => Ok(text),
+        // `required_string` already distinguishes NullString (null
+        // pointer) from InvalidUtf8; keep that status, add context.
+        Err(status) => {
+            state.last_error = format!("{label} is null or not UTF-8");
+            Err(status)
+        }
+    }
+}
+
+/// The protocol-v2 gate for the filesystem-mutation builders
+/// (issue #515): once a `Pong` has been fed, the session's negotiated
+/// major/capabilities are known, and a session negotiated below
+/// protocol 2 (or without `fs_mutate`) must not emit v2-only frames —
+/// the daemon (correctly) refuses them, and a v1 peer could not
+/// decode them at all. Before any `Pong` the gate stays permissive,
+/// exactly like the other builders here (the daemon enforces its own
+/// gate regardless), so building frames ahead of the handshake reply
+/// keeps working.
+///
+/// Returns the failure status (sticky error recorded) to return, or
+/// `None` when the build may proceed.
+fn fs_mutate_gate(state: &mut KestrelRemoteWorkspace) -> Option<KestrelStatus> {
+    let protocol = state.negotiated_protocol?;
+    if protocol >= 2 && state.negotiated_fs_mutate {
+        return None;
+    }
+    Some(fail(
+        state,
+        KestrelStatus::InvalidArgument,
+        format!(
+            "filesystem mutations require protocol v2 with the fs_mutate capability; \
+             this session negotiated protocol {protocol} (fs_mutate: {})",
+            state.negotiated_fs_mutate
+        ),
+    ))
+}
+
+/// Builds a protocol-v2 `FsCopy` frame duplicating the regular file
+/// at `from` to `to` on the host (server-side, byte-exact; the AoC
+/// "new day" template gesture). `overwrite` (0/1) allows replacing an
+/// existing destination file; without it an existing destination is
+/// refused (`already_exists` error event). Answered by an `ack`
+/// event. Requires a session negotiated at protocol ≥ 2 with
+/// `fs_mutate` (see [`fs_mutate_gate`]); the daemon enforces the same
+/// gate on the wire.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_copy(
+    ws: *mut KestrelRemoteWorkspace,
+    from: *const c_char,
+    to: *const c_char,
+    overwrite: i32,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        if let Some(status) = fs_mutate_gate(state) {
+            return status;
+        }
+        // SAFETY: caller guarantees the string contract.
+        let from = match unsafe { builder_string(state, from, "from") } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let to = match unsafe { builder_string(state, to, "to") } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let Some(overwrite) = bool_arg(overwrite) else {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "overwrite must be 0 or 1",
+            );
+        };
+        let id = alloc_id(state);
+        let request = Request::FsCopy {
+            id,
+            path: from,
+            to,
+            overwrite,
+        };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds a protocol-v2 `FsRename` frame moving `from` to `to` on the
+/// host (file or directory). `overwrite` (0/1) allows replacing an
+/// existing destination subject to the daemon's kind rules (file over
+/// file, directory over an empty directory); without it an existing
+/// destination is refused (`already_exists`). Answered by an `ack`
+/// event. Same v2 gate as [`kestrel_remote_fs_copy`].
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_rename(
+    ws: *mut KestrelRemoteWorkspace,
+    from: *const c_char,
+    to: *const c_char,
+    overwrite: i32,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        if let Some(status) = fs_mutate_gate(state) {
+            return status;
+        }
+        // SAFETY: caller guarantees the string contract.
+        let from = match unsafe { builder_string(state, from, "from") } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let to = match unsafe { builder_string(state, to, "to") } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let Some(overwrite) = bool_arg(overwrite) else {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "overwrite must be 0 or 1",
+            );
+        };
+        let id = alloc_id(state);
+        let request = Request::FsRename {
+            id,
+            path: from,
+            to,
+            overwrite,
+        };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds a protocol-v2 `FsCreateDir` frame creating directory `path`
+/// on the host. `all` (0/1) selects `mkdir -p` semantics (create
+/// missing parents, existing directory is success) over a single
+/// `mkdir` (parent must exist, existing path refused with
+/// `already_exists`). Answered by an `ack` event. Same v2 gate as
+/// [`kestrel_remote_fs_copy`].
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_create_dir(
+    ws: *mut KestrelRemoteWorkspace,
+    path: *const c_char,
+    all: i32,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        if let Some(status) = fs_mutate_gate(state) {
+            return status;
+        }
+        // SAFETY: caller guarantees the string contract.
+        let path = match unsafe { builder_string(state, path, "path") } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let Some(all) = bool_arg(all) else {
+            return fail(state, KestrelStatus::InvalidArgument, "all must be 0 or 1");
+        };
+        let id = alloc_id(state);
+        let request = Request::FsCreateDir { id, path, all };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds a protocol-v2 `FsRemove` frame removing the file, symlink
+/// or empty directory at `path` on the host. Answered by an `ack`
+/// event. Same v2 gate as [`kestrel_remote_fs_copy`].
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_remove(
+    ws: *mut KestrelRemoteWorkspace,
+    path: *const c_char,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        if let Some(status) = fs_mutate_gate(state) {
+            return status;
+        }
+        // SAFETY: caller guarantees the string contract.
+        let path = match unsafe { builder_string(state, path, "path") } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let id = alloc_id(state);
+        let request = Request::FsRemove { id, path };
         build_frame(state, request, PendingKind::Unary, frame_out, id_out)
     })
 }
@@ -1234,11 +1488,18 @@ pub unsafe extern "C" fn kestrel_remote_feed_frame(
                 version,
                 capabilities,
                 ..
-            } => json!({
-                "kind": "pong", "id": id,
-                "protocol": protocol, "version": version,
-                "capabilities": capabilities_value(capabilities),
-            }),
+            } => {
+                // Remember what this session negotiated: the v2
+                // filesystem builders gate on it (a v1-negotiated
+                // session must never emit a v2-only frame).
+                state.negotiated_protocol = Some(*protocol);
+                state.negotiated_fs_mutate = capabilities.fs_mutate;
+                json!({
+                    "kind": "pong", "id": id,
+                    "protocol": protocol, "version": version,
+                    "capabilities": capabilities_value(capabilities),
+                })
+            }
             Response::Ack { .. } => json!({"kind": "ack", "id": id}),
             Response::Output { stream, data, .. } => json!({
                 "kind": "output", "id": id,
@@ -1422,6 +1683,10 @@ pub unsafe extern "C" fn kestrel_remote_connection_lost(
         }
         state.pending.clear();
         state.last_error.clear();
+        // The negotiated major/capabilities belonged to the dead
+        // session; a reconnect renegotiates via its own Hello/Pong.
+        state.negotiated_protocol = None;
+        state.negotiated_fs_mutate = false;
         let effects = json!({"outcome": "connection_lost", "terminated": terminated});
         // SAFETY: `effects_out` checked non-null above.
         unsafe { json_out(effects_out, &effects) }
@@ -1847,6 +2112,363 @@ mod tests {
     }
 
     #[test]
+    fn v2_fs_mutation_builders_encode_expected_requests_and_ack() {
+        // Issue #515: each new builder emits its protocol-v2 frame with
+        // a fresh pending id, and the daemon's Ack drains as an `ack`
+        // event (the shell's completion signal). No Pong has been fed
+        // yet — like every builder here, building stays permissive
+        // until a negotiation says otherwise (the daemon enforces).
+        let ws = new_ws();
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 0u64;
+
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_copy(
+                    ws,
+                    c("/w/src/Day14.java").as_ptr(),
+                    c("/w/src/Day15.java").as_ptr(),
+                    0,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        match decode_frame(&frame) {
+            Request::FsCopy {
+                id: copy_id,
+                path,
+                to,
+                overwrite,
+            } => {
+                assert_eq!(copy_id, id);
+                assert_eq!(path, "/w/src/Day14.java");
+                assert_eq!(to, "/w/src/Day15.java");
+                assert!(!overwrite);
+            }
+            other => panic!("expected FsCopy, got {other:?}"),
+        }
+        free(&frame);
+        let (status, effects) = feed(ws, &Response::Ack { id });
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "consumed");
+        let events = drain(ws);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "ack");
+        assert_eq!(events[0]["id"], id);
+
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_rename(
+                    ws,
+                    c("/w/src/Day15.java").as_ptr(),
+                    c("/w/src/Day15b.java").as_ptr(),
+                    1,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        match decode_frame(&frame) {
+            Request::FsRename {
+                id: rename_id,
+                path,
+                to,
+                overwrite,
+            } => {
+                assert_eq!(rename_id, id);
+                assert_eq!(path, "/w/src/Day15.java");
+                assert_eq!(to, "/w/src/Day15b.java");
+                assert!(overwrite);
+            }
+            other => panic!("expected FsRename, got {other:?}"),
+        }
+        free(&frame);
+        // A daemon refusal surfaces as an `error` event carrying the
+        // v2-only code spelling (already_exists / permission_denied).
+        let (status, _) = feed(
+            ws,
+            &Response::Error {
+                id,
+                code: ErrorCode::AlreadyExists,
+                message: "destination already exists: /w/src/Day15b.java".into(),
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        let events = drain(ws);
+        assert_eq!(events[0]["kind"], "error");
+        assert_eq!(events[0]["code"], "already_exists");
+
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_create_dir(ws, c("/w/inputs").as_ptr(), 1, &mut frame, &mut id)
+            },
+            KestrelStatus::Ok
+        );
+        match decode_frame(&frame) {
+            Request::FsCreateDir {
+                id: dir_id,
+                path,
+                all,
+            } => {
+                assert_eq!(dir_id, id);
+                assert_eq!(path, "/w/inputs");
+                assert!(all);
+            }
+            other => panic!("expected FsCreateDir, got {other:?}"),
+        }
+        free(&frame);
+        let (status, _) = feed(
+            ws,
+            &Response::Error {
+                id,
+                code: ErrorCode::PermissionDenied,
+                message: "permission denied".into(),
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        let events = drain(ws);
+        assert_eq!(events[0]["code"], "permission_denied");
+
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_remove(ws, c("/w/src/Old.java").as_ptr(), &mut frame, &mut id)
+            },
+            KestrelStatus::Ok
+        );
+        match decode_frame(&frame) {
+            Request::FsRemove {
+                id: remove_id,
+                path,
+            } => {
+                assert_eq!(remove_id, id);
+                assert_eq!(path, "/w/src/Old.java");
+            }
+            other => panic!("expected FsRemove, got {other:?}"),
+        }
+        free(&frame);
+        let (status, _) = feed(ws, &Response::Ack { id });
+        assert_eq!(status, KestrelStatus::Ok);
+        let _ = drain(ws);
+        // All four ids left the pending set on their terminal replies.
+        let status = status_json(ws);
+        assert_eq!(status["pending_count"], 0);
+        close_ws(ws);
+    }
+
+    #[test]
+    fn v2_fs_mutation_builders_reject_v1_negotiated_session() {
+        // Version negotiation (issue #515): once a protocol-1 Pong
+        // (no fs_mutate) has been fed, the v2 builders refuse with
+        // InvalidArgument — outs zeroed, sticky error naming the gate —
+        // so a v1-negotiated session never emits a frame its peer
+        // cannot decode. A later protocol-2 Pong re-enables them.
+        let ws = new_ws();
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_hello(
+                    ws,
+                    c("v1-shell").as_ptr(),
+                    std::ptr::null(),
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let hello_id = id;
+        let (status, _) = feed(
+            ws,
+            &Response::Pong {
+                id: hello_id,
+                protocol: 1,
+                version: "0.1.0".into(),
+                capabilities: Capabilities {
+                    fs_read: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        let events = drain(ws);
+        assert_eq!(events[0]["protocol"], 1);
+        assert_eq!(events[0]["capabilities"]["fs_mutate"], false);
+
+        for build in [0, 1, 2, 3] {
+            frame = KestrelString::EMPTY;
+            id = 99;
+            let status = unsafe {
+                match build {
+                    0 => kestrel_remote_fs_copy(
+                        ws,
+                        c("/w/a").as_ptr(),
+                        c("/w/b").as_ptr(),
+                        0,
+                        &mut frame,
+                        &mut id,
+                    ),
+                    1 => kestrel_remote_fs_rename(
+                        ws,
+                        c("/w/a").as_ptr(),
+                        c("/w/b").as_ptr(),
+                        0,
+                        &mut frame,
+                        &mut id,
+                    ),
+                    2 => {
+                        kestrel_remote_fs_create_dir(ws, c("/w/d").as_ptr(), 1, &mut frame, &mut id)
+                    }
+                    _ => kestrel_remote_fs_remove(ws, c("/w/a").as_ptr(), &mut frame, &mut id),
+                }
+            };
+            assert_eq!(status, KestrelStatus::InvalidArgument, "builder {build}");
+            assert_eq!(frame.len, 0, "builder {build} frame must stay zeroed");
+            assert!(frame.ptr.is_null(), "builder {build}");
+            assert_eq!(id, 0, "builder {build} id must stay zeroed");
+        }
+        let mut err = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_workspace_last_error(ws, &mut err) },
+            KestrelStatus::Ok
+        );
+        let err_text = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(err.ptr.cast::<u8>(), err.len))
+        }
+        .unwrap()
+        .to_string();
+        free(&err);
+        assert!(err_text.contains("fs_mutate"), "{err_text}");
+        assert!(err_text.contains("protocol 1"), "{err_text}");
+
+        // Protocol 2 with fs_mutate negotiated: builders succeed again.
+        assert_eq!(
+            unsafe {
+                kestrel_remote_hello(
+                    ws,
+                    c("v2-shell").as_ptr(),
+                    std::ptr::null(),
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let (status, _) = feed(
+            ws,
+            &Response::Pong {
+                id,
+                protocol: 2,
+                version: "0.2.0".into(),
+                capabilities: Capabilities::all(),
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        let events = drain(ws);
+        assert_eq!(events[0]["capabilities"]["fs_mutate"], true);
+        frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_remove(ws, c("/w/a").as_ptr(), &mut frame, &mut id) },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        close_ws(ws);
+    }
+
+    #[test]
+    fn v2_fs_mutation_builder_argument_validation() {
+        let ws = new_ws();
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 0u64;
+
+        // Null paths are NullString; bad bool flags are InvalidArgument;
+        // outs stay zeroed in every case.
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_copy(
+                    ws,
+                    std::ptr::null(),
+                    c("/w/b").as_ptr(),
+                    0,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::NullString
+        );
+        assert_eq!(frame.len, 0);
+        assert_eq!(id, 0);
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_copy(
+                    ws,
+                    c("/w/a").as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::NullString
+        );
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_rename(
+                    ws,
+                    c("/w/a").as_ptr(),
+                    c("/w/b").as_ptr(),
+                    2,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(frame.len, 0);
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_create_dir(ws, c("/w/d").as_ptr(), -1, &mut frame, &mut id)
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { kestrel_remote_fs_remove(ws, std::ptr::null(), &mut frame, &mut id) },
+            KestrelStatus::NullString
+        );
+        // Null handle / null frame_out follow the house contract.
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_remove(
+                    std::ptr::null_mut(),
+                    c("/w/a").as_ptr(),
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::NullHandle
+        );
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_copy(
+                    ws,
+                    c("/w/a").as_ptr(),
+                    c("/w/b").as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut id,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        close_ws(ws);
+    }
+
+    #[test]
     fn connection_lost_terminates_every_pending_kind_in_id_order() {
         // #402: socket drop / iPad sleep — the shell (socket owner)
         // reports the loss; every pending id gets one terminal
@@ -2080,6 +2702,7 @@ mod tests {
             Request::Hello { capabilities, .. } => {
                 assert!(capabilities.fs_read && capabilities.fs_write && capabilities.fs_watch);
                 assert!(capabilities.search && capabilities.lsp && capabilities.exec);
+                assert!(capabilities.fs_mutate);
                 assert!(!capabilities.pty);
             }
             other => panic!("expected Hello, got {other:?}"),
