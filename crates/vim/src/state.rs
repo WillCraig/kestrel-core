@@ -699,7 +699,10 @@ impl VimState {
 
     /// Sets the `>`/`<` shift width in columns (Vim default 8).
     pub fn set_shiftwidth(&mut self, n: usize) {
-        self.shiftwidth = n.max(1);
+        // Clamp absurd values (shiftwidth is config-file input): an
+        // uncapped width becomes a capacity-overflow panic at the
+        // first indent operation.
+        self.shiftwidth = n.clamp(1, 1024);
     }
 
     /// Sets the full-page line count for `<C-F>`/`<C-B>` (half-page
@@ -810,7 +813,7 @@ impl VimState {
         let shiftwidth = self.options.shiftwidth;
         let unnamedplus = self.options.unnamedplus;
         self.search.set_options(search_options);
-        self.shiftwidth = shiftwidth.max(1);
+        self.shiftwidth = shiftwidth.clamp(1, 1024);
         self.registers.set_unnamedplus(unnamedplus);
         // `set sneak` gates the two-char motion engine (#209).
         self.set_sneak(self.options.sneak);
@@ -2188,7 +2191,7 @@ impl VimState {
         let (seg_start, _) = segs[idx];
         let col = cursor - seg_start;
         let target_idx = if down {
-            (idx + count).min(segs.len() - 1)
+            idx.saturating_add(count).min(segs.len() - 1)
         } else {
             idx.saturating_sub(count)
         };
@@ -2344,7 +2347,16 @@ impl VimState {
     fn note_insert_key(&mut self, key: Key) {
         if let Some(session) = &mut self.insert_session {
             if let Some(d) = &mut session.dot {
-                d.insert.push_str(&key.notation());
+                // Escape a literal `<`: dot-repeat reparses the
+                // recorded notation, where a bare `<` would start
+                // an angle-bracket key name (`<Esc>`, `<CR>`, …)
+                // instead of the typed character.
+                let notation = key.notation();
+                if notation == "<" {
+                    d.insert.push_str("<lt>");
+                } else {
+                    d.insert.push_str(&notation);
+                }
             }
         }
     }
@@ -2378,7 +2390,12 @@ impl VimState {
                     .skip(start)
                     .take(self.cursor - start)
                     .collect();
-                let extra = segment.repeat(session.repeat - 1);
+                // Cap the repeated copies by total bytes: the count
+                // saturates at parse time, so an absurd count must
+                // not become an absurd (panicking) allocation.
+                const MAX_REPEAT_BYTES: usize = 4 * 1024 * 1024;
+                let copies = (session.repeat - 1).min(MAX_REPEAT_BYTES / segment.len().max(1));
+                let extra = segment.repeat(copies);
                 let extra_chars: Vec<char> = extra.chars().collect();
                 let mut chars = to_chars(&self.text);
                 let extra_len = extra_chars.len();
@@ -4047,7 +4064,7 @@ impl VimState {
             }
         } else {
             let le = line_end(&chars, self.cursor);
-            let end = (self.cursor + count).min(le);
+            let end = self.cursor.saturating_add(count).min(le);
             if end == self.cursor {
                 return;
             }
@@ -4082,7 +4099,7 @@ impl VimState {
         if self.cursor >= le && !chars.is_empty() {
             return;
         }
-        let end = (self.cursor + count).min(le);
+        let end = self.cursor.saturating_add(count).min(le);
         let (prefix, register) = self.take_register();
         let range = OpRange {
             start: self.cursor,
@@ -4170,7 +4187,9 @@ impl VimState {
         let count = self.count.take().unwrap_or(1);
         let mut chars = to_chars(&self.text);
         let le = line_end(&chars, self.cursor);
-        let end = (self.cursor + count)
+        let end = self
+            .cursor
+            .saturating_add(count)
             .min(le)
             .max(self.cursor + 1)
             .min(chars.len());
@@ -4192,7 +4211,10 @@ impl VimState {
             self.push_undo();
             self.text = chars.iter().collect();
             self.modified = true;
-            self.cursor = (self.cursor + count).min(le.saturating_sub(1).max(self.cursor));
+            self.cursor = self
+                .cursor
+                .saturating_add(count)
+                .min(le.saturating_sub(1).max(self.cursor));
             self.clamp_cursor();
             self.last_change = Some(DotChange {
                 prefix: String::new(),
@@ -4213,10 +4235,10 @@ impl VimState {
         }
         // Vim fails the whole `r` when the count runs past the end of
         // the line (no partial replace); probed against Vim 9.1.
-        if self.cursor + count > le {
+        if self.cursor.saturating_add(count) > le {
             return;
         }
-        let end = self.cursor + count;
+        let end = self.cursor.saturating_add(count);
         self.push_undo();
         let mut out = chars.clone();
         for slot in &mut out[self.cursor..end] {
@@ -4372,7 +4394,9 @@ impl VimState {
         let chars = to_chars(&self.text);
         let ranges = line_ranges(&chars);
         let first = line_of(&chars, self.cursor).min(ranges.len() - 1);
-        let last = (first + count.saturating_sub(1)).min(ranges.len() - 1);
+        let last = first
+            .saturating_add(count.saturating_sub(1))
+            .min(ranges.len() - 1);
         if last == first {
             return;
         }
@@ -4619,13 +4643,13 @@ impl VimState {
 
     fn do_page(&mut self, down: bool) {
         let count = self.count.take().unwrap_or(1);
-        let lines = (self.page_lines / 2 * count).max(1);
+        let lines = (self.page_lines / 2).saturating_mul(count).max(1);
         self.page_motion(down, lines);
     }
 
     fn do_page_full(&mut self, down: bool) {
         let count = self.count.take().unwrap_or(1);
-        let lines = (self.page_lines * count).max(1);
+        let lines = self.page_lines.saturating_mul(count).max(1);
         self.page_motion(down, lines);
     }
 
@@ -5188,6 +5212,17 @@ fn effective_spec(raw: MotionSpec, op_count: Option<usize>) -> MotionSpec {
     }
 }
 
+/// Escapes a literal char for dot-repeat body recording: a bare
+/// `<` would be reparsed as the start of an angle-bracket key
+/// name (see `note_insert_key`).
+fn notation_char(c: char) -> String {
+    if c == '<' {
+        "<lt>".to_string()
+    } else {
+        c.to_string()
+    }
+}
+
 fn motion_body_keys(motion: Motion) -> String {
     match motion {
         Motion::Left => "h".into(),
@@ -5207,10 +5242,10 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::LineEnd => "$".into(),
         Motion::FirstLine => "gg".into(),
         Motion::LastLine => "G".into(),
-        Motion::FindChar(c) => format!("f{c}"),
-        Motion::FindCharBackward(c) => format!("F{c}"),
-        Motion::TillChar(c) => format!("t{c}"),
-        Motion::TillCharBackward(c) => format!("T{c}"),
+        Motion::FindChar(c) => format!("f{}", notation_char(c)),
+        Motion::FindCharBackward(c) => format!("F{}", notation_char(c)),
+        Motion::TillChar(c) => format!("t{}", notation_char(c)),
+        Motion::TillCharBackward(c) => format!("T{}", notation_char(c)),
         Motion::RepeatFind => ";".into(),
         Motion::RepeatFindReverse => ",".into(),
         Motion::Percent => "%".into(),
@@ -5619,6 +5654,83 @@ mod tests {
         assert_eq!(s.search().pattern(), r"\<world\>");
         s.feed("#");
         assert_eq!(s.cursor(), 6);
+    }
+
+    #[test]
+    fn dot_replays_literal_angle_bracket_insert_text() {
+        // Typed literally in Insert: `<` must not become `<Esc>`
+        // on dot-replay (the recorded notation is reparsed).
+        let mut s = st("hello world\nfoo bar baz");
+        s.feed("ciw");
+        s.feed("<lt>Esc>xx");
+        s.feed("<Esc>");
+        assert_eq!(s.text(), "<Esc>xx world\nfoo bar baz");
+        s.feed("j.");
+        assert_eq!(s.text(), "<Esc>xx world\nfoo <Esc>xx baz");
+    }
+
+    #[test]
+    fn huge_counts_saturate_instead_of_overflowing() {
+        // Counts saturate at parse time, so ~20 digits yield
+        // usize::MAX; every consumer must saturate/clamp, never
+        // overflow (debug panic) or wrap (release wrong range).
+        const HUGE: &str = "99999999999999999999999";
+
+        let mut s = st("hello world");
+        s.set_cursor(5);
+        s.feed(&format!("{HUGE}x"));
+        assert_eq!(s.text(), "hello");
+
+        let mut a = st("one\ntwo\nthree\nfour");
+        a.set_cursor(8);
+        a.feed(&format!("{HUGE}dd"));
+        let mut b = st("one\ntwo\nthree\nfour");
+        b.set_cursor(8);
+        b.feed("2dd");
+        assert_eq!(a.text(), b.text());
+
+        let mut s = st("one\ntwo\nthree");
+        s.feed(&format!("{HUGE}J"));
+        assert_eq!(s.text(), "one two three");
+
+        let mut s = st("abc");
+        s.feed(&format!("{HUGE}rx"));
+        assert_eq!(s.text(), "abc");
+
+        let mut s = st("abc");
+        s.feed(&format!("{HUGE}~"));
+        assert_eq!(s.text(), "ABC");
+
+        let mut s = st("say \"hi\" there");
+        s.set_cursor(5);
+        s.feed(&format!("{HUGE}di\""));
+        assert_eq!(s.text(), "say \"\" there");
+
+        let mut s = st("l1\nl2\nl3");
+        s.feed(&format!("{HUGE}<C-D>"));
+        assert!(s.cursor() <= s.text().len());
+
+        let mut s = st("");
+        s.feed(&format!("{HUGE}iab<Esc>"));
+        assert!(s.text().len() <= 4 * 1024 * 1024 + 2);
+        assert!(s.text().starts_with("ab"));
+
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":.+9223372036854775807+1<CR>");
+        assert_eq!(s.text(), "one\ntwo\nthree");
+
+        let mut s = st("");
+        s.feed("5gg");
+        assert_eq!(s.cursor(), 0);
+    }
+
+    #[test]
+    fn shiftwidth_is_clamped() {
+        let mut s = st("x");
+        s.set_shiftwidth(usize::MAX);
+        s.feed(">>");
+        assert_eq!(s.text().len(), 1025);
+        assert!(s.text().ends_with('x'));
     }
 
     #[test]
