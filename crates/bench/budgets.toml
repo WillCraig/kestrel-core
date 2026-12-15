@@ -1,0 +1,19 @@
+# Per-benchmark time budgets in milliseconds for GitHub-hosted runners.
+# Key = criterion benchmark id ("group/name"), value = max mean time.
+#
+# ARCHITECTURE.md reserves this file for the bench gate: absolute budgets
+# here, plus a >5% regression gate on PRs once the harness lands. Until
+# the gate is wired into CI (bench smoke only), these numbers are the
+# recorded budgets every hot-path change must stay within on a typical
+# GitHub runner; keep them generous enough for shared-runner noise but
+# tight enough to catch order-of-magnitude regressions. Update a budget
+# only with a justification in the PR.
+#
+# On an M-series iPad the LSP frame path is far inside these numbers:
+# framing a 1 KiB message is a header format + one memcpy, no JSON work.
+"buffer/insert_middle_100k_lines" = 50.0
+"buffer/load_100k_lines" = 100.0
+"search/fuzzy_10k_paths" = 20.0
+"lsp/encode_1kb" = 1.0
+"lsp/decode_1kb" = 1.0
+"lsp/decode_stream_8_frames" = 5.0
