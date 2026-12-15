@@ -112,7 +112,15 @@ max_ns_per_iter = 1000000000
 
 [[bench]]
 name = "text/incremental_edit_100k_lines"
-max_ns_per_iter = 100000000
+max_ns_per_iter = 100000000 # per iter is apply+revert (2 edits); measured ~0.56µs after the bench stopped timing map clone/drop (issue #121)
+
+[[bench]]
+name = "text/incremental_edit_same_rows_100k_lines"
+max_ns_per_iter = 50000 # measured ~0.49µs per apply+revert pair; ceiling leaves headroom for CI runners
+
+[[bench]]
+name = "text/incremental_edit_row_delta_100k_lines"
+max_ns_per_iter = 5000000 # measured ~284µs per apply+revert pair: suffix memmove + first_row adjustment, the known flat-Vec cost (issue #126)
 
 [[bench]]
 name = "movement/next_grapheme_line_sweep"

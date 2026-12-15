@@ -322,8 +322,15 @@ impl<P: WidthProvider> WrapMap<P> {
 
     /// Re-wraps all lines with the existing config, discarding the old map.
     pub fn rebuild<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) {
-        let mut entries = Vec::new();
-        let mut segments = Vec::new();
+        // Reserve from the iterator's size hint (exact for slice
+        // iterators, the common caller) so building a 100k-line map
+        // does not repeatedly reallocate and copy both Vecs. Every
+        // line produces at least one segment, so the line count is a
+        // valid lower-bound capacity for segments too.
+        let lines = lines.into_iter();
+        let hint = lines.size_hint().0;
+        let mut entries = Vec::with_capacity(hint);
+        let mut segments = Vec::with_capacity(hint);
         for line in lines {
             let byte_len = strip_line_ending(line).len();
             let first_row = segments.len();
@@ -1029,6 +1036,25 @@ mod tests {
             let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
             assert_invariants(&map, &refs, true);
         }
+    }
+
+    #[test]
+    fn edit_with_same_total_rows_but_new_distribution_matches_fresh_build() {
+        // Removed lines wrap to [1, 2] rows and the replacements to
+        // [2, 1]: same total row count, redistributed between the
+        // lines. The following line's row offset must not move.
+        let lines = ["aaa bbb", "aaa bbb ccc", "tail line here"];
+        let mut map = WrapMap::new(cols(7.0), lines);
+        assert_eq!(map.row_range_for_line(2), Some(3..6));
+        let rows_before = map.row_count();
+        map.apply_edit(0, 2, ["aaa bbb ccc", "aaa bbb"]);
+        assert_eq!(map.row_count(), rows_before);
+        assert_eq!(map.row_range_for_line(2), Some(3..6));
+        assert_maps_equal(
+            &map,
+            &WrapMap::new(cols(7.0), ["aaa bbb ccc", "aaa bbb", "tail line here"]),
+        );
+        assert_invariants(&map, &["aaa bbb ccc", "aaa bbb", "tail line here"], true);
     }
 
     #[test]
