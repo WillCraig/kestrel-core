@@ -108,7 +108,8 @@ typedef enum KestrelEventKind {
   /**
    * A diagnostic (`value` = severity: 1 error, 2 warning, 3 info,
    * 4 hint). `line` is zero-based, `column_utf16` a UTF-16 column,
-   * `message` the diagnostic text.
+   * `message` the diagnostic text, `path` the resolved
+   * workspace-relative file (empty when location-less).
    */
   Diagnostic = 1,
   /**
@@ -278,11 +279,11 @@ typedef struct KestrelString {
 /**
  * One queued event, handed out by [`kestrel_editor_next_event`].
  *
- * Ownership of `message`'s bytes passes to the caller, who must
- * release them exactly once with [`kestrel_string_free`] (an empty
- * message is a freeable no-op). All other fields are plain values.
- * After any error return from `kestrel_editor_next_event` the
- * out-struct holds the zeroed event and owns nothing.
+ * Ownership of `message`'s and `path`'s bytes passes to the caller,
+ * who must release each exactly once with [`kestrel_string_free`]
+ * (an empty string is a freeable no-op). All other fields are plain
+ * values. After any error return from `kestrel_editor_next_event`
+ * the out-struct holds the zeroed event and owns nothing.
  */
 typedef struct KestrelEvent {
   /**
@@ -311,6 +312,14 @@ typedef struct KestrelEvent {
    * [`kestrel_string_free`] exactly once.
    */
   struct KestrelString message;
+  /**
+   * Core-owned workspace-relative file path for located
+   * diagnostics (`/`-separated, resolved by
+   * [`EditorState::push_problems`]); empty for every other kind
+   * and for location-less problems. Release exactly like
+   * `message`. Appended in issue #206 (pre-release ABI).
+   */
+  struct KestrelString path;
 } KestrelEvent;
 
 /**

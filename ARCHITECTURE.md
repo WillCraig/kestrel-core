@@ -471,6 +471,13 @@ advertised.
   kinds carry per-kind `value`/`code`/`line`/`column_utf16` fields plus a core-owned `message`
   (severity / stream+exit code / status code + path) from crate-side producer helpers. The queue
   caps at 1024 events (oldest dropped) and closing an editor frees unconsumed messages.
+  Task/LSP producers landed with #206: `push_problems` resolves each `Problem`'s
+  as-written path against the workspace root + known files into the event's
+  trailing `path` field (appended pre-release), converts 1-based line/col to
+  0-based line + UTF-16 column (measured against the resolved file's buffer
+  when supplied), maps Error/Warning/Note → 1/2/3, and queues location-less
+  problems at line/col 0; `push_response`/`push_run_summary` stream daemon
+  `Output` chunks and the exit notification as `TaskOutput` events.
 
 ## Remote protocol
 
