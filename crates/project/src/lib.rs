@@ -1,4 +1,10 @@
 //! Project: worktrees, file watching, ignore rules and the file tree.
+//!
+//! The [`fs`] module holds the rooted async filesystem abstraction
+//! ([`fs::Fs`], [`fs::LocalFs`], [`fs::FakeFs`]) shared by local and
+//! remote project code.
+
+pub mod fs;
 
 use std::path::Path;
 

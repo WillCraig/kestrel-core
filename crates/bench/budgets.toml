@@ -1,0 +1,22 @@
+# Absolute benchmark budgets for GitHub-hosted runners (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). Each [[bench]] entry names a criterion benchmark
+# by its full id and caps its median wall time. Values carry large headroom
+# over the numbers measured when the benchmark was added — the gate is meant
+# to catch order-of-magnitude regressions, not noise. Until the gate lands,
+# CI runs a bench smoke only.
+
+[[bench]]
+name = "fs/fakefs_write_read_4k"
+max_ms = 1.0
+
+[[bench]]
+name = "fs/fakefs_read_dir_1000"
+max_ms = 10.0
+
+[[bench]]
+name = "fs/localfs_write_atomic_64k"
+max_ms = 25.0
+
+[[bench]]
+name = "fs/localfs_read_64k"
+max_ms = 5.0

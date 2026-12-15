@@ -1,0 +1,2202 @@
+//! One filesystem abstraction for local iPad storage, security-scoped
+//! folders and remote hosts.
+//!
+//! Every backend is **rooted**: paths are resolved relative to the backend's
+//! root and `..` escapes are rejected, which is what lets the same project
+//! code run against a local folder, a security-scoped iPad folder or a
+//! remote daemon configured with a root. Absolute paths are accepted only
+//! when they fall under the root.
+//!
+//! Saves go through [`Fs::write_atomic`]: bytes are written exactly as given
+//! (line endings are never normalised), existing permissions survive the
+//! save, and concurrent readers see either the complete old file or the
+//! complete new file — never a torn write.
+//!
+//! ```
+//! use kestrel_project::fs::{block_on, FakeFs, Fs};
+//! use std::path::Path;
+//!
+//! let fs = FakeFs::new();
+//! block_on(fs.create_dir_all(Path::new("src"))).unwrap();
+//! block_on(fs.write_atomic(Path::new("src/main.rs"), b"fn main() {}\r\n")).unwrap();
+//! assert_eq!(
+//!     block_on(fs.read(Path::new("src/main.rs"))).unwrap(),
+//!     b"fn main() {}\r\n"
+//! );
+//! ```
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::future::Future;
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, SystemTime};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+/// Boxed future returned by every [`Fs`] method.
+///
+/// The trait is hand-rolled with boxed futures instead of `async fn` in
+/// trait or an async-trait-style macro so it stays object-safe
+/// (`Box<dyn Fs>` selects local vs remote at runtime), needs no async
+/// runtime dependency, and implementors write
+/// `Box::pin(async move { ... })`. One allocation per filesystem operation
+/// is irrelevant above the frame-path hot loop.
+pub type FsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Poll interval for [`LocalFs`] watches. See [`Fs::watch`].
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Mode given to new files by [`FakeFs`] (typical `0o666 & !umask 022`).
+const NEW_FILE_MODE: u32 = 0o644;
+/// Mode given to new directories by [`FakeFs`].
+const NEW_DIR_MODE: u32 = 0o755;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Machine-readable classification of an [`FsError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FsErrorKind {
+    /// The path (or a parent of it) does not exist.
+    NotFound,
+    /// The OS denied access.
+    PermissionDenied,
+    /// Something already exists where creation was requested.
+    AlreadyExists,
+    /// The path itself is malformed for the requested operation
+    /// (for example, removing the backend root).
+    InvalidPath,
+    /// The path escapes the backend root, lexically or via a symlink.
+    OutsideRoot,
+    /// A directory was expected to be a file, or vice versa.
+    IsDirectory,
+    /// A path component that must be a directory is a file.
+    NotADirectory,
+    /// A directory removal was attempted on a non-empty directory.
+    DirectoryNotEmpty,
+    /// Bytes read from a file were not valid UTF-8 where text was required.
+    InvalidData,
+    /// Anything else, including unclassified I/O errors.
+    Other,
+}
+
+impl FsErrorKind {
+    fn from_io(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            std::io::ErrorKind::IsADirectory => Self::IsDirectory,
+            std::io::ErrorKind::NotADirectory => Self::NotADirectory,
+            std::io::ErrorKind::DirectoryNotEmpty => Self::DirectoryNotEmpty,
+            std::io::ErrorKind::InvalidData => Self::InvalidData,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// An error returned by every [`Fs`] operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsError {
+    kind: FsErrorKind,
+    path: Option<PathBuf>,
+    message: String,
+}
+
+impl FsError {
+    /// Creates an error with the given kind, path and message.
+    pub fn new(kind: FsErrorKind, path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            path: Some(path.into()),
+            message: message.into(),
+        }
+    }
+
+    fn with_path(cause: std::io::Error, path: &Path) -> Self {
+        let kind = FsErrorKind::from_io(cause.kind());
+        Self {
+            kind,
+            path: Some(path.to_path_buf()),
+            message: cause.to_string(),
+        }
+    }
+
+    /// The machine-readable classification.
+    pub fn kind(&self) -> FsErrorKind {
+        self.kind
+    }
+
+    /// The path the failed operation was acting on, if known.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Human-readable detail (usually the underlying OS error text).
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for FsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.path {
+            Some(path) => write!(f, "{}: {} ({:?})", path.display(), self.message, self.kind),
+            None => write!(f, "{} ({:?})", self.message, self.kind),
+        }
+    }
+}
+
+impl std::error::Error for FsError {}
+
+impl From<std::io::Error> for FsError {
+    fn from(cause: std::io::Error) -> Self {
+        Self {
+            kind: FsErrorKind::from_io(cause.kind()),
+            path: None,
+            message: cause.to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata / entries / events
+// ---------------------------------------------------------------------------
+
+/// Metadata for one path, modelled on `std::fs::Metadata`.
+///
+/// `permissions` holds Unix mode permission bits (`0o7777` mask) when the
+/// platform exposes them; on other platforms it is synthesised from the
+/// read-only flag (files `0o644`/`0o444`, directories `0o755`/`0o555`).
+/// [`FakeFs`] stores whatever mode it was given verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Metadata {
+    /// Size in bytes (0 for directories).
+    pub len: u64,
+    /// Whether the path is a directory (symlinks followed).
+    pub is_dir: bool,
+    /// Whether the path is a regular file (symlinks followed).
+    pub is_file: bool,
+    /// Last modification time, if the platform reports one.
+    pub modified: Option<SystemTime>,
+    /// Unix mode permission bits; see the type docs.
+    pub permissions: u32,
+}
+
+/// One entry of a directory listing.
+///
+/// `is_dir` comes from the directory entry itself without following
+/// symlinks, so a symlink to a directory reports `false`; call
+/// [`Fs::metadata`] on [`DirEntry::path`] if you need it followed.
+/// Entries are sorted by name on both backends for deterministic output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Path usable as input to the same [`Fs`] backend.
+    pub path: PathBuf,
+    /// Final path component.
+    pub name: OsString,
+    /// Whether this entry is a directory (not symlink-followed).
+    pub is_dir: bool,
+}
+
+/// What happened at a watched path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WatchEventKind {
+    /// A path appeared, including the destination of a rename.
+    Created,
+    /// Content or metadata of an existing path changed.
+    Modified,
+    /// A path disappeared, including the source of a rename.
+    Removed,
+}
+
+/// A single filesystem change delivered by [`WatchStream::next`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchEvent {
+    /// What happened.
+    pub kind: WatchEventKind,
+    /// The path that changed, in the backend's own path space.
+    pub path: PathBuf,
+}
+
+// ---------------------------------------------------------------------------
+// Line endings
+// ---------------------------------------------------------------------------
+
+/// The dominant line ending of a byte buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineEnding {
+    /// `\n` only.
+    Lf,
+    /// `\r\n` only.
+    Crlf,
+    /// `\r` only.
+    Cr,
+    /// More than one kind present.
+    Mixed,
+    /// No line ending present.
+    None,
+}
+
+fn line_ending_bytes(target: LineEnding) -> Option<&'static [u8]> {
+    match target {
+        LineEnding::Lf => Some(b"\n"),
+        LineEnding::Crlf => Some(b"\r\n"),
+        LineEnding::Cr => Some(b"\r"),
+        LineEnding::Mixed | LineEnding::None => None,
+    }
+}
+
+/// Detects the line-ending convention of `data`.
+///
+/// `\r\n` counts as one CRLF; a lone `\r` or `\n` counts as CR or LF.
+/// Returns [`LineEnding::Mixed`] when more than one kind appears and
+/// [`LineEnding::None`] when there is no line ending at all. Never panics
+/// on arbitrary input.
+pub fn detect_line_ending(data: &[u8]) -> LineEnding {
+    let (mut lf, mut crlf, mut cr) = (0u32, 0u32, 0u32);
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            b'\r' if data.get(i + 1) == Some(&b'\n') => {
+                crlf += 1;
+                i += 2;
+            }
+            b'\r' => {
+                cr += 1;
+                i += 1;
+            }
+            b'\n' => {
+                lf += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    match (lf > 0, crlf > 0, cr > 0) {
+        (false, false, false) => LineEnding::None,
+        (true, false, false) => LineEnding::Lf,
+        (false, true, false) => LineEnding::Crlf,
+        (false, false, true) => LineEnding::Cr,
+        _ => LineEnding::Mixed,
+    }
+}
+
+/// Rewrites every line ending in `data` to `target`.
+///
+/// [`LineEnding::Mixed`] and [`LineEnding::None`] targets return an
+/// unchanged clone: there is nothing sensible to normalise *to*. All
+/// non-line-ending bytes pass through untouched, so converting is
+/// idempotent and preserves the text's characters exactly.
+pub fn convert_line_endings(data: &[u8], target: LineEnding) -> Vec<u8> {
+    let Some(bytes) = line_ending_bytes(target) else {
+        return data.to_vec();
+    };
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            b'\r' if data.get(i + 1) == Some(&b'\n') => {
+                out.extend_from_slice(bytes);
+                i += 2;
+            }
+            b'\r' | b'\n' => {
+                out.extend_from_slice(bytes);
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Watching
+// ---------------------------------------------------------------------------
+
+/// Shared waker registry behind a [`WatchStream`]'s channel.
+///
+/// Producers push events through the paired `mpsc` channel and then call
+/// [`WakeHub::wake_all`]; consumers register their waker before re-checking
+/// the channel so no wakeup is lost between the check and the poll.
+struct WakeHub {
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl WakeHub {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            wakers: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn register(&self, waker: &Waker) {
+        let mut wakers = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if !wakers.iter().any(|w| w.will_wake(waker)) {
+            wakers.push(waker.clone());
+        }
+    }
+
+    fn wake_all(&self) {
+        let drained: Vec<Waker> = {
+            let mut wakers = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *wakers)
+        };
+        for waker in drained {
+            waker.wake();
+        }
+    }
+}
+
+/// Producer half of a watch channel (backend-internal).
+#[derive(Clone)]
+struct WatchSender {
+    tx: mpsc::Sender<WatchEvent>,
+    hub: Arc<WakeHub>,
+}
+
+impl WatchSender {
+    fn send(&self, event: WatchEvent) {
+        if self.tx.send(event).is_ok() {
+            self.hub.wake_all();
+        }
+    }
+}
+
+fn watch_channel() -> (WatchSender, mpsc::Receiver<WatchEvent>, Arc<WakeHub>) {
+    let (tx, rx) = mpsc::channel();
+    let hub = WakeHub::new();
+    (
+        WatchSender {
+            tx,
+            hub: Arc::clone(&hub),
+        },
+        rx,
+        hub,
+    )
+}
+
+/// A live watch on a path; created by [`Fs::watch`].
+///
+/// Dropping it ends the watch: the backend stops generating events and any
+/// resources (watcher thread, registration) are released.
+pub struct WatchStream {
+    rx: mpsc::Receiver<WatchEvent>,
+    hub: Arc<WakeHub>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl WatchStream {
+    fn new(
+        rx: mpsc::Receiver<WatchEvent>,
+        hub: Arc<WakeHub>,
+        on_drop: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
+        Self { rx, hub, on_drop }
+    }
+
+    /// Waits for the next event, returning `None` once the backend closes
+    /// the stream (which happens when the backend itself is dropped).
+    pub async fn next(&mut self) -> Option<WatchEvent> {
+        let rx = &self.rx;
+        let hub = &self.hub;
+        std::future::poll_fn(|cx| match rx.try_recv() {
+            Ok(event) => Poll::Ready(Some(event)),
+            Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
+            Err(mpsc::TryRecvError::Empty) => {
+                hub.register(cx.waker());
+                // Re-check after registering: an event that landed between
+                // the first check and registration must not be slept on.
+                match rx.try_recv() {
+                    Ok(event) => Poll::Ready(Some(event)),
+                    Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
+                    Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+                }
+            }
+        })
+        .await
+    }
+
+    /// Returns the next queued event without waiting, or `None` when no
+    /// event is ready (which is *not* the same as a closed stream: use
+    /// [`WatchStream::next`] to wait for one or observe closure).
+    pub fn try_next(&mut self) -> Option<WatchEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for WatchStream {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// block_on
+// ---------------------------------------------------------------------------
+
+struct ParkWaker(std::thread::Thread);
+
+impl Wake for ParkWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Drives a future to completion on the current thread, without any async
+/// runtime. Intended for tests, tooling and the synchronous FFI layers that
+/// cannot assume an executor; hot paths should use a real executor.
+///
+/// Blocks until the future wakes itself. A future that never wakes (for
+/// example [`WatchStream::next`] on a quiet watch) blocks forever, so only
+/// use this where completion is guaranteed.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = Box::pin(future);
+    let waker = Waker::from(Arc::new(ParkWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Fs trait
+// ---------------------------------------------------------------------------
+
+/// A rooted filesystem: the one abstraction editor code is written against.
+///
+/// Implementations: [`LocalFs`] for on-device storage and [`FakeFs`] for
+/// deterministic tests. A remote implementation has the same shape over
+/// the wire. Paths may be relative to the backend root or absolute under
+/// it; escapes (`..` past the root, absolute paths outside it, symlinks
+/// pointing out of it) fail with [`FsErrorKind::OutsideRoot`].
+///
+/// All operations are futures but both bundled backends complete them
+/// synchronously against std I/O / memory; a runtime may still need to run
+/// them off the UI thread, which is the caller's executor's business. Use
+/// [`block_on`] to drive them from synchronous code.
+pub trait Fs: Send + Sync {
+    /// Reads the whole file at `path` into memory.
+    ///
+    /// Fails with [`FsErrorKind::IsDirectory`] for directories and
+    /// [`FsErrorKind::NotFound`] when the file is missing.
+    fn read<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<u8>, FsError>>;
+
+    /// Reads the whole file and decodes it as UTF-8.
+    ///
+    /// Fails with [`FsErrorKind::InvalidData`] on invalid UTF-8.
+    fn read_string<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<String, FsError>> {
+        Box::pin(async move {
+            let bytes = self.read(path).await?;
+            String::from_utf8(bytes).map_err(|e| FsError {
+                kind: FsErrorKind::InvalidData,
+                path: Some(path.to_path_buf()),
+                message: e.to_string(),
+            })
+        })
+    }
+
+    /// Atomically replaces the file at `path` with `data`.
+    ///
+    /// * Bytes are written **exactly** as given: line endings are never
+    ///   converted, so a CRLF file stays CRLF.
+    /// * The parent directory must already exist.
+    /// * Existing permissions are preserved across the save; a new file
+    ///   gets the backend's default mode.
+    /// * Readers observe either the complete old contents or the complete
+    ///   new contents, never a mixture.
+    /// * Fails with [`FsErrorKind::IsDirectory`] when `path` is a directory.
+    fn write_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        data: &'a [u8],
+    ) -> FsFuture<'a, Result<(), FsError>>;
+
+    /// Metadata for `path` (symlinks followed).
+    fn metadata<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Metadata, FsError>>;
+
+    /// Whether `path` exists on this backend.
+    fn exists<'a>(&'a self, path: &'a Path) -> FsFuture<'a, bool> {
+        Box::pin(async move { self.metadata(path).await.is_ok() })
+    }
+
+    /// Lists the directory at `path`, sorted by entry name.
+    ///
+    /// Fails with [`FsErrorKind::NotADirectory`] when `path` is a file.
+    fn read_dir<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<DirEntry>, FsError>>;
+
+    /// Creates `path` and any missing parents; idempotent.
+    ///
+    /// Fails with [`FsErrorKind::NotADirectory`] when a component of
+    /// `path` already exists as a file.
+    fn create_dir_all<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>>;
+
+    /// Moves `path` to `to`, replacing an existing file at `to`.
+    ///
+    /// Parent directories of both paths must exist; they are not created
+    /// implicitly. Moving a directory into its own subtree fails with
+    /// [`FsErrorKind::InvalidPath`]. Content and permissions travel with
+    /// the moved node.
+    fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> FsFuture<'a, Result<(), FsError>>;
+
+    /// Removes the file, or empty directory, at `path`.
+    ///
+    /// Fails with [`FsErrorKind::DirectoryNotEmpty`] for a non-empty
+    /// directory, [`FsErrorKind::NotFound`] when missing, and
+    /// [`FsErrorKind::InvalidPath`] for the backend root itself.
+    fn remove<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>>;
+
+    /// Watches `path` and, for a directory, everything under it.
+    ///
+    /// The watched path need not exist yet: its later creation is reported
+    /// as [`WatchEventKind::Created`]. Events are queued in backend order;
+    /// a rename surfaces as [`WatchEventKind::Removed`] for the source
+    /// followed by [`WatchEventKind::Created`] for the destination.
+    ///
+    /// [`LocalFs`] implements watching by polling snapshots about every
+    /// 25 ms (a real FSEvents/inotify watcher can replace it behind this
+    /// same API), so bursts within one poll window coalesce into a single
+    /// event per path. A directory's own mtime moving because a child
+    /// changed is not reported — the child's event says it. [`FakeFs`]
+    /// events are queued synchronously during the mutating call, which
+    /// makes tests fully deterministic.
+    fn watch<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<WatchStream, FsError>>;
+}
+
+// ---------------------------------------------------------------------------
+// Shared path helpers
+// ---------------------------------------------------------------------------
+
+/// Lexically normalises an absolute path: `.` dropped, `..` pops one
+/// component (clamped at the filesystem root).
+fn normalize_absolute(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => out.push("/"),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+/// Splits `path` into components under a virtual root, resolving `.` and
+/// `..` lexically. A `..` that would escape the root is
+/// [`FsErrorKind::OutsideRoot`]; leading `/` is ignored (the root *is* `/`).
+fn rooted_components(path: &Path) -> Result<Vec<OsString>, FsError> {
+    let mut comps: Vec<OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            Component::ParentDir => {
+                if comps.pop().is_none() {
+                    return Err(FsError::new(
+                        FsErrorKind::OutsideRoot,
+                        path,
+                        "path escapes the filesystem root",
+                    ));
+                }
+            }
+            Component::Normal(name) => comps.push(name.to_os_string()),
+        }
+    }
+    Ok(comps)
+}
+
+/// Builds the virtual absolute path for a component list (FakeFs space).
+fn virtual_path(comps: &[OsString]) -> PathBuf {
+    let mut path = PathBuf::from("/");
+    for comp in comps {
+        path.push(comp);
+    }
+    path
+}
+
+/// Unix mode bits for a real file, synthesised on other platforms.
+fn mode_of(metadata: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        metadata.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let writable = !metadata.permissions().readonly();
+        match (metadata.is_dir(), writable) {
+            (true, true) => 0o755,
+            (true, false) => 0o555,
+            (false, true) => 0o644,
+            (false, false) => 0o444,
+        }
+    }
+}
+
+fn metadata_of(metadata: &std::fs::Metadata) -> Metadata {
+    Metadata {
+        len: metadata.len(),
+        is_dir: metadata.is_dir(),
+        is_file: metadata.is_file(),
+        modified: metadata.modified().ok(),
+        permissions: mode_of(metadata),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FakeFs: deterministic in-memory backend
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum NodeKind {
+    File(Vec<u8>),
+    Dir(BTreeMap<OsString, Node>),
+}
+
+#[derive(Debug)]
+struct Node {
+    kind: NodeKind,
+    mode: u32,
+    /// Logical clock tick, mapped to `UNIX_EPOCH + tick seconds`.
+    mtime: u64,
+}
+
+struct FakeWatcherReg {
+    comps: Vec<OsString>,
+    sender: WatchSender,
+}
+
+struct FakeInner {
+    root: Node,
+    tick: u64,
+    next_watcher: u64,
+    watchers: BTreeMap<u64, FakeWatcherReg>,
+}
+
+/// In-memory [`Fs`] for tests: deterministic and side-effect free.
+///
+/// * Time is a logical counter advanced once per mutation, so two
+///   `FakeFs` instances driven through the same operations report
+///   identical metadata (including `modified`) — no wall clock involved.
+/// * Watch events are queued synchronously during the mutating call, so a
+///   test can assert on them with [`WatchStream::try_next`] immediately.
+/// * `write_atomic` is a single locked swap: readers never observe a torn
+///   file, permissions of an existing file survive, and new files get
+///   mode `0o644` (directories `0o755`).
+///
+/// All paths live under a virtual `/` root; `..` escapes are rejected.
+pub struct FakeFs {
+    inner: Arc<Mutex<FakeInner>>,
+}
+
+impl Default for FakeFs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn node_at<'a>(root: &'a Node, comps: &[OsString]) -> Option<&'a Node> {
+    let mut node = root;
+    for comp in comps {
+        match &node.kind {
+            NodeKind::Dir(children) => node = children.get(comp)?,
+            NodeKind::File(_) => return None,
+        }
+    }
+    Some(node)
+}
+
+fn node_at_mut<'a>(root: &'a mut Node, comps: &[OsString]) -> Option<&'a mut Node> {
+    let mut node = root;
+    for comp in comps {
+        match &mut node.kind {
+            NodeKind::Dir(children) => node = children.get_mut(comp)?,
+            NodeKind::File(_) => return None,
+        }
+    }
+    Some(node)
+}
+
+/// Whether one component list is a prefix of (or equal to) the other:
+/// a watcher and an event path are related when either contains the other.
+fn comps_related(a: &[OsString], b: &[OsString]) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| x == y)
+}
+
+fn fake_emit(inner: &FakeInner, kind: WatchEventKind, comps: &[OsString]) {
+    let event = WatchEvent {
+        kind,
+        path: virtual_path(comps),
+    };
+    for reg in inner.watchers.values() {
+        if comps_related(&reg.comps, comps) {
+            reg.sender.send(event.clone());
+        }
+    }
+}
+
+fn fake_metadata(node: &Node) -> Metadata {
+    let (len, is_dir) = match &node.kind {
+        NodeKind::File(data) => (data.len() as u64, false),
+        NodeKind::Dir(_) => (0, true),
+    };
+    Metadata {
+        len,
+        is_dir,
+        is_file: !is_dir,
+        modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(node.mtime)),
+        permissions: node.mode,
+    }
+}
+
+fn ensure_dir(
+    node: &mut Node,
+    comps: &[OsString],
+    tick: &mut u64,
+    prefix: &mut Vec<OsString>,
+    created: &mut Vec<Vec<OsString>>,
+) -> Result<(), FsError> {
+    let Some((name, rest)) = comps.split_first() else {
+        return Ok(());
+    };
+    prefix.push(name.clone());
+    let result = (|| {
+        let NodeKind::Dir(children) = &mut node.kind else {
+            return Err(FsError::new(
+                FsErrorKind::NotADirectory,
+                virtual_path(prefix),
+                "a path component is a file",
+            ));
+        };
+        if !children.contains_key(name) {
+            *tick += 1;
+            children.insert(
+                name.clone(),
+                Node {
+                    kind: NodeKind::Dir(BTreeMap::new()),
+                    mode: NEW_DIR_MODE,
+                    mtime: *tick,
+                },
+            );
+            created.push(prefix.clone());
+        }
+        let child = children.get_mut(name).expect("just inserted");
+        ensure_dir(child, rest, tick, prefix, created)
+    })();
+    prefix.pop();
+    result
+}
+
+impl FakeFs {
+    /// Creates an empty filesystem containing only the root directory.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeInner {
+                root: Node {
+                    kind: NodeKind::Dir(BTreeMap::new()),
+                    mode: NEW_DIR_MODE,
+                    mtime: 0,
+                },
+                tick: 0,
+                next_watcher: 0,
+                watchers: BTreeMap::new(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read_inner(&self, path: &Path) -> Result<Vec<u8>, FsError> {
+        let comps = rooted_components(path)?;
+        let inner = self.lock();
+        match node_at(&inner.root, &comps) {
+            Some(Node {
+                kind: NodeKind::File(data),
+                ..
+            }) => Ok(data.clone()),
+            Some(_) => Err(FsError::new(
+                FsErrorKind::IsDirectory,
+                path,
+                "path is a directory",
+            )),
+            None => Err(FsError::new(FsErrorKind::NotFound, path, "path not found")),
+        }
+    }
+
+    fn write_atomic_inner(&self, path: &Path, data: &[u8]) -> Result<(), FsError> {
+        let comps = rooted_components(path)?;
+        if comps.is_empty() {
+            return Err(FsError::new(
+                FsErrorKind::IsDirectory,
+                path,
+                "path is the root directory",
+            ));
+        }
+        let mut inner = self.lock();
+        let (parent_comps, name) = comps.split_at(comps.len() - 1);
+        let name = &name[0];
+        let created = {
+            let FakeInner { root, tick, .. } = &mut *inner;
+            match node_at_mut(root, parent_comps) {
+                Some(parent) => {
+                    let NodeKind::Dir(children) = &mut parent.kind else {
+                        return Err(FsError::new(
+                            FsErrorKind::NotADirectory,
+                            path,
+                            "parent is not a directory",
+                        ));
+                    };
+                    match children.get(name) {
+                        Some(Node {
+                            kind: NodeKind::Dir(_),
+                            ..
+                        }) => {
+                            return Err(FsError::new(
+                                FsErrorKind::IsDirectory,
+                                path,
+                                "path is a directory",
+                            ));
+                        }
+                        Some(existing) => {
+                            let mode = existing.mode;
+                            *tick += 1;
+                            children.insert(
+                                name.clone(),
+                                Node {
+                                    kind: NodeKind::File(data.to_vec()),
+                                    mode,
+                                    mtime: *tick,
+                                },
+                            );
+                            false
+                        }
+                        None => {
+                            *tick += 1;
+                            children.insert(
+                                name.clone(),
+                                Node {
+                                    kind: NodeKind::File(data.to_vec()),
+                                    mode: NEW_FILE_MODE,
+                                    mtime: *tick,
+                                },
+                            );
+                            true
+                        }
+                    }
+                }
+                None => {
+                    return Err(FsError::new(
+                        FsErrorKind::NotFound,
+                        path,
+                        "parent directory does not exist",
+                    ));
+                }
+            }
+        };
+        fake_emit(
+            &inner,
+            if created {
+                WatchEventKind::Created
+            } else {
+                WatchEventKind::Modified
+            },
+            &comps,
+        );
+        Ok(())
+    }
+
+    fn metadata_inner(&self, path: &Path) -> Result<Metadata, FsError> {
+        let comps = rooted_components(path)?;
+        let inner = self.lock();
+        node_at(&inner.root, &comps)
+            .map(fake_metadata)
+            .ok_or_else(|| FsError::new(FsErrorKind::NotFound, path, "path not found"))
+    }
+
+    fn read_dir_inner(&self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
+        let comps = rooted_components(path)?;
+        let inner = self.lock();
+        match node_at(&inner.root, &comps) {
+            Some(Node {
+                kind: NodeKind::Dir(children),
+                ..
+            }) => Ok(children
+                .iter()
+                .map(|(name, child)| {
+                    let mut entry_comps = comps.clone();
+                    entry_comps.push(name.clone());
+                    DirEntry {
+                        path: virtual_path(&entry_comps),
+                        name: name.clone(),
+                        is_dir: matches!(child.kind, NodeKind::Dir(_)),
+                    }
+                })
+                .collect()),
+            Some(_) => Err(FsError::new(
+                FsErrorKind::NotADirectory,
+                path,
+                "path is not a directory",
+            )),
+            None => Err(FsError::new(FsErrorKind::NotFound, path, "path not found")),
+        }
+    }
+
+    fn create_dir_all_inner(&self, path: &Path) -> Result<(), FsError> {
+        let comps = rooted_components(path)?;
+        let mut inner = self.lock();
+        let mut created = Vec::new();
+        {
+            let FakeInner { root, tick, .. } = &mut *inner;
+            ensure_dir(root, &comps, tick, &mut Vec::new(), &mut created)?;
+        }
+        for comps in &created {
+            fake_emit(&inner, WatchEventKind::Created, comps);
+        }
+        Ok(())
+    }
+
+    fn rename_inner(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        let from_comps = rooted_components(from)?;
+        let to_comps = rooted_components(to)?;
+        if from_comps.is_empty() || to_comps.is_empty() {
+            return Err(FsError::new(
+                FsErrorKind::InvalidPath,
+                from,
+                "cannot rename the root directory",
+            ));
+        }
+        if from_comps == to_comps {
+            return self
+                .metadata_inner(from)
+                .map(|_| ())
+                .map_err(|_| FsError::new(FsErrorKind::NotFound, from, "path not found"));
+        }
+        if to_comps.len() > from_comps.len() && to_comps[..from_comps.len()] == from_comps[..] {
+            return Err(FsError::new(
+                FsErrorKind::InvalidPath,
+                to,
+                "cannot move a directory into itself",
+            ));
+        }
+        let mut inner = self.lock();
+        // Validate the destination before detaching the source.
+        let (to_parent, to_name) = to_comps.split_at(to_comps.len() - 1);
+        let to_name = to_name[0].clone();
+        match node_at(&inner.root, to_parent) {
+            Some(Node {
+                kind: NodeKind::Dir(_),
+                ..
+            }) => {}
+            Some(_) => {
+                return Err(FsError::new(
+                    FsErrorKind::NotADirectory,
+                    to,
+                    "destination parent is not a directory",
+                ));
+            }
+            None => {
+                return Err(FsError::new(
+                    FsErrorKind::NotFound,
+                    to,
+                    "destination parent does not exist",
+                ));
+            }
+        }
+        let moving_is_dir = match node_at(&inner.root, &from_comps) {
+            Some(node) => matches!(node.kind, NodeKind::Dir(_)),
+            None => {
+                return Err(FsError::new(FsErrorKind::NotFound, from, "path not found"));
+            }
+        };
+        if let Some(existing) = node_at(&inner.root, &to_comps) {
+            let existing_is_dir = matches!(existing.kind, NodeKind::Dir(_));
+            let existing_empty = match &existing.kind {
+                NodeKind::Dir(children) => children.is_empty(),
+                NodeKind::File(_) => false,
+            };
+            let dest_error = match (moving_is_dir, existing_is_dir, existing_empty) {
+                (false, true, _) => Some(FsError::new(
+                    FsErrorKind::IsDirectory,
+                    to,
+                    "destination is a directory",
+                )),
+                (true, false, _) => Some(FsError::new(
+                    FsErrorKind::NotADirectory,
+                    to,
+                    "destination is a file",
+                )),
+                (true, true, false) => Some(FsError::new(
+                    FsErrorKind::DirectoryNotEmpty,
+                    to,
+                    "destination directory is not empty",
+                )),
+                // File over file, or directory over an empty directory:
+                // the destination is replaced by the insert below.
+                _ => None,
+            };
+            if let Some(error) = dest_error {
+                return Err(error);
+            }
+        }
+        let (from_parent, from_name) = from_comps.split_at(from_comps.len() - 1);
+        let from_name = from_name[0].clone();
+        let mut node = node_at_mut(&mut inner.root, from_parent)
+            .and_then(|parent| match &mut parent.kind {
+                NodeKind::Dir(children) => children.remove(&from_name),
+                NodeKind::File(_) => None,
+            })
+            .expect("source validated above");
+        inner.tick += 1;
+        node.mtime = inner.tick;
+        let dest = node_at_mut(&mut inner.root, to_parent).expect("validated above");
+        match &mut dest.kind {
+            NodeKind::Dir(children) => {
+                children.insert(to_name, node);
+            }
+            NodeKind::File(_) => unreachable!("validated above"),
+        }
+        fake_emit(&inner, WatchEventKind::Removed, &from_comps);
+        fake_emit(&inner, WatchEventKind::Created, &to_comps);
+        Ok(())
+    }
+
+    fn remove_inner(&self, path: &Path) -> Result<(), FsError> {
+        let comps = rooted_components(path)?;
+        if comps.is_empty() {
+            return Err(FsError::new(
+                FsErrorKind::InvalidPath,
+                path,
+                "cannot remove the root directory",
+            ));
+        }
+        let mut inner = self.lock();
+        let (parent_comps, name) = comps.split_at(comps.len() - 1);
+        let name = name[0].clone();
+        let parent = match node_at_mut(&mut inner.root, parent_comps) {
+            Some(parent) => parent,
+            None => {
+                return Err(FsError::new(FsErrorKind::NotFound, path, "path not found"));
+            }
+        };
+        let NodeKind::Dir(children) = &mut parent.kind else {
+            return Err(FsError::new(FsErrorKind::NotFound, path, "path not found"));
+        };
+        match children.get(&name) {
+            Some(Node {
+                kind: NodeKind::Dir(children),
+                ..
+            }) if !children.is_empty() => {
+                return Err(FsError::new(
+                    FsErrorKind::DirectoryNotEmpty,
+                    path,
+                    "directory is not empty",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(FsError::new(FsErrorKind::NotFound, path, "path not found"));
+            }
+        }
+        children.remove(&name);
+        inner.tick += 1;
+        fake_emit(&inner, WatchEventKind::Removed, &comps);
+        Ok(())
+    }
+
+    fn watch_inner(&self, path: &Path) -> Result<WatchStream, FsError> {
+        let comps = rooted_components(path)?;
+        let (sender, rx, hub) = watch_channel();
+        let mut inner = self.lock();
+        let id = inner.next_watcher;
+        inner.next_watcher += 1;
+        inner.watchers.insert(id, FakeWatcherReg { comps, sender });
+        drop(inner);
+        let shared = Arc::clone(&self.inner);
+        let on_drop = Box::new(move || {
+            let mut inner = shared.lock().unwrap_or_else(|e| e.into_inner());
+            inner.watchers.remove(&id);
+        });
+        Ok(WatchStream::new(rx, hub, Some(on_drop)))
+    }
+}
+
+impl Fs for FakeFs {
+    fn read<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<u8>, FsError>> {
+        Box::pin(async move { self.read_inner(path) })
+    }
+
+    fn write_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        data: &'a [u8],
+    ) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.write_atomic_inner(path, data) })
+    }
+
+    fn metadata<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Metadata, FsError>> {
+        Box::pin(async move { self.metadata_inner(path) })
+    }
+
+    fn read_dir<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<DirEntry>, FsError>> {
+        Box::pin(async move { self.read_dir_inner(path) })
+    }
+
+    fn create_dir_all<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.create_dir_all_inner(path) })
+    }
+
+    fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.rename_inner(from, to) })
+    }
+
+    fn remove<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.remove_inner(path) })
+    }
+
+    fn watch<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<WatchStream, FsError>> {
+        Box::pin(async move { self.watch_inner(path) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LocalFs: rooted on-device backend
+// ---------------------------------------------------------------------------
+
+/// [`Fs`] over the real filesystem, rooted at a directory.
+///
+/// The root is canonicalised at construction and must already exist as a
+/// directory. Relative paths resolve under it; absolute paths must fall
+/// under it. Resolution is lexical first, then the longest existing
+/// ancestor is canonicalised and required to stay under the canonical
+/// root, so a symlink planted inside the root cannot smuggle reads or
+/// writes outside it.
+///
+/// Atomic saves write a uniquely named sibling temp file
+/// (`.kestrel-tmp-<pid>-<counter>-<name>`), fsync it, copy the existing
+/// file's permissions onto it (Unix), then rename over the target and
+/// fsync the directory. A failed save removes the temp file.
+///
+/// Watching polls a recursive snapshot every 25 ms (see [`Fs::watch`]);
+/// the initial snapshot is taken synchronously before `watch` returns, so
+/// changes made after subscribing are never missed.
+pub struct LocalFs {
+    root: PathBuf,
+}
+
+impl LocalFs {
+    /// Opens the directory at `root` (must exist) as the filesystem root.
+    pub fn new(root: &Path) -> Result<Self, FsError> {
+        let root = root
+            .canonicalize()
+            .map_err(|e| FsError::with_path(e, root))?;
+        if !root.is_dir() {
+            return Err(FsError::new(
+                FsErrorKind::NotADirectory,
+                root,
+                "root is not a directory",
+            ));
+        }
+        Ok(Self { root })
+    }
+
+    /// The canonical root every path is confined to.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn resolve(&self, path: &Path) -> Result<PathBuf, FsError> {
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        };
+        let normalized = normalize_absolute(&joined);
+        if !normalized.starts_with(&self.root) {
+            return Err(FsError::new(
+                FsErrorKind::OutsideRoot,
+                path,
+                "path escapes the filesystem root",
+            ));
+        }
+        // Symlink containment: canonicalise the longest existing ancestor
+        // and re-append the not-yet-existing suffix.
+        let mut ancestor = normalized.clone();
+        let mut suffix: Vec<OsString> = Vec::new();
+        loop {
+            match ancestor.canonicalize() {
+                Ok(canonical) => {
+                    if !canonical.starts_with(&self.root) {
+                        return Err(FsError::new(
+                            FsErrorKind::OutsideRoot,
+                            path,
+                            "path escapes the filesystem root through a symlink",
+                        ));
+                    }
+                    let mut resolved = canonical;
+                    for part in suffix.iter().rev() {
+                        resolved.push(part);
+                    }
+                    return Ok(resolved);
+                }
+                Err(_) => {
+                    let Some(name) = ancestor.file_name() else {
+                        return Err(FsError::new(
+                            FsErrorKind::OutsideRoot,
+                            path,
+                            "path escapes the filesystem root",
+                        ));
+                    };
+                    suffix.push(name.to_os_string());
+                    ancestor = ancestor
+                        .parent()
+                        .expect("a named path has a parent")
+                        .to_path_buf();
+                }
+            }
+        }
+    }
+
+    fn read_inner(&self, path: &Path) -> Result<Vec<u8>, FsError> {
+        let resolved = self.resolve(path)?;
+        std::fs::read(&resolved).map_err(|e| FsError::with_path(e, path))
+    }
+
+    fn write_atomic_inner(&self, path: &Path, data: &[u8]) -> Result<(), FsError> {
+        let resolved = self.resolve(path)?;
+        if resolved == self.root {
+            return Err(FsError::new(
+                FsErrorKind::IsDirectory,
+                path,
+                "path is the root directory",
+            ));
+        }
+        let parent = resolved
+            .parent()
+            .ok_or_else(|| FsError::new(FsErrorKind::InvalidPath, path, "path has no parent"))?
+            .to_path_buf();
+        match std::fs::metadata(&parent) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => {
+                return Err(FsError::new(
+                    FsErrorKind::NotADirectory,
+                    path,
+                    "parent is not a directory",
+                ));
+            }
+            Err(e) => return Err(FsError::with_path(e, path)),
+        }
+        let existing_mode = match std::fs::metadata(&resolved) {
+            Ok(md) if md.is_dir() => {
+                return Err(FsError::new(
+                    FsErrorKind::IsDirectory,
+                    path,
+                    "path is a directory",
+                ));
+            }
+            Ok(md) => Some(mode_of(&md)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(FsError::with_path(e, path)),
+        };
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let file_name = resolved
+            .file_name()
+            .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
+        let temp_name = format!(
+            ".kestrel-tmp-{}-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+            file_name.to_string_lossy()
+        );
+        let temp = parent.join(temp_name);
+        let write_result: Result<(), std::io::Error> = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            if let Some(mode) = existing_mode {
+                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            drop(file);
+            std::fs::rename(&temp, &resolved)?;
+            Ok(())
+        })();
+        match write_result {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Ok(dir) = std::fs::File::open(&parent) {
+                    let _ = dir.sync_all();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                Err(FsError::with_path(e, path))
+            }
+        }
+    }
+
+    fn metadata_inner(&self, path: &Path) -> Result<Metadata, FsError> {
+        let resolved = self.resolve(path)?;
+        let md = std::fs::metadata(&resolved).map_err(|e| FsError::with_path(e, path))?;
+        Ok(metadata_of(&md))
+    }
+
+    fn read_dir_inner(&self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
+        let resolved = self.resolve(path)?;
+        let reader = std::fs::read_dir(&resolved).map_err(|e| FsError::with_path(e, path))?;
+        let mut entries = Vec::new();
+        for entry in reader {
+            let entry = entry.map_err(|e| FsError::with_path(e, path))?;
+            entries.push(DirEntry {
+                path: entry.path(),
+                name: entry.file_name(),
+                is_dir: entry.file_type().map(|t| t.is_dir()).unwrap_or(false),
+            });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    fn create_dir_all_inner(&self, path: &Path) -> Result<(), FsError> {
+        let resolved = self.resolve(path)?;
+        std::fs::create_dir_all(&resolved).map_err(|e| FsError::with_path(e, path))
+    }
+
+    fn rename_inner(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        let from_resolved = self.resolve(from)?;
+        let to_resolved = self.resolve(to)?;
+        if from_resolved == self.root || to_resolved == self.root {
+            return Err(FsError::new(
+                FsErrorKind::InvalidPath,
+                from,
+                "cannot rename the root directory",
+            ));
+        }
+        if from_resolved == to_resolved {
+            return self.metadata_inner(from).map(|_| ());
+        }
+        std::fs::rename(&from_resolved, &to_resolved).map_err(|e| FsError::with_path(e, from))
+    }
+
+    fn remove_inner(&self, path: &Path) -> Result<(), FsError> {
+        let resolved = self.resolve(path)?;
+        if resolved == self.root {
+            return Err(FsError::new(
+                FsErrorKind::InvalidPath,
+                path,
+                "cannot remove the root directory",
+            ));
+        }
+        let md = std::fs::symlink_metadata(&resolved).map_err(|e| FsError::with_path(e, path))?;
+        if md.is_dir() {
+            std::fs::remove_dir(&resolved)
+        } else {
+            std::fs::remove_file(&resolved)
+        }
+        .map_err(|e| FsError::with_path(e, path))
+    }
+
+    fn watch_inner(&self, path: &Path) -> Result<WatchStream, FsError> {
+        let resolved = self.resolve(path)?;
+        let (sender, rx, hub) = watch_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let mut snapshot = snapshot_tree(&resolved);
+        std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                std::thread::sleep(WATCH_POLL_INTERVAL);
+                if thread_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let current = snapshot_tree(&resolved);
+                for event in diff_snapshots(&snapshot, &current) {
+                    sender.send(event);
+                }
+                snapshot = current;
+            }
+        });
+        let on_drop = Box::new(move || stop.store(true, Ordering::SeqCst));
+        Ok(WatchStream::new(rx, hub, Some(on_drop)))
+    }
+}
+
+impl Fs for LocalFs {
+    fn read<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<u8>, FsError>> {
+        Box::pin(async move { self.read_inner(path) })
+    }
+
+    fn write_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        data: &'a [u8],
+    ) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.write_atomic_inner(path, data) })
+    }
+
+    fn metadata<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Metadata, FsError>> {
+        Box::pin(async move { self.metadata_inner(path) })
+    }
+
+    fn read_dir<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<DirEntry>, FsError>> {
+        Box::pin(async move { self.read_dir_inner(path) })
+    }
+
+    fn create_dir_all<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.create_dir_all_inner(path) })
+    }
+
+    fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.rename_inner(from, to) })
+    }
+
+    fn remove<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.remove_inner(path) })
+    }
+
+    fn watch<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<WatchStream, FsError>> {
+        Box::pin(async move { self.watch_inner(path) })
+    }
+}
+
+/// One node of a polling watcher's snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snap {
+    is_dir: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    permissions: u32,
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Snap> {
+    let mut map = BTreeMap::new();
+    snapshot_into(root, &mut map);
+    map
+}
+
+fn snapshot_into(path: &Path, map: &mut BTreeMap<PathBuf, Snap>) {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // Symlinks are recorded but never descended, which also makes cycles
+    // impossible for the polling watcher. Directory mtimes are dropped:
+    // they change whenever a child is created or removed, and reporting
+    // them would bury the child's own event under parent-dir noise.
+    let is_dir = md.file_type().is_dir();
+    map.insert(
+        path.to_path_buf(),
+        Snap {
+            is_dir,
+            len: md.len(),
+            modified: if is_dir { None } else { md.modified().ok() },
+            permissions: mode_of(&md),
+        },
+    );
+    if is_dir {
+        if let Ok(reader) = std::fs::read_dir(path) {
+            for entry in reader.flatten() {
+                snapshot_into(&entry.path(), map);
+            }
+        }
+    }
+}
+
+fn diff_snapshots(
+    before: &BTreeMap<PathBuf, Snap>,
+    after: &BTreeMap<PathBuf, Snap>,
+) -> Vec<WatchEvent> {
+    let mut events = Vec::new();
+    for (path, snap) in after {
+        match before.get(path) {
+            None => events.push(WatchEvent {
+                kind: WatchEventKind::Created,
+                path: path.clone(),
+            }),
+            Some(old) if old != snap => events.push(WatchEvent {
+                kind: WatchEventKind::Modified,
+                path: path.clone(),
+            }),
+            Some(_) => {}
+        }
+    }
+    for path in before.keys() {
+        if !after.contains_key(path) {
+            events.push(WatchEvent {
+                kind: WatchEventKind::Removed,
+                path: path.clone(),
+            });
+        }
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn err_kind<T>(result: Result<T, FsError>, what: &str) -> FsErrorKind {
+        match result {
+            Ok(_) => panic!("{what} should have failed"),
+            Err(e) => e.kind(),
+        }
+    }
+
+    fn entry_names(fs: &dyn Fs, path: &Path) -> Vec<String> {
+        block_on(fs.read_dir(path))
+            .unwrap()
+            .iter()
+            .map(|e| e.name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn file_name_of(path: &Path) -> String {
+        path.file_name()
+            .expect("event path has a file name")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Every behaviour in the acceptance criteria, run against both
+    /// backends. `set_mode` chmods where the backend supports it and
+    /// reports whether it did, so permission preservation is asserted
+    /// exactly where it is meaningful.
+    fn suite(fs: &dyn Fs, set_mode: &dyn Fn(&Path, u32) -> bool) {
+        let p = Path::new;
+
+        // Missing paths.
+        assert_eq!(
+            err_kind(block_on(fs.metadata(p("nope"))), "metadata missing"),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            err_kind(block_on(fs.read(p("nope"))), "read missing"),
+            FsErrorKind::NotFound
+        );
+        assert!(!block_on(fs.exists(p("nope"))));
+
+        // Writes require an existing parent; create_dir_all is idempotent.
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(p("a/b.txt"), b"x")),
+                "write without parent"
+            ),
+            FsErrorKind::NotFound
+        );
+        block_on(fs.create_dir_all(p("a/b"))).unwrap();
+        block_on(fs.create_dir_all(p("a/b"))).unwrap();
+        assert!(block_on(fs.metadata(p("a/b"))).unwrap().is_dir);
+
+        // A file in the way of create_dir_all fails.
+        block_on(fs.write_atomic(p("a/file.txt"), b"f")).unwrap();
+        assert_eq!(
+            err_kind(
+                block_on(fs.create_dir_all(p("a/file.txt/sub"))),
+                "create_dir_all through file"
+            ),
+            FsErrorKind::NotADirectory
+        );
+
+        // CRLF bytes survive a save byte-for-byte (no normalisation).
+        let crlf = b"one\r\ntwo\r\n";
+        block_on(fs.write_atomic(p("a/b/hello.txt"), crlf)).unwrap();
+        assert_eq!(block_on(fs.read(p("a/b/hello.txt"))).unwrap(), crlf);
+        assert_eq!(
+            block_on(fs.read_string(p("a/b/hello.txt"))).unwrap(),
+            "one\r\ntwo\r\n"
+        );
+        let md = block_on(fs.metadata(p("a/b/hello.txt"))).unwrap();
+        assert!(md.is_file && !md.is_dir && md.len == crlf.len() as u64);
+        assert!(block_on(fs.exists(p("a/b/hello.txt"))));
+
+        // A shorter overwrite replaces exactly — no trailing stale bytes.
+        block_on(fs.write_atomic(p("a/b/hello.txt"), b"x")).unwrap();
+        assert_eq!(block_on(fs.read(p("a/b/hello.txt"))).unwrap(), b"x");
+
+        // Permissions survive an atomic save where chmod is supported.
+        let mut expected: &[u8] = b"x";
+        if set_mode(p("a/b/hello.txt"), 0o600) {
+            block_on(fs.write_atomic(p("a/b/hello.txt"), b"yz")).unwrap();
+            expected = b"yz";
+            let md = block_on(fs.metadata(p("a/b/hello.txt"))).unwrap();
+            assert_eq!(md.permissions & 0o777, 0o600);
+        }
+
+        // Binary data round-trips; invalid UTF-8 is an InvalidData error
+        // for read_string but plain bytes for read.
+        let all_bytes: Vec<u8> = (0..=255u8).collect();
+        block_on(fs.write_atomic(p("a/b/bin.dat"), &all_bytes)).unwrap();
+        assert_eq!(block_on(fs.read(p("a/b/bin.dat"))).unwrap(), all_bytes);
+        assert_eq!(
+            err_kind(
+                block_on(fs.read_string(p("a/b/bin.dat"))),
+                "read_string binary"
+            ),
+            FsErrorKind::InvalidData
+        );
+
+        // Directory listings are sorted and kind-correct.
+        assert_eq!(entry_names(fs, p("a/b")), ["bin.dat", "hello.txt"]);
+        assert_eq!(entry_names(fs, p(".")), ["a"]);
+        assert_eq!(
+            err_kind(block_on(fs.read_dir(p("missing"))), "read_dir missing"),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            err_kind(block_on(fs.read_dir(p("a/b/hello.txt"))), "read_dir file"),
+            FsErrorKind::NotADirectory
+        );
+        assert_eq!(
+            err_kind(block_on(fs.read(p("a/b"))), "read directory"),
+            FsErrorKind::IsDirectory
+        );
+
+        // Rename carries content (and permissions) and frees the source.
+        block_on(fs.rename(p("a/b/hello.txt"), p("a/b/renamed.txt"))).unwrap();
+        assert_eq!(
+            err_kind(block_on(fs.read(p("a/b/hello.txt"))), "renamed source"),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(block_on(fs.read(p("a/b/renamed.txt"))).unwrap(), expected);
+
+        // Rename onto an existing file replaces it.
+        block_on(fs.write_atomic(p("a/b/other.txt"), b"other-data")).unwrap();
+        block_on(fs.rename(p("a/b/renamed.txt"), p("a/b/other.txt"))).unwrap();
+        assert_eq!(block_on(fs.read(p("a/b/other.txt"))).unwrap(), expected);
+        assert_eq!(
+            err_kind(
+                block_on(fs.rename(p("a/b/nope.txt"), p("a/b/x.txt"))),
+                "rename missing"
+            ),
+            FsErrorKind::NotFound
+        );
+
+        // Rename onto the wrong kind fails on both backends.
+        block_on(fs.create_dir_all(p("a/renamedir"))).unwrap();
+        assert_eq!(
+            err_kind(
+                block_on(fs.rename(p("a/b/other.txt"), p("a/renamedir"))),
+                "rename file onto dir"
+            ),
+            FsErrorKind::IsDirectory
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.rename(p("a/renamedir"), p("a/b/other.txt"))),
+                "rename dir onto file"
+            ),
+            FsErrorKind::NotADirectory
+        );
+
+        // Writing over a directory fails and leaves the directory intact.
+        block_on(fs.create_dir_all(p("d"))).unwrap();
+        assert_eq!(
+            err_kind(block_on(fs.write_atomic(p("d"), b"x")), "write over dir"),
+            FsErrorKind::IsDirectory
+        );
+        assert!(entry_names(fs, p("d")).is_empty());
+
+        // Remove: file yes, empty dir yes, non-empty dir no, root no.
+        block_on(fs.remove(p("a/file.txt"))).unwrap();
+        assert_eq!(
+            err_kind(block_on(fs.remove(p("a/file.txt"))), "remove missing"),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            err_kind(block_on(fs.remove(p("a"))), "remove non-empty dir"),
+            FsErrorKind::DirectoryNotEmpty
+        );
+        assert_eq!(
+            err_kind(block_on(fs.remove(p("."))), "remove root"),
+            FsErrorKind::InvalidPath
+        );
+        block_on(fs.remove(p("d"))).unwrap();
+
+        // Root escapes are rejected; internal `..` is fine.
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(p("../escape.txt"), b"x")),
+                "write escaping root"
+            ),
+            FsErrorKind::OutsideRoot
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.metadata(p("../../etc/passwd"))),
+                "metadata escaping root"
+            ),
+            FsErrorKind::OutsideRoot
+        );
+        block_on(fs.create_dir_all(p("x/../y"))).unwrap();
+        assert!(block_on(fs.metadata(p("y"))).unwrap().is_dir);
+
+        // Watching reports create / modify / remove / rename in order.
+        block_on(fs.create_dir_all(p("watched"))).unwrap();
+        let mut stream = block_on(fs.watch(p("watched"))).unwrap();
+        block_on(fs.write_atomic(p("watched/one.txt"), b"1")).unwrap();
+        let event = block_on(stream.next()).expect("create event");
+        assert_eq!(event.kind, WatchEventKind::Created);
+        assert_eq!(file_name_of(&event.path), "one.txt");
+
+        block_on(fs.write_atomic(p("watched/one.txt"), b"22")).unwrap();
+        let event = block_on(stream.next()).expect("modify event");
+        assert_eq!(event.kind, WatchEventKind::Modified);
+        assert_eq!(file_name_of(&event.path), "one.txt");
+
+        block_on(fs.create_dir_all(p("watched/sub"))).unwrap();
+        let event = block_on(stream.next()).expect("mkdir event");
+        assert_eq!(event.kind, WatchEventKind::Created);
+        assert_eq!(file_name_of(&event.path), "sub");
+
+        block_on(fs.remove(p("watched/one.txt"))).unwrap();
+        let event = block_on(stream.next()).expect("remove event");
+        assert_eq!(event.kind, WatchEventKind::Removed);
+        assert_eq!(file_name_of(&event.path), "one.txt");
+
+        block_on(fs.rename(p("watched/sub"), p("watched/sub2"))).unwrap();
+        let first = block_on(stream.next()).expect("rename event 1");
+        let second = block_on(stream.next()).expect("rename event 2");
+        let mut names = [file_name_of(&first.path), file_name_of(&second.path)];
+        names.sort();
+        assert_eq!(names, ["sub", "sub2"]);
+        let mut kinds = [first.kind, second.kind];
+        kinds.sort_by_key(|k| match k {
+            WatchEventKind::Created => 0,
+            WatchEventKind::Modified => 1,
+            WatchEventKind::Removed => 2,
+        });
+        assert_eq!(kinds, [WatchEventKind::Created, WatchEventKind::Removed]);
+        drop(stream);
+    }
+
+    #[test]
+    fn fakefs_passes_suite() {
+        let fs = FakeFs::new();
+        let set_mode = |path: &Path, mode: u32| {
+            let Ok(comps) = rooted_components(path) else {
+                return false;
+            };
+            let mut inner = fs.lock();
+            match node_at_mut(&mut inner.root, &comps) {
+                Some(node) => {
+                    node.mode = mode;
+                    true
+                }
+                None => false,
+            }
+        };
+        suite(&fs, &set_mode);
+    }
+
+    /// Minimal unique tempdir for LocalFs tests (std-only, removed on drop).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let candidate = std::env::temp_dir().join(format!(
+                    "kestrel-fs-test-{}-{}",
+                    std::process::id(),
+                    COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Self(candidate),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create tempdir: {e}"),
+                }
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn localfs_passes_suite() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        #[cfg(unix)]
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(
+                temp.path().join(path),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .is_ok()
+        };
+        #[cfg(not(unix))]
+        let set_mode = |_: &Path, _: u32| false;
+        suite(&fs, &set_mode);
+    }
+
+    #[test]
+    fn localfs_absolute_paths_must_stay_under_root() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let inside = temp.path().join("abs.txt");
+        block_on(fs.write_atomic(&inside, b"abs")).unwrap();
+        assert_eq!(block_on(fs.read(Path::new("abs.txt"))).unwrap(), b"abs");
+
+        let outside = TempDir::new();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        assert_eq!(
+            err_kind(block_on(fs.read(&outside_file)), "absolute outside root"),
+            FsErrorKind::OutsideRoot
+        );
+        assert_eq!(
+            err_kind(block_on(fs.metadata(Path::new("/etc"))), "absolute /etc"),
+            FsErrorKind::OutsideRoot
+        );
+        assert_eq!(
+            err_kind(LocalFs::new(&outside_file), "root that is a file"),
+            FsErrorKind::NotADirectory
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_symlink_escape_is_rejected() {
+        let temp = TempDir::new();
+        let outside = TempDir::new();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            temp.path().join("link.txt"),
+        )
+        .unwrap();
+        symlink(outside.path(), temp.path().join("linkdir")).unwrap();
+
+        let fs = LocalFs::new(temp.path()).unwrap();
+        assert_eq!(
+            err_kind(block_on(fs.read(Path::new("link.txt"))), "symlink file"),
+            FsErrorKind::OutsideRoot
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(Path::new("linkdir/secret.txt"))),
+                "symlink dir"
+            ),
+            FsErrorKind::OutsideRoot
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link.txt"), b"pwned")),
+                "symlink write"
+            ),
+            FsErrorKind::OutsideRoot
+        );
+        // The outside file is untouched.
+        assert_eq!(
+            std::fs::read(outside.path().join("secret.txt")).unwrap(),
+            b"secret"
+        );
+    }
+
+    #[test]
+    fn localfs_atomic_save_leaves_no_temp_files() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        block_on(fs.write_atomic(Path::new("f.txt"), b"data")).unwrap();
+        block_on(fs.create_dir_all(Path::new("dir"))).unwrap();
+        // A failing save must clean up after itself too.
+        assert!(block_on(fs.write_atomic(Path::new("dir"), b"x")).is_err());
+        let names = entry_names(&fs, Path::new("."));
+        assert!(
+            names.iter().all(|n| !n.starts_with(".kestrel-tmp-")),
+            "temp leftovers: {names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_permissions_survive_atomic_save() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        block_on(fs.write_atomic(Path::new("script.sh"), b"#!/bin/sh\n")).unwrap();
+        std::fs::set_permissions(
+            temp.path().join("script.sh"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        block_on(fs.write_atomic(Path::new("script.sh"), b"#!/bin/sh\nexit 0\n")).unwrap();
+        let md = block_on(fs.metadata(Path::new("script.sh"))).unwrap();
+        assert_eq!(md.permissions & 0o777, 0o750);
+    }
+
+    #[test]
+    fn localfs_large_file_roundtrip() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let data: Vec<u8> = (0..(1024 * 1024u32))
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        block_on(fs.write_atomic(Path::new("big.bin"), &data)).unwrap();
+        assert_eq!(block_on(fs.read(Path::new("big.bin"))).unwrap(), data);
+        let md = block_on(fs.metadata(Path::new("big.bin"))).unwrap();
+        assert_eq!(md.len, data.len() as u64);
+    }
+
+    #[test]
+    fn fakefs_is_deterministic() {
+        fn drive(fs: &FakeFs) -> Metadata {
+            let p = Path::new;
+            block_on(fs.create_dir_all(p("a/b"))).unwrap();
+            block_on(fs.write_atomic(p("a/b/f.txt"), b"one")).unwrap();
+            block_on(fs.write_atomic(p("a/b/f.txt"), b"two!")).unwrap();
+            block_on(fs.rename(p("a/b/f.txt"), p("a/b/g.txt"))).unwrap();
+            block_on(fs.metadata(p("a/b/g.txt"))).unwrap()
+        }
+        assert_eq!(drive(&FakeFs::new()), drive(&FakeFs::new()));
+    }
+
+    #[test]
+    fn fakefs_watch_try_next_and_unregistration() {
+        let fs = FakeFs::new();
+        let p = Path::new;
+        block_on(fs.create_dir_all(p("sub"))).unwrap();
+        let mut stream = block_on(fs.watch(p("sub"))).unwrap();
+        assert_eq!(stream.try_next(), None);
+
+        block_on(fs.write_atomic(p("unrelated.txt"), b"x")).unwrap();
+        assert_eq!(stream.try_next(), None);
+
+        block_on(fs.write_atomic(p("sub/f.txt"), b"x")).unwrap();
+        let event = stream.try_next().expect("created event queued");
+        assert_eq!(event.kind, WatchEventKind::Created);
+        assert_eq!(file_name_of(&event.path), "f.txt");
+
+        assert_eq!(fs.lock().watchers.len(), 1);
+        drop(stream);
+        assert_eq!(fs.lock().watchers.len(), 0);
+    }
+
+    #[test]
+    fn detect_line_ending_kinds() {
+        assert_eq!(detect_line_ending(b""), LineEnding::None);
+        assert_eq!(detect_line_ending(b"no newlines"), LineEnding::None);
+        assert_eq!(detect_line_ending(b"a\nb\n"), LineEnding::Lf);
+        assert_eq!(detect_line_ending(b"a\r\nb\r\n"), LineEnding::Crlf);
+        assert_eq!(detect_line_ending(b"a\rb\r"), LineEnding::Cr);
+        assert_eq!(detect_line_ending(b"a\nb\r\n"), LineEnding::Mixed);
+        assert_eq!(detect_line_ending(b"a\rb\n"), LineEnding::Mixed);
+        // Trailing lone CR at end of buffer is CR, not half of CRLF.
+        assert_eq!(detect_line_ending(b"a\r"), LineEnding::Cr);
+        assert_eq!(detect_line_ending(b"\r\n"), LineEnding::Crlf);
+    }
+
+    #[test]
+    fn convert_line_endings_cases() {
+        assert_eq!(
+            convert_line_endings(b"a\r\nb\nc\rd", LineEnding::Lf),
+            b"a\nb\nc\nd"
+        );
+        assert_eq!(
+            convert_line_endings(b"a\r\nb\nc\rd", LineEnding::Crlf),
+            b"a\r\nb\r\nc\r\nd"
+        );
+        assert_eq!(convert_line_endings(b"a\nb", LineEnding::Cr), b"a\rb");
+        // Mixed/None targets are the identity.
+        assert_eq!(
+            convert_line_endings(b"a\r\nb", LineEnding::Mixed),
+            b"a\r\nb"
+        );
+        assert_eq!(convert_line_endings(b"a\r\nb", LineEnding::None), b"a\r\nb");
+        assert_eq!(convert_line_endings(b"", LineEnding::Lf), b"");
+    }
+
+    #[test]
+    fn crlf_detection_roundtrips_through_convert() {
+        let data = b"one\r\ntwo\r\nthree\r\n";
+        assert_eq!(detect_line_ending(data), LineEnding::Crlf);
+        let lf = convert_line_endings(data, LineEnding::Lf);
+        assert_eq!(detect_line_ending(&lf), LineEnding::Lf);
+        assert_eq!(convert_line_endings(&lf, LineEnding::Crlf), data);
+    }
+
+    #[test]
+    fn fs_error_maps_io_kinds_and_displays_path() {
+        let error = FsError::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(error.kind(), FsErrorKind::NotFound);
+        assert_eq!(error.path(), None);
+
+        let error = FsError::new(FsErrorKind::OutsideRoot, "a/../..", "escapes");
+        assert_eq!(error.kind(), FsErrorKind::OutsideRoot);
+        assert_eq!(error.path(), Some(Path::new("a/../..")));
+        assert!(error.to_string().contains("escapes"));
+    }
+
+    #[test]
+    fn block_on_drives_pending_then_ready_futures() {
+        assert_eq!(block_on(async { 42 }), 42);
+
+        // A future that is pending until another thread wakes it.
+        let woken = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&woken);
+        let output = block_on(std::future::poll_fn(move |cx| {
+            if flag.load(Ordering::SeqCst) {
+                Poll::Ready("done")
+            } else {
+                let waker = cx.waker().clone();
+                let flag = Arc::clone(&flag);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1));
+                    flag.store(true, Ordering::SeqCst);
+                    waker.wake();
+                });
+                Poll::Pending
+            }
+        }));
+        assert_eq!(output, "done");
+    }
+
+    #[test]
+    fn trait_is_dyn_safe() {
+        let boxed: Box<dyn Fs> = Box::new(FakeFs::new());
+        assert!(!block_on(boxed.exists(Path::new("anything"))));
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn strip_line_endings(data: &[u8]) -> Vec<u8> {
+        data.iter()
+            .filter(|&&b| b != b'\r' && b != b'\n')
+            .copied()
+            .collect()
+    }
+
+    proptest! {
+        /// Converting line endings never alters the non-newline bytes, is
+        /// idempotent, and lands on the target convention whenever the
+        /// input had any line ending at all.
+        #[test]
+        fn convert_line_endings_invariants(
+            data in prop::collection::vec(any::<u8>(), 0..256),
+            target in prop::sample::select(vec![
+                LineEnding::Lf,
+                LineEnding::Crlf,
+                LineEnding::Cr,
+            ]),
+        ) {
+            let once = convert_line_endings(&data, target);
+            let twice = convert_line_endings(&once, target);
+            prop_assert_eq!(once.clone(), twice);
+            prop_assert_eq!(strip_line_endings(&data), strip_line_endings(&once));
+            if detect_line_ending(&data) != LineEnding::None {
+                prop_assert_eq!(detect_line_ending(&once), target);
+            }
+        }
+
+        /// Detection and conversion are total functions: arbitrary bytes
+        /// (including invalid UTF-8 and truncated CRLF pairs) never panic.
+        #[test]
+        fn detect_and_convert_are_total(data in prop::collection::vec(any::<u8>(), 0..256)) {
+            let detected = detect_line_ending(&data);
+            prop_assert_eq!(detected, detect_line_ending(&data));
+            for target in [LineEnding::Lf, LineEnding::Crlf, LineEnding::Cr] {
+                let converted = convert_line_endings(&data, target);
+                prop_assert_eq!(strip_line_endings(&data), strip_line_endings(&converted));
+            }
+            prop_assert_eq!(
+                convert_line_endings(&data, LineEnding::Mixed),
+                data.clone()
+            );
+        }
+
+        /// Model-based property: a random sequence of writes and removes
+        /// against FakeFs always agrees with a BTreeMap model of the flat
+        /// files in the root.
+        #[test]
+        fn fakefs_matches_flat_file_model(
+            ops in prop::collection::vec(
+                (0u8..3, prop::collection::vec(any::<u8>(), 0..32), any::<bool>()),
+                0..24,
+            ),
+        ) {
+            let fs = FakeFs::new();
+            let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            for (idx, bytes, remove) in ops {
+                let name = format!("f{idx}.txt");
+                let path = PathBuf::from(&name);
+                if remove {
+                    let was_present = model.remove(&name).is_some();
+                    let result = block_on(fs.remove(&path));
+                    if was_present {
+                        prop_assert!(result.is_ok(), "remove of present file failed");
+                    } else {
+                        prop_assert_eq!(
+                            result.err().map(|e| e.kind()),
+                            Some(FsErrorKind::NotFound)
+                        );
+                    }
+                } else {
+                    prop_assert!(block_on(fs.write_atomic(&path, &bytes)).is_ok());
+                    model.insert(name.clone(), bytes);
+                }
+                match model.get(&name) {
+                    Some(expected) => {
+                        prop_assert_eq!(
+                            block_on(fs.read(&path)).ok(),
+                            Some(expected.clone())
+                        );
+                    }
+                    None => {
+                        prop_assert_eq!(
+                            block_on(fs.read(&path)).err().map(|e| e.kind()),
+                            Some(FsErrorKind::NotFound)
+                        );
+                    }
+                }
+            }
+            let listed: Vec<String> = block_on(fs.read_dir(Path::new(".")))
+                .expect("root listing")
+                .iter()
+                .map(|e| e.name.to_string_lossy().into_owned())
+                .collect();
+            let expected: Vec<String> = model.keys().cloned().collect();
+            prop_assert_eq!(listed, expected);
+        }
+    }
+}

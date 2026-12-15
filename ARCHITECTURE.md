@@ -115,6 +115,20 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
 
+### Filesystem abstraction (`kestrel-project::fs`)
+
+One rooted async `Fs` trait fronts local storage, security-scoped folders and
+remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
+`rename`, `remove`, `watch`. Paths resolve under the backend root; `..` or
+symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
+byte-exact (line endings never normalised; existing permissions preserved).
+`LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
+snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
+API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+watch events) so every behaviour is testable without touching disk. The trait
+uses boxed futures and needs no async runtime; `block_on` drives it from
+synchronous callers.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.
