@@ -1425,12 +1425,38 @@ impl LocalFs {
         let file_name = resolved
             .file_name()
             .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-        let temp = parent.join(atomic_temp_name(&file_name));
-        let write_result: Result<(), std::io::Error> = (|| {
-            let mut file = std::fs::OpenOptions::new()
+        // Create the temp file, skipping names a crashed earlier
+        // process with this pid left behind (issue #586): the
+        // counter restarts at 0 per process, so pid reuse after a
+        // reboot replays the same names. A collision is never
+        // fatal and never deletes the other file — the next
+        // counter value names a fresh temp.
+        let mut created: Option<(PathBuf, std::fs::File)> = None;
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let candidate = parent.join(atomic_temp_name(&file_name));
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&temp)?;
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(FsError::with_path(e, path)),
+            }
+        }
+        let Some((temp, mut file)) = created else {
+            return Err(FsError::with_path(
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "no free atomic-save temp name",
+                ),
+                path,
+            ));
+        };
+        let write_result: Result<(), std::io::Error> = (|| {
             // Apply the preserved permissions *before* writing any
             // content (issue #506): chmodding after write+fsync left
             // the new contents of a possibly 0o600 file sitting
@@ -1619,8 +1645,18 @@ fn own_temp_prefix() -> String {
 /// (`ENAMETOOLONG` on every save). The name component is purely
 /// diagnostic — uniqueness comes from pid+counter — so truncation
 /// loses nothing.
+/// Counter making atomic-save temp names unique within the process
+/// (the pid component covers cross-process collisions).
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// How many candidate temp names one save tries before giving up
+/// (issue #586): a stale temp from a previous process with the same
+/// pid — left behind when the app was killed mid-save — collides
+/// with the replayed counter sequence, and the save skips to the
+/// next free name instead of failing.
+const MAX_TEMP_ATTEMPTS: usize = 4096;
+
 fn atomic_temp_name(file_name: &std::ffi::OsStr) -> String {
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut name = format!(
         "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
         std::process::id(),
@@ -2396,6 +2432,38 @@ mod tests {
                 } else {
                     WatchEventKind::Modified
                 }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_save_skips_stale_temp_from_crashed_process() {
+        // Regression (issue #586): a temp left by a process that died
+        // mid-save (jetsam) blocks the save whose replayed counter
+        // reaches the same name after pid reuse. The save must skip
+        // to a free name instead of failing AlreadyExists, and must
+        // not delete the stale file it collided with.
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        block_on(fs.write_atomic(Path::new("f.txt"), b"old")).unwrap();
+        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        let mut planted = Vec::new();
+        for c in next..next + 8 {
+            let name = format!(".kestrel-tmp-{}-{c}-f.txt", std::process::id());
+            std::fs::write(temp.path().join(&name), b"stale").unwrap();
+            planted.push(name);
+        }
+        block_on(fs.write_atomic(Path::new("f.txt"), b"new content")).unwrap();
+        assert_eq!(
+            block_on(fs.read(Path::new("f.txt"))).unwrap(),
+            b"new content"
+        );
+        for name in &planted {
+            assert_eq!(
+                std::fs::read(temp.path().join(name)).unwrap(),
+                b"stale",
+                "stale temp {name} must be left untouched"
             );
         }
     }
