@@ -23,7 +23,7 @@ use kestrel_capi::editor::{
     kestrel_editor_close, kestrel_editor_handle_command, kestrel_editor_insert_text,
     kestrel_editor_next_event, kestrel_editor_open, kestrel_editor_set_language,
     kestrel_editor_set_selection_utf16, kestrel_editor_set_vim_enabled, kestrel_editor_vim_feed,
-    kestrel_frame, KestrelCommand, KestrelEvent,
+    kestrel_editor_vim_feed_at, kestrel_frame, KestrelCommand, KestrelEvent,
 };
 use kestrel_capi::{kestrel_string_free, KestrelStatus, KestrelString};
 use kestrel_editor::{Editor, EditorCommand, Selection, SelectionSet, Viewport};
@@ -225,6 +225,52 @@ fn e2e_benches(c: &mut Criterion) {
                 do_home.set(!do_home.get());
                 assert_eq!(
                     unsafe { kestrel_editor_vim_feed(ed, key.as_ptr()) },
+                    KestrelStatus::Ok
+                );
+                black_box(unsafe { frame_and_drain(ed) })
+            })
+        });
+        assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+    }
+
+    // Vim motion-only feeds on a ~5 MB file (issue #410): alternate
+    // `G`/`gg` so every feed is a pure motion that cannot change
+    // text. Before the fix each feed copied the whole document in
+    // the bridge (`editor.buffer().text()`), and the `_at` variant
+    // copied it twice more in the C API — ~1–2 ms per motion feed
+    // at 3.3 MB, scaling linearly with file size.
+    {
+        let text5 = sample_java(160_000);
+        let ed = open_editor(&text5, true);
+        let g_key = CString::new("G").unwrap();
+        let gg_key = CString::new("gg").unwrap();
+        let do_g = Cell::new(true);
+        c.bench_function("e2e/capi_vim_motion_5mb", |b| {
+            b.iter(|| {
+                let key = if do_g.get() { &g_key } else { &gg_key };
+                do_g.set(!do_g.get());
+                assert_eq!(
+                    unsafe { kestrel_editor_vim_feed(ed, key.as_ptr()) },
+                    KestrelStatus::Ok
+                );
+                black_box(unsafe { frame_and_drain(ed) })
+            })
+        });
+        assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+
+        // Same motions through `kestrel_editor_vim_feed_at` (the
+        // timeoutlen-aware entry point the shell uses for mapped
+        // keys): must be at parity with `feed`, not ~2x it.
+        let ed = open_editor(&text5, true);
+        let do_g = Cell::new(true);
+        let now_ms = Cell::new(0u64);
+        c.bench_function("e2e/capi_vim_motion_at_5mb", |b| {
+            b.iter(|| {
+                let key = if do_g.get() { &g_key } else { &gg_key };
+                do_g.set(!do_g.get());
+                now_ms.set(now_ms.get() + 50);
+                assert_eq!(
+                    unsafe { kestrel_editor_vim_feed_at(ed, key.as_ptr(), now_ms.get()) },
                     KestrelStatus::Ok
                 );
                 black_box(unsafe { frame_and_drain(ed) })

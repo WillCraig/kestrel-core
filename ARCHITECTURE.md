@@ -959,7 +959,12 @@ one key-sequence replay engine on top:
   applies the minimal common-prefix/suffix diff to the editor via
   `Editor::apply_replace_range` — one feed is one undo transaction
   (standalone), except single-char insert-mode insertions which
-  group like typed input. Selections come from
+  group like typed input. When neither side's text changed since
+  the last sync (editor buffer version + `VimState::text_version()`
+  counters, issue #410) the apply installs selections only, so
+  motion-only feeds never copy the document; the C-API
+  `feed_at`/`poll_at` paths detect changes by buffer-version delta
+  the same way (#326). Selections come from
   `VimState::visual_selections()` (blockwise = per-line
   multi-cursors; the segment containing the Vim cursor carries it as
   its head). External editor changes reconcile in
