@@ -6194,7 +6194,11 @@ mod tests {
         s.feed("s.<Esc>");
         assert_eq!(s.text(), ".\n\ny");
         let effects = s.feed("j.");
-        assert_eq!(s.text(), ".\n\ny", "replay on the empty line changes nothing");
+        assert_eq!(
+            s.text(),
+            ".\n\ny",
+            "replay on the empty line changes nothing"
+        );
         assert_eq!(s.mode(), crate::Mode::Normal);
         assert!(
             effects.iter().any(|e| matches!(
