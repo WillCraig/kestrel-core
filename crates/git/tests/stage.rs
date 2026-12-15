@@ -560,6 +560,56 @@ fn discard_hunk_in_symlink_is_refused() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_parent_directory_is_refused_for_stage_and_discard() {
+    // Regression (issue #718): a symlinked parent component must not
+    // smuggle stage/discard reads+writes outside the worktree.
+    let repo = TestRepo::new();
+    repo.write("linkdir/file.txt", "committed\n");
+    repo.commit_all("seed");
+
+    let outside = temp_dir("outside");
+    fs::write(outside.join("file.txt"), "outside secret\n").unwrap();
+    fs::remove_dir_all(repo.path().join("linkdir")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.path().join("linkdir")).unwrap();
+
+    let handle = repo.open();
+    let hunk = Hunk {
+        old_range: 0..1,
+        new_range: 0..1,
+    };
+
+    let result = handle.stage_file("linkdir/file.txt");
+    assert!(
+        matches!(result, Err(GitError::InvalidPath(_))),
+        "stage_file: {result:?}"
+    );
+    assert_eq!(
+        repo.index_content("linkdir/file.txt"),
+        "committed",
+        "index must not gain the outside file's bytes"
+    );
+
+    let result = handle.stage_hunk("linkdir/file.txt", &hunk);
+    assert!(
+        matches!(result, Err(GitError::InvalidPath(_))),
+        "stage_hunk: {result:?}"
+    );
+
+    let result = handle.discard_hunk("linkdir/file.txt", &hunk, true);
+    assert!(
+        matches!(result, Err(GitError::InvalidPath(_))),
+        "discard_hunk: {result:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("file.txt")).unwrap(),
+        "outside secret\n",
+        "discard must not rewrite the outside file"
+    );
+    let _ = fs::remove_dir_all(&outside);
+}
+
 #[test]
 fn sequential_operations_on_one_handle_see_each_others_writes() {
     // Regression: loading the index through gix's shared snapshot

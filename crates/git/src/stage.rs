@@ -206,6 +206,9 @@ impl Repository {
         if rels.is_empty() {
             return Ok(());
         }
+        for rel in &rels {
+            refuse_symlinked_parent(&work_dir, rel)?;
+        }
         let mut state = self.load_index_state()?;
         for rel in &rels {
             let abs = work_dir.join(bytes_to_path(rel));
@@ -271,6 +274,7 @@ impl Repository {
         if hunks.is_empty() {
             return Ok(());
         }
+        refuse_symlinked_parent(&work_dir, &rel)?;
         let abs = work_dir.join(bytes_to_path(&rel));
         let mut state = self.load_index_state()?;
         reject_conflicted(&state, &rel)?;
@@ -362,6 +366,7 @@ impl Repository {
         if hunks.is_empty() {
             return Ok(());
         }
+        refuse_symlinked_parent(&work_dir, &rel)?;
         let abs = work_dir.join(bytes_to_path(&rel));
         if abs
             .symlink_metadata()
@@ -483,6 +488,36 @@ fn worktree_index_mode(abs: &Path) -> Option<gix::index::entry::Mode> {
     } else {
         None
     }
+}
+
+/// Refuses when any ancestor of the worktree path (strictly between
+/// the worktree root and the final component) is a symlink (issue
+/// #718). Without this, `work_dir.join(rel)` silently follows a
+/// symlinked parent out of the worktree: staging would index the
+/// outside file's bytes and a discard would rewrite the outside
+/// file. The final component is not checked here — it has its own
+/// semantics per operation (staging a symlink itself is legitimate
+/// git behaviour; discard refuses a final symlink separately) —
+/// and neither is the worktree root itself, which may legitimately
+/// be a symlink (e.g. `/tmp` on macOS). A missing ancestor is not a
+/// symlink and passes (the missing-file paths handle it).
+fn refuse_symlinked_parent(work_dir: &Path, rel: &[u8]) -> Result<(), GitError> {
+    let components: Vec<&[u8]> = rel.split(|b| *b == b'/').collect();
+    let mut current = work_dir.to_path_buf();
+    for part in components.iter().take(components.len().saturating_sub(1)) {
+        current.push(bytes_to_path(part));
+        if current
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(GitError::InvalidPath(format!(
+                "refusing to follow symlinked parent directory in {}",
+                String::from_utf8_lossy(rel)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Worktree content as text for hunk operations: a missing file is the

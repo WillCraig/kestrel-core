@@ -989,7 +989,11 @@ requires an explicit confirmation flag because the reverted edits exist nowhere 
 Every worktree rewrite in this crate (discard, checkout's dirty-file restore, tree
 checkout) goes through the shared `repo::write_atomic` helper — sibling temp file, fsync,
 rename, directory fsync, permissions preserved — so a crash leaves the old file or the new
-file, never a torn one (issue #453).
+file, never a torn one (issue #453). Stage/discard refuse a path whose
+parent components (below the worktree root) contain a symlink, so a
+symlinked directory cannot smuggle outside bytes into the index or
+redirect a discard rewrite outside the worktree (issue #718); a
+final-component symlink keeps its per-operation semantics.
 
 ## Commits (`kestrel-git::commit`)
 
