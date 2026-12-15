@@ -4672,6 +4672,10 @@ impl VimState {
                 self.count = None;
                 self.do_undo();
             }
+            'U' => {
+                self.count = None;
+                self.do_undo_line();
+            }
             '.' => self.do_dot(),
             'r' => {
                 self.pending_replace = true;
@@ -7005,6 +7009,141 @@ impl VimState {
         }
     }
 
+    /// `U` (issue #742): undo all latest changes on one line — the
+    /// line where the latest change was made, per Vim's undo.txt.
+    ///
+    /// Chosen approach for this engine's snapshot undo: walk the
+    /// snapshot stack instead of tracking a line-entry text. The
+    /// stack holds one pre-change snapshot per undo step, so the
+    /// transitions between consecutive snapshots (and the current
+    /// text) are exactly the undo steps. Starting from the newest
+    /// text-changing transition, take its line as the target, then
+    /// keep walking back while each earlier transition changed only
+    /// that same line; stop at the first transition that changed
+    /// another line, several lines, or the line count. The target
+    /// line is restored from the snapshot before the first
+    /// transition in that run, all other lines keep their current
+    /// text, and the pre-`U` state is pushed as one snapshot so
+    /// `u` undoes the `U` in one step and `<C-R>` redoes it. The
+    /// cursor goes to the snapshot cursor of that earliest state
+    /// (where the first change in the run was made).
+    ///
+    /// Consequences matching Vim: several edits on the line are
+    /// reverted by a single `U` even after the cursor moved away
+    /// and back (the target is the latest change's line, not the
+    /// cursor's), and `U` is a no-op when there is no undo history,
+    /// when the line is already at its pre-run text, or when the
+    /// latest change touched more than one line or changed the
+    /// line count (Vim: `U` only works when the line was not
+    /// changed by a command that changes other lines too). A
+    /// repeated `U` with no intervening change is likewise a
+    /// no-op here (the line is already at its earliest text in
+    /// the run); Vim instead toggles back to the pre-`U` line.
+    fn do_undo_line(&mut self) {
+        let stack_len = self.undo_stack.len();
+        if stack_len == 0 {
+            return;
+        }
+        // Target = the one line changed by the latest
+        // text-changing transition. No such transition, or one
+        // that changed several lines / the line count, makes `U`
+        // a no-op (and leaves the redo stack untouched).
+        let mut target = None;
+        for i in (0..stack_len).rev() {
+            let before = self.undo_stack[i].0.as_str();
+            let after: &str = if i + 1 < stack_len {
+                &self.undo_stack[i + 1].0
+            } else {
+                &self.text
+            };
+            if before == after {
+                continue;
+            }
+            let Some(line) = Self::single_changed_line(before, after) else {
+                return;
+            };
+            target = Some(line);
+            break;
+        }
+        let Some(target) = target else {
+            return;
+        };
+        // Walk back over the contiguous run of transitions that
+        // changed only the target line (unchanged transitions are
+        // skipped); `boundary` ends at the snapshot taken before
+        // the first change in the run.
+        let mut boundary = stack_len;
+        for i in (0..stack_len).rev() {
+            let before = self.undo_stack[i].0.as_str();
+            let after: &str = if i + 1 < stack_len {
+                &self.undo_stack[i + 1].0
+            } else {
+                &self.text
+            };
+            if before == after {
+                continue;
+            }
+            if Self::single_changed_line(before, after) != Some(target) {
+                break;
+            }
+            boundary = i;
+        }
+        if boundary == stack_len {
+            return;
+        }
+        let Some(restored_line) = self.undo_stack[boundary]
+            .0
+            .split('\n')
+            .nth(target)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let snap_cursor = self.undo_stack[boundary].1;
+        if self.text.split('\n').nth(target) == Some(restored_line.as_str()) {
+            return;
+        }
+        let new_text = {
+            let mut lines: Vec<&str> = self.text.split('\n').collect();
+            let Some(slot) = lines.get_mut(target) else {
+                return;
+            };
+            *slot = &restored_line;
+            lines.join("\n")
+        };
+        // One snapshot for the whole `U`, pushed before the
+        // assignment exactly like every other edit: `u` afterwards
+        // restores the pre-`U` text in a single step.
+        self.push_undo();
+        self.assign_text(new_text);
+        self.bump_text_version();
+        self.cursor = snap_cursor;
+        self.modified = true;
+        self.sync_goal();
+        self.clamp_cursor();
+    }
+
+    /// The one line index on which `before` and `after` differ, or
+    /// `None` when they differ on several lines, on no line, or in
+    /// line count. No allocation: the snapshot stack can hold 1000
+    /// full texts and `U` only ever scans them.
+    fn single_changed_line(before: &str, after: &str) -> Option<usize> {
+        let before_lines = before.split('\n');
+        if before_lines.clone().count() != after.split('\n').count() {
+            return None;
+        }
+        let mut found = None;
+        for (idx, (b, a)) in before_lines.zip(after.split('\n')).enumerate() {
+            if b != a {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(idx);
+            }
+        }
+        found
+    }
+
     fn do_dot(&mut self) {
         let Some(change) = self.last_change.clone() else {
             return;
@@ -9038,6 +9177,112 @@ mod tests {
         assert_eq!(s.text(), "hello world");
         s.feed("<C-R>");
         assert_eq!(s.text(), "world");
+    }
+
+    // `U` (#742): undo all latest changes on the line where the
+    // latest change was made (Vim undo.txt), as one undoable step.
+    #[test]
+    fn replay_u_probe_and_no_history() {
+        // The issue probe: `xU` on "abc" restores "abc".
+        let mut s = st("abc");
+        s.feed("xU");
+        assert_eq!(s.text(), "abc");
+        // No changes yet: `U` is a no-op.
+        let mut s = st("abc");
+        s.feed("U");
+        assert_eq!(s.text(), "abc");
+        assert_eq!(s.cursor(), 0);
+    }
+
+    #[test]
+    fn replay_u_undoes_multiple_edits_on_the_line() {
+        // Separate undo steps on one line are reverted together.
+        let mut s = st("abcde");
+        s.feed("xxU");
+        assert_eq!(s.text(), "abcde");
+        // Mixed kinds of edits in the run.
+        let mut s = st("abc");
+        s.feed("xxaZZ<Esc>U");
+        assert_eq!(s.text(), "abc");
+        // An insert session is one step in the run, and the
+        // cursor lands where that (earliest) change was made.
+        let mut s = st("abc");
+        s.feed("axyz<Esc>U");
+        assert_eq!(s.text(), "abc");
+        assert_eq!(s.cursor(), 1);
+        let mut s = st("abcde");
+        s.feed("$xU");
+        assert_eq!(s.text(), "abcde");
+        assert_eq!(s.cursor(), 4);
+    }
+
+    #[test]
+    fn replay_u_after_moving_lines_acts_on_latest_change_line() {
+        // Cursor moved away and back to the edited line: Vim's
+        // `U` still restores that line (its target is the line
+        // of the latest change, not the cursor's line).
+        let mut s = st("abc\ndef");
+        s.feed("xjkU");
+        assert_eq!(s.text(), "abc\ndef");
+        // Cursor left on another line: `U` restores the edited
+        // line and moves the cursor to it.
+        let mut s = st("abc\ndef");
+        s.feed("xjU");
+        assert_eq!(s.text(), "abc\ndef");
+        assert_eq!(s.cursor(), 0);
+        // Edits on both lines, cursor back on line 1: `U`
+        // reverts only the latest change's line (line 2); the
+        // earlier edit on line 1 survives.
+        let mut s = st("abc\ndef");
+        s.feed("xjxkU");
+        assert_eq!(s.text(), "bc\ndef");
+        assert_eq!(s.cursor(), 3);
+        // No edits on the cursor's line and an earlier edit on
+        // another line already covered above; with no edits at
+        // all on any line `U` stays a no-op after moving.
+        let mut s = st("abc\ndef");
+        s.feed("jU");
+        assert_eq!(s.text(), "abc\ndef");
+    }
+
+    #[test]
+    fn replay_u_is_one_undoable_step() {
+        // `u` after `U` undoes the whole `U` at once...
+        let mut s = st("abc");
+        s.feed("xUu");
+        assert_eq!(s.text(), "bc");
+        // ...and `<C-R>` redoes it.
+        let mut s = st("abc");
+        s.feed("xUu<C-R>");
+        assert_eq!(s.text(), "abc");
+        // A further `u` then steps into the edits before the `U`,
+        // one original change at a time.
+        let mut s = st("abcde");
+        s.feed("xxUuu");
+        assert_eq!(s.text(), "bcde");
+        // After `u` already undid the edit, `U` has nothing to
+        // walk and must not disturb the redo stack.
+        let mut s = st("abc");
+        s.feed("xuU<C-R>");
+        assert_eq!(s.text(), "bc");
+        // Repeated `U` with no intervening change: the line is
+        // already at its pre-run text, so it stays a no-op here
+        // (Vim toggles instead; see `do_undo_line`).
+        let mut s = st("abc");
+        s.feed("xUU");
+        assert_eq!(s.text(), "abc");
+    }
+
+    #[test]
+    fn replay_u_noop_when_latest_change_spans_lines() {
+        // Vim: `U` only works when the line was not changed by a
+        // command that changes other lines too.
+        let mut s = st("abc\ndef\nghi");
+        s.feed("ddU");
+        assert_eq!(s.text(), "def\nghi");
+        let mut s = st("abc\ndef");
+        s.feed("JU");
+        assert_eq!(s.text(), "abc def");
     }
 
     #[test]
