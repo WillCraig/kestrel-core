@@ -576,10 +576,11 @@ pub trait Fs: Send + Sync {
     /// [`LocalFs`] implements watching by polling snapshots about every
     /// 25 ms (a real FSEvents/inotify watcher can replace it behind this
     /// same API), so bursts within one poll window coalesce into a single
-    /// event per path. A directory's own mtime moving because a child
-    /// changed is not reported — the child's event says it — and neither
-    /// are [`LocalFs`]'s own atomic-save temp files, even when a poll
-    /// lands mid-save. [`FakeFs`]
+    /// event per path. A directory's own mtime/size moving because a
+    /// child changed is not reported — the child's event says it — and
+    /// neither is the watched directory itself, nor [`LocalFs`]'s own
+    /// atomic-save temp files, even when a poll lands mid-save.
+    /// [`FakeFs`]
     /// events are queued synchronously during the mutating call, which
     /// makes tests fully deterministic.
     fn watch<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<WatchStream, FsError>>;
@@ -1240,15 +1241,15 @@ impl LocalFs {
             self.root.join(path)
         };
         let normalized = normalize_absolute(&joined);
-        if !normalized.starts_with(&self.root) {
-            return Err(FsError::new(
-                FsErrorKind::OutsideRoot,
-                path,
-                "path escapes the filesystem root",
-            ));
-        }
-        // Symlink containment: canonicalise the longest existing ancestor
-        // and re-append the not-yet-existing suffix.
+        // Containment is decided on the canonicalised path, NOT by a
+        // lexical `starts_with` against the root: the root was
+        // canonicalised at construction, but a caller's absolute path may
+        // reach it through an alias (`/var/...` for `/private/var/...` on
+        // macOS/iPadOS, or any symlinked prefix). Canonicalising the
+        // longest existing ancestor maps such aliases back under the
+        // canonical root, while genuine escapes — lexical `..` past the
+        // root, absolute paths elsewhere, symlinks pointing out — still
+        // land outside it and are rejected below.
         let mut ancestor = normalized.clone();
         let mut suffix: Vec<OsString> = Vec::new();
         loop {
@@ -1258,12 +1259,19 @@ impl LocalFs {
                         return Err(FsError::new(
                             FsErrorKind::OutsideRoot,
                             path,
-                            "path escapes the filesystem root through a symlink",
+                            "path escapes the filesystem root",
                         ));
                     }
                     let mut resolved = canonical;
                     for part in suffix.iter().rev() {
                         resolved.push(part);
+                    }
+                    if !resolved.starts_with(&self.root) {
+                        return Err(FsError::new(
+                            FsErrorKind::OutsideRoot,
+                            path,
+                            "path escapes the filesystem root",
+                        ));
                     }
                     return Ok(resolved);
                 }
@@ -1441,7 +1449,7 @@ impl LocalFs {
                     break;
                 }
                 let current = snapshot_tree(&resolved);
-                for event in diff_snapshots(&snapshot, &current) {
+                for event in diff_snapshots(&snapshot, &current, &resolved) {
                     sender.send(event);
                 }
                 snapshot = current;
@@ -1509,13 +1517,24 @@ fn own_temp_prefix() -> String {
     format!("{ATOMIC_TEMP_PREFIX}{}-", std::process::id())
 }
 
+/// Snapshots `root` keyed by path *relative* to it. The root directory
+/// itself is excluded (its own metadata churn — above all a directory's
+/// size/mtime moving as children come and go, which APFS reports eagerly)
+/// must never surface as an event; a watched *file* root is kept under
+/// the empty relative key so its own changes are still reported.
 fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Snap> {
     let mut map = BTreeMap::new();
-    snapshot_into(root, &own_temp_prefix(), true, &mut map);
+    snapshot_into(root, root, &own_temp_prefix(), true, &mut map);
     map
 }
 
-fn snapshot_into(path: &Path, temp_prefix: &str, is_root: bool, map: &mut BTreeMap<PathBuf, Snap>) {
+fn snapshot_into(
+    path: &Path,
+    root: &Path,
+    temp_prefix: &str,
+    is_root: bool,
+    map: &mut BTreeMap<PathBuf, Snap>,
+) {
     if !is_root
         && path
             .file_name()
@@ -1527,23 +1546,27 @@ fn snapshot_into(path: &Path, temp_prefix: &str, is_root: bool, map: &mut BTreeM
         return;
     };
     // Symlinks are recorded but never descended, which also makes cycles
-    // impossible for the polling watcher. Directory mtimes are dropped:
-    // they change whenever a child is created or removed, and reporting
-    // them would bury the child's own event under parent-dir noise.
+    // impossible for the polling watcher. Directory size and mtime are
+    // dropped from the snapshot: both change whenever a child is created
+    // or removed (APFS quite eagerly), and reporting them would bury the
+    // child's own event under parent-directory noise.
     let is_dir = md.file_type().is_dir();
-    map.insert(
-        path.to_path_buf(),
-        Snap {
-            is_dir,
-            len: md.len(),
-            modified: if is_dir { None } else { md.modified().ok() },
-            permissions: mode_of(&md),
-        },
-    );
+    if !is_root || !is_dir {
+        let relative = path.strip_prefix(root).unwrap_or(path).to_path_buf();
+        map.insert(
+            relative,
+            Snap {
+                is_dir,
+                len: if is_dir { 0 } else { md.len() },
+                modified: if is_dir { None } else { md.modified().ok() },
+                permissions: mode_of(&md),
+            },
+        );
+    }
     if is_dir {
         if let Ok(reader) = std::fs::read_dir(path) {
             for entry in reader.flatten() {
-                snapshot_into(&entry.path(), temp_prefix, false, map);
+                snapshot_into(&entry.path(), root, temp_prefix, false, map);
             }
         }
     }
@@ -1552,26 +1575,36 @@ fn snapshot_into(path: &Path, temp_prefix: &str, is_root: bool, map: &mut BTreeM
 fn diff_snapshots(
     before: &BTreeMap<PathBuf, Snap>,
     after: &BTreeMap<PathBuf, Snap>,
+    root: &Path,
 ) -> Vec<WatchEvent> {
+    let event_path = |relative: &Path| {
+        if relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(relative)
+        }
+    };
     let mut events = Vec::new();
-    for (path, snap) in after {
-        match before.get(path) {
+    for (relative, snap) in after {
+        match before.get(relative) {
+            // Absent in the previous snapshot is always Created, never
+            // Modified.
             None => events.push(WatchEvent {
                 kind: WatchEventKind::Created,
-                path: path.clone(),
+                path: event_path(relative),
             }),
             Some(old) if old != snap => events.push(WatchEvent {
                 kind: WatchEventKind::Modified,
-                path: path.clone(),
+                path: event_path(relative),
             }),
             Some(_) => {}
         }
     }
-    for path in before.keys() {
-        if !after.contains_key(path) {
+    for relative in before.keys() {
+        if !after.contains_key(relative) {
             events.push(WatchEvent {
                 kind: WatchEventKind::Removed,
-                path: path.clone(),
+                path: event_path(relative),
             });
         }
     }
@@ -1911,6 +1944,50 @@ mod tests {
         );
     }
 
+    /// Regression (macOS/iPadOS): the root is canonicalised at
+    /// construction (`/var/...` becomes `/private/var/...`), so a
+    /// caller's absolute path spelled through the non-canonical alias
+    /// must still resolve under the root instead of being rejected as
+    /// escaping it. Reproduced portably with a symlink to the tempdir.
+    #[cfg(unix)]
+    #[test]
+    fn localfs_absolute_paths_under_symlinked_root_alias() {
+        let temp = TempDir::new();
+        let holder = TempDir::new();
+        let alias = holder.path().join("root-alias");
+        symlink(temp.path(), &alias).unwrap();
+
+        let fs = LocalFs::new(temp.path()).unwrap();
+
+        // File at the root, spelled through the alias.
+        let aliased = alias.join("abs.txt");
+        block_on(fs.write_atomic(&aliased, b"via-alias")).unwrap();
+        assert_eq!(
+            block_on(fs.read(Path::new("abs.txt"))).unwrap(),
+            b"via-alias"
+        );
+        assert_eq!(block_on(fs.read(&aliased)).unwrap(), b"via-alias");
+
+        // Nested file whose tail does not exist yet: containment is
+        // decided by canonicalising the existing `alias/sub` ancestor.
+        block_on(fs.create_dir_all(Path::new("sub"))).unwrap();
+        let deep = alias.join("sub").join("deep.txt");
+        block_on(fs.write_atomic(&deep, b"deep")).unwrap();
+        assert_eq!(
+            block_on(fs.read(Path::new("sub/deep.txt"))).unwrap(),
+            b"deep"
+        );
+
+        // The alias must not become a way out of the root either.
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(&alias.join("../escape.txt"))),
+                "alias escape"
+            ),
+            FsErrorKind::OutsideRoot
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn localfs_symlink_escape_is_rejected() {
@@ -2049,6 +2126,53 @@ mod tests {
         assert_eq!(fs.lock().watchers.len(), 1);
         drop(stream);
         assert_eq!(fs.lock().watchers.len(), 0);
+    }
+
+    #[test]
+    fn diff_snapshots_relative_keys_and_created_only_for_absent() {
+        fn snap(is_dir: bool, len: u64) -> Snap {
+            Snap {
+                is_dir,
+                len,
+                modified: None,
+                permissions: 0o644,
+            }
+        }
+        fn pb(s: &str) -> PathBuf {
+            PathBuf::from(s)
+        }
+        let root = Path::new("/root");
+        let before = BTreeMap::from([(pb("sub"), snap(true, 0)), (pb("a.txt"), snap(false, 1))]);
+        let mut after = before.clone();
+        // New path: Created (never Modified), reported under the root.
+        after.insert(pb("sub/new.txt"), snap(false, 3));
+        // Changed existing file: Modified.
+        after.insert(pb("a.txt"), snap(false, 2));
+        assert_eq!(
+            diff_snapshots(&before, &after, root),
+            [
+                WatchEvent {
+                    kind: WatchEventKind::Modified,
+                    path: pb("/root/a.txt"),
+                },
+                WatchEvent {
+                    kind: WatchEventKind::Created,
+                    path: pb("/root/sub/new.txt"),
+                },
+            ]
+        );
+
+        // A watched file root lives under the empty relative key and its
+        // changes report against the root path itself.
+        let before = BTreeMap::from([(pb(""), snap(false, 1))]);
+        let after = BTreeMap::from([(pb(""), snap(false, 2))]);
+        assert_eq!(
+            diff_snapshots(&before, &after, root),
+            [WatchEvent {
+                kind: WatchEventKind::Modified,
+                path: pb("/root"),
+            }]
+        );
     }
 
     #[test]
