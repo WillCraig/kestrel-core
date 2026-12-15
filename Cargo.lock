@@ -2793,6 +2793,7 @@ dependencies = [
  "kestrel-project",
  "kestrel-remote-proto",
  "kestrel-search",
+ "libc",
  "lsp-types",
  "notify",
  "portable-pty",
