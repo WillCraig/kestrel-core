@@ -432,6 +432,10 @@ name = "syntax/tsx/parse_highlight_5k_lines"
 max_ns_per_iter = 200000000 # measured 49ms
 
 [[bench]]
+name = "syntax/java/parse_highlight_5k_lines"
+max_ns_per_iter = 110000000 # measured 27.4ms (--quick, cloud VM, issue #103); ~4x headroom
+
+[[bench]]
 name = "syntax/blood/fallback_highlight_5k_lines"
 max_ns_per_iter = 3000000 # measured 0.59ms (lexer, no tree-sitter parse)
 
@@ -508,6 +512,10 @@ name = "commands/parse_sequence"
 max_ns_per_iter = 20000
 
 [[bench]]
+name = "commands/palette_query"
+max_ns_per_iter = 100000 # measured ~6.2µs locally (28 commands × 4 fields); ~16x headroom
+
+[[bench]]
 name = "capi/insert_1char_100k_lines"
 # Measured ~153 ns; the Swift shell crosses this per keystroke.
 max_ns_per_iter = 2_000
@@ -556,6 +564,13 @@ max_ns_per_iter = 25000000
 name = "fs/localfs_read_64k"
 max_ns_per_iter = 5000000
 
+# Daemon path containment (issue #49): 1,000 resolves of an existing
+# in-root file; measured ~2.28ms locally (criterion, 2026-12-15), so
+# ~2.3us per Fs/Search request's root check. Budget leaves ~4x headroom.
+[[bench]]
+name = "remote/fs_resolve_1k"
+max_ns_per_iter = 10000000
+
 [[bench]]
 name = "text/column_mapping_mixed_line"
 max_ns_per_iter = 500000
@@ -571,6 +586,10 @@ frame_path = true
 
 # Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
 # Whole-file loads are not frame-path work.
+
+[[bench]]
+name = "git/gutter_rediff_50k_lines_1_edit"
+max_ns_per_iter = 5_000_000 # <5ms budget (ARCHITECTURE.md gutter engine); bench smoke run in PR
 
 [[bench]]
 name = "git/status_10k_files"

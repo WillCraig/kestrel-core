@@ -16,13 +16,14 @@ use crate::parser::LanguageDefinition;
 pub mod blood;
 pub mod c;
 pub mod cpp;
+pub mod java;
 pub mod python;
 pub mod rust;
 pub mod swift;
 pub mod typescript;
 
 /// Every grammar definition shipped in the builtin registry.
-pub fn builtin_definitions() -> [LanguageDefinition; 7] {
+pub fn builtin_definitions() -> [LanguageDefinition; 8] {
     [
         rust::definition(),
         swift::definition(),
@@ -31,6 +32,7 @@ pub fn builtin_definitions() -> [LanguageDefinition; 7] {
         python::definition(),
         typescript::definition(),
         typescript::tsx_definition(),
+        java::definition(),
     ]
 }
 
@@ -66,5 +68,6 @@ mod tests {
         assert_eq!(Language::Swift.grammar_status(), GrammarStatus::Ready);
         assert_eq!(Language::Python.grammar_status(), GrammarStatus::Ready);
         assert_eq!(Language::Tsx.grammar_status(), GrammarStatus::Ready);
+        assert_eq!(Language::Java.grammar_status(), GrammarStatus::Ready);
     }
 }

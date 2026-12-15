@@ -38,9 +38,10 @@ OPTIONS:
                      resolve against the first root; a missing cwd means
                      the first root. Roots must exist and be directories
                      at startup (a leading ~/ expands to $HOME); symlinks
-                     are resolved before the check. With no --root the
-                     daemon is unrestricted (it runs as the SSH user) and
-                     prints a warning at startup.
+                     are resolved before the check. With no --root,
+                     process cwds are unrestricted (the daemon runs as
+                     the SSH user) and Fs/Search are confined to the
+                     working directory; a warning says so at startup.
     --root=<dir>     Same as --root <dir>.
     -h, --help       Print this help and exit 0.
 

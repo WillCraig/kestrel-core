@@ -2,20 +2,31 @@
 //! `kestrel-remote --help`, or
 //! `kestrel-remote --stdio [--root <dir>]...` (see `--help`).
 //!
-//! `--stdio` serves framed requests on stdin/stdout until EOF. PTY and
-//! `Exec` requests are handed to a [`PtyManager`] / [`ExecManager`], whose
-//! output frames arrive on a bounded channel drained by a forwarder thread
-//! — the only other writer to stdout, under the same lock as the
-//! synchronous replies — so interactive output streams as it happens and
-//! a slow client exercises the PTY backpressure chain instead of
-//! unbounded buffering. EOF on stdin (the SSH session going away) shuts
-//! every session down and waits (bounded) for their terminal frames to
-//! flush before exiting, so no child is orphaned.
+//! `--stdio` serves framed requests on stdin/stdout until EOF. PTY, `Exec` and
+//! LSP requests are handed to a [`PtyManager`], [`ExecManager`] and
+//! [`LspManager`], whose output frames arrive on
+//! a bounded channel drained by a forwarder thread — the only other
+//! writer to stdout, under the same lock as the synchronous replies — so
+//! interactive output streams as it happens and a slow client exercises
+//! the PTY backpressure chain instead of unbounded buffering. EOF on
+//! stdin (the SSH session going away) shuts every session down and waits
+//! (bounded) for their terminal frames to flush before exiting, so no
+//! child is orphaned.
 //!
-//! With `--root`, both managers and the stateless fallback restrict
-//! client paths to the configured roots (issue #102; see
-//! [`kestrel_remote::roots`]). Diagnostics go to stderr — stdout is the
-//! wire. Usage/configuration errors exit 2 before anything is served.
+//! Filesystem and search requests go to a [`DaemonFs`] rooted at the
+//! `--root` paths (repeatable; the current directory when none is
+//! given): every `Fs*`/`Search` path is confined to those roots, and a
+//! request whose capability the `Hello` handshake did not negotiate is
+//! refused with `Forbidden`. Watch events and search hits stream over
+//! the same bounded channel as PTY output.
+//!
+//! Root restriction (issue #102): with `--root`, the same roots also
+//! confine `Exec`/`PtyOpen` cwds (inside their managers) and
+//! `LspSpawn` cwd (gated in the loop below) — a cwd outside every root
+//! ends the request with `Forbidden` and spawns nothing. Without
+//! `--root`, process cwds stay unrestricted (the startup warning says
+//! so) while `Fs`/`Search` keep the current-directory confinement
+//! above. Diagnostics go to stderr — stdout is the wire.
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{channel, sync_channel};
@@ -25,10 +36,13 @@ use std::time::Duration;
 
 use kestrel_remote::cli::{parse_args, CliMode, HELP, USAGE};
 use kestrel_remote::exec::ExecManager;
+use kestrel_remote::lsp::LspManager;
 use kestrel_remote::pty::PtyManager;
 use kestrel_remote::roots::RootSet;
-use kestrel_remote::{handle_with_roots, VERSION};
-use kestrel_remote_proto::{decode, encode, try_encode, ErrorCode, Request, Response};
+use kestrel_remote::{forbidden_response, handle_with_roots, DaemonFs, VERSION};
+use kestrel_remote_proto::{
+    decode, encode, try_encode, Capabilities, Capability, ErrorCode, Request, Response,
+};
 
 /// Frames the PTY output channel holds before session threads block
 /// (backpressure; see `pty` module docs).
@@ -87,10 +101,15 @@ fn main() {
 }
 
 /// Serves framed requests on stdin/stdout until EOF, a framing error, or
-/// a stdout write failure; then terminates every PTY session and exits.
-/// `roots` restricts client paths (see the module docs); `None` is the
-/// legacy unrestricted mode.
+/// a stdout write failure; then terminates every session and exits.
+/// `roots` restricts process cwds and `Fs`/`Search` paths (see the
+/// module docs); `None` leaves cwds unrestricted and confines
+/// `Fs`/`Search` to the working directory.
 fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
+    let fs_roots = match &roots {
+        Some(set) => set.roots().to_vec(),
+        None => vec![std::env::current_dir()?],
+    };
     match &roots {
         Some(set) => {
             let dirs: Vec<String> = set
@@ -103,10 +122,12 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
         None => {
             eprintln!(
                 "kestrel-remote: warning: no --root configured; \
-                 Exec/Fs paths are unrestricted (runs as the SSH user)"
+                 Exec/Pty/LSP cwds are unrestricted, Fs/Search confined to {}",
+                fs_roots[0].display()
             );
         }
     }
+    let fs = Arc::new(DaemonFs::new(fs_roots)?);
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let (pty_tx, pty_rx) = sync_channel::<Response>(PTY_OUTPUT_QUEUE_CAPACITY);
     let (done_tx, done_rx) = channel::<()>();
@@ -129,12 +150,19 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
     };
     let manager = match &roots {
         Some(set) => PtyManager::with_config_and_roots(
-            pty_tx,
+            pty_tx.clone(),
             kestrel_remote::pty::PtyConfig::default(),
             Arc::clone(set),
         ),
-        None => PtyManager::new(pty_tx),
+        None => PtyManager::new(pty_tx.clone()),
     };
+    // Language-server sessions share the same bounded output channel
+    // and forwarder thread: their frames multiplex by id exactly like
+    // PTY frames.
+    let lsp_manager = LspManager::new(pty_tx.clone());
+    // Capabilities the Hello handshake negotiated for this session;
+    // empty until a Pong is sent, so pre-Hello Fs/Search is refused.
+    let mut negotiated = Capabilities::empty();
 
     let mut stdin = io::stdin().lock();
     let mut buf = Vec::new();
@@ -154,14 +182,64 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                             if let Request::Cancel { target, .. } = &req {
                                 manager.cancel(*target);
                                 exec.kill(*target);
+                                lsp_manager.cancel(*target);
                             }
                             if manager.handle(&req) || exec.handle(&req) {
                                 continue;
                             }
+                            // #102 for LSP: the one cwd-bearing request
+                            // no manager constructor takes roots for.
+                            // A forbidden cwd must not reach LspManager.
+                            let root_forbidden = match &roots {
+                                Some(set) if matches!(req, Request::LspSpawn { .. }) => {
+                                    forbidden_response(&req, set)
+                                }
+                                _ => None,
+                            };
+                            if root_forbidden.is_none() && lsp_manager.handle(&req) {
+                                continue;
+                            }
+                            // Fs/Search requests need their capability
+                            // negotiated; DaemonFs otherwise owns them
+                            // (its Cancel handling cancels, then falls
+                            // through so the Ack below still goes out).
+                            let fs_capability = req.required_capability().filter(|capability| {
+                                matches!(
+                                    capability,
+                                    Capability::FsRead
+                                        | Capability::FsWrite
+                                        | Capability::FsWatch
+                                        | Capability::Search
+                                )
+                            });
+                            let permitted = fs_capability
+                                .is_none_or(|capability| capability.enabled_in(&negotiated));
+                            if root_forbidden.is_none() && permitted && fs.handle(&req, &pty_tx) {
+                                continue;
+                            }
+                            let replies = if let Some(resp) = root_forbidden {
+                                vec![resp]
+                            } else {
+                                match fs_capability {
+                                    Some(capability) if !permitted => vec![Response::Error {
+                                        id: req.id(),
+                                        code: ErrorCode::Forbidden,
+                                        message: format!(
+                                            "{capability:?} capability was not negotiated in the Hello handshake"
+                                        ),
+                                    }],
+                                    _ => handle_with_roots(&req, roots.as_deref()),
+                                }
+                            };
+                            for resp in &replies {
+                                if let Response::Pong { capabilities, .. } = resp {
+                                    negotiated = *capabilities;
+                                }
+                            }
                             let mut out = stdout.lock().unwrap();
                             let mut write_failed = false;
-                            for resp in handle_with_roots(&req, roots.as_deref()) {
-                                if out.write_all(&frame_response(&resp)).is_err() {
+                            for resp in &replies {
+                                if out.write_all(&frame_response(resp)).is_err() {
                                     write_failed = true;
                                     break;
                                 }
@@ -191,10 +269,17 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
     // Stop every session, then wait (bounded) for the forwarder to flush
     // their terminal frames: the forwarder ends once every sender — the
     // manager's (dropped here) and each session thread's — is gone.
+    fs.shutdown(&pty_tx);
     manager.shutdown();
     exec.shutdown();
     drop(manager);
+    lsp_manager.shutdown();
+    drop(lsp_manager);
     drop(exec);
+    drop(fs);
+    // The forwarder ends only once every sender is gone; this loop's
+    // own handle must go too, or shutdown always burns the full grace.
+    drop(pty_tx);
     let _ = done_rx.recv_timeout(SHUTDOWN_GRACE);
     Ok(())
 }

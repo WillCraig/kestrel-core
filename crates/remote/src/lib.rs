@@ -8,10 +8,14 @@
 pub mod cli;
 pub mod client;
 pub mod exec;
+pub mod fs;
+pub mod lsp;
 pub mod pty;
 pub mod roots;
 
 pub use exec::ExecManager;
+pub use fs::{in_process_link, DaemonFs, LinkError, PipeLink, RemoteFs, RemoteLink};
+pub use lsp::{LspConfig, LspError, LspManager};
 pub use pty::{OutputBatcher, PtyConfig, PtyError, PtyManager};
 pub use roots::{ForbiddenPath, RootError, RootSet};
 
@@ -32,11 +36,12 @@ pub fn handle(req: &Request) -> Vec<Response> {
 /// Scaffold: the `Hello` handshake is implemented (protocol negotiation
 /// and capability intersection); every other operation answers
 /// `NotImplemented` until its daemon issue lands. `Cancel` is acked
-/// (no in-flight table exists yet to abort from). PTY and `Exec`
-/// requests are the exception: the binary intercepts them for
-/// [`pty::PtyManager`] and [`exec::ExecManager`] (stateful streaming)
-/// before this stateless fallback, so they never reach the
-/// `NotImplemented` arm below in the running daemon.
+/// (no in-flight table exists yet to abort from). PTY, `Exec`, LSP and
+/// `Fs*`/`Search` requests are the exception: the binary intercepts
+/// them for [`pty::PtyManager`], [`exec::ExecManager`],
+/// [`lsp::LspManager`] and [`fs::DaemonFs`] (issues #76/#48/#42/#49,
+/// stateful streaming) before this stateless fallback, so they never
+/// reach the `NotImplemented` arm below in the running daemon.
 ///
 /// Root restriction (issue #102): when `roots` is `Some`, the path a
 /// request would touch — `FsRead`/`FsWrite`/`FsList`/`FsStat`/`FsWatch`
@@ -44,17 +49,15 @@ pub fn handle(req: &Request) -> Vec<Response> {
 /// `LspSpawn` — is resolved by [`RootSet::resolve`] first (a missing
 /// cwd is the first root and always passes). A path outside every root
 /// answers terminal [`ErrorCode::Forbidden`] immediately; an inside
-/// path falls through to the arms above, so e.g. an allowed `FsRead`
-/// still answers `NotImplemented` until #49 lands the handlers — the
-/// containment boundary is established here, once, for every handler.
+/// path falls through to the arms below. In the running daemon the
+/// managers/`DaemonFs` enforce the same roots on their own paths (and
+/// `DaemonFs` confines `Fs`/`Search` to its roots even with no
+/// `--root`, defaulting to the working directory), so this gate is
+/// the contract for direct callers of this fallback.
 pub fn handle_with_roots(req: &Request, roots: Option<&RootSet>) -> Vec<Response> {
     if let Some(roots) = roots {
-        if let Some(forbidden) = gated_path_forbidden(req, roots) {
-            return vec![Response::Error {
-                id: req.id(),
-                code: ErrorCode::Forbidden,
-                message: forbidden.to_string(),
-            }];
+        if let Some(resp) = forbidden_response(req, roots) {
+            return vec![resp];
         }
     }
     match req {
@@ -96,6 +99,21 @@ pub fn handle_with_roots(req: &Request, roots: Option<&RootSet>) -> Vec<Response
             message: "not implemented yet".to_string(),
         }],
     }
+}
+
+/// The terminal [`ErrorCode::Forbidden`] response for `req` when the
+/// path it would touch resolves outside `roots` (see
+/// [`handle_with_roots`]), or `None` when the request may proceed.
+/// The daemon binary uses this to gate `LspSpawn` cwds, which no
+/// manager constructor takes roots for; `Exec`/`PtyOpen` cwds are
+/// gated by their managers and `Fs`/`Search` by `DaemonFs` itself.
+#[must_use]
+pub fn forbidden_response(req: &Request, roots: &RootSet) -> Option<Response> {
+    gated_path_forbidden(req, roots).map(|forbidden| Response::Error {
+        id: req.id(),
+        code: ErrorCode::Forbidden,
+        message: forbidden.to_string(),
+    })
 }
 
 /// The root-containment check for one request: `Some(forbidden)` when

@@ -13,6 +13,17 @@ path = "src/main.rs"
 
 [dependencies]
 kestrel-remote-proto = { path = "../remote-proto" }
+# Remote filesystem (src/fs.rs, issue #49): the client implements the
+# project Fs trait, so it depends on kestrel-project; host-side search
+# reuses the kestrel-search project engine instead of a second walker.
+kestrel-project = { path = "../project" }
+kestrel-search = { path = "../search" }
+# Daemon file watching (src/fs.rs): cross-platform OS notifications
+# (inotify/FSEvents/ReadDirectoryChanges), the backend issue #49 names.
+# CC0-1.0 -- allowed for this one crate by a pinned exception in
+# deny.toml (see the justification there); everything it pulls in is
+# MIT/Apache-2.0.
+notify = "8"
 # PTY sessions for interactive terminals (src/pty.rs). MIT; the crate
 # named by issue #48 ("portable-pty (MIT) in the daemon"). Cross-platform
 # (Unix PTY + Windows ConPTY) so the daemon works on macOS and Linux hosts.
@@ -31,6 +42,12 @@ serde = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # Property tests for the exec output decoder invariant (chunked == one-shot lossy).
 proptest = { workspace = true }
+# Test-only: decode the fake LSP server's JSON-RPC in `lsp` tests and
+# drive a real `LspClient` in the end-to-end remote-LSP test
+# (`tests/lsp_e2e.rs`). Neither is a runtime dependency of the daemon.
+serde_json = { workspace = true }
+kestrel-lsp = { path = "../lsp" }
+lsp-types = { workspace = true }
 
 [lints]
 workspace = true

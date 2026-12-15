@@ -128,15 +128,14 @@ impl Daemon {
             .expect("timed out waiting for a daemon frame")
     }
 
-    /// Collects frames for `id` until its terminal frame (`Exit`/`Error`).
+    /// Collects frames for `id` until its terminal frame (protocol
+    /// terminality: `Exit`/`Error`, but also unary results like
+    /// `FsReadResult`).
     fn collect(&self, id: u64) -> Vec<Response> {
         let mut frames = Vec::new();
         loop {
             let frame = self.recv();
-            let terminal = matches!(
-                frame,
-                Response::Exit { id: seen, .. } | Response::Error { id: seen, .. } if seen == id
-            );
+            let terminal = frame.id() == id && frame.is_terminal();
             frames.push(frame);
             if terminal {
                 return frames;
@@ -346,8 +345,9 @@ fn fs_paths_outside_roots_are_forbidden_inside_pass_the_gate() {
         }
     ));
 
-    // Inside the root the gate passes; the Fs handlers themselves are
-    // issue #49, so the scaffold's NotImplemented stands there.
+    // Inside the root the gate passes and DaemonFs (#49) serves the
+    // read — relative to the first root, like every other path kind.
+    std::fs::write(proj.join("notes.txt"), "from-inside\n").unwrap();
     daemon.send(&Request::FsRead {
         id: 12,
         path: "notes.txt".to_string(),
@@ -355,14 +355,13 @@ fn fs_paths_outside_roots_are_forbidden_inside_pass_the_gate() {
         max_bytes: None,
     });
     let frames = daemon.collect(12);
-    assert!(matches!(
-        frames.last().unwrap(),
-        Response::Error {
-            id: 12,
-            code: ErrorCode::NotImplemented,
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            frames.last().unwrap(),
+            Response::FsReadResult { id: 12, data, eof: true, .. } if data == "from-inside\n"
+        ),
+        "frames: {frames:?}"
+    );
 
     assert!(daemon.finish().success());
     let _ = std::fs::remove_dir_all(&base);
@@ -399,6 +398,40 @@ fn pty_cwd_outside_roots_is_forbidden() {
             .iter()
             .any(|f| matches!(f, Response::PtyOpened { .. })),
         "forbidden PTY must not open: {frames:?}"
+    );
+    assert!(daemon.finish().success());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn lsp_cwd_outside_roots_is_forbidden_before_spawn() {
+    let (base, proj, _shared, outside) = fixture("lsp");
+    let mut daemon = Daemon::start(&root_args(&[&proj]));
+
+    daemon.send(&Request::LspSpawn {
+        id: 30,
+        program: "/bin/sh".to_string(),
+        args: vec![],
+        cwd: Some(outside.to_str().unwrap().to_string()),
+        env: vec![],
+    });
+    let frames = daemon.collect(30);
+    assert!(
+        matches!(
+            frames.last().unwrap(),
+            Response::Error {
+                id: 30,
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ),
+        "frames: {frames:?}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(f, Response::LspSpawned { .. })),
+        "forbidden LSP spawn must not start: {frames:?}"
     );
     assert!(daemon.finish().success());
     let _ = std::fs::remove_dir_all(&base);

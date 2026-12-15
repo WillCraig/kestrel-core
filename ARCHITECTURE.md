@@ -10,7 +10,7 @@ over a C ABI.
 1. **Speed first.** Every feature ships with a budget and a benchmark.
 2. **Real development on an iPad.** Edit locally; build, run, test and host language servers on a
    remote Mac or Linux box through `kestrel-remote`.
-3. **Seven languages at launch:** Swift, Blood, Rust, C++, C, Python, TypeScript.
+3. **Seven languages at launch, plus Java:** Swift, Blood, Rust, C++, C, Python, TypeScript, and Java (added for Will's Gradle-based Advent of Code repo, issue #103).
 4. **Git built in:** status, diff gutter, stage, commit, branch, push/pull (SSH and HTTPS).
 5. **Keyboard-first** with hardware keyboard support and an optional Vim mode; touch and Pencil friendly.
 6. **MIT, App Store-shippable.** See LICENSING.md.
@@ -212,6 +212,36 @@ file leaves the old settings in place, reporting the effective keys that changed
 `Settings::json_schema()` emits the JSON Schema editors use to complete a
 settings file.
 
+### Command palette and default keymaps (`kestrel-commands`)
+
+The shipped keymaps are data, not code: `assets/keymaps/default.json` (Mac
+conventions for iPad hardware keyboards) and `assets/keymaps/vim.json` are
+embedded with `include_str!` and loaded by `Keymap::with_defaults` /
+`with_defaults_and_vim`, so the bindings the tests exercise are byte-for-byte
+the bindings that ship. The default keymap covers every built-in command in
+`CommandRegistry::with_defaults` with no conflicts (pinned by
+`crates/commands/tests/default_keymaps.rs`); user keymaps layer on top via
+the existing `Layer::User` / negative-entry machinery. Raw text input
+(typing, cut/copy/paste) intentionally has no keymap command — UIKit and the
+Vim engine own those keys.
+
+The Vim layer binds only the mode-exit keys (`escape`, `ctrl-[` →
+`vim.toNormalMode`) under the `vim-*` contexts (`vim-normal`,
+`vim-insert`, `vim-visual`, `vim-visual-line`, `vim-visual-block`,
+`vim-replace`). Plain Vim keys stay with the `kestrel-vim` engine because
+counts and operator-pending sequences cannot be expressed as fixed chords.
+Command chords remain live in every mode because the shell reports `editor`
+alongside the active `vim-*` context; `vim.toggleMode` (`cmd-k cmd-v`) is
+bound in the default layer so Vim can be switched on and off the same way.
+
+`CommandPalette` ranks by `fuzzy_score + boost`: the shared `kestrel-search`
+matcher over title/id/category/description (smart-case, with highlight
+indices into the winning field), plus a recency bonus decaying with last-use
+age and a capped per-use frequency bonus. Usage history round-trips through
+serde `UsageRecord`s for persistence across launches.
+`discoverability_entries` exports every registered command's effective
+binding (category/title sorted, Mac glyphs via `display_sequence`) for the
+shell's Cmd-hold overlay.
 ### Completion contract (`kestrel-lsp::completion`)
 
 `CompletionSession` owns one popup's worth of state (issue #38):
@@ -471,7 +501,7 @@ a host running **`kestrel-remote`** (macOS or Linux).
   `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures
   and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
-  `--root` restricts `Exec`/`PtyOpen` cwd and `Fs`/`Search` paths to configured roots (issue #102;
+  `--root` restricts `Exec`/`PtyOpen`/`LspSpawn` cwd and `Fs`/`Search` paths to configured roots (issue #102;
   see the runner runbook below).
 - **PTY sessions (`crates/remote/src/pty.rs`):** `PtyOpen` allocates a real PTY (portable-pty, MIT)
   and spawns the command — the user's shell when `command` is `None` — with the request's `cwd`/`env`
@@ -549,9 +579,10 @@ there is no systemd/launchd unit and no listening port to manage.
      root; a missing cwd means the first root.
    - An absolute (or escaping `..`) path outside **every** root is refused with a terminal
      `Error { code: forbidden }` and nothing is spawned, opened, read or written.
-   - With no `--root` at all the daemon keeps its legacy unrestricted mode and prints a
-     stderr warning at startup — fine on a single-user box over SSH, but pass `--root`s for
-     any host you share.
+   - With no `--root` at all, process cwds (`Exec`/`PtyOpen`/`LspSpawn`) are unrestricted
+     and `Fs`/`Search` are confined to the daemon's working directory (the #49 default);
+     the daemon prints a stderr warning saying so. Fine on a single-user box over SSH, but
+     pass `--root`s for any host you share — they then confine every path kind above.
 
    Containment is a routing boundary, not a sandbox: `Exec` program/arguments are arbitrary
    and run as the SSH user (that is the point of a build runner), so the check stops a
@@ -559,6 +590,60 @@ there is no systemd/launchd unit and no listening port to manage.
    Startup prints the effective roots (or the no-root warning) on stderr, and
    `kestrel-remote --help` documents the flags and exit codes (`0` ok/help/version,
    `2` usage/configuration, `1` runtime failure).
+
+### Remote filesystem, watch and search (`kestrel-remote::fs`, issue #49)
+
+- **Daemon (`DaemonFs`):** answers `FsRead`/`FsWrite`/`FsList`/`FsStat`, watches and
+  `Search` over protocol v1. The binary takes repeatable `--root <path>` flags (default:
+  the current directory). Every client path is resolved against those canonical roots —
+  containment is decided on the canonical form of the longest existing ancestor, so
+  symlink escapes are refused (`Forbidden`) while alias prefixes (`/var` → `/private/var`)
+  still resolve; the lexical form is returned so paths round-trip through the client.
+  `Fs*`/`Search` requests whose capability the `Hello` handshake did not negotiate are
+  refused `Forbidden` before dispatch. `Cancel` ends a watch (terminal `Cancelled`) or
+  cancels a search; the `Ack` still goes out under Cancel's own id.
+- **Watching:** one `notify` watcher per subscription (inotify/FSEvents/…). Events are
+  translated to `Created`/`Modified`/`Removed`/`Renamed` (a rename crossing the watched
+  tree degrades to `Removed`/`Created`), access noise and the daemon's own atomic-save
+  temp files are dropped, and events stream over the same bounded channel as PTY output.
+  The watched path must exist at registration. Protocol v1 has no watch ack, so the
+  client's `watch()` confirms registration with one barrier `FsStat` round trip on the
+  same ordered channel before returning.
+- **Search:** delegated to the `kestrel-search` engine on the host (literal/regex, case,
+  one glob, result cap); hits stream as `SearchResult` frames from a worker thread and
+  the stream ends with exactly one `Exit` or `Error`.
+- **Client (`RemoteFs`):** implements `kestrel-project::fs::Fs` over a blocking
+  `RemoteLink`; `PipeLink` demultiplexes one inbound stream by request id (the trait's
+  futures are runtime-agnostic, so the transport must be blocking — the SSH client will
+  bridge its async channel accordingly). `in_process_link` wires a `DaemonFs` to a
+  `PipeLink` over in-memory pipes for embedding/tests; the binary test
+  (`daemon_stdio_fs.rs`) drives the same client over real stdio pipes.
+- **Protocol-v1 limits (gaps):** contents are text (non-UTF-8 fails with `InvalidData`);
+  there are no `create_dir_all`/`rename`/`remove` messages, so those `Fs` methods return
+  `Other` rather than pretending — they need a future protocol major (new variants are
+  not additive within a major). `FsStat` does not follow symlinks; `RemoteFs::metadata`
+  bridges that with one list probe to honour the trait's followed-symlinks contract.
+### Language servers over the remote protocol (`kestrel-remote::lsp`, `kestrel-lsp::remote`)
+
+- **Daemon (`LspManager`):** `LspSpawn` starts the server process on the host (`LspSpawned`, or a
+  terminal `Error`); its stdout streams back as `LspData` frames per read (no batching window —
+  every hover pays no coalescing delay) and the stream ends with exactly one `Exit` (signal deaths
+  as `128 + signo`) or `Error{cancelled}` for `Cancel`. `LspClose`/shutdown closes the server's
+  stdin first and escalates to kill after a grace period. Every hop is a bounded queue, so a slow
+  client backpressures the server itself; server stderr is drained and discarded (protocol v1 has
+  no channel for it). The daemon never parses the LSP inside the pipe.
+- **Client (`RemoteLspTransport`):** an `AsyncRead` + `AsyncWrite` byte pipe over the
+  `RemoteLspChannel` seam (per-session demux adapter in production, in-memory in tests), so
+  `kestrel-lsp`'s `LspClient` runs unchanged over a remote server. `connect` performs the
+  `LspSpawn`/`LspSpawned` handshake; a pump task moves `LspData` both ways; dropping the transport
+  drains queued writes, then sends `LspClose`. Because protocol v1 `LspData` is a JSON string, the
+  writer holds incomplete UTF-8 characters across chunks (`Utf8ChunkEncoder`) instead of mangling
+  split characters.
+- **Path/URI mapping (`UriMapping`):** optional, inside the transport. Outbound frames are
+  re-framed with URIs under the client root rewritten to the remote root (and `rootPath` paths),
+  inbound frames rewritten back, so the editor keeps its own view of the workspace while the server
+  operates on host paths. Malformed frames pass through
+  untouched (fail-open); with no mapping configured the pipe is byte-transparent.
 
 ## Language support matrix
 
@@ -571,6 +656,7 @@ there is no systemd/launchd unit and no listening port to manage.
 | C | tree-sitter-c 0.24 (MIT) — wired, hand-written query | clangd | make / custom |
 | Python | tree-sitter-python 0.25 (MIT) — wired, hand-written query | pyright or basedpyright / pylsp | `python` / `pytest` |
 | TypeScript | tree-sitter-typescript 0.23 (MIT) — wired for `.ts` and TSX (`.tsx`) with hand-written queries | typescript-language-server | `node` / `bun` / `npm run` |
+| Java | tree-sitter-java 0.23 (MIT) — wired, hand-written query | Eclipse JDT LS (`jdtls`) | Gradle (`./gradlew build/run/test`) |
 
 Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
 an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
@@ -646,6 +732,21 @@ text exactly); regions it cannot resync within the lookahead go to imara-diff's 
 algorithm. This keeps the per-keystroke path free of whole-file hashing/interning: a
 100k-line file with 100 scattered edits diffs in well under the 5 ms budget, and
 `LineDiffer::rediff` reuses hunks outside the edited line window entirely.
+
+## Staging (`kestrel-git::stage`)
+
+`Repository::stage_file(s)` / `unstage_file(s)` move whole files between the worktree,
+index and HEAD, and `stage_hunk(s)` / `unstage_hunk(s)` / `discard_hunk(s)` splice
+individual `diff` hunks between the index, HEAD and worktree texts. Index writes go
+through `gix::index::File::write` — the `index.lock` lock file atomically renamed over
+`.git/index` — so a crash cannot leave a truncated index; callers serialize staging
+operations on the background executor (the lock is held only for the write, like git).
+Updated entries carry zeroed stat data (safe: readers re-hash on stat mismatch; wrong stat
+data alongside changed content could look racily clean). No `.gitattributes` filters or
+line-ending conversion are applied — blobs are the exact worktree bytes, which matches an
+editor that loads/saves files itself. Hunk splicing is line-range based and validated
+(bounds/order/overlap); discarding hunks rewrites the worktree file, never the index, and
+requires an explicit confirmation flag because the reverted edits exist nowhere in git.
 
 ### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
 
