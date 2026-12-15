@@ -1,0 +1,1424 @@
+//! Language-server registry: how to launch and configure the right
+//! server per language on a remote host.
+//!
+//! Kestrel never spawns language servers on the iPad; they run on the
+//! remote host behind `kestrel-remote`. This module is the single place
+//! that knows, per launch language ([`Language`]):
+//!
+//! * which executable(s) to run — preferred candidate first, with
+//!   fallbacks (e.g. `basedpyright-langserver`, then
+//!   `pyright-langserver`);
+//! * the default arguments each server needs (notably `--stdio`);
+//! * which project-root markers identify the workspace root;
+//! * the `initializationOptions` to send at `initialize` time;
+//! * the `workspace/configuration` section the server's settings live
+//!   under, so [`crate::workspace_configuration_response`] can resolve
+//!   them from `kestrel-settings`.
+//!
+//! [`ServerRegistry::builtin`] covers all seven launch languages. Blood
+//! is the reserved TBD slot: its compiler is not public yet, so its
+//! definition is [`ServerAvailability::AwaitingUpstream`] and building a
+//! launch plan for it returns `None`.
+//!
+//! Settings come from `kestrel-settings`: callers pass
+//! `Settings::for_language(..)` (or `None` for defaults) to
+//! [`ServerDefinition::build_launch`]. A configured command replaces
+//! the candidates and takes the configured arguments verbatim; with no
+//! command override the default arguments run first and configured
+//! extra arguments are appended. `enabled: false` yields no launch
+//! plan at all.
+//!
+//! Root detection ([`find_root`]) walks from the file's directory
+//! towards the filesystem root and returns the nearest directory
+//! containing a language marker file; failing that, the nearest
+//! `.git` ancestor; failing that, the starting directory itself
+//! (single-file mode). The existence probe is injected so the same
+//! walk works against the local filesystem today and the remote
+//! host's filesystem later.
+//!
+//! Server health is modelled by [`ServerHealthTracker`]: an
+//! intentional exit stops the server, a crash schedules a restart
+//! with exponential backoff, and after [`RestartPolicy::max_restarts`]
+//! crashes inside the policy window the tracker gives up instead of
+//! crash-looping a remote process. A run that stayed up for at least
+//! [`RestartPolicy::stable_after`] earns a fresh restart budget.
+//!
+//! ```
+//! use std::path::Path;
+//!
+//! use kestrel_lsp::registry::ServerRegistry;
+//! use kestrel_settings::Settings;
+//! use kestrel_syntax::Language;
+//!
+//! let registry = ServerRegistry::builtin();
+//! let definition = registry.for_language(Language::Rust).unwrap();
+//! assert_eq!(definition.command_candidates, ["rust-analyzer"]);
+//!
+//! // Settings flow through per language; nothing is configured here.
+//! let settings = Settings::default();
+//! let plan = definition
+//!     .build_launch(Some(&settings.for_language("rust")), Some(Path::new("/ws")))
+//!     .unwrap();
+//! assert_eq!(plan.command, "rust-analyzer");
+//! assert_eq!(plan.root_path.as_deref(), Some(Path::new("/ws")));
+//! ```
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use kestrel_settings::EffectiveLanguageSettings;
+use kestrel_syntax::Language;
+use serde_json::{json, Value};
+
+/// Marker checked when no language marker matches: the nearest version
+/// -control root is the best available workspace-root guess.
+const VCS_MARKER: &str = ".git";
+
+/// Root markers shared by C and C++ (both are served by `clangd`).
+const CLANGD_ROOT_MARKERS: &[&str] = &[
+    "compile_commands.json",
+    "CMakeLists.txt",
+    "Makefile",
+    "meson.build",
+];
+
+/// Whether a language server exists yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServerAvailability {
+    /// A server is defined and can be launched.
+    Ready,
+    /// No upstream server exists yet (the Blood TBD slot).
+    AwaitingUpstream,
+}
+
+/// How to launch and configure the language server for one language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerDefinition {
+    /// Stable identifier, e.g. `"rust-analyzer"` or `"clangd"`. C and
+    /// C++ intentionally share the `"clangd"` id.
+    pub id: &'static str,
+    /// The launch language this definition serves.
+    pub language: Language,
+    /// LSP `languageId`s for documents of this language, in preference
+    /// order. TypeScript lists `"typescriptreact"` second; `.tsx`
+    /// files resolve to it via [`ServerDefinition::language_id_for_path`].
+    pub language_ids: &'static [&'static str],
+    /// Executables to try, preferred first. Empty only for
+    /// [`ServerAvailability::AwaitingUpstream`] definitions.
+    pub command_candidates: &'static [&'static str],
+    /// Arguments passed when no command is configured in settings.
+    pub default_args: &'static [&'static str],
+    /// File or directory names that mark a workspace root for this
+    /// language (searched nearest-first, see [`find_root`]).
+    pub root_markers: &'static [&'static str],
+    /// JSON text for `initializationOptions`; empty means `null`.
+    pub initialization_options_json: &'static str,
+    /// Top-level key under which this server's
+    /// `workspace/configuration` settings live in the document handed
+    /// to [`crate::workspace_configuration_response`].
+    pub configuration_section: &'static str,
+    /// Whether a server exists for this language yet.
+    pub availability: ServerAvailability,
+}
+
+impl ServerDefinition {
+    /// Whether a launch plan can be built for this definition.
+    pub fn is_available(&self) -> bool {
+        self.availability == ServerAvailability::Ready && !self.command_candidates.is_empty()
+    }
+
+    /// The `initializationOptions` value to send at `initialize` time
+    /// (`null` when the server takes none).
+    ///
+    /// ```
+    /// use kestrel_lsp::registry::ServerRegistry;
+    /// use kestrel_syntax::Language;
+    ///
+    /// let registry = ServerRegistry::builtin();
+    /// let root = registry.for_language(Language::Rust).unwrap();
+    /// assert!(root.initialization_options().is_null());
+    /// let clangd = registry.for_language(Language::Cpp).unwrap();
+    /// assert_eq!(clangd.initialization_options()["clangdFileStatus"], true);
+    /// ```
+    pub fn initialization_options(&self) -> Value {
+        if self.initialization_options_json.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(self.initialization_options_json).unwrap_or(Value::Null)
+        }
+    }
+
+    /// The LSP `languageId` for `path`, when the path's extension is a
+    /// file of this definition's language (e.g. `".tsx"` maps to
+    /// `"typescriptreact"`).
+    pub fn language_id_for_path(&self, path: &Path) -> Option<&'static str> {
+        match Language::from_path(path) {
+            Some(language) if language == self.language => {
+                let is_tsx = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tsx"));
+                if is_tsx && self.language_ids.contains(&"typescriptreact") {
+                    return Some("typescriptreact");
+                }
+                self.language_ids.first().copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// The workspace root for a file under `start_dir`, using this
+    /// definition's markers (see [`find_root`]).
+    pub fn detect_root(&self, start_dir: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+        find_root(start_dir, self.root_markers, exists)
+    }
+
+    /// The `workspace/configuration` document for this server:
+    /// `{ "<configuration_section>": { ...defaults..., ...extra... } }`.
+    ///
+    /// `extra` may be the whole configuration document (its
+    /// `<configuration_section>` object is picked out) or the section
+    /// value itself. Objects merge key by key with `extra` winning;
+    /// a non-object `extra` section replaces the defaults wholesale.
+    ///
+    /// ```
+    /// use kestrel_lsp::registry::ServerRegistry;
+    /// use kestrel_syntax::Language;
+    /// use serde_json::json;
+    ///
+    /// let registry = ServerRegistry::builtin();
+    /// let ra = registry.for_language(Language::Rust).unwrap();
+    /// let config = ra.configuration(&json!({ "rust-analyzer": { "check": { "command": "clippy" } } }));
+    /// assert_eq!(config["rust-analyzer"]["check"]["command"], "clippy");
+    /// ```
+    pub fn configuration(&self, extra: &Value) -> Value {
+        let section_extra = extra.get(self.configuration_section).unwrap_or(extra);
+        let merged = merge_json(&json!({}), section_extra);
+        json!({ self.configuration_section: merged })
+    }
+
+    /// Builds the launch plan, honouring `effective` settings (the
+    /// result of `Settings::for_language(..)`, or `None` for pure
+    /// defaults).
+    ///
+    /// Returns `None` when the server is unavailable (Blood) or
+    /// settings disable language servers for this language.
+    pub fn build_launch(
+        &self,
+        effective: Option<&EffectiveLanguageSettings>,
+        root: Option<&Path>,
+    ) -> Option<LaunchPlan> {
+        self.build_launch_inner(effective, root, &Value::Null, None)
+    }
+
+    /// Like [`ServerDefinition::build_launch`], but `probe` decides
+    /// which candidate executable to prefer: the first candidate the
+    /// probe accepts wins. When the probe rejects every candidate the
+    /// preferred candidate is still used, so the eventual spawn error
+    /// names the expected binary on the remote host — unless settings
+    /// configure a command, which always wins over probing.
+    pub fn build_launch_with_probe(
+        &self,
+        effective: Option<&EffectiveLanguageSettings>,
+        root: Option<&Path>,
+        probe: &dyn Fn(&str) -> bool,
+    ) -> Option<LaunchPlan> {
+        self.build_launch_inner(effective, root, &Value::Null, Some(probe))
+    }
+
+    /// Like [`ServerDefinition::build_launch`], with extra
+    /// `workspace/configuration` values merged into the plan's
+    /// configuration document (see [`ServerDefinition::configuration`]).
+    pub fn build_launch_with_configuration(
+        &self,
+        effective: Option<&EffectiveLanguageSettings>,
+        root: Option<&Path>,
+        configuration_extra: &Value,
+    ) -> Option<LaunchPlan> {
+        self.build_launch_inner(effective, root, configuration_extra, None)
+    }
+
+    fn build_launch_inner(
+        &self,
+        effective: Option<&EffectiveLanguageSettings>,
+        root: Option<&Path>,
+        configuration_extra: &Value,
+        probe: Option<&dyn Fn(&str) -> bool>,
+    ) -> Option<LaunchPlan> {
+        if !self.is_available() {
+            return None;
+        }
+        if effective.is_some_and(|e| !e.lsp_enabled) {
+            return None;
+        }
+        let configured_command = effective
+            .and_then(|e| e.lsp_command.as_deref())
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let (command, args) = match configured_command {
+            // A configured command takes its configured arguments
+            // verbatim: the user owns the whole invocation.
+            Some(command) => (
+                command.to_string(),
+                effective.map_or_else(Vec::new, |e| e.lsp_args.clone()),
+            ),
+            None => {
+                let command = match probe {
+                    Some(probe) => self
+                        .command_candidates
+                        .iter()
+                        .find(|candidate| probe(candidate))
+                        .copied()
+                        .unwrap_or(self.command_candidates[0]),
+                    None => self.command_candidates[0],
+                }
+                .to_string();
+                let mut args: Vec<String> =
+                    self.default_args.iter().map(|a| (*a).to_string()).collect();
+                if let Some(e) = effective {
+                    args.extend(e.lsp_args.iter().cloned());
+                }
+                (command, args)
+            }
+        };
+        Some(LaunchPlan {
+            server_id: self.id.to_string(),
+            language: self.language,
+            command,
+            args,
+            root_path: root.map(Path::to_path_buf),
+            initialization_options: self.initialization_options(),
+            configuration: self.configuration(configuration_extra),
+            language_ids: self.language_ids.iter().map(|s| (*s).to_string()).collect(),
+        })
+    }
+}
+
+/// Everything needed to spawn one language server on a remote host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchPlan {
+    /// [`ServerDefinition::id`] of the chosen definition.
+    pub server_id: String,
+    /// Language the server will serve.
+    pub language: Language,
+    /// Executable to run on the remote host.
+    pub command: String,
+    /// Arguments for [`LaunchPlan::command`].
+    pub args: Vec<String>,
+    /// Workspace root, when one was detected; `None` for single-file
+    /// mode (the server gets no workspace folder).
+    pub root_path: Option<PathBuf>,
+    /// `initializationOptions` for the `initialize` request.
+    pub initialization_options: Value,
+    /// Configuration document for `workspace/configuration` replies
+    /// (see [`ServerDefinition::configuration`]).
+    pub configuration: Value,
+    /// LSP `languageId`s this server accepts.
+    pub language_ids: Vec<String>,
+}
+
+/// Deep-merges `overlay` onto `base`: two objects merge key by key
+/// (recursively), anything else replaces. `null` values in `overlay`
+/// delete the key, mirroring settings layers.
+fn merge_json(base: &Value, overlay: &Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(base_obj), Value::Object(overlay_obj)) => {
+            let mut out = base_obj.clone();
+            for (key, value) in overlay_obj {
+                if value.is_null() {
+                    out.remove(key);
+                } else if let Some(existing) = out.get(key).cloned() {
+                    out.insert(key.clone(), merge_json(&existing, value));
+                } else {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        _ => overlay.clone(),
+    }
+}
+
+/// Finds the workspace root at or above `start_dir`.
+///
+/// The nearest ancestor directory (including `start_dir` itself)
+/// containing any of `markers` wins; markers are plain file or
+/// directory *names* joined onto each ancestor. When none match, the
+/// nearest ancestor containing a `.git` entry wins. Otherwise
+/// `start_dir` itself is returned (single-file mode), so the result
+/// is always `start_dir` or one of its ancestors.
+///
+/// `exists` is injected: the local filesystem in tests and on the
+/// shell side, the remote host's filesystem when the daemon spawns
+/// the server.
+pub fn find_root(start_dir: &Path, markers: &[&str], exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    if let Some(root) = nearest_with_marker(start_dir, markers, exists) {
+        return root;
+    }
+    if let Some(root) = nearest_with_marker(start_dir, &[VCS_MARKER], exists) {
+        return root;
+    }
+    start_dir.to_path_buf()
+}
+
+/// The nearest ancestor of `start_dir` (itself included) containing
+/// any of `markers`, or `None`. A `start_dir` with no parent still
+/// checks itself.
+fn nearest_with_marker(
+    start_dir: &Path,
+    markers: &[&str],
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if markers.is_empty() {
+        return None;
+    }
+    for ancestor in start_dir.ancestors() {
+        if markers.iter().any(|m| exists(&ancestor.join(m))) {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// The registry of language-server definitions for all seven launch
+/// languages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRegistry {
+    definitions: Vec<ServerDefinition>,
+}
+
+impl ServerRegistry {
+    /// The builtin registry: sourcekit-lsp (Swift), rust-analyzer
+    /// (Rust), clangd (C and C++), basedpyright/pyright (Python),
+    /// typescript-language-server (TypeScript), and the Blood TBD slot
+    /// (awaiting upstream).
+    pub fn builtin() -> Self {
+        Self {
+            definitions: vec![
+                ServerDefinition {
+                    id: "sourcekit-lsp",
+                    language: Language::Swift,
+                    language_ids: &["swift"],
+                    command_candidates: &["sourcekit-lsp"],
+                    default_args: &[],
+                    root_markers: &["Package.swift"],
+                    initialization_options_json: "",
+                    configuration_section: "sourcekit-lsp",
+                    availability: ServerAvailability::Ready,
+                },
+                ServerDefinition {
+                    id: "blood",
+                    language: Language::Blood,
+                    // TODO: fill in once the Blood compiler ships
+                    // (blood-lang.org); until then no launch is possible.
+                    language_ids: &[],
+                    command_candidates: &[],
+                    default_args: &[],
+                    root_markers: &[],
+                    initialization_options_json: "",
+                    configuration_section: "blood",
+                    availability: ServerAvailability::AwaitingUpstream,
+                },
+                ServerDefinition {
+                    id: "rust-analyzer",
+                    language: Language::Rust,
+                    language_ids: &["rust"],
+                    command_candidates: &["rust-analyzer"],
+                    default_args: &[],
+                    root_markers: &["Cargo.toml", "rust-toolchain.toml", "rust-toolchain"],
+                    initialization_options_json: "",
+                    configuration_section: "rust-analyzer",
+                    availability: ServerAvailability::Ready,
+                },
+                ServerDefinition {
+                    id: "clangd",
+                    language: Language::Cpp,
+                    language_ids: &["cpp"],
+                    command_candidates: &["clangd"],
+                    default_args: &[],
+                    root_markers: CLANGD_ROOT_MARKERS,
+                    initialization_options_json: r#"{"clangdFileStatus":true}"#,
+                    configuration_section: "clangd",
+                    availability: ServerAvailability::Ready,
+                },
+                ServerDefinition {
+                    id: "clangd",
+                    language: Language::C,
+                    language_ids: &["c"],
+                    command_candidates: &["clangd"],
+                    default_args: &[],
+                    root_markers: CLANGD_ROOT_MARKERS,
+                    initialization_options_json: r#"{"clangdFileStatus":true}"#,
+                    configuration_section: "clangd",
+                    availability: ServerAvailability::Ready,
+                },
+                ServerDefinition {
+                    id: "basedpyright",
+                    language: Language::Python,
+                    language_ids: &["python"],
+                    command_candidates: &["basedpyright-langserver", "pyright-langserver"],
+                    default_args: &["--stdio"],
+                    root_markers: &[
+                        "pyproject.toml",
+                        "pyrightconfig.json",
+                        "setup.py",
+                        "Pipfile",
+                    ],
+                    initialization_options_json: "",
+                    configuration_section: "pyright",
+                    availability: ServerAvailability::Ready,
+                },
+                ServerDefinition {
+                    id: "typescript-language-server",
+                    language: Language::TypeScript,
+                    language_ids: &["typescript", "typescriptreact"],
+                    command_candidates: &["typescript-language-server"],
+                    default_args: &["--stdio"],
+                    root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
+                    initialization_options_json: "",
+                    configuration_section: "typescript",
+                    availability: ServerAvailability::Ready,
+                },
+            ],
+        }
+    }
+
+    /// Every definition, in [`Language::ALL`] order.
+    pub fn definitions(&self) -> &[ServerDefinition] {
+        &self.definitions
+    }
+
+    /// The definition serving `language` (Blood included, as the TBD
+    /// slot).
+    pub fn for_language(&self, language: Language) -> Option<&ServerDefinition> {
+        self.definitions.iter().find(|d| d.language == language)
+    }
+
+    /// The definition accepting LSP `language_id` (`"cpp"`, `"c"`,
+    /// `"typescriptreact"`, …).
+    pub fn for_language_id(&self, language_id: &str) -> Option<&ServerDefinition> {
+        self.definitions
+            .iter()
+            .find(|d| d.language_ids.contains(&language_id))
+    }
+
+    /// The definition for the language detected from `path`'s
+    /// extension.
+    pub fn for_path(&self, path: &Path) -> Option<&ServerDefinition> {
+        Language::from_path(path).and_then(|language| self.for_language(language))
+    }
+
+    /// The local-filesystem workspace root for `file`: the nearest
+    /// marker ancestor of the file's parent directory, falling back
+    /// to `.git`, then to the parent directory itself. A bare file
+    /// name (no parent) yields the empty path's root handling of
+    /// [`find_root`] — the current directory.
+    pub fn root_for_file(&self, file: &Path) -> PathBuf {
+        let start = file.parent().unwrap_or_else(|| Path::new(""));
+        match self.for_path(file) {
+            Some(definition) => definition.detect_root(start, &|p: &Path| p.exists()),
+            None => start.to_path_buf(),
+        }
+    }
+
+    /// Builds a launch plan for the file at `path` end to end: the
+    /// language comes from the extension, the root from marker
+    /// detection above the file's `parent()` (which must be the
+    /// directory the file lives in — pass `path.parent()` yourself
+    /// when the file is a bare name), and command/args/enabled from
+    /// `settings.for_language(..)`.
+    ///
+    /// Returns `None` for unknown extensions, Blood, and
+    /// settings-disabled languages.
+    pub fn launch_for_path(
+        &self,
+        path: &Path,
+        settings: &kestrel_settings::Settings,
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> Option<LaunchPlan> {
+        let definition = self.for_path(path)?;
+        let start_dir = path.parent().unwrap_or_else(|| Path::new(""));
+        let root = definition.detect_root(start_dir, exists);
+        let effective = settings.for_language(definition.language.name());
+        definition.build_launch(Some(&effective), Some(&root))
+    }
+}
+
+impl Default for ServerRegistry {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+/// Crash-restart policy for one language server.
+///
+/// Servers run on a remote host over SSH, so restarts are not free:
+/// the tracker bounds them to [`RestartPolicy::max_restarts`] inside
+/// [`RestartPolicy::window`], backing off exponentially from
+/// [`RestartPolicy::backoff_base`] up to
+/// [`RestartPolicy::backoff_max`]. A process that stayed up for
+/// [`RestartPolicy::stable_after`] is presumed healthy, so its exit
+/// starts from a fresh budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartPolicy {
+    /// Maximum restarts allowed inside [`RestartPolicy::window`]
+    /// before giving up. `0` means never restart.
+    pub max_restarts: u32,
+    /// Sliding window within which restarts are counted.
+    pub window: Duration,
+    /// Delay before the first restart; doubles per consecutive
+    /// restart.
+    pub backoff_base: Duration,
+    /// Upper bound for the restart delay.
+    pub backoff_max: Duration,
+    /// Uptime at or beyond which a run counts as stable and resets
+    /// the restart budget.
+    pub stable_after: Duration,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self {
+            max_restarts: 3,
+            window: Duration::from_secs(60),
+            backoff_base: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(30),
+            stable_after: Duration::from_secs(60),
+        }
+    }
+}
+
+impl RestartPolicy {
+    /// Delay before restart number `attempt + 1` (zero-based):
+    /// `backoff_base * 2^attempt`, capped at `backoff_max`. Always
+    /// `<= backoff_max`, even for a misconfigured policy with
+    /// `backoff_base > backoff_max` (the cap wins) and for huge
+    /// attempts (the multiplication saturates before capping).
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use kestrel_lsp::registry::RestartPolicy;
+    ///
+    /// let policy = RestartPolicy::default();
+    /// assert_eq!(policy.backoff_delay(0), Duration::from_secs(1));
+    /// assert_eq!(policy.backoff_delay(1), Duration::from_secs(2));
+    /// assert_eq!(policy.backoff_delay(2), Duration::from_secs(4));
+    /// assert_eq!(policy.backoff_delay(10), Duration::from_secs(30));
+    /// ```
+    pub fn backoff_delay(&self, attempt: u32) -> Duration {
+        let factor = 1u32.checked_shl(attempt.min(31)).unwrap_or(u32::MAX);
+        self.backoff_base
+            .checked_mul(factor)
+            .unwrap_or(Duration::MAX)
+            .min(self.backoff_max)
+    }
+
+    /// Whether `restarts_in_window` prior restarts still leave budget
+    /// for one more.
+    pub fn allows_restart(&self, restarts_in_window: u32) -> bool {
+        restarts_in_window < self.max_restarts
+    }
+}
+
+/// Snapshot health of one language server, as tracked by
+/// [`ServerHealthTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerHealth {
+    /// Not running (never started, or stopped intentionally).
+    Stopped,
+    /// Process launched, `initialize` not yet answered.
+    Starting,
+    /// Server is serving requests.
+    Ready,
+    /// Crashed; a restart is scheduled after `delay`.
+    Restarting {
+        /// 1-based restart number about to be attempted.
+        attempt: u32,
+        /// Wait before relaunching.
+        delay: Duration,
+    },
+    /// Crash-looping: the restart budget is exhausted.
+    Failed {
+        /// Restarts already spent inside the policy window.
+        restarts_in_window: u32,
+    },
+}
+
+/// What [`ServerHealthTracker::on_exit`] decided after a process exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartDecision {
+    /// Intentional shutdown (or the tracker stopped): do not relaunch.
+    Stop,
+    /// Relaunch after `delay`; `attempt` is the 1-based restart number.
+    Restart {
+        /// 1-based restart number being scheduled.
+        attempt: u32,
+        /// Wait before relaunching.
+        delay: Duration,
+    },
+    /// The restart budget is exhausted; surface the failure.
+    GiveUp,
+}
+
+/// Tracks one server's lifecycle and decides restarts.
+///
+/// Feed it [`ServerHealthTracker::on_starting`],
+/// [`ServerHealthTracker::on_ready`] and
+/// [`ServerHealthTracker::on_exit`] as the process moves; the clock
+/// is injected (`Instant` parameters) so behaviour is deterministic
+/// in tests.
+///
+/// ```
+/// use std::time::{Duration, Instant};
+///
+/// use kestrel_lsp::registry::{RestartDecision, RestartPolicy, ServerHealthTracker};
+///
+/// let mut tracker = ServerHealthTracker::new(RestartPolicy::default());
+/// let t0 = Instant::now();
+/// tracker.on_starting(t0);
+/// tracker.on_ready(t0 + Duration::from_millis(200));
+/// // A crash shortly after start: restart number 1 after the base delay.
+/// let decision = tracker.on_exit(t0 + Duration::from_secs(1), false);
+/// assert_eq!(
+///     decision,
+///     RestartDecision::Restart { attempt: 1, delay: Duration::from_secs(1) }
+/// );
+/// ```
+#[derive(Debug, Clone)]
+pub struct ServerHealthTracker {
+    policy: RestartPolicy,
+    health: ServerHealth,
+    restart_times: VecDeque<Instant>,
+    started_at: Option<Instant>,
+    total_restarts: u32,
+}
+
+impl ServerHealthTracker {
+    /// A tracker with `policy`, currently [`ServerHealth::Stopped`].
+    pub fn new(policy: RestartPolicy) -> Self {
+        Self {
+            policy,
+            health: ServerHealth::Stopped,
+            restart_times: VecDeque::new(),
+            started_at: None,
+            total_restarts: 0,
+        }
+    }
+
+    /// The policy this tracker enforces.
+    pub fn policy(&self) -> RestartPolicy {
+        self.policy
+    }
+
+    /// Current health snapshot.
+    pub fn health(&self) -> ServerHealth {
+        self.health
+    }
+
+    /// Total restarts scheduled over the tracker's lifetime.
+    pub fn total_restarts(&self) -> u32 {
+        self.total_restarts
+    }
+
+    /// Restarts already spent inside the policy window ending at
+    /// `now` (read-only; prunes nothing).
+    pub fn restarts_in_window(&self, now: Instant) -> u32 {
+        self.restart_times
+            .iter()
+            .filter(|t| now.duration_since(**t) < self.policy.window)
+            .count() as u32
+    }
+
+    /// The process was launched at `now`.
+    pub fn on_starting(&mut self, now: Instant) {
+        self.started_at = Some(now);
+        self.health = ServerHealth::Starting;
+    }
+
+    /// The server answered `initialize` and is serving at `now`.
+    pub fn on_ready(&mut self, now: Instant) {
+        if self.started_at.is_none() {
+            self.started_at = Some(now);
+        }
+        self.health = ServerHealth::Ready;
+    }
+
+    /// The process exited at `now`.
+    ///
+    /// * `intentional` (our own shutdown) → [`RestartDecision::Stop`].
+    /// * A run of at least [`RestartPolicy::stable_after`] resets the
+    ///   restart budget before deciding.
+    /// * Otherwise the crash counts against the window: within budget
+    ///   the decision is [`RestartDecision::Restart`] with exponential
+    ///   backoff; exhausted, [`RestartDecision::GiveUp`].
+    pub fn on_exit(&mut self, now: Instant, intentional: bool) -> RestartDecision {
+        let started_at = self.started_at.take();
+        if intentional {
+            self.health = ServerHealth::Stopped;
+            self.restart_times.clear();
+            return RestartDecision::Stop;
+        }
+        if started_at.is_some_and(|t| now.duration_since(t) >= self.policy.stable_after) {
+            self.restart_times.clear();
+        }
+        self.prune_window(now);
+        let spent = self.restart_times.len() as u32;
+        if !self.policy.allows_restart(spent) {
+            self.health = ServerHealth::Failed {
+                restarts_in_window: spent,
+            };
+            return RestartDecision::GiveUp;
+        }
+        let delay = self.policy.backoff_delay(spent);
+        let attempt = spent + 1;
+        self.restart_times.push_back(now);
+        self.total_restarts = self.total_restarts.saturating_add(1);
+        self.health = ServerHealth::Restarting { attempt, delay };
+        RestartDecision::Restart { attempt, delay }
+    }
+
+    /// Drops restart timestamps at or beyond the window ending at `now`.
+    fn prune_window(&mut self, now: Instant) {
+        while let Some(front) = self.restart_times.front() {
+            if now.duration_since(*front) >= self.policy.window {
+                self.restart_times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+impl Default for ServerHealthTracker {
+    fn default() -> Self {
+        Self::new(RestartPolicy::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn exists_from(paths: &[&str]) -> impl Fn(&Path) -> bool {
+        let set: HashSet<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        move |p: &Path| set.contains(p)
+    }
+
+    #[test]
+    fn builtin_covers_all_seven_languages_once() {
+        let registry = ServerRegistry::builtin();
+        assert_eq!(registry.definitions().len(), Language::ALL.len());
+        for language in Language::ALL {
+            let definition = registry
+                .for_language(language)
+                .unwrap_or_else(|| panic!("no definition for {}", language.name()));
+            assert_eq!(definition.language, language);
+        }
+        // Definitions follow Language::ALL order.
+        for (definition, language) in registry.definitions().iter().zip(Language::ALL) {
+            assert_eq!(definition.language, language);
+        }
+    }
+
+    #[test]
+    fn blood_is_an_unavailable_tbd_slot() {
+        let registry = ServerRegistry::builtin();
+        let blood = registry.for_language(Language::Blood).unwrap();
+        assert_eq!(blood.availability, ServerAvailability::AwaitingUpstream);
+        assert!(!blood.is_available());
+        assert!(blood.build_launch(None, Some(Path::new("/ws"))).is_none());
+        let settings = kestrel_settings::Settings::default();
+        assert!(registry
+            .launch_for_path(Path::new("/ws/main.blood"), &settings, &|_| true)
+            .is_none());
+    }
+
+    #[test]
+    fn default_commands_and_args_per_language() {
+        let registry = ServerRegistry::builtin();
+        let cases: [(Language, &str, &[&str]); 6] = [
+            (Language::Swift, "sourcekit-lsp", &[]),
+            (Language::Rust, "rust-analyzer", &[]),
+            (Language::Cpp, "clangd", &[]),
+            (Language::C, "clangd", &[]),
+            (Language::Python, "basedpyright-langserver", &["--stdio"]),
+            (
+                Language::TypeScript,
+                "typescript-language-server",
+                &["--stdio"],
+            ),
+        ];
+        for (language, command, args) in cases {
+            let definition = registry.for_language(language).unwrap();
+            let plan = definition
+                .build_launch(None, Some(Path::new("/ws")))
+                .unwrap_or_else(|| panic!("no launch plan for {}", language.name()));
+            assert_eq!(plan.command, command, "{}", language.name());
+            assert_eq!(
+                plan.args,
+                args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+                "{}",
+                language.name()
+            );
+            assert_eq!(plan.language, language);
+        }
+        // C and C++ share one server id; Python prefers basedpyright.
+        assert_eq!(
+            registry.for_language(Language::C).unwrap().id,
+            registry.for_language(Language::Cpp).unwrap().id
+        );
+        assert_eq!(
+            registry
+                .for_language(Language::Python)
+                .unwrap()
+                .command_candidates,
+            ["basedpyright-langserver", "pyright-langserver"]
+        );
+    }
+
+    #[test]
+    fn language_lookup_by_id_and_path() {
+        let registry = ServerRegistry::builtin();
+        assert_eq!(
+            registry.for_language_id("cpp").unwrap().language,
+            Language::Cpp
+        );
+        assert_eq!(registry.for_language_id("c").unwrap().language, Language::C);
+        assert_eq!(
+            registry
+                .for_language_id("typescriptreact")
+                .unwrap()
+                .language,
+            Language::TypeScript
+        );
+        assert!(registry.for_language_id("objective-c").is_none());
+        assert_eq!(
+            registry
+                .for_path(Path::new("a/b/main.rs"))
+                .unwrap()
+                .language,
+            Language::Rust
+        );
+        assert!(registry.for_path(Path::new("a/b/Makefile")).is_none());
+
+        let ts = registry.for_language(Language::TypeScript).unwrap();
+        assert_eq!(
+            ts.language_id_for_path(Path::new("src/app.ts")),
+            Some("typescript")
+        );
+        assert_eq!(
+            ts.language_id_for_path(Path::new("src/app.tsx")),
+            Some("typescriptreact")
+        );
+        assert_eq!(
+            ts.language_id_for_path(Path::new("src/app.TSX")),
+            Some("typescriptreact")
+        );
+        assert_eq!(ts.language_id_for_path(Path::new("src/main.rs")), None);
+    }
+
+    #[test]
+    fn settings_disable_and_command_override() {
+        let registry = ServerRegistry::builtin();
+        let rust = registry.for_language(Language::Rust).unwrap();
+
+        // Disabled in settings -> no plan.
+        let settings = kestrel_settings::Settings {
+            lsp: Some(kestrel_settings::LspSettings {
+                enabled: false,
+                command: None,
+                args: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let effective = settings.for_language("rust");
+        assert!(rust.build_launch(Some(&effective), None).is_none());
+
+        // Per-language disable only affects that language.
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "rust".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: Some(false),
+                    command: None,
+                    args: None,
+                }),
+            },
+        );
+        assert!(rust
+            .build_launch(Some(&settings.for_language("rust")), None)
+            .is_none());
+        let swift = registry.for_language(Language::Swift).unwrap();
+        assert!(swift
+            .build_launch(Some(&settings.for_language("swift")), None)
+            .is_some());
+
+        // A configured command takes configured args verbatim (no
+        // defaults added, none dropped).
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "python".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: None,
+                    command: Some("my-pyright".to_string()),
+                    args: Some(vec!["--custom".to_string()]),
+                }),
+            },
+        );
+        let python = registry.for_language(Language::Python).unwrap();
+        let plan = python
+            .build_launch(Some(&settings.for_language("python")), None)
+            .unwrap();
+        assert_eq!(plan.command, "my-pyright");
+        assert_eq!(plan.args, ["--custom"]);
+    }
+
+    #[test]
+    fn settings_extra_args_append_to_defaults_without_command_override() {
+        let registry = ServerRegistry::builtin();
+        let ts = registry.for_language(Language::TypeScript).unwrap();
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "typescript".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: None,
+                    command: None,
+                    args: Some(vec!["--logVerbosity".to_string(), "verbose".to_string()]),
+                }),
+            },
+        );
+        let plan = ts
+            .build_launch(Some(&settings.for_language("typescript")), None)
+            .unwrap();
+        assert_eq!(plan.command, "typescript-language-server");
+        assert_eq!(plan.args, ["--stdio", "--logVerbosity", "verbose"]);
+    }
+
+    #[test]
+    fn probe_picks_first_available_candidate() {
+        let registry = ServerRegistry::builtin();
+        let python = registry.for_language(Language::Python).unwrap();
+        // basedpyright missing on the host: fall back to pyright.
+        let plan = python
+            .build_launch_with_probe(None, None, &|c| c == "pyright-langserver")
+            .unwrap();
+        assert_eq!(plan.command, "pyright-langserver");
+        assert_eq!(plan.args, ["--stdio"]);
+        // Nothing available: still the preferred candidate, so the
+        // spawn error names it.
+        let plan = python
+            .build_launch_with_probe(None, None, &|_| false)
+            .unwrap();
+        assert_eq!(plan.command, "basedpyright-langserver");
+        // A configured command beats probing entirely.
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "python".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: None,
+                    command: Some("configured".to_string()),
+                    args: None,
+                }),
+            },
+        );
+        let effective = settings.for_language("python");
+        let plan = python
+            .build_launch_with_probe(Some(&effective), None, &|_| false)
+            .unwrap();
+        assert_eq!(plan.command, "configured");
+    }
+
+    #[test]
+    fn initialization_options_per_server() {
+        let registry = ServerRegistry::builtin();
+        for language in Language::ALL {
+            let definition = registry.for_language(language).unwrap();
+            let plan = definition.build_launch(None, None);
+            let expected = definition.initialization_options();
+            if let Some(plan) = plan {
+                assert_eq!(plan.initialization_options, expected, "{}", language.name());
+            }
+        }
+        assert_eq!(
+            registry
+                .for_language(Language::Cpp)
+                .unwrap()
+                .initialization_options(),
+            json!({ "clangdFileStatus": true })
+        );
+        assert!(registry
+            .for_language(Language::Swift)
+            .unwrap()
+            .initialization_options()
+            .is_null());
+    }
+
+    #[test]
+    fn configuration_merges_section_values() {
+        let registry = ServerRegistry::builtin();
+        let ra = registry.for_language(Language::Rust).unwrap();
+        // Whole-document form.
+        let config = ra.configuration(&json!({
+            "rust-analyzer": { "check": { "command": "clippy" }, "cargo": { "features": "all" } }
+        }));
+        assert_eq!(config["rust-analyzer"]["check"]["command"], "clippy");
+        assert_eq!(config["rust-analyzer"]["cargo"]["features"], "all");
+        // Bare section form.
+        let config = ra.configuration(&json!({ "check": { "command": "check" } }));
+        assert_eq!(config["rust-analyzer"]["check"]["command"], "check");
+        // null deletes a key (settings-layer semantics).
+        let config = ra.configuration(&json!({ "rust-analyzer": { "a": 1, "b": null } }));
+        assert_eq!(config["rust-analyzer"], json!({ "a": 1 }));
+        // A non-object section replaces wholesale.
+        let config = ra.configuration(&json!({ "rust-analyzer": "off" }));
+        assert_eq!(config["rust-analyzer"], "off");
+        // Plan carries the merged document.
+        let plan = ra
+            .build_launch_with_configuration(None, None, &json!({ "check": 1 }))
+            .unwrap();
+        assert_eq!(plan.configuration["rust-analyzer"]["check"], 1);
+    }
+
+    #[test]
+    fn root_detection_nearest_marker_wins() {
+        let exists = exists_from(&["/ws/Cargo.toml", "/ws/crate/Cargo.toml"]);
+        let root = find_root(Path::new("/ws/crate/src/nested"), &["Cargo.toml"], &exists);
+        assert_eq!(root, PathBuf::from("/ws/crate"));
+        // The starting directory itself is checked.
+        assert_eq!(
+            find_root(Path::new("/ws/crate"), &["Cargo.toml"], &exists),
+            PathBuf::from("/ws/crate")
+        );
+        // Marker at a higher level is found from deep starts.
+        let exists = exists_from(&["/ws/Cargo.toml"]);
+        assert_eq!(
+            find_root(Path::new("/ws/a/b/c"), &["Cargo.toml"], &exists),
+            PathBuf::from("/ws")
+        );
+    }
+
+    #[test]
+    fn root_detection_falls_back_to_git_then_start_dir() {
+        let exists = exists_from(&["/repo/.git", "/ws/Cargo.toml"]);
+        // Language marker beats .git even when .git is nearer:
+        // /repo is not an ancestor of /ws/x, so root is /ws.
+        assert_eq!(
+            find_root(Path::new("/ws/x/y"), &["Cargo.toml"], &exists),
+            PathBuf::from("/ws")
+        );
+        let exists = exists_from(&["/repo/.git"]);
+        assert_eq!(
+            find_root(Path::new("/repo/src/deep"), &["Cargo.toml"], &exists),
+            PathBuf::from("/repo")
+        );
+        // Nothing anywhere: single-file mode at the starting directory.
+        let exists = exists_from(&[]);
+        assert_eq!(
+            find_root(Path::new("/plain/dir"), &["Cargo.toml"], &exists),
+            PathBuf::from("/plain/dir")
+        );
+        // Empty marker list still finds .git, then the start.
+        let exists = exists_from(&["/r/.git"]);
+        assert_eq!(
+            find_root(Path::new("/r/a"), &[], &exists),
+            PathBuf::from("/r")
+        );
+    }
+
+    #[test]
+    fn root_detection_per_language_markers() {
+        let registry = ServerRegistry::builtin();
+        let cases: [(Language, &str, &str); 6] = [
+            (Language::Swift, "/pkg/Package.swift", "/pkg/Sources/App"),
+            (Language::Rust, "/ws/Cargo.toml", "/ws/src/bin"),
+            (Language::Cpp, "/build/CMakeLists.txt", "/build/src"),
+            (Language::C, "/proj/Makefile", "/proj/src"),
+            (Language::Python, "/app/pyproject.toml", "/app/app/mod"),
+            (Language::TypeScript, "/web/tsconfig.json", "/web/src/ui"),
+        ];
+        for (language, marker, start) in cases {
+            let definition = registry.for_language(language).unwrap();
+            let exists = exists_from(&[marker]);
+            let expected = Path::new(marker).parent().unwrap().to_path_buf();
+            assert_eq!(
+                definition.detect_root(Path::new(start), &exists),
+                expected,
+                "{}",
+                language.name()
+            );
+        }
+        // clangd picks up a compilation database even in a build subdir
+        // marker above the file, for both C and C++.
+        for language in [Language::C, Language::Cpp] {
+            let definition = registry.for_language(language).unwrap();
+            let exists = exists_from(&["/s/compile_commands.json"]);
+            assert_eq!(
+                definition.detect_root(Path::new("/s/src/x"), &exists),
+                PathBuf::from("/s")
+            );
+        }
+    }
+
+    #[test]
+    fn root_for_file_uses_real_filesystem() {
+        let dir =
+            std::env::temp_dir().join(format!("kestrel-registry-test-{}", std::process::id()));
+        let nested = dir.join("crate/src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+        let registry = ServerRegistry::builtin();
+        let rust = registry.for_language(Language::Rust).unwrap();
+        assert_eq!(rust.detect_root(&nested, &|p: &Path| p.exists()), dir);
+        assert_eq!(registry.root_for_file(&nested.join("main.rs")), dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launch_for_path_end_to_end() {
+        let registry = ServerRegistry::builtin();
+        let settings = kestrel_settings::Settings::default();
+        let exists = exists_from(&["/ws/Cargo.toml", "/ws/crate/Cargo.toml"]);
+        let plan = registry
+            .launch_for_path(Path::new("/ws/crate/src/main.rs"), &settings, &exists)
+            .unwrap();
+        assert_eq!(plan.server_id, "rust-analyzer");
+        assert_eq!(plan.command, "rust-analyzer");
+        assert_eq!(plan.root_path.as_deref(), Some(Path::new("/ws/crate")));
+        assert_eq!(plan.language_ids, ["rust"]);
+        // Unknown extension: no plan.
+        assert!(registry
+            .launch_for_path(Path::new("/ws/README.md"), &settings, &exists)
+            .is_none());
+        // .h is C per kestrel-syntax detection; clangd serves it.
+        let exists = exists_from(&["/s/CMakeLists.txt"]);
+        let plan = registry
+            .launch_for_path(Path::new("/s/include/lib.h"), &settings, &exists)
+            .unwrap();
+        assert_eq!(plan.language, Language::C);
+        assert_eq!(plan.language_ids, ["c"]);
+    }
+
+    #[test]
+    fn health_restart_backoff_and_give_up() {
+        let t0 = Instant::now();
+        let mut tracker = ServerHealthTracker::new(RestartPolicy::default());
+        assert_eq!(tracker.health(), ServerHealth::Stopped);
+
+        tracker.on_starting(t0);
+        assert_eq!(tracker.health(), ServerHealth::Starting);
+        tracker.on_ready(t0);
+        assert_eq!(tracker.health(), ServerHealth::Ready);
+
+        // Crash 1: restart #1 after 1s.
+        let d = tracker.on_exit(t0 + Duration::from_secs(1), false);
+        assert_eq!(
+            d,
+            RestartDecision::Restart {
+                attempt: 1,
+                delay: Duration::from_secs(1)
+            }
+        );
+        assert_eq!(
+            tracker.health(),
+            ServerHealth::Restarting {
+                attempt: 1,
+                delay: Duration::from_secs(1)
+            }
+        );
+        // Crash 2 immediately: restart #2 after 2s.
+        tracker.on_starting(t0 + Duration::from_secs(2));
+        let d = tracker.on_exit(t0 + Duration::from_secs(2), false);
+        assert_eq!(
+            d,
+            RestartDecision::Restart {
+                attempt: 2,
+                delay: Duration::from_secs(2)
+            }
+        );
+        // Crash 3: restart #3 after 4s (budget now spent).
+        tracker.on_starting(t0 + Duration::from_secs(3));
+        let d = tracker.on_exit(t0 + Duration::from_secs(3), false);
+        assert_eq!(
+            d,
+            RestartDecision::Restart {
+                attempt: 3,
+                delay: Duration::from_secs(4)
+            }
+        );
+        // Crash 4 inside the window: give up.
+        tracker.on_starting(t0 + Duration::from_secs(4));
+        assert_eq!(
+            tracker.on_exit(t0 + Duration::from_secs(4), false),
+            RestartDecision::GiveUp
+        );
+        assert_eq!(
+            tracker.health(),
+            ServerHealth::Failed {
+                restarts_in_window: 3
+            }
+        );
+        assert_eq!(tracker.total_restarts(), 3);
+        assert_eq!(tracker.restarts_in_window(t0 + Duration::from_secs(5)), 3);
+        // After the window slides past, the budget is available again.
+        assert_eq!(tracker.restarts_in_window(t0 + Duration::from_secs(120)), 0);
+    }
+
+    #[test]
+    fn health_intentional_exit_stops_and_stable_run_resets_budget() {
+        let t0 = Instant::now();
+        let mut tracker = ServerHealthTracker::default();
+        tracker.on_starting(t0);
+        assert_eq!(tracker.on_exit(t0, true), RestartDecision::Stop);
+        assert_eq!(tracker.health(), ServerHealth::Stopped);
+        assert_eq!(tracker.restarts_in_window(t0), 0);
+
+        // Exhaust the budget with quick crashes.
+        let mut now = t0;
+        for _ in 0..3 {
+            tracker.on_starting(now);
+            assert!(matches!(
+                tracker.on_exit(now, false),
+                RestartDecision::Restart { .. }
+            ));
+            now += Duration::from_secs(1);
+        }
+        tracker.on_starting(now);
+        assert_eq!(tracker.on_exit(now, false), RestartDecision::GiveUp);
+
+        // A run that stays up past stable_after earns a fresh budget.
+        let mut tracker = ServerHealthTracker::default();
+        tracker.on_starting(t0);
+        tracker.on_ready(t0);
+        // One quick crash spends one restart…
+        assert!(matches!(
+            tracker.on_exit(t0 + Duration::from_secs(1), false),
+            RestartDecision::Restart { attempt: 1, .. }
+        ));
+        let t1 = t0 + Duration::from_secs(2);
+        tracker.on_starting(t1);
+        tracker.on_ready(t1);
+        // …but a stable run resets: next crash restarts at attempt 1.
+        let d = tracker.on_exit(t1 + Duration::from_secs(61), false);
+        assert_eq!(
+            d,
+            RestartDecision::Restart {
+                attempt: 1,
+                delay: Duration::from_secs(1)
+            }
+        );
+    }
+
+    #[test]
+    fn health_zero_budget_never_restarts() {
+        let policy = RestartPolicy {
+            max_restarts: 0,
+            ..Default::default()
+        };
+        let mut tracker = ServerHealthTracker::new(policy);
+        let t0 = Instant::now();
+        tracker.on_starting(t0);
+        assert_eq!(tracker.on_exit(t0, false), RestartDecision::GiveUp);
+        assert_eq!(tracker.total_restarts(), 0);
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// Backoff never exceeds the cap, whatever the inputs.
+            #[test]
+            fn backoff_never_exceeds_cap(
+                base_ms in 0u64..10_000,
+                max_ms in 0u64..10_000,
+                attempt in 0u32..64,
+            ) {
+                let policy = RestartPolicy {
+                    max_restarts: 3,
+                    window: Duration::from_secs(60),
+                    backoff_base: Duration::from_millis(base_ms),
+                    backoff_max: Duration::from_millis(max_ms),
+                    stable_after: Duration::from_secs(60),
+                };
+                prop_assert!(policy.backoff_delay(attempt) <= policy.backoff_max);
+            }
+
+            /// With a sane policy (base <= cap) backoff is
+            /// non-decreasing in the attempt and reaches the cap.
+            #[test]
+            fn backoff_is_monotone_and_reaches_cap(
+                base_ms in 1u64..100,
+                extra_ms in 0u64..10_000,
+                max_attempt in 0u32..32,
+            ) {
+                let cap_ms = base_ms + extra_ms;
+                let policy = RestartPolicy {
+                    max_restarts: 3,
+                    window: Duration::from_secs(60),
+                    backoff_base: Duration::from_millis(base_ms),
+                    backoff_max: Duration::from_millis(cap_ms),
+                    stable_after: Duration::from_secs(60),
+                };
+                let mut previous = Duration::ZERO;
+                for attempt in 0..max_attempt {
+                    let delay = policy.backoff_delay(attempt);
+                    prop_assert!(delay >= previous);
+                    prop_assert!(delay <= policy.backoff_max);
+                    previous = delay;
+                }
+                prop_assert_eq!(policy.backoff_delay(40), policy.backoff_max);
+            }
+
+            /// find_root always returns the start directory or one of
+            /// its ancestors, and when the result carries a language
+            /// marker, no nearer ancestor carried one.
+            #[test]
+            fn find_root_is_always_an_ancestor(
+                marker_levels in prop::collection::vec(any::<bool>(), 4),
+                start_depth in 0usize..4,
+            ) {
+                // Tree: /a (level 0), /a/b (1), /a/b/c (2), /a/b/c/d (3).
+                let dirs = ["/a", "/a/b", "/a/b/c", "/a/b/c/d"];
+                let mut present: HashSet<PathBuf> = HashSet::new();
+                for (i, &has) in marker_levels.iter().enumerate() {
+                    if has {
+                        present.insert(PathBuf::from(dirs[i]).join("Cargo.toml"));
+                    }
+                }
+                let exists = |p: &Path| present.contains(p);
+                let start = Path::new(dirs[start_depth]);
+                let root = find_root(start, &["Cargo.toml"], &exists);
+                prop_assert!(start.ancestors().any(|a| a == root.as_path()));
+                // Nearest marker wins: no directory strictly below the
+                // root (down to the start) contains the marker.
+                if present.contains(&root.join("Cargo.toml")) {
+                    for ancestor in start.ancestors() {
+                        prop_assert!(
+                            ancestor == root.as_path()
+                                || !present.contains(&ancestor.join("Cargo.toml")),
+                            "nearer marker at {ancestor:?} than root {root:?}"
+                        );
+                        if ancestor == root.as_path() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

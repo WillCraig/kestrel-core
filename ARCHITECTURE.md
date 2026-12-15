@@ -274,6 +274,21 @@ a host running **`kestrel-remote`** (macOS or Linux).
 Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
 an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
 
+### Language-server registry (`kestrel-lsp::registry`)
+
+`ServerRegistry::builtin()` is the single source of truth for launching servers remotely: one
+definition per launch language (C and C++ share `clangd`; Python prefers `basedpyright-langserver`,
+falling back to `pyright-langserver`; Blood is an unavailable TBD slot whose launch plan is `None`).
+A definition carries command candidates, default args (`--stdio` where the server needs it), root
+markers, `initializationOptions`, and its `workspace/configuration` section. Root detection walks
+from the file's directory to the nearest marker ancestor, then the nearest `.git` ancestor, then
+the starting directory (single-file mode); the existence probe is injected so the same walk runs
+against the remote filesystem. Launch plans take `kestrel-settings` per-language overrides: a
+configured command takes its configured args verbatim, extra configured args append to the
+defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
+intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
+60s window and then give up, and a run stable for 60s resets the budget.
+
 ## Large files
 
 Files over a threshold (default 8 MB) open in **large-file mode**: chunked lazy load into the rope,
