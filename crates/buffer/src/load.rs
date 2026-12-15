@@ -1256,6 +1256,13 @@ mod tests {
         0
     }
 
+    // Non-Linux stub: the ignored memory test below still compiles (but is
+    // not run by default), and `0` disables the RSS-growth assertion.
+    #[cfg(not(target_os = "linux"))]
+    fn peak_rss_bytes() -> u64 {
+        0
+    }
+
     /// Peak-memory guard for the 100 MB promise: generates a 100 MB file,
     /// streams it into a buffer, and asserts the process peak RSS grew by
     /// less than 3x the file size (plus harness slack). Ignored by default
