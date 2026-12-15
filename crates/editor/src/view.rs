@@ -296,6 +296,49 @@ impl Editor {
         self.buffer.snapshot()
     }
 
+    /// Replaces the whole buffer with `buffer` — the external-edit
+    /// path (issue #342): the file changed on disk while open, so the
+    /// shell reseeds the editor instead of closing and reopening it.
+    ///
+    /// Selections carry over clamped into the new text (a cursor past
+    /// the new end lands at the new end; selections that collide
+    /// merge), the indent language stays as configured for the file,
+    /// and everything derived from the old text is invalidated:
+    /// undo history is reset (there is no meaningful undo across a
+    /// reseed boundary), installed highlights are dropped, and the
+    /// wrap map is rebuilt on the next frame. The layout cache is
+    /// content-hash keyed, so its entries stay valid. Buffer load
+    /// metadata (encoding, BOM, line endings) becomes the new
+    /// buffer's — saving after a reseed writes the new encoding.
+    ///
+    /// Returns whether the text changed (encoding-only reseeds with
+    /// identical text return `false` but still swap the metadata).
+    ///
+    /// ```
+    /// use kestrel_buffer::Buffer;
+    /// use kestrel_editor::{Editor, Selection, SelectionSet};
+    ///
+    /// let mut editor = Editor::from_text("hello world");
+    /// let mut set = SelectionSet::default();
+    /// set.add(Selection::cursor(8));
+    /// editor.handle(kestrel_editor::EditorCommand::SetSelections(set)).unwrap();
+    /// assert!(editor.reseed(Buffer::from_text("hi")));
+    /// assert_eq!(editor.buffer().text(), "hi");
+    /// assert_eq!(editor.selections().as_slice()[0].head, 2);
+    /// ```
+    pub fn reseed(&mut self, buffer: Buffer) -> bool {
+        let changed = self.buffer.text() != buffer.text();
+        self.buffer = buffer;
+        let existing = self.selections.clone();
+        self.selections = self.clamped(existing);
+        self.undo = UndoTree::with_config(self.selections.clone(), self.config.undo);
+        self.highlights.clear();
+        self.wrap_map = None;
+        self.goal_column = None;
+        self.moved_since_edit = true;
+        changed
+    }
+
     /// Applies one command: edits at all cursors as a single undoable
     /// transaction, movement per selection, or undo/redo.
     ///
@@ -1010,6 +1053,44 @@ mod tests {
         editor.set_indent_language(Some(Language::Python));
         editor.handle(EditorCommand::InsertNewline).unwrap();
         assert_eq!(editor.buffer().text(), "def main():\n    ");
+    }
+
+    #[test]
+    fn reseed_clamps_selections_resets_undo_and_keeps_indent_language() {
+        // Regression (#342): external edits had no reseed path short
+        // of close/reopen (losing undo, cursor and indent config).
+        let mut editor = Editor::from_text("hello world\nsecond line\n");
+        editor.set_indent_language(Some(Language::Java));
+        editor
+            .handle(EditorCommand::InsertText("!".to_owned()))
+            .unwrap();
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(editor.buffer().len_chars()));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        assert!(editor.can_undo());
+        editor.set_highlights(vec![crate::frame::HighlightSpan::new(0..5, 0xFF00_00FF)]);
+
+        // External edit shrinks the file and changes its ending style.
+        let changed = editor.reseed(Buffer::from_text("hi\r\n"));
+        assert!(changed);
+        assert_eq!(editor.buffer().text(), "hi\r\n");
+        assert_eq!(
+            editor.buffer().line_ending(),
+            kestrel_buffer::LineEnding::Crlf
+        );
+        // Cursor clamped to the new end, undo history gone.
+        assert_eq!(
+            editor.selections().as_slice()[0].head,
+            editor.buffer().len_chars()
+        );
+        assert!(!editor.can_undo());
+        assert!(!editor.can_redo());
+        assert!(editor.highlights.is_empty());
+        // Indent language survives: Enter after `{` still indents.
+        assert_eq!(editor.indent_language(), Some(Language::Java));
+
+        // Identical text: reports no change (metadata still swaps).
+        assert!(!editor.reseed(Buffer::from_text("hi\r\n")));
     }
 
     #[test]
