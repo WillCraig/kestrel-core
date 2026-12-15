@@ -129,6 +129,7 @@ pub struct ServerDefinition {
     /// settings file is what defines the build jdtls should import
     /// (issue #256). Empty for every other language.
     pub strong_root_markers: &'static [&'static str],
+<<<<<<< HEAD
     /// Relative workspace-storage suffix appended as `-data
     /// <root>/<suffix>` on the default-command launch path (jdtls
     /// only, see the Java definition). Empty means the server picks
@@ -137,6 +138,8 @@ pub struct ServerDefinition {
     /// containment boundary and, for jdtls, under the already
     /// default-ignored `.gradle/` tree (issue #257).
     pub workspace_data_suffix: &'static str,
+=======
+>>>>>>> origin/main
     /// JSON text for `initializationOptions`; empty means `null`.
     pub initialization_options_json: &'static str,
     /// Top-level key under which this server's
@@ -564,7 +567,10 @@ impl ServerRegistry {
                     default_args: &[],
                     root_markers: &["Package.swift"],
                     strong_root_markers: &[],
+<<<<<<< HEAD
                     workspace_data_suffix: "",
+=======
+>>>>>>> origin/main
                     initialization_options_json: "",
                     configuration_section: "sourcekit-lsp",
                     default_configuration_json: "",
@@ -580,7 +586,10 @@ impl ServerRegistry {
                     default_args: &[],
                     root_markers: &[],
                     strong_root_markers: &[],
+<<<<<<< HEAD
                     workspace_data_suffix: "",
+=======
+>>>>>>> origin/main
                     initialization_options_json: "",
                     configuration_section: "blood",
                     default_configuration_json: "",
@@ -594,7 +603,10 @@ impl ServerRegistry {
                     default_args: &[],
                     root_markers: &["Cargo.toml", "rust-toolchain.toml", "rust-toolchain"],
                     strong_root_markers: &[],
+<<<<<<< HEAD
                     workspace_data_suffix: "",
+=======
+>>>>>>> origin/main
                     initialization_options_json: "",
                     configuration_section: "rust-analyzer",
                     default_configuration_json: "",
@@ -608,7 +620,10 @@ impl ServerRegistry {
                     default_args: &[],
                     root_markers: CLANGD_ROOT_MARKERS,
                     strong_root_markers: &[],
+<<<<<<< HEAD
                     workspace_data_suffix: "",
+=======
+>>>>>>> origin/main
                     initialization_options_json: r#"{"clangdFileStatus":true}"#,
                     configuration_section: "clangd",
                     default_configuration_json: "",
@@ -622,7 +637,10 @@ impl ServerRegistry {
                     default_args: &[],
                     root_markers: CLANGD_ROOT_MARKERS,
                     strong_root_markers: &[],
+<<<<<<< HEAD
                     workspace_data_suffix: "",
+=======
+>>>>>>> origin/main
                     initialization_options_json: r#"{"clangdFileStatus":true}"#,
                     configuration_section: "clangd",
                     default_configuration_json: "",
@@ -641,7 +659,10 @@ impl ServerRegistry {
                         "Pipfile",
                     ],
                     strong_root_markers: &[],
+<<<<<<< HEAD
                     workspace_data_suffix: "",
+=======
+>>>>>>> origin/main
                     initialization_options_json: "",
                     configuration_section: "pyright",
                     default_configuration_json: "",
@@ -655,7 +676,10 @@ impl ServerRegistry {
                     default_args: &["--stdio"],
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
                     strong_root_markers: &[],
+<<<<<<< HEAD
                     workspace_data_suffix: "",
+=======
+>>>>>>> origin/main
                     initialization_options_json: "",
                     configuration_section: "typescript",
                     default_configuration_json: "",
@@ -672,7 +696,10 @@ impl ServerRegistry {
                     default_args: &["--stdio"],
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
                     strong_root_markers: &[],
+<<<<<<< HEAD
                     workspace_data_suffix: "",
+=======
+>>>>>>> origin/main
                     initialization_options_json: "",
                     configuration_section: "typescript",
                     default_configuration_json: "",
@@ -704,6 +731,7 @@ impl ServerRegistry {
                     default_args: &[],
                     root_markers: &["build.gradle", "build.gradle.kts", "pom.xml", "gradlew"],
                     strong_root_markers: &["settings.gradle", "settings.gradle.kts"],
+<<<<<<< HEAD
                     // Explicit Eclipse workspace storage under the
                     // project's (already default-ignored) .gradle dir:
                     // deterministic per project instead of whatever a
@@ -712,6 +740,8 @@ impl ServerRegistry {
                     // launch path — a configured command/shell args
                     // stay verbatim.
                     workspace_data_suffix: ".gradle/jdtls-workspace",
+=======
+>>>>>>> origin/main
                     initialization_options_json: "",
                     configuration_section: "java",
                     default_configuration_json: r#"{"format":{"enabled":true},"completion":{"enabled":true},"signatureHelp":{"enabled":true},"configuration":{"updateBuildConfiguration":"automatic"},"saveActions":{"organizeImports":false}}"#,
@@ -1444,6 +1474,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn jdtls_data_dir_appended_only_on_default_path_with_root() {
         // Issue #257: explicit -data storage under <root>/.gradle.
         let registry = ServerRegistry::builtin();
@@ -1551,6 +1582,8 @@ mod tests {
     }
 
     #[test]
+=======
+>>>>>>> origin/main
     fn gradle_settings_root_beats_nearer_subproject_build_file() {
         // Issue #256: multi-module Gradle layout — the settings file
         // at the repo root defines the build, so a subproject's
