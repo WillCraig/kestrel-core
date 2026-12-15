@@ -328,6 +328,43 @@ fn ex_sequences_and_effects() {
     assert_eq!(fx, vec![VimEffect::Write { path: None }]);
     assert!(!s.modified());
 
+    // Bare `:w`/`:wq` resolve to the current filename (#684); an
+    // explicit `:w <path>` still wins, and `:x` resolves too.
+    let mut s = st("x");
+    s.set_filename("/aoc/src/main/java/Day15.java");
+    let fx = s.feed(":w<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::Write {
+            path: Some("/aoc/src/main/java/Day15.java".to_string())
+        }]
+    );
+    let fx = s.feed(":w /aoc/inputs/day15.txt<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::Write {
+            path: Some("/aoc/inputs/day15.txt".to_string())
+        }]
+    );
+    let fx = s.feed(":wq<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::WriteQuit {
+            only_if_modified: false,
+            force: false,
+            path: Some("/aoc/src/main/java/Day15.java".to_string())
+        }]
+    );
+    let fx = s.feed(":x<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::WriteQuit {
+            only_if_modified: true,
+            force: false,
+            path: Some("/aoc/src/main/java/Day15.java".to_string())
+        }]
+    );
+
     let mut s = st("x");
     s.feed("dw");
     assert!(s.modified());

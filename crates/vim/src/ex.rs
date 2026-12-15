@@ -1049,9 +1049,11 @@ fn parse_global(
 /// What the shell must do after an ex command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExEffect {
-    /// Write the buffer (`:w`); `path` overrides the file name.
+    /// Write the buffer (`:w`).
     Write {
-        /// Target path, if `:w file` named one.
+        /// Resolved target: the `:w file` argument when given, else
+        /// the buffer's current filename (#684); `None` only for an
+        /// unnamed buffer.
         path: Option<String>,
     },
     /// Quit the buffer/window (`:q`).
@@ -1062,7 +1064,8 @@ pub enum ExEffect {
         only_if_modified: bool,
         /// `!` was given.
         force: bool,
-        /// Optional `:wq file` path.
+        /// Resolved target, as for [`ExEffect::Write`] (#684); `None`
+        /// only for an unnamed buffer.
         path: Option<String>,
     },
     /// Open/reload a file (`:e`).
@@ -1160,7 +1163,15 @@ pub fn execute_ex(
     let cursor = clamp_normal_cursor(&chars_all, cursor);
     match cmd {
         ExCommand::Write { path } => ExOutcome {
-            effects: vec![ExEffect::Write { path: path.clone() }],
+            // A bare `:w` writes the current file (#684): the effect
+            // carries the resolved target — the explicit argument when
+            // given, else the buffer's filename — so effect-driven
+            // shells need no side channel to know where to save.
+            effects: vec![ExEffect::Write {
+                path: path
+                    .clone()
+                    .or_else(|| ctx.filename.map(ToString::to_string)),
+            }],
             ..ExOutcome::unchanged(text, cursor)
         },
         ExCommand::Quit { force } => {
@@ -1184,7 +1195,10 @@ pub fn execute_ex(
             effects: vec![ExEffect::WriteQuit {
                 only_if_modified: *only_if_modified,
                 force: *force,
-                path: path.clone(),
+                // Same resolution as `:w` (#684).
+                path: path
+                    .clone()
+                    .or_else(|| ctx.filename.map(ToString::to_string)),
             }],
             ..ExOutcome::unchanged(text, cursor)
         },

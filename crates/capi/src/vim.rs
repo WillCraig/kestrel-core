@@ -1528,6 +1528,42 @@ mod tests {
     }
 
     #[test]
+    fn write_effect_resolves_current_filename() {
+        // #684: with a filename set, bare :w/:wq effects carry it as
+        // their path (previously always null); an explicit :w path
+        // still wins.
+        let vim = unsafe { kestrel_vim_new(c"x\n".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_vim_set_filename(vim, c"/aoc/src/main/java/Day15.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                feed_json(vim, ":w<CR>"),
+                serde_json::json!([{
+                    "kind": "write",
+                    "path": "/aoc/src/main/java/Day15.java",
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":wq<CR>"),
+                serde_json::json!([{
+                    "kind": "write_quit",
+                    "only_if_modified": false,
+                    "force": false,
+                    "path": "/aoc/src/main/java/Day15.java",
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":w /elsewhere.txt<CR>"),
+                serde_json::json!([{"kind": "write", "path": "/elsewhere.txt"}])
+            );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
     fn bd_effects_carry_count_name_and_force() {
         // #532: plain :bd keeps the pre-existing shell shape
         // byte-for-byte; targeted forms add fields instead of

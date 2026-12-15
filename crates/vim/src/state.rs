@@ -220,9 +220,10 @@ fn parse_angle(inner: &str) -> Option<Key> {
 /// Side effects the shell must perform (file ops) or display (messages).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VimEffect {
-    /// `:w` — write the buffer (optionally to `path`).
+    /// `:w` — write the buffer to `path`.
     Write {
-        /// Optional `:w file` path.
+        /// Resolved target: the `:w file` argument, else the current
+        /// filename (#684); `None` only for an unnamed buffer.
         path: Option<String>,
     },
     /// `:q` — quit (buffer already checked unmodified, or `!`).
@@ -233,7 +234,7 @@ pub enum VimEffect {
         only_if_modified: bool,
         /// `!` was given.
         force: bool,
-        /// Optional path.
+        /// Resolved target, as for [`VimEffect::Write`] (#684).
         path: Option<String>,
     },
     /// `:e` — open/reload a file.
