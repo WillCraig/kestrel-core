@@ -546,9 +546,12 @@ fn corpus_register_text(content: &kestrel_vim::register::RegisterContent) -> Str
 /// Replays one `needs: "51"` case against `VimState` and returns the
 /// first mismatch found (empty string when the case passes).
 /// Options mirror the corpus assumptions (README): `shiftwidth=4`,
-/// `autoindent`, and the pointer-style unnamed register
+/// `autoindent`, the pointer-style unnamed register
 /// (`clipboard=unnamedplus` is Will's config default in the engine;
-/// the corpus asserts pointer-model register contents).
+/// the corpus asserts pointer-model register contents), and the
+/// commentary/surround/mini-ai plugins enabled — since #351 those
+/// gestures are gated on their `set` options (off by default), and
+/// the corpus categories pin Will's configured behaviour.
 fn replay_case_51(case: &Case) -> String {
     let mut vim = VimState::with_options(
         &case.buffer,
@@ -560,6 +563,11 @@ fn replay_case_51(case: &Case) -> String {
             incsearch: false,
         },
     );
+    let mut options = vim.options().clone();
+    options.commentary = true;
+    options.surround = true;
+    options.mini_ai = true;
+    vim.set_options(options);
     vim.registers_mut().set_unnamedplus(false);
     vim.set_shiftwidth(4);
     vim.set_cursor(case.cursor);

@@ -229,7 +229,7 @@ fn pair_for_char(c: char) -> Option<(String, String, bool)> {
     })
 }
 
-fn target_delimiters(target: &SurroundTarget) -> Option<(String, String, bool)> {
+pub(crate) fn target_delimiters(target: &SurroundTarget) -> Option<(String, String, bool)> {
     match target {
         SurroundTarget::Single(c) => pair_for_char(*c),
         SurroundTarget::Tag(name) => {

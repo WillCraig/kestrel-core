@@ -53,7 +53,7 @@ use crate::keymap_vim::{
 use crate::motion::{apply_motion, parse_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use crate::operator::{
     apply_operator, linewise_range, range_for_motion, range_for_text_object, OpRange, Operator,
-    RangeKind, TextObjectSpec,
+    RangeKind, TextObjectKind, TextObjectSpec,
 };
 use crate::options::VimOptions;
 use crate::plugins::{self, SurroundTarget};
@@ -1261,6 +1261,9 @@ impl VimState {
 
     fn enter_plug(&mut self, name: &str) {
         match name {
+            // Surround plugs are inert when `set surround` is off
+            // (#351), like the typed ys/cs/ds/S/gs* gestures.
+            "YSurround" | "VSurround" | "DSurround" | "CSurround" if !self.options.surround => {}
             "YSurround" => {
                 let count = self.count.take();
                 self.pending_surround = Some(SurroundPending::Motion { count });
@@ -1983,7 +1986,15 @@ impl VimState {
                 match plugins::wrap_range(&self.text, start, end, &SurroundTarget::Single(c)) {
                     Some(new_text) => {
                         self.apply_surround_text(new_text, dot_body);
-                        self.cursor = start;
+                        // Park on the first surrounded character,
+                        // like the typed `ys` operator path
+                        // (`surround::add_surround`).
+                        let open_len = plugins::target_delimiters(&SurroundTarget::Single(c))
+                            .map(|(open, _, pad)| {
+                                open.chars().count() + usize::from(pad && end > start)
+                            })
+                            .unwrap_or(0);
+                        self.cursor = start + open_len;
                         self.clamp_cursor();
                         self.sync_goal();
                     }
@@ -2029,6 +2040,44 @@ impl VimState {
         }
     }
 
+    /// Cursor mapping for the `<Plug>` surround path
+    /// (`plugins::delete_surrounding`/`change_surrounding`): the
+    /// cursor tracks its character into the new text (through the
+    /// stripped padding and replaced delimiters), mirroring
+    /// `surround::delete_surround`/`change_surround` on the typed
+    /// operator path — one cursor convention for `ds`/`gsd` alike.
+    /// Must be called before the new text is applied.
+    fn plug_surround_cursor(
+        &self,
+        pair: &plugins::Surrounding,
+        new_open_len: usize,
+        new_close_len: usize,
+        new_pad: bool,
+    ) -> usize {
+        let chars = to_chars(&self.text);
+        let cursor = self.cursor;
+        if cursor <= pair.open_start {
+            return cursor;
+        }
+        let inner = &chars[pair.inner_start..pair.inner_end];
+        let lead = usize::from(pair.pad && inner.first() == Some(&' '));
+        let trail = usize::from(pair.pad && inner.len() > lead && inner.last() == Some(&' '));
+        let stripped_len = inner.len() - lead - trail;
+        let pad_space = usize::from(new_pad && stripped_len > 0);
+        let new_inner_start = pair.open_start + new_open_len + pad_space;
+        let new_inner_end = new_inner_start + stripped_len;
+        let new_close_end = new_inner_end + new_close_len + pad_space;
+        if cursor < pair.inner_start {
+            new_inner_start
+        } else if cursor < pair.inner_end {
+            new_inner_start + (cursor - pair.inner_start).saturating_sub(lead)
+        } else if cursor < pair.close_end {
+            new_inner_end
+        } else {
+            new_close_end + (cursor - pair.close_end)
+        }
+    }
+
     fn execute_surround_delete(&mut self, c: char) {
         let target = Self::surround_target_for_char(c);
         let Some(pair) = plugins::find_surrounding(&self.text, self.cursor, &target) else {
@@ -2039,8 +2088,9 @@ impl VimState {
         let dot_body = format!("ds{c}");
         match plugins::delete_surrounding(&self.text, self.cursor, &target) {
             Some(new_text) => {
+                let new_cursor = self.plug_surround_cursor(&pair, 0, 0, false);
                 self.apply_surround_text(new_text, Some(dot_body));
-                self.cursor = pair.inner_start;
+                self.cursor = new_cursor;
                 self.clamp_cursor();
                 self.sync_goal();
             }
@@ -2065,8 +2115,13 @@ impl VimState {
         };
         match plugins::change_surrounding(&self.text, self.cursor, &old_target, new_target) {
             Some(new_text) => {
+                let (open_len, close_len, pad) = plugins::target_delimiters(new_target)
+                    .map_or((0, 0, false), |(o, c, p)| {
+                        (o.chars().count(), c.chars().count(), p)
+                    });
+                let new_cursor = self.plug_surround_cursor(&pair, open_len, close_len, pad);
                 self.apply_surround_text(new_text, dot_body);
-                self.cursor = pair.inner_start;
+                self.cursor = new_cursor;
                 self.clamp_cursor();
                 self.sync_goal();
             }
@@ -2599,7 +2654,8 @@ impl VimState {
                 Key::Char('d') => Some((Operator::Delete, SurroundState::DeleteAwaitChar)),
                 Key::Char('r') => Some((Operator::Change, SurroundState::ChangeAwaitOld)),
                 _ => None,
-            };
+            }
+            .filter(|_| self.options.surround);
             match gesture {
                 Some((op, surround)) => {
                     let (prefix, register) = self.take_register();
@@ -2851,7 +2907,10 @@ impl VimState {
                 self.do_display_motion(false);
                 return;
             }
-            'c' if self.pending_surround.is_none() && self.pending_operator.is_none() => {
+            'c' if self.options.commentary
+                && self.pending_surround.is_none()
+                && self.pending_operator.is_none() =>
+            {
                 self.pending_plugin_op = Some(PluginOp::Comment {
                     op_count: self.count.take(),
                 });
@@ -2910,8 +2969,10 @@ impl VimState {
             '#' => self.do_word_search(false, SearchDirection::Backward),
             's' => {
                 // Surround aliases `gsa`/`gsd`/`gsr` (#98), only
-                // with no operator already pending.
-                if self.pending_operator.is_none() {
+                // with no operator already pending; gated on the
+                // `surround` option like every other surround entry
+                // point (#351).
+                if self.pending_operator.is_none() && self.options.surround {
                     self.pending_gs_surround = true;
                 } else {
                     self.cancel_pending();
@@ -2983,9 +3044,10 @@ impl VimState {
             // surround already in flight (`yss`, `ysS`) the guard
             // falls through to the motion arm's linewise handling.
             Key::Char('s')
-                if self.pending_operator.as_ref().is_some_and(|o| {
-                    o.surround.is_none() && (o.op == Operator::Yank || !self.sneak_enabled)
-                }) =>
+                if self.options.surround
+                    && self.pending_operator.as_ref().is_some_and(|o| {
+                        o.surround.is_none() && (o.op == Operator::Yank || !self.sneak_enabled)
+                    }) =>
             {
                 let surround = match self.pending_operator.as_ref().unwrap().op {
                     Operator::Yank => Some(SurroundState::Add),
@@ -3176,10 +3238,10 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
-                    'c' => {
+                    'c' if self.options.commentary => {
                         self.do_visual_commentary();
                     }
-                    's' => {
+                    's' if self.options.surround => {
                         // Visual surround alias `gsa` (#98): await `a`.
                         self.pending_gs_visual = true;
                     }
@@ -3281,7 +3343,7 @@ impl VimState {
             'd' | 'x' => self.do_visual_operator(Operator::Delete),
             'y' => self.do_visual_operator(Operator::Yank),
             'c' => self.do_visual_operator(Operator::Change),
-            'S' => {
+            'S' if self.options.surround => {
                 // Visual surround (`S{char}`, #98): await the target.
                 self.count = None;
                 self.pending_visual_surround = true;
@@ -3787,12 +3849,29 @@ impl VimState {
         self.clamp_cursor();
     }
 
+    /// Resolves a text object under the `mini-ai` option (#351):
+    /// with the option off, `iq`/`aq` do not exist and `ib`/`ab`
+    /// fall back to the classic paren-only objects. Dot-repeat
+    /// bodies keep the as-typed spec, so replay re-applies the
+    /// gate under whatever the option then is.
+    fn text_object_range(&self, spec: TextObjectSpec, count: usize) -> Option<OpRange> {
+        let spec = match spec.kind {
+            TextObjectKind::AnyQuote if !self.options.mini_ai => return None,
+            TextObjectKind::AnyBracket if !self.options.mini_ai => TextObjectSpec {
+                kind: TextObjectKind::Bracket('('),
+                outer: spec.outer,
+            },
+            _ => spec,
+        };
+        range_for_text_object(&self.text, self.cursor, spec, count)
+    }
+
     fn complete_text_object(&mut self, spec: TextObjectSpec) {
         // Commentary `gc{textobj}`.
         if let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() {
             let count = multiply_counts(op_count, self.take_op_motion_count).unwrap_or(1);
             let body = format!("gc{}", text_object_keys(spec));
-            match range_for_text_object(&self.text, self.cursor, spec, count) {
+            match self.text_object_range(spec, count) {
                 Some(range) => self.execute_commentary(range, body, op_count),
                 None => self.cancel_pending_counts(),
             }
@@ -3805,7 +3884,7 @@ impl VimState {
                 _ => None,
             };
             let total = multiply_counts(count, self.take_op_motion_count).unwrap_or(1);
-            match range_for_text_object(&self.text, self.cursor, spec, total) {
+            match self.text_object_range(spec, total) {
                 Some(range) => {
                     // Dot-repeat for text-object surround (#211),
                     // mirroring the motion site above. No trailing
@@ -3832,8 +3911,7 @@ impl VimState {
             if matches!(op_ctx.surround, Some(SurroundState::Add)) {
                 let count =
                     multiply_counts(op_ctx.op_count, self.take_op_motion_count).unwrap_or(1);
-                let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count)
-                else {
+                let Some(range) = self.text_object_range(spec, count) else {
                     self.cancel_pending_counts();
                     return;
                 };
@@ -3848,7 +3926,7 @@ impl VimState {
                 return;
             }
             let count = multiply_counts(op_ctx.op_count, self.take_op_motion_count).unwrap_or(1);
-            let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
+            let Some(range) = self.text_object_range(spec, count) else {
                 self.cancel_pending_counts();
                 return;
             };
@@ -4006,7 +4084,7 @@ impl VimState {
 
     fn select_text_object(&mut self, spec: TextObjectSpec) {
         let count = self.take_op_motion_count.unwrap_or(1);
-        let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
+        let Some(range) = self.text_object_range(spec, count) else {
             return;
         };
         let chars = to_chars(&self.text);
@@ -5371,6 +5449,15 @@ mod tests {
         VimState::new(text)
     }
 
+    /// `st` + the three plugin gates on (`set commentary` /
+    /// `set surround` / `set mini-ai`, #351), for the replay tests
+    /// that exercise plugin gestures.
+    fn stp(text: &str) -> VimState {
+        let mut s = VimState::new(text);
+        s.load_ideavimrc("set commentary\nset surround\nset mini-ai\n");
+        s
+    }
+
     #[test]
     fn replay_change_and_dot() {
         let mut s = st("hello world\nfoo bar baz");
@@ -5683,7 +5770,7 @@ mod tests {
     #[test]
     fn replay_mini_ai_text_objects() {
         // `iq` picks the quote pair of any quote character (#98).
-        let mut s = st("x = \"hello\" + 'world' end");
+        let mut s = stp("x = \"hello\" + 'world' end");
         s.set_cursor(6);
         s.feed("diq");
         assert_eq!(s.text(), "x = \"\" + 'world' end");
@@ -5692,12 +5779,12 @@ mod tests {
             "hello"
         );
         // Between pairs, `iq` takes the nearest forward pair.
-        let mut s = st("x = \"hello\" + 'world' end");
+        let mut s = stp("x = \"hello\" + 'world' end");
         s.set_cursor(12);
         s.feed("diq");
         assert_eq!(s.text(), "x = \"hello\" + '' end");
         // `ib` picks the innermost bracket pair of any type.
-        let mut s = st("cfg = {key: [1, 2], other: 3}");
+        let mut s = stp("cfg = {key: [1, 2], other: 3}");
         s.set_cursor(16);
         s.feed("dib");
         assert_eq!(s.text(), "cfg = {key: [], other: 3}");
@@ -5706,7 +5793,7 @@ mod tests {
             "1, 2"
         );
         // Visual `iq` selects without an operator.
-        let mut s = st("run `make build` now");
+        let mut s = stp("run `make build` now");
         s.set_cursor(6);
         s.feed("viq");
         assert_eq!(s.mode(), crate::Mode::Visual);
@@ -5718,95 +5805,95 @@ mod tests {
     #[test]
     fn replay_surround() {
         // `ys{motion}{char}` with text objects, motions and counts.
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("ysiw\"");
         assert_eq!(s.text(), "say \"hello\" there friend");
         assert_eq!(s.cursor(), 5);
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("ys2w\"");
         assert_eq!(s.text(), "say \"hello there\" friend");
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("2ysw\"");
         assert_eq!(s.text(), "say \"hello there\" friend");
         // Opening-bracket targets pad with spaces.
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("ysiw(");
         assert_eq!(s.text(), "say ( hello ) there friend");
         assert_eq!(s.cursor(), 6);
         // `yss` surrounds the whole line.
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.feed("yss\"");
         assert_eq!(s.text(), "\"say hello there friend\"");
         assert_eq!(s.cursor(), 1);
         // `ds` removes the pair and tracks the cursor character.
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("ds\"");
         assert_eq!(s.text(), "say hello there");
         assert_eq!(s.cursor(), 4);
-        let mut s = st("f(a, (b, c), d)");
+        let mut s = stp("f(a, (b, c), d)");
         s.set_cursor(6);
         s.feed("ds(");
         assert_eq!(s.text(), "f(a, b, c, d)");
         assert_eq!(s.cursor(), 5);
         // Dot-repeat replays `ds`.
-        let mut s = st("say \"hello\" there\nsay \"hi\" there");
+        let mut s = stp("say \"hello\" there\nsay \"hi\" there");
         s.set_cursor(5);
         s.feed("ds\"");
         s.feed("j.");
         assert_eq!(s.text(), "say hello there\nsay hi there");
         // `cs` swaps delimiters, padding per the new target.
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("cs\"'");
         assert_eq!(s.text(), "say 'hello' there");
         assert_eq!(s.cursor(), 5);
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("cs\"(");
         assert_eq!(s.text(), "say ( hello ) there");
         assert_eq!(s.cursor(), 6);
         // `gsa`/`gsd`/`gsr` aliases (Will's config).
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("gsaiw\"");
         assert_eq!(s.text(), "say \"hello\" there friend");
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("gsd\"");
         assert_eq!(s.text(), "say hello there");
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("gsr\")");
         assert_eq!(s.text(), "say (hello) there");
         // Visual `S` and `gsa` wrap the selection.
-        let mut s = st("say hello there");
+        let mut s = stp("say hello there");
         s.set_cursor(4);
         s.feed("vllS\"");
         assert_eq!(s.text(), "say \"hel\"lo there");
         assert_eq!(s.cursor(), 5);
         assert_eq!(s.mode(), crate::Mode::Normal);
-        let mut s = st("say hello there");
+        let mut s = stp("say hello there");
         s.set_cursor(4);
         s.feed("vllgsa\"");
         assert_eq!(s.text(), "say \"hel\"lo there");
         // Visual-line `S` wraps each line and parks at line start.
-        let mut s = st("one\ntwo");
+        let mut s = stp("one\ntwo");
         s.feed("VjS\"");
         assert_eq!(s.text(), "\"one\"\n\"two\"");
         assert_eq!(s.cursor(), 0);
         // Esc cancels a pending surround without edits.
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("ds<Esc>");
         assert_eq!(s.text(), "say \"hello\" there");
         assert_eq!(s.cursor(), 5);
         // `ds` with no pair around is a no-op.
-        let mut s = st("say hello there");
+        let mut s = stp("say hello there");
         s.set_cursor(5);
         s.feed("ds\"");
         assert_eq!(s.text(), "say hello there");
