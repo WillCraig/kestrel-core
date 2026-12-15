@@ -758,3 +758,30 @@ frame_path = true
 name = "e2e/capi_highlighted_insert_frame_5mb"
 max_ns_per_iter = 600_000_000
 frame_path = true
+
+# Vim search at 100k lines (~3.8 MB sample_text) and through the C API
+# on a ~5 MB Java file (issue #408; criterion --quick, cloud VM,
+# 2026-12-15). Before #408 every search rebuilt a whole-text
+# Vec<char> + byte-offset index: SearchState::next rare-from-0 was
+# ~8.6ms at 3.3MB and the C-API /pattern feed ~151ms (incsearch per
+# keystroke). Budgets are ~5x the measured means.
+[[bench]]
+name = "vim/search_next_near_end_100k_lines"
+max_ns_per_iter = 2_000_000 # measured ~0.39ms
+
+[[bench]]
+name = "vim/search_prev_near_end_100k_lines"
+max_ns_per_iter = 15_000_000 # measured ~3.0ms (scan of every match)
+
+[[bench]]
+name = "vim/incsearch_near_end_100k_lines"
+max_ns_per_iter = 2_000_000 # measured ~0.40ms
+
+[[bench]]
+name = "vim/word_at_100k_lines"
+max_ns_per_iter = 8_000_000 # measured ~1.3ms (cursor char located by nth scan)
+
+[[bench]]
+name = "e2e/capi_vim_search_5mb"
+max_ns_per_iter = 20_000_000 # measured ~4.5ms alternating gg / /compute_<last><CR> + frame
+frame_path = true

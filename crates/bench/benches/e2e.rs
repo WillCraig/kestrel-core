@@ -202,6 +202,37 @@ fn e2e_benches(c: &mut Criterion) {
     });
     assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
 
+    // Vim search on a ~5 MB file (issue #408): alternate `gg` with
+    // `/compute_<last><CR>` (the needle sits on the last line), so
+    // each iteration is one real search feed (incl. incsearch while
+    // the pattern is typed) plus a frame. Before #408 the search
+    // feed cost ~150 ms at 3.3 MB on a cloud VM (whole-text char
+    // index rebuilt per incsearch keystroke and per search).
+    {
+        let text5 = sample_java(160_000);
+        assert!(text5.contains("compute_31999"), "fixture has last needle");
+        let ed = open_editor(&text5, true);
+        let home_key = CString::new("gg").unwrap();
+        let search_key = CString::new("/compute_31999<CR>").unwrap();
+        let do_home = Cell::new(true);
+        c.bench_function("e2e/capi_vim_search_5mb", |b| {
+            b.iter(|| {
+                let key = if do_home.get() {
+                    &home_key
+                } else {
+                    &search_key
+                };
+                do_home.set(!do_home.get());
+                assert_eq!(
+                    unsafe { kestrel_editor_vim_feed(ed, key.as_ptr()) },
+                    KestrelStatus::Ok
+                );
+                black_box(unsafe { frame_and_drain(ed) })
+            })
+        });
+        assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+    }
+
     // Plain movement keystroke (arrow keys with Vim off): alternate
     // MoveLeft/MoveRight through the C API, then frame. No edits
     // between moves — the held-arrow-key pattern.

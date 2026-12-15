@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 20bae27b64b0a0d5e23784384bcfc5f1b851353b2aa7e397b6efcd218bcf652b # shrinks to initial = "", ops = [Insert("a"), Undo]
+cc 2ee6b769908ba42ce8cc1d11c7ec8354421831909611b2a745c34940399f8676 # shrinks to initial = "", ops = [Insert("a"), Undo]
+cc 22eb2d26842c24352c4cb3d58a37c4e430ef377de635f2d35acd34ac8b120419 # shrinks to initial = "\n\na", ops = [Insert("a"), Move(WordEnd(Word)), Move(GraphemeRight), Backspace, Backspace, Backspace, Backspace, Insert("")]
