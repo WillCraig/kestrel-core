@@ -167,6 +167,10 @@ pub fn infer_frame_path(name: &str) -> bool {
     name.starts_with("index/")
         || name.starts_with("text/layout")
         || name.starts_with("text/hit_test")
+        || (name.starts_with("text/")
+            && (name.contains("column")
+                || name.contains("display_columns")
+                || name.contains("incremental_edit")))
         || name.starts_with("render/encode")
         || name.starts_with("render/display")
         || name.contains("highlight")
@@ -1243,6 +1247,10 @@ mod tests {
             "index/byte_to_char_1m",
             "index/utf16_to_char_1m",
             "index/char_to_byte_1m",
+            "text/rewrap_100k_lines",
+            "text/incremental_edit_100k_lines",
+            "text/column_mapping_mixed_line",
+            "text/display_columns_100k_mixed_lines",
             // Benches added by parallel PRs #59, #61 and #63.
             "buffer/anchor_resolve_10k_after_1k_edits",
             "buffer/anchor_resolve_10k_no_edits",

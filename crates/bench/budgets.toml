@@ -32,6 +32,10 @@
 # and a `bench-gate justification: <reason>` line in the PR body, plus
 # maintainer approval. The gate then passes but banners the override in
 # the job summary. See ARCHITECTURE.md.
+#
+# Values below are ~4x the numbers measured when entries were added
+# (see the PR that added each), leaving headroom for slower/shared CI
+# runners.
 
 # -- Benches on main -----------------------------------------------------
 
@@ -50,10 +54,8 @@ name = "search/fuzzy_10k_paths"
 max_ms = 20.0
 frame_path = true
 
-# Offset conversions (WillCraig/kestrel-core#58, merged). One iteration
-# is INDEX_CONVERSIONS (1M) conversions — see Throughput in
-# benches/core.rs. max_ns_per_iter is wall time for that whole batch;
-# values are ~4x the measurements quoted in #58's budgets.
+# Offset conversions (WillCraig/kestrel-core#58). One iteration is
+# INDEX_CONVERSIONS (1M) conversions — see Throughput in benches/core.rs.
 [[bench]]
 name = "index/char_to_point_1m"
 max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
@@ -79,40 +81,64 @@ name = "index/char_to_byte_1m"
 max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
 frame_path = true
 
-# Buffer anchors (WillCraig/kestrel-core#59, merged; originally max_ms
-# 100.0 / 5.0 — same values in the ns spelling merged on main).
+# Buffer anchors (WillCraig/kestrel-core#59).
 [[bench]]
 name = "buffer/anchor_resolve_10k_after_1k_edits"
-max_ns_per_iter = 100_000_000
+max_ns_per_iter = 100000000
 frame_path = false
 
 [[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
-max_ns_per_iter = 5_000_000
+max_ns_per_iter = 5000000
 frame_path = false
 
-# -- Benches from parallel PRs not yet merged (union; keep when merging) --
-
-# Text layout — WillCraig/kestrel-core#61
+# Text shaping/layout (WillCraig/kestrel-core#61; originally max_ms
+# 2.0 / 0.25 / 2.0 / 0.05 — same values in the ns spelling).
 [[bench]]
 name = "text/layout_viewport_60_cold"
-max_ms = 2.0
+max_ns_per_iter = 2000000
 frame_path = true
 
 [[bench]]
 name = "text/layout_viewport_60_warm"
-max_ms = 0.25
+max_ns_per_iter = 250000
 frame_path = true
 
 [[bench]]
 name = "text/layout_viewport_60_cold_no_cache"
-max_ms = 2.0
+max_ns_per_iter = 2000000
 frame_path = true
 
 [[bench]]
 name = "text/hit_test_column_for_x"
-max_ms = 0.05
+max_ns_per_iter = 50000
 frame_path = true
+
+# Display-column mapping (WillCraig/kestrel-core#60; no entries were
+# added there, values ~16x local measurements of 31 µs / 30.8 ms).
+[[bench]]
+name = "text/column_mapping_mixed_line"
+max_ms = 0.5
+frame_path = true
+
+[[bench]]
+name = "text/display_columns_100k_mixed_lines"
+max_ms = 500.0
+frame_path = true
+
+# Soft wrap (WillCraig/kestrel-core#66). Incremental edit is per-keystroke
+# work (frame path); the full rewrap is whole-buffer background work.
+[[bench]]
+name = "text/rewrap_100k_lines"
+max_ns_per_iter = 1000000000
+frame_path = false
+
+[[bench]]
+name = "text/incremental_edit_100k_lines"
+max_ns_per_iter = 100000000
+frame_path = true
+
+# -- Benches from parallel PRs not yet merged (union; keep when merging) --
 
 # Render display-list encoding — WillCraig/kestrel-core#63
 [[bench]]

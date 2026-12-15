@@ -1,7 +1,9 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
-use kestrel_bench::sample_text;
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
+use kestrel_bench::{mixed_width_lines, sample_text};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
 use kestrel_search::fuzzy_score;
+use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
+use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 
 fn buffer_benches(c: &mut Criterion) {
     let text = sample_text(100_000);
@@ -192,11 +194,97 @@ fn anchor_benches(c: &mut Criterion) {
     });
 }
 
+fn text_benches(c: &mut Criterion) {
+    let lines = mixed_width_lines(100_000);
+    c.bench_function("text/display_columns_100k_mixed_lines", |b| {
+        b.iter(|| {
+            lines
+                .iter()
+                .map(|line| display_columns(black_box(line), 4))
+                .sum::<usize>()
+        })
+    });
+
+    // One long mixed line (~2k chars); caret mapping scans from line start,
+    // so probe near the end of the line.
+    let long_line = mixed_width_lines(40).join("");
+    let probe_char = long_line.chars().count() * 9 / 10;
+    c.bench_function("text/column_mapping_mixed_line", |b| {
+        b.iter(|| {
+            let col = char_offset_to_column(black_box(&long_line), probe_char, 4);
+            column_to_char_offset(black_box(&long_line), col, 4)
+        })
+    });
+}
+
+fn layout_benches(c: &mut Criterion) {
+    // A 60-line viewport of code-like text, the frame-path unit from
+    // ARCHITECTURE.md (120 Hz scrolling, <8ms keystroke-to-pixel budget).
+    let owned: Vec<String> = sample_text(60).lines().map(str::to_owned).collect();
+    let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let shaper = MonospaceShaper::new();
+    let font = FontKey::monospace();
+
+    c.bench_function("text/layout_viewport_60_cold", |b| {
+        b.iter_batched(
+            || LayoutCache::with_capacity(512),
+            |mut cache| {
+                black_box(cache.layout_lines(
+                    black_box(&lines),
+                    black_box(&font),
+                    black_box(14.0),
+                    &shaper,
+                ))
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    c.bench_function("text/layout_viewport_60_warm", |b| {
+        let mut cache = LayoutCache::with_capacity(512);
+        cache.layout_lines(&lines, &font, 14.0, &shaper);
+        b.iter(|| {
+            black_box(cache.layout_lines(
+                black_box(&lines),
+                black_box(&font),
+                black_box(14.0),
+                &shaper,
+            ))
+        })
+    });
+
+    c.bench_function("text/layout_viewport_60_cold_no_cache", |b| {
+        b.iter(|| {
+            let laid: Vec<_> = lines
+                .iter()
+                .map(|line| shaper.shape(black_box(line), &font, 14.0))
+                .collect();
+            black_box(laid)
+        })
+    });
+
+    c.bench_function("text/hit_test_column_for_x", |b| {
+        let text = sample_text(1);
+        let laid = shaper.shape(text.trim_end(), &font, 14.0);
+        b.iter(|| {
+            let mut col = 0usize;
+            let mut x = 0.0f32;
+            while x < laid.width() {
+                col = black_box(laid.column_for_x(black_box(x)));
+                x += 7.3;
+            }
+            black_box(col)
+        })
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
     index_benches,
     search_benches,
-    anchor_benches
+    anchor_benches,
+    text_benches,
+    layout_benches
 );
 criterion_main!(benches);

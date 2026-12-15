@@ -125,6 +125,23 @@ compiles and runs once.
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
 
+### Text layout contract (`kestrel-text::layout`)
+
+- `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
+  CoreText implements it on iOS; `MonospaceShaper` is the test/bench fallback
+  (extended graphemes via `unicode-segmentation`, column widths via
+  `unicode-width`, tabs to stops). Sizes are sanitized, never panic.
+- `LayoutCache` is a bounded intrusive LRU (default 512 lines) keyed by
+  (content hash, font, size), returning shared `Arc<LaidOutLine>`s, with
+  hit/miss/eviction stats. Hash hits are verified against the stored text
+  and font, so collisions cost a reshape, never wrong glyphs.
+- Coordinates: columns are char indices (matching `kestrel-buffer`), x is
+  points from the line start. `x_for_column` snaps interior-cluster columns
+  to the cluster start; `column_for_x` splits a cluster at its midpoint
+  (ties downstream) and clamps out-of-range input. Lines are shaped without
+  their terminators. Bidi/RTL visual reordering is out of scope for the
+  monospace fallback; clusters are stored in increasing-x order.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.
