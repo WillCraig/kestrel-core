@@ -1,0 +1,1483 @@
+//! Editor, frame and event-queue C ABI for the Swift shell (issue #57).
+//!
+//! This module is the shell-facing half of the keystroke-to-pixel path:
+//! the shell opens an editor over initial text, drives it with commands
+//! and IME marked text, polls one encoded frame per display pass, and
+//! drains the event queue once per frame. All exports follow the crate
+//! contract in [`crate`]: panic-guarded, [`KestrelStatus`] errors, and
+//! core-owned `(ptr, len)` byte strings released with
+//! [`kestrel_string_free`].
+//!
+//! # Positions cross in UTF-16
+//!
+//! Selection and marked-text locations are **UTF-16 code-unit offsets**
+//! (what `UITextInput` uses), converted through
+//! `kestrel-buffer`'s index: out-of-range offsets clamp to the document
+//! and an offset between the halves of a surrogate pair snaps down to
+//! the owning char. Internally the editor keeps char offsets.
+//!
+//! # Frame blobs
+//!
+//! [`kestrel_frame`] returns the `KDL1` display-list blob defined by
+//! `kestrel-render`'s encode module (the format `ARCHITECTURE.md`
+//! summarises): a 24-byte header, damage rects, then tagged primitives
+//! the shell walks with unaligned loads. The blob is a core-owned byte
+//! string — valid UTF-8 is *not* guaranteed (it is binary) — freed with
+//! [`kestrel_string_free`].
+//!
+//! # Events
+//!
+//! [`kestrel_editor_next_event`] pops one [`KestrelEvent`] FIFO, or
+//! returns [`KestrelStatus::NoEvent`] when the queue is empty. An event
+//! whose command changed the buffer ([`KestrelEventKind::BufferChanged`])
+//! is queued by the editor itself; diagnostics, task output and git
+//! status kinds are produced by the crate-side producer helpers
+//! (`push_diagnostic` / `push_task_output` / `push_git_status` on the
+//! internal state) as those integrations land in this crate. The queue
+//! is capped at [`MAX_PENDING_EVENTS`]; past the cap the oldest event is
+//! dropped so a shell that stops polling cannot grow memory without
+//! bound. Every event's `message` is core-owned (possibly empty) and
+//! must be released exactly once with [`kestrel_string_free`] after
+//! consumption; queued-but-unconsumed messages are freed by
+//! [`kestrel_editor_close`].
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_capi::editor::*;
+//! use kestrel_capi::{kestrel_string_free, KestrelStatus, KestrelString};
+//! use std::ffi::CString;
+//!
+//! unsafe {
+//!     let initial = CString::new("hi").unwrap();
+//!     let ed = kestrel_editor_open(initial.as_ptr());
+//!     assert!(!ed.is_null());
+//!     assert_eq!(kestrel_editor_insert_text(ed, c"!".as_ptr()), KestrelStatus::Ok);
+//!
+//!     let mut blob = KestrelString::EMPTY;
+//!     assert_eq!(kestrel_frame(ed, 0, 1, 400.0, &mut blob), KestrelStatus::Ok);
+//!     assert!(blob.len > 24, "KDL1 header at minimum");
+//!     assert_eq!(kestrel_string_free(&blob), KestrelStatus::Ok);
+//!
+//!     let mut ev: KestrelEvent = unsafe { std::mem::zeroed() };
+//!     assert_eq!(kestrel_editor_next_event(ed, &mut ev), KestrelStatus::Ok);
+//!     assert_eq!(ev.kind, KestrelEventKind::BufferChanged);
+//!     assert_eq!(kestrel_string_free(&ev.message), KestrelStatus::Ok);
+//!     assert_eq!(kestrel_editor_next_event(ed, &mut ev), KestrelStatus::NoEvent);
+//!     assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+//! }
+//! ```
+
+use std::collections::VecDeque;
+use std::ffi::{c_char, CStr};
+use std::ops::Range;
+
+use kestrel_editor::movement::{Motion, WordKind};
+use kestrel_editor::{Editor, EditorCommand, Selection, SelectionSet, Viewport};
+
+use crate::{guard, guard_status, string_free_impl, text_checked, KestrelStatus, KestrelString};
+
+/// Maximum queued events; pushing past the cap drops the oldest event.
+pub const MAX_PENDING_EVENTS: usize = 1024;
+
+/// Opaque editor handle. Created by [`kestrel_editor_open`], released by
+/// [`kestrel_editor_close`]; never construct or inspect one directly.
+///
+/// An editor is foreground-thread state (see ARCHITECTURE.md): call its
+/// exports from the thread that created it, and never hold one across
+/// calls on another handle.
+pub struct KestrelEditor {
+    inner: EditorState,
+}
+
+struct EditorState {
+    editor: Editor,
+    events: VecDeque<KestrelEvent>,
+    /// Char range of the current IME composition, if any.
+    marked: Option<Range<usize>>,
+    /// Reused encode buffer for [`kestrel_frame`]; the blob handed out
+    /// is a copy, so it survives later frames.
+    frame_blob: Vec<u8>,
+}
+
+impl Drop for EditorState {
+    fn drop(&mut self) {
+        // Queued events own their message allocations; the shell never
+        // saw them, so releasing them is our job.
+        for event in &self.events {
+            let _ = string_free_impl(&event.message);
+        }
+    }
+}
+
+/// One editor command crossing the C boundary.
+///
+/// Discriminants are stable ABI (append-only, like [`KestrelStatus`]).
+/// [`kestrel_editor_handle_command`] takes the discriminant as an `i32`
+/// so an unknown code from a newer shell is reported as
+/// [`KestrelStatus::InvalidArgument`] instead of being undefined
+/// behaviour; use [`KestrelCommand::as_i32`] / [`KestrelCommand::from_i32`]
+/// to convert.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KestrelCommand {
+    /// Replace every selection with the text argument (typing / IME commit).
+    InsertText = 0,
+    /// Paste the text argument at every selection.
+    Paste = 1,
+    /// Delete each selection, or the grapheme before the cursor.
+    Backspace = 2,
+    /// Delete each selection, or the grapheme after the cursor.
+    DeleteForward = 3,
+    /// Insert a newline plus current indentation at every selection.
+    InsertNewline = 4,
+    /// Undo one transaction (a typing burst counts as one).
+    Undo = 5,
+    /// Redo the most recently undone transaction.
+    Redo = 6,
+    /// Move one grapheme cluster left.
+    MoveLeft = 7,
+    /// Move one grapheme cluster right.
+    MoveRight = 8,
+    /// Move one line up, preserving the goal column.
+    MoveUp = 9,
+    /// Move one line down, preserving the goal column.
+    MoveDown = 10,
+    /// Move to the start of the next word.
+    MoveWordForward = 11,
+    /// Move to the start of the previous (or current) word.
+    MoveWordBackward = 12,
+    /// Move to column 0 of the current line.
+    MoveLineStart = 13,
+    /// Move to the end of the current line's content.
+    MoveLineEnd = 14,
+    /// Move to the start of the document.
+    MoveDocumentStart = 15,
+    /// Move to the end of the document.
+    MoveDocumentEnd = 16,
+}
+
+impl KestrelCommand {
+    /// All variants, in discriminant order.
+    pub const ALL: [Self; 17] = [
+        Self::InsertText,
+        Self::Paste,
+        Self::Backspace,
+        Self::DeleteForward,
+        Self::InsertNewline,
+        Self::Undo,
+        Self::Redo,
+        Self::MoveLeft,
+        Self::MoveRight,
+        Self::MoveUp,
+        Self::MoveDown,
+        Self::MoveWordForward,
+        Self::MoveWordBackward,
+        Self::MoveLineStart,
+        Self::MoveLineEnd,
+        Self::MoveDocumentStart,
+        Self::MoveDocumentEnd,
+    ];
+
+    /// The stable integer code crossing the C boundary.
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Maps an integer code back to a command, or `None` for unknown
+    /// codes (e.g. from a newer shell than the core was built against).
+    pub fn from_i32(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::InsertText,
+            1 => Self::Paste,
+            2 => Self::Backspace,
+            3 => Self::DeleteForward,
+            4 => Self::InsertNewline,
+            5 => Self::Undo,
+            6 => Self::Redo,
+            7 => Self::MoveLeft,
+            8 => Self::MoveRight,
+            9 => Self::MoveUp,
+            10 => Self::MoveDown,
+            11 => Self::MoveWordForward,
+            12 => Self::MoveWordBackward,
+            13 => Self::MoveLineStart,
+            14 => Self::MoveLineEnd,
+            15 => Self::MoveDocumentStart,
+            16 => Self::MoveDocumentEnd,
+            _ => return None,
+        })
+    }
+
+    /// Whether this command consumes the text argument of
+    /// [`kestrel_editor_handle_command`].
+    fn needs_text(self) -> bool {
+        match self {
+            Self::InsertText | Self::Paste => true,
+            Self::Backspace
+            | Self::DeleteForward
+            | Self::InsertNewline
+            | Self::Undo
+            | Self::Redo
+            | Self::MoveLeft
+            | Self::MoveRight
+            | Self::MoveUp
+            | Self::MoveDown
+            | Self::MoveWordForward
+            | Self::MoveWordBackward
+            | Self::MoveLineStart
+            | Self::MoveLineEnd
+            | Self::MoveDocumentStart
+            | Self::MoveDocumentEnd => false,
+        }
+    }
+
+    fn to_editor_command(self, text: String) -> EditorCommand {
+        match self {
+            Self::InsertText => EditorCommand::InsertText(text),
+            Self::Paste => EditorCommand::Paste(text),
+            Self::Backspace => EditorCommand::Backspace,
+            Self::DeleteForward => EditorCommand::DeleteForward,
+            Self::InsertNewline => EditorCommand::InsertNewline,
+            Self::Undo => EditorCommand::Undo,
+            Self::Redo => EditorCommand::Redo,
+            Self::MoveLeft => EditorCommand::Move(Motion::GraphemeLeft),
+            Self::MoveRight => EditorCommand::Move(Motion::GraphemeRight),
+            Self::MoveUp => EditorCommand::Move(Motion::Up),
+            Self::MoveDown => EditorCommand::Move(Motion::Down),
+            Self::MoveWordForward => EditorCommand::Move(Motion::WordForward(WordKind::Word)),
+            Self::MoveWordBackward => EditorCommand::Move(Motion::WordBackward(WordKind::Word)),
+            Self::MoveLineStart => EditorCommand::Move(Motion::LineStart),
+            Self::MoveLineEnd => EditorCommand::Move(Motion::LineEnd),
+            Self::MoveDocumentStart => EditorCommand::Move(Motion::DocumentStart),
+            Self::MoveDocumentEnd => EditorCommand::Move(Motion::DocumentEnd),
+        }
+    }
+}
+
+/// Kinds of [`KestrelEvent`]. Discriminants are stable ABI (append-only).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KestrelEventKind {
+    /// The command just applied changed the buffer text. `line` /
+    /// `column_utf16` locate the primary cursor after the change;
+    /// `message` is empty.
+    BufferChanged = 0,
+    /// A diagnostic (`value` = severity: 1 error, 2 warning, 3 info,
+    /// 4 hint). `line` is zero-based, `column_utf16` a UTF-16 column,
+    /// `message` the diagnostic text.
+    Diagnostic = 1,
+    /// Streamed task output. `value` = stream (0 stdout, 1 stderr,
+    /// 2 exit notification); `code` carries the exit code when
+    /// `value == 2`, else 0. `message` is the output chunk (or empty
+    /// for an exit notification).
+    TaskOutput = 2,
+    /// Git working-tree status for one path. `value` = status
+    /// (0 unchanged, 1 added, 2 modified, 3 deleted); `message` is the
+    /// path.
+    GitStatus = 3,
+}
+
+impl KestrelEventKind {
+    /// All variants, in discriminant order.
+    pub const ALL: [Self; 4] = [
+        Self::BufferChanged,
+        Self::Diagnostic,
+        Self::TaskOutput,
+        Self::GitStatus,
+    ];
+
+    /// The stable integer code crossing the C boundary.
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Maps an integer code back to a kind, or `None` for unknown codes.
+    pub fn from_i32(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::BufferChanged,
+            1 => Self::Diagnostic,
+            2 => Self::TaskOutput,
+            3 => Self::GitStatus,
+            _ => return None,
+        })
+    }
+}
+
+/// One queued event, handed out by [`kestrel_editor_next_event`].
+///
+/// Ownership of `message`'s bytes passes to the caller, who must
+/// release them exactly once with [`kestrel_string_free`] (an empty
+/// message is a freeable no-op). All other fields are plain values.
+/// After any error return from `kestrel_editor_next_event` the
+/// out-struct holds the zeroed event and owns nothing.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct KestrelEvent {
+    /// What happened; see [`KestrelEventKind`] for per-kind fields.
+    pub kind: KestrelEventKind,
+    /// Per-kind small integer (diagnostic severity, task stream, or
+    /// git status code); see [`KestrelEventKind`].
+    pub value: u32,
+    /// Per-kind signed integer (task exit code); 0 when unused.
+    pub code: i32,
+    /// Zero-based buffer line for diagnostics and buffer changes.
+    pub line: usize,
+    /// UTF-16 column within `line`.
+    pub column_utf16: usize,
+    /// Core-owned message bytes (not NUL-terminated); release with
+    /// [`kestrel_string_free`] exactly once.
+    pub message: KestrelString,
+}
+
+impl KestrelEvent {
+    /// The zeroed event: `BufferChanged` kind, all fields 0, empty
+    /// message. Safe to pass to [`kestrel_string_free`] via its message.
+    /// Private on purpose: a public const makes cbindgen emit a broken
+    /// `KestrelEvent_EMPTY` macro in the header.
+    const EMPTY: Self = Self {
+        kind: KestrelEventKind::BufferChanged,
+        value: 0,
+        code: 0,
+        line: 0,
+        column_utf16: 0,
+        message: KestrelString::EMPTY,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Inner state helpers (crate-side producers + command application).
+// ---------------------------------------------------------------------------
+
+/// Copies `bytes` into a fresh core-owned allocation (the event-message
+/// twin of `text_checked`).
+fn owned_string(bytes: &[u8]) -> KestrelString {
+    let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+    let len = boxed.len();
+    let ptr = boxed.as_ptr().cast::<c_char>();
+    // Intentionally leak: ownership passes to the consumer / closer.
+    let _ = Box::into_raw(boxed);
+    KestrelString { ptr, len }
+}
+
+impl EditorState {
+    fn push_event(&mut self, event: KestrelEvent) {
+        if self.events.len() >= MAX_PENDING_EVENTS {
+            let dropped = self.events.pop_front().expect("full queue is non-empty");
+            let _ = string_free_impl(&dropped.message);
+        }
+        self.events.push_back(event);
+    }
+
+    fn push_buffer_changed(&mut self) {
+        let head = self
+            .editor
+            .selections()
+            .as_slice()
+            .first()
+            .map_or(0, |s| s.head);
+        let point = self.editor.buffer().char_to_point(head);
+        self.push_event(KestrelEvent {
+            kind: KestrelEventKind::BufferChanged,
+            value: 0,
+            code: 0,
+            line: point.line,
+            column_utf16: point.col,
+            message: owned_string(b""),
+        });
+    }
+
+    /// Queues a diagnostic. Producer entry point for the LSP layer in
+    /// this crate; `severity` uses the [`KestrelEventKind::Diagnostic`]
+    /// numbering.
+    #[allow(dead_code)] // producer wiring lands with the LSP/task/git capi layer
+    pub(crate) fn push_diagnostic(
+        &mut self,
+        severity: u32,
+        line: usize,
+        column_utf16: usize,
+        message: &str,
+    ) {
+        self.push_event(KestrelEvent {
+            kind: KestrelEventKind::Diagnostic,
+            value: severity,
+            code: 0,
+            line,
+            column_utf16,
+            message: owned_string(message.as_bytes()),
+        });
+    }
+
+    /// Queues one chunk of task output (`stream`: 0 stdout, 1 stderr,
+    /// 2 exit — with the exit code in `code`).
+    #[allow(dead_code)] // producer wiring lands with the LSP/task/git capi layer
+    pub(crate) fn push_task_output(&mut self, stream: u32, code: i32, message: &str) {
+        self.push_event(KestrelEvent {
+            kind: KestrelEventKind::TaskOutput,
+            value: stream,
+            code,
+            line: 0,
+            column_utf16: 0,
+            message: owned_string(message.as_bytes()),
+        });
+    }
+
+    /// Queues one path's git status (`status` uses the
+    /// [`KestrelEventKind::GitStatus`] numbering).
+    #[allow(dead_code)] // producer wiring lands with the LSP/task/git capi layer
+    pub(crate) fn push_git_status(&mut self, status: u32, path: &str) {
+        self.push_event(KestrelEvent {
+            kind: KestrelEventKind::GitStatus,
+            value: status,
+            code: 0,
+            line: 0,
+            column_utf16: 0,
+            message: owned_string(path.as_bytes()),
+        });
+    }
+}
+
+/// Applies one explicit command: ends any IME composition (the composed
+/// text stays), runs the command, and queues a buffer-changed event
+/// when the text changed.
+fn apply_command(state: &mut EditorState, command: EditorCommand) -> KestrelStatus {
+    state.marked = None;
+    match state.editor.handle(command) {
+        Ok(outcome) => {
+            if outcome.buffer_changed {
+                state.push_buffer_changed();
+            }
+            KestrelStatus::Ok
+        }
+        Err(kestrel_editor::EditError::SelectionOutOfBounds { .. }) => KestrelStatus::OutOfRange,
+    }
+}
+
+/// Reads a NUL-terminated C string as bytes, or reports the null-input
+/// status the exports promise.
+///
+/// # Safety
+/// `text` must be a valid NUL-terminated string or null.
+unsafe fn c_str_bytes<'a>(text: *const c_char) -> Result<&'a [u8], KestrelStatus> {
+    if text.is_null() {
+        return Err(KestrelStatus::NullString);
+    }
+    Ok(unsafe { CStr::from_ptr(text) }.to_bytes())
+}
+
+/// Validates UTF-8 text input; on error the editor is untouched.
+fn utf8_text(bytes: &[u8]) -> Result<&str, KestrelStatus> {
+    std::str::from_utf8(bytes).map_err(|_| KestrelStatus::InvalidUtf8)
+}
+
+// ---------------------------------------------------------------------------
+// Inner implementations. Exports below are thin catch_unwind wrappers.
+// ---------------------------------------------------------------------------
+
+fn open_impl(text: *const c_char) -> *mut KestrelEditor {
+    let editor = if text.is_null() {
+        // A null initial text opens a new, empty document.
+        Editor::from_text("")
+    } else {
+        // SAFETY: caller guarantees `text` is a valid NUL-terminated string.
+        let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return std::ptr::null_mut();
+        };
+        Editor::from_text(text)
+    };
+    Box::into_raw(Box::new(KestrelEditor {
+        inner: EditorState {
+            editor,
+            events: VecDeque::new(),
+            marked: None,
+            frame_blob: Vec::new(),
+        },
+    }))
+}
+
+fn close_impl(ed: *mut KestrelEditor) -> KestrelStatus {
+    if ed.is_null() {
+        return KestrelStatus::Ok;
+    }
+    // SAFETY: caller guarantees `ed` came from kestrel_editor_open and is
+    // not used afterwards. EditorState::drop frees queued messages.
+    drop(unsafe { Box::from_raw(ed) });
+    KestrelStatus::Ok
+}
+
+/// SAFETY: `ed` must be a live handle or null (reported, not dereferenced).
+unsafe fn state_mut<'a>(ed: *mut KestrelEditor) -> Result<&'a mut EditorState, KestrelStatus> {
+    if ed.is_null() {
+        return Err(KestrelStatus::NullHandle);
+    }
+    Ok(unsafe { &mut (*ed).inner })
+}
+
+/// SAFETY: `ed` must be a live handle or null (reported, not dereferenced).
+unsafe fn state_ref<'a>(ed: *const KestrelEditor) -> Result<&'a EditorState, KestrelStatus> {
+    if ed.is_null() {
+        return Err(KestrelStatus::NullHandle);
+    }
+    Ok(unsafe { &(*ed).inner })
+}
+
+fn handle_command_impl(
+    ed: *mut KestrelEditor,
+    command_code: i32,
+    text: *const c_char,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(command) = KestrelCommand::from_i32(command_code) else {
+        return KestrelStatus::InvalidArgument;
+    };
+    let owned_text = if command.needs_text() {
+        // SAFETY: caller guarantees `text` is NUL-terminated or null.
+        let Ok(bytes) = (unsafe { c_str_bytes(text) }) else {
+            return KestrelStatus::NullString;
+        };
+        let Ok(valid) = utf8_text(bytes) else {
+            return KestrelStatus::InvalidUtf8;
+        };
+        valid.to_owned()
+    } else {
+        // Movement/edit commands ignore the text argument entirely.
+        String::new()
+    };
+    apply_command(state, command.to_editor_command(owned_text))
+}
+
+fn insert_text_impl(ed: *mut KestrelEditor, text: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `text` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(text) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    apply_command(state, EditorCommand::InsertText(valid.to_owned()))
+}
+
+fn set_marked_impl(
+    ed: *mut KestrelEditor,
+    text: *const c_char,
+    location_utf16: usize,
+    length_utf16: usize,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `text` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(text) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    set_marked_text(state, valid, location_utf16, length_utf16)
+}
+
+/// Replaces the current composition (or the UTF-16 range at
+/// `location_utf16..+length_utf16` when there is none) with `text` and
+/// marks the inserted range as the new composition. Empty `text`
+/// deletes the range and clears the composition.
+fn set_marked_text(
+    state: &mut EditorState,
+    text: &str,
+    location_utf16: usize,
+    length_utf16: usize,
+) -> KestrelStatus {
+    let len_chars = state.editor.buffer().len_chars();
+    let range = match &state.marked {
+        Some(marked) => marked.start.min(len_chars)..marked.end.min(len_chars),
+        None => {
+            let buffer = state.editor.buffer();
+            let start = buffer.utf16_to_char(location_utf16);
+            let end = buffer
+                .utf16_to_char(location_utf16.saturating_add(length_utf16))
+                .max(start)
+                .min(len_chars);
+            start..end
+        }
+    };
+    let mut set = SelectionSet::default();
+    set.add(Selection {
+        anchor: range.start,
+        head: range.end,
+    });
+    if state
+        .editor
+        .handle(EditorCommand::SetSelections(set))
+        .is_err()
+    {
+        return KestrelStatus::OutOfRange;
+    }
+    let outcome = match state
+        .editor
+        .handle(EditorCommand::InsertText(text.to_owned()))
+    {
+        Ok(outcome) => outcome,
+        Err(kestrel_editor::EditError::SelectionOutOfBounds { .. }) => {
+            return KestrelStatus::OutOfRange;
+        }
+    };
+    if outcome.buffer_changed {
+        state.push_buffer_changed();
+    }
+    state.marked = if text.is_empty() {
+        None
+    } else {
+        Some(range.start..range.start + text.chars().count())
+    };
+    KestrelStatus::Ok
+}
+
+fn frame_impl(
+    ed: *mut KestrelEditor,
+    first_row: usize,
+    row_count: usize,
+    width_points: f32,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let viewport = Viewport::new(first_row, row_count, width_points);
+    if state
+        .editor
+        .encode_frame(&viewport, &mut state.frame_blob)
+        .is_err()
+    {
+        return KestrelStatus::InvalidArgument;
+    }
+    let blob = owned_string(&state.frame_blob);
+    // SAFETY: `out` checked non-null above and writable per the contract.
+    unsafe { *out = blob };
+    KestrelStatus::Ok
+}
+
+fn next_event_impl(ed: *mut KestrelEditor, out: *mut KestrelEvent) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one KestrelEvent.
+    unsafe { *out = KestrelEvent::EMPTY };
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    match state.events.pop_front() {
+        Some(event) => {
+            // SAFETY: `out` checked non-null above and writable.
+            unsafe { *out = event };
+            KestrelStatus::Ok
+        }
+        None => KestrelStatus::NoEvent,
+    }
+}
+
+fn text_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let text = text_checked(state.editor.buffer());
+    // SAFETY: `out` checked non-null above and writable per the contract.
+    unsafe { *out = text };
+    KestrelStatus::Ok
+}
+
+// ---------------------------------------------------------------------------
+// Exports. Signatures are the stable C ABI generated into kestrel.h.
+// ---------------------------------------------------------------------------
+
+/// Opens an editor over NUL-terminated UTF-8 `text` (cursor at offset 0).
+///
+/// A null `text` opens a new, empty document. Returns null for invalid
+/// UTF-8 or on panic. Free the handle with [`kestrel_editor_close`] on
+/// the same thread that created it.
+///
+/// # Safety
+/// `text` must be a valid NUL-terminated string, or null (empty document).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_open(text: *const c_char) -> *mut KestrelEditor {
+    guard(|| open_impl(text)).unwrap_or(std::ptr::null_mut())
+}
+
+/// Frees an editor created by [`kestrel_editor_open`], including any
+/// unconsumed queued event messages. Null is a no-op returning
+/// [`KestrelStatus::Ok`].
+///
+/// # Safety
+/// `ed` must come from `kestrel_editor_open` and must not be used (or
+/// freed again) afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_close(ed: *mut KestrelEditor) -> KestrelStatus {
+    guard_status(|| close_impl(ed))
+}
+
+/// Applies the [`KestrelCommand`] with discriminant `command_code`.
+///
+/// `text` is consumed only by InsertText/Paste (null →
+/// [`KestrelStatus::NullString`], non-UTF-8 →
+/// [`KestrelStatus::InvalidUtf8`]); other commands ignore it entirely.
+/// An unknown `command_code` reports [`KestrelStatus::InvalidArgument`]
+/// and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
+/// event is queued iff the command changed the text. Any explicit
+/// command ends an IME composition (the composed text stays).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported); `text` must be a
+/// valid NUL-terminated string when the command needs it (or null,
+/// likewise reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_handle_command(
+    ed: *mut KestrelEditor,
+    command_code: i32,
+    text: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| handle_command_impl(ed, command_code, text))
+}
+
+/// Replaces every selection with NUL-terminated UTF-8 `text` (typing /
+/// IME commit at the cursor). Convenience for the InsertText command;
+/// queueing and composition rules match [`kestrel_editor_handle_command`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `text` a valid
+/// NUL-terminated string (or null, likewise reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_insert_text(
+    ed: *mut KestrelEditor,
+    text: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| insert_text_impl(ed, text))
+}
+
+/// Sets or replaces IME marked (composing) text, mirroring
+/// `UITextInput.setMarkedText` at this layer.
+///
+/// With no active composition, `text` replaces the UTF-16 range
+/// `location_utf16..location_utf16 + length_utf16` (clamped/snapped per
+/// the module docs); with an active composition the range arguments
+/// are ignored and the composition is replaced. The inserted range
+/// becomes the new composition; empty `text` deletes the range and
+/// clears the composition. Use [`kestrel_editor_commit_marked_text`]
+/// to end the composition keeping its text. Marked edits are ordinary
+/// undoable editor transactions and queue a buffer-changed event when
+/// the text changed.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `text` a valid
+/// NUL-terminated string (or null, reported as
+/// [`KestrelStatus::NullString`] — pass `""` to clear a composition).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_marked_text(
+    ed: *mut KestrelEditor,
+    text: *const c_char,
+    location_utf16: usize,
+    length_utf16: usize,
+) -> KestrelStatus {
+    guard_status(|| set_marked_impl(ed, text, location_utf16, length_utf16))
+}
+
+/// Ends any IME composition, keeping the composed text (the selection
+/// already sits after it). No-op when nothing is marked.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_commit_marked_text(
+    ed: *mut KestrelEditor,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        match unsafe { state_mut(ed) } {
+            Ok(state) => {
+                state.marked = None;
+                KestrelStatus::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Produces the encoded display list (`KDL1` blob) for a viewport of
+/// `row_count` rows starting at `first_row`, `width_points` wide
+/// (gutter included, in points), written as a core-owned byte string
+/// to `out` — release it with [`kestrel_string_free`].
+///
+/// Row/width sanitisation matches `Editor::frame`: absurd rows clamp
+/// to the document and a non-finite or non-positive width yields an
+/// empty but valid frame. Returns [`KestrelStatus::InvalidArgument`]
+/// for a null `out` or an unencodable frame (unreachable for the
+/// built-in shaper), [`KestrelStatus::NullHandle`] for a null editor.
+/// On error `*out` holds [`KestrelString::EMPTY`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `KestrelString` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_frame(
+    ed: *mut KestrelEditor,
+    first_row: usize,
+    row_count: usize,
+    width_points: f32,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| frame_impl(ed, first_row, row_count, width_points, out))
+}
+
+/// Pops the oldest queued [`KestrelEvent`] into `out`, or returns
+/// [`KestrelStatus::NoEvent`] when the queue is empty. The shell polls
+/// this once per frame until `NoEvent`. On success the caller owns
+/// `(*out).message` and must release it exactly once with
+/// [`kestrel_string_free`]; on error `*out` holds
+/// the zeroed event and owns nothing. Null `out` reports
+/// [`KestrelStatus::InvalidArgument`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `KestrelEvent` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_next_event(
+    ed: *mut KestrelEditor,
+    out: *mut KestrelEvent,
+) -> KestrelStatus {
+    guard_status(|| next_event_impl(ed, out))
+}
+
+/// Number of events currently queued, or 0 for a null handle / on panic.
+///
+/// # Safety
+/// `ed` must be a live handle from `kestrel_editor_open`, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_pending_events(ed: *const KestrelEditor) -> usize {
+    guard(|| {
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        unsafe { state_ref(ed) }.map_or(0, |s| s.events.len())
+    })
+    .unwrap_or(0)
+}
+
+/// Replaces the selection with the single UTF-16 range
+/// `anchor_utf16..head_utf16` (offsets clamp and snap per the module
+/// docs, so stale UIKit coordinates are safe). Ends any IME
+/// composition, keeping its text.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_selection_utf16(
+    ed: *mut KestrelEditor,
+    anchor_utf16: usize,
+    head_utf16: usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        let buffer = state.editor.buffer();
+        let anchor = buffer.utf16_to_char(anchor_utf16);
+        let head = buffer.utf16_to_char(head_utf16);
+        state.marked = None;
+        let mut set = SelectionSet::default();
+        set.add(Selection { anchor, head });
+        match state.editor.handle(EditorCommand::SetSelections(set)) {
+            Ok(_) => KestrelStatus::Ok,
+            Err(kestrel_editor::EditError::SelectionOutOfBounds { .. }) => {
+                KestrelStatus::OutOfRange
+            }
+        }
+    })
+}
+
+/// Writes the primary (first) selection as UTF-16 offsets to
+/// `anchor_out` / `head_out`. Non-null outs are zeroed first, so on
+/// error they hold 0. A null out-pointer reports
+/// [`KestrelStatus::InvalidArgument`]; an editor with no selections
+/// likewise.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and each out-pointer
+/// writable for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_selection_utf16(
+    ed: *const KestrelEditor,
+    anchor_out: *mut usize,
+    head_out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        if !anchor_out.is_null() {
+            // SAFETY: caller guarantees each non-null out is writable.
+            unsafe { *anchor_out = 0 };
+        }
+        if !head_out.is_null() {
+            // SAFETY: caller guarantees each non-null out is writable.
+            unsafe { *head_out = 0 };
+        }
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        let Ok(state) = (unsafe { state_ref(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        if anchor_out.is_null() || head_out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        let Some(selection) = state.editor.selections().as_slice().first() else {
+            return KestrelStatus::InvalidArgument;
+        };
+        let buffer = state.editor.buffer();
+        // SAFETY: checked non-null above and writable per the contract.
+        unsafe { *anchor_out = buffer.char_to_utf16(selection.anchor) };
+        // SAFETY: checked non-null above and writable per the contract.
+        unsafe { *head_out = buffer.char_to_utf16(selection.head) };
+        KestrelStatus::Ok
+    })
+}
+
+/// Writes the editor's full text as a core-owned [`KestrelString`] to
+/// `out` (save/export path). Same ownership and error rules as
+/// `kestrel_buffer_text`: on entry `*out` is zeroed, and on success the
+/// caller owns the bytes and must free them once with
+/// [`kestrel_string_free`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `KestrelString` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_text(
+    ed: *const KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| text_impl(ed, out))
+}
+
+/// Total UTF-16 code units in the document (`UITextInput` document
+/// length), or 0 for a null handle / on panic.
+///
+/// # Safety
+/// `ed` must be a live handle from `kestrel_editor_open`, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_len_utf16(ed: *const KestrelEditor) -> usize {
+    guard(|| {
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        unsafe { state_ref(ed) }.map_or(0, |s| s.editor.buffer().len_utf16())
+    })
+    .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kestrel_string_free;
+    use kestrel_render::encode::{decode, EncodedPrimitive};
+    use proptest::prelude::*;
+    use std::ffi::CString;
+
+    /// Reads the editor text through the C ABI out-string path.
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn ffi_editor_text(ed: *mut KestrelEditor) -> String {
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_editor_text(ed, &mut out) },
+            KestrelStatus::Ok
+        );
+        let bytes = if out.len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }.to_vec()
+        };
+        assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Pops one event through the C ABI; `message` is freed by a
+    /// [`FreeEvent`] guard drop unless taken. Simpler: returns
+    /// (kind, value, code, line, column_utf16, message-string).
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn ffi_next_event(
+        ed: *mut KestrelEditor,
+    ) -> Option<(KestrelEventKind, u32, i32, usize, usize, String)> {
+        let mut ev = KestrelEvent::EMPTY;
+        match unsafe { kestrel_editor_next_event(ed, &mut ev) } {
+            KestrelStatus::Ok => {
+                let bytes = if ev.message.len == 0 {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(ev.message.ptr.cast::<u8>(), ev.message.len)
+                    }
+                    .to_vec()
+                };
+                assert_eq!(
+                    unsafe { kestrel_string_free(&ev.message) },
+                    KestrelStatus::Ok
+                );
+                Some((
+                    ev.kind,
+                    ev.value,
+                    ev.code,
+                    ev.line,
+                    ev.column_utf16,
+                    String::from_utf8(bytes).unwrap(),
+                ))
+            }
+            KestrelStatus::NoEvent => None,
+            other => panic!("unexpected status {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_insert_frame_and_events_round_trip_through_c_abi() {
+        let initial = CString::new("fn main").unwrap();
+        let ed = unsafe { kestrel_editor_open(initial.as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Cursor starts at 0, so the insert prepends.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"// ".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "// fn main");
+            assert_eq!(kestrel_editor_len_utf16(ed), 10);
+
+            // Frame: KDL1 magic, decodes, and paints the inserted '/'.
+            let mut blob = KestrelString::EMPTY;
+            assert_eq!(kestrel_frame(ed, 0, 1, 400.0, &mut blob), KestrelStatus::Ok);
+            let bytes = std::slice::from_raw_parts(blob.ptr.cast::<u8>(), blob.len);
+            assert_eq!(&bytes[..4], b"KDL1");
+            let frame = decode(bytes).expect("frame blob decodes");
+            let slash_glyph = frame.primitives.iter().any(|p| matches!(p, EncodedPrimitive::GlyphRun { glyphs, .. } if glyphs.iter().any(|g| g.glyph_id == u32::from(b'/'))));
+            assert!(slash_glyph, "inserted text is in the frame");
+            assert_eq!(kestrel_string_free(&blob), KestrelStatus::Ok);
+
+            // The edit queued exactly one BufferChanged, then empty.
+            assert_eq!(kestrel_editor_pending_events(ed), 1);
+            let ev = ffi_next_event(ed).expect("buffer-changed event");
+            assert_eq!(ev.0, KestrelEventKind::BufferChanged);
+            assert_eq!(ev.5, "");
+            assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn open_null_is_empty_and_invalid_utf8_is_null() {
+        let empty = unsafe { kestrel_editor_open(std::ptr::null()) };
+        assert!(!empty.is_null());
+        let invalid: [u8; 2] = [0xFF, 0x00];
+        let bad = unsafe { kestrel_editor_open(invalid.as_ptr().cast()) };
+        assert!(bad.is_null(), "invalid UTF-8 must not open");
+        unsafe {
+            assert_eq!(ffi_editor_text(empty), "");
+            assert_eq!(kestrel_editor_close(empty), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_close(std::ptr::null_mut()),
+                KestrelStatus::Ok
+            );
+        }
+    }
+
+    #[test]
+    fn handle_command_moves_edits_and_reports_errors() {
+        let ed = unsafe { kestrel_editor_open(c"one two".as_ptr()) };
+        unsafe {
+            // Word-forward from 0 lands at "two" (char 4).
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::MoveWordForward.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            let (mut anchor, mut head) = (usize::MAX, usize::MAX);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (4, 4));
+
+            // Unknown command codes change nothing.
+            for code in [-1, 17, 999] {
+                assert_eq!(
+                    kestrel_editor_handle_command(ed, code, std::ptr::null()),
+                    KestrelStatus::InvalidArgument
+                );
+            }
+            // InsertText needs valid text; failures change nothing.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, 0, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            let invalid: [u8; 2] = [0xC3, 0x00];
+            assert_eq!(
+                kestrel_editor_handle_command(ed, 0, invalid.as_ptr().cast()),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(ffi_editor_text(ed), "one two");
+
+            // Paste + backspace + undo through the integer codes.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Paste.as_i32(), c"X".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "one Xtwo");
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::Backspace.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "one two");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "one Xtwo");
+
+            // Null handle is reported; non-text commands ignore `text`
+            // even when it is not valid UTF-8.
+            assert_eq!(
+                kestrel_editor_handle_command(std::ptr::null_mut(), 2, std::ptr::null()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::MoveLeft.as_i32(),
+                    invalid.as_ptr().cast()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn utf16_selection_and_marked_text_convert_at_the_boundary() {
+        // "a👍b": chars a=0, 👍=1, b=2; UTF-16 units: a=0, 👍=1..3, b=3.
+        let ed = unsafe { kestrel_editor_open(c"a\u{1F44D}b".as_ptr()) };
+        unsafe {
+            // Mid-surrogate UTF-16 offset 2 snaps down to the 👍 char.
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 2, 2),
+                KestrelStatus::Ok
+            );
+            let (mut anchor, mut head) = (9, 9);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                (anchor, head),
+                (1, 1),
+                "snapped char re-encodes to its UTF-16 start"
+            );
+
+            // Out-of-range clamps to the document ends.
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, usize::MAX, usize::MAX),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (4, 4));
+
+            // Marked text inserted at UTF-16 offset 3 (before "b")…
+            assert_eq!(
+                kestrel_editor_set_marked_text(ed, c"X".as_ptr(), 3, 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "a\u{1F44D}Xb");
+            // …then replaced wholesale by the next composition update,
+            // regardless of the range arguments.
+            assert_eq!(
+                kestrel_editor_set_marked_text(ed, c"YZ".as_ptr(), 0, 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "a\u{1F44D}YZb");
+            // Commit keeps the text; the next insert lands after it.
+            assert_eq!(kestrel_editor_commit_marked_text(ed), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "a\u{1F44D}YZ!b");
+
+            // Empty marked text deletes an active composition.
+            assert_eq!(
+                kestrel_editor_set_marked_text(ed, c"tmp".as_ptr(), 0, 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_marked_text(ed, c"".as_ptr(), 0, 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "a\u{1F44D}YZ!b");
+
+            // Errors: null text, invalid UTF-8, null selection outs.
+            assert_eq!(
+                kestrel_editor_set_marked_text(ed, std::ptr::null(), 0, 0),
+                KestrelStatus::NullString
+            );
+            let invalid: [u8; 2] = [0xFF, 0x00];
+            assert_eq!(
+                kestrel_editor_set_marked_text(ed, invalid.as_ptr().cast(), 0, 0),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, std::ptr::null_mut(), &mut head),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(head, 0, "non-null out is zeroed on error");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn event_queue_is_fifo_for_producer_kinds_and_zeroes_on_error() {
+        let ed = unsafe { kestrel_editor_open(c"seed".as_ptr()) };
+        unsafe {
+            // Errors zero the out-struct (stale sentinel must not survive).
+            let mut ev = KestrelEvent {
+                kind: KestrelEventKind::GitStatus,
+                value: 9,
+                code: 9,
+                line: 9,
+                column_utf16: 9,
+                message: KestrelString {
+                    ptr: b"stale!".as_ptr().cast(),
+                    len: 6,
+                },
+            };
+            assert_eq!(
+                kestrel_editor_next_event(ed, &mut ev),
+                KestrelStatus::NoEvent
+            );
+            assert_eq!(ev.value, 0);
+            assert!(ev.message.ptr.is_null() && ev.message.len == 0);
+            assert_eq!(
+                kestrel_editor_next_event(std::ptr::null_mut(), &mut ev),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_next_event(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+
+            // Producer helpers (crate-side LSP/task/git wiring) queue FIFO.
+            let state = &mut (*ed).inner;
+            state.push_diagnostic(1, 3, 5, "expected `;`");
+            state.push_task_output(1, 0, "warning: unused");
+            state.push_task_output(2, 42, "");
+            state.push_git_status(2, "src/main.rs");
+            assert_eq!(kestrel_editor_pending_events(ed), 4);
+
+            let diag = ffi_next_event(ed).unwrap();
+            assert_eq!(
+                diag,
+                (
+                    KestrelEventKind::Diagnostic,
+                    1,
+                    0,
+                    3,
+                    5,
+                    "expected `;`".to_owned()
+                )
+            );
+            let task = ffi_next_event(ed).unwrap();
+            assert_eq!(
+                task,
+                (
+                    KestrelEventKind::TaskOutput,
+                    1,
+                    0,
+                    0,
+                    0,
+                    "warning: unused".to_owned()
+                )
+            );
+            let exit = ffi_next_event(ed).unwrap();
+            assert_eq!(
+                exit,
+                (KestrelEventKind::TaskOutput, 2, 42, 0, 0, String::new())
+            );
+            let git = ffi_next_event(ed).unwrap();
+            assert_eq!(
+                git,
+                (
+                    KestrelEventKind::GitStatus,
+                    2,
+                    0,
+                    0,
+                    0,
+                    "src/main.rs".to_owned()
+                )
+            );
+            assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn frame_and_text_error_paths_zero_the_out_param() {
+        let ed = unsafe { kestrel_editor_open(c"x".as_ptr()) };
+        let sentinel = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        unsafe {
+            let mut out = sentinel;
+            assert_eq!(
+                kestrel_frame(std::ptr::null_mut(), 0, 1, 100.0, &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+            assert_eq!(
+                kestrel_frame(ed, 0, 1, 100.0, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            // Absurd viewports still produce a valid empty-ish frame.
+            let mut out = sentinel;
+            assert_eq!(
+                kestrel_frame(ed, usize::MAX, usize::MAX, f32::NAN, &mut out),
+                KestrelStatus::Ok
+            );
+            let bytes = std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len);
+            assert!(decode(bytes).is_ok());
+            assert_eq!(kestrel_string_free(&out), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn close_frees_queued_event_messages() {
+        // No observable leak check here beyond not crashing / returning
+        // Ok; the Drop path frees queued messages (see EditorState).
+        let ed = unsafe { kestrel_editor_open(c"x".as_ptr()) };
+        unsafe {
+            (*ed).inner.push_diagnostic(2, 0, 0, "never polled");
+            assert_eq!(kestrel_editor_pending_events(ed), 1);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_pending_events(std::ptr::null()), 0);
+            assert_eq!(kestrel_editor_len_utf16(std::ptr::null()), 0);
+        }
+    }
+
+    #[test]
+    fn command_and_event_kind_codes_round_trip() {
+        for cmd in KestrelCommand::ALL {
+            assert_eq!(KestrelCommand::from_i32(cmd.as_i32()), Some(cmd));
+        }
+        assert_eq!(KestrelCommand::from_i32(-1), None);
+        assert_eq!(KestrelCommand::from_i32(17), None);
+        for kind in KestrelEventKind::ALL {
+            assert_eq!(KestrelEventKind::from_i32(kind.as_i32()), Some(kind));
+        }
+        assert_eq!(KestrelEventKind::from_i32(4), None);
+    }
+
+    proptest! {
+        /// Arbitrary UTF-16 offsets never panic: setting a selection
+        /// from them always succeeds (clamped) and reading it back
+        /// yields in-document offsets.
+        #[test]
+        fn prop_utf16_selection_never_panics(
+            text in prop::collection::vec(any::<char>().prop_filter("no NUL", |c| *c != '\0'), 0..40)
+                .prop_map(|cs| cs.into_iter().collect::<String>()),
+            a in any::<u32>(),
+            b in any::<u32>(),
+        ) {
+            let c_text = CString::new(text.clone()).unwrap();
+            let ed = unsafe { kestrel_editor_open(c_text.as_ptr()) };
+            prop_assert!(!ed.is_null());
+            let len16 = unsafe { kestrel_editor_len_utf16(ed) };
+            prop_assert_eq!(len16, text.encode_utf16().count());
+            let status = unsafe {
+                kestrel_editor_set_selection_utf16(ed, a as usize, b as usize)
+            };
+            prop_assert_eq!(status, KestrelStatus::Ok);
+            let (mut anchor, mut head) = (usize::MAX, usize::MAX);
+            prop_assert_eq!(
+                unsafe { kestrel_editor_selection_utf16(ed, &mut anchor, &mut head) },
+                KestrelStatus::Ok
+            );
+            prop_assert!(anchor <= len16 && head <= len16);
+            prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+        }
+
+        /// Arbitrary command codes + optional text: known codes apply
+        /// (or report the text error), unknown codes are rejected —
+        /// and the editor always stays usable afterwards.
+        #[test]
+        fn prop_handle_command_any_code_never_panics(
+            code in any::<i32>(),
+            insert in any::<bool>(),
+        ) {
+            let ed = unsafe { kestrel_editor_open(c"seed text".as_ptr()) };
+            prop_assert!(!ed.is_null());
+            let text_arg = if insert { c"z".as_ptr() } else { std::ptr::null() };
+            let status = unsafe { kestrel_editor_handle_command(ed, code, text_arg) };
+            match KestrelCommand::from_i32(code) {
+                Some(cmd) if cmd.needs_text() && !insert => {
+                    prop_assert_eq!(status, KestrelStatus::NullString);
+                }
+                Some(_) => prop_assert_eq!(status, KestrelStatus::Ok),
+                None => prop_assert_eq!(status, KestrelStatus::InvalidArgument),
+            }
+            prop_assert_eq!(unsafe { kestrel_editor_insert_text(ed, c"!".as_ptr()) }, KestrelStatus::Ok);
+            prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+        }
+
+        /// Producer-queued events drain FIFO through the C ABI.
+        #[test]
+        fn prop_event_queue_fifo(
+            messages in prop::collection::vec(
+                prop::collection::vec(any::<char>(), 0..20)
+                    .prop_map(|cs| cs.into_iter().collect::<String>()),
+                0..8,
+            ),
+        ) {
+            let ed = unsafe { kestrel_editor_open(std::ptr::null()) };
+            prop_assert!(!ed.is_null());
+            unsafe {
+                for (i, message) in messages.iter().enumerate() {
+                    (*ed).inner.push_diagnostic(1, i, i, message);
+                }
+                for (i, message) in messages.iter().enumerate() {
+                    let ev = ffi_next_event(ed).expect("queued event");
+                    prop_assert_eq!(ev.0, KestrelEventKind::Diagnostic);
+                    prop_assert_eq!(ev.3, i);
+                    prop_assert_eq!(&ev.5, message);
+                }
+                prop_assert!(ffi_next_event(ed).is_none());
+            }
+            prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+        }
+    }
+}

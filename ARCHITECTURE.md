@@ -212,6 +212,36 @@ file leaves the old settings in place, reporting the effective keys that changed
 `Settings::json_schema()` emits the JSON Schema editors use to complete a
 settings file.
 
+### Command palette and default keymaps (`kestrel-commands`)
+
+The shipped keymaps are data, not code: `assets/keymaps/default.json` (Mac
+conventions for iPad hardware keyboards) and `assets/keymaps/vim.json` are
+embedded with `include_str!` and loaded by `Keymap::with_defaults` /
+`with_defaults_and_vim`, so the bindings the tests exercise are byte-for-byte
+the bindings that ship. The default keymap covers every built-in command in
+`CommandRegistry::with_defaults` with no conflicts (pinned by
+`crates/commands/tests/default_keymaps.rs`); user keymaps layer on top via
+the existing `Layer::User` / negative-entry machinery. Raw text input
+(typing, cut/copy/paste) intentionally has no keymap command — UIKit and the
+Vim engine own those keys.
+
+The Vim layer binds only the mode-exit keys (`escape`, `ctrl-[` →
+`vim.toNormalMode`) under the `vim-*` contexts (`vim-normal`,
+`vim-insert`, `vim-visual`, `vim-visual-line`, `vim-visual-block`,
+`vim-replace`). Plain Vim keys stay with the `kestrel-vim` engine because
+counts and operator-pending sequences cannot be expressed as fixed chords.
+Command chords remain live in every mode because the shell reports `editor`
+alongside the active `vim-*` context; `vim.toggleMode` (`cmd-k cmd-v`) is
+bound in the default layer so Vim can be switched on and off the same way.
+
+`CommandPalette` ranks by `fuzzy_score + boost`: the shared `kestrel-search`
+matcher over title/id/category/description (smart-case, with highlight
+indices into the winning field), plus a recency bonus decaying with last-use
+age and a capped per-use frequency bonus. Usage history round-trips through
+serde `UsageRecord`s for persistence across launches.
+`discoverability_entries` exports every registered command's effective
+binding (category/title sorted, Mac glyphs via `display_sequence`) for the
+shell's Cmd-hold overlay.
 ### Completion contract (`kestrel-lsp::completion`)
 
 `CompletionSession` owns one popup's worth of state (issue #38):
@@ -256,6 +286,26 @@ settings file.
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
 
+### Incremental syntax contract (`kestrel-syntax::incremental`)
+
+Typing edits flow buffer (char ranges) → `ByteEdit` (byte ranges) →
+`IncrementalSession::apply_edit` (foreground: apply the tree-sitter
+`InputEdit` to a clone of the head tree, invalidate the highlight cache
+around the edit, emit a `ReparseJob`) → background `ReparseJob::run` /
+`spawn` (own `Parser` per thread; `CancellationToken` polled via
+tree-sitter's parse-progress callback plus an optional deadline;
+viewport highlighted in-job) → `commit` (accepted only when newer than
+the committed buffer version, stale results dropped; cache invalidated
+over the reported ranges). Jobs chain onto the head tree, so rapid
+typing coalesces into one cumulative edited tree. If the previous tree
+contains `ERROR` nodes the reparse falls back to a full parse
+(issue #128), so results always equal a fresh parse; error-free trees
+always take the incremental path. Highlight invalidation is conservative
+by default (whole source; the viewport refills on demand in well under
+a millisecond) with exact tree-to-tree changed ranges available opt-in
+(`with_exact_changed_ranges`) at O(tree) cost. `HighlightCache` keeps
+sorted spans plus coverage intervals; edits drop spans touching the
+edit and shift later spans by the length delta.
 Terminal contract (`kestrel-terminal`): streamed PTY/exec bytes are parsed by the
 `vte` state machine into a styled cell grid (SGR 16/256/truecolor, cursor motion,
 erasure, scroll regions, alternate screen) with capped scrollback. Rows track
@@ -391,8 +441,9 @@ advertised.
 - No panics cross the boundary: every exported function catches unwinds and returns a `KestrelStatus`
   error code (`Ok`/`NullHandle`/`NullString`/`InvalidUtf8`/`OutOfRange`/`Panic`/`InvalidArgument`,
   frozen discriminants). On any error an out-parameter is zeroed and the target is left unmutated.
-- Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
-  with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
+- Frames: the shell calls `kestrel_frame(editor, first_row, row_count, width_points, out)` and
+  receives a display-list blob it walks with Metal. Glyph rasterization uses CoreText on iOS
+  behind a shaping trait in `kestrel-text`.
 - Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
   packed little-endian layout the shell walks with zero parsing allocations. A 24-byte header
   (`KDL1` magic, version `u16`, flags, primitive/damage/glyph counts, total length) is followed by
@@ -405,6 +456,21 @@ advertised.
   (`crates/bench/budgets.toml`).
 - Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
   event queue once per frame — no Swift closures called from background Rust threads.
+- Editor surface (`crates/capi/src/editor.rs`, issue #57): `kestrel_editor_open`/`close` own an
+  `Editor` on the shell's thread; `kestrel_editor_handle_command` takes a `KestrelCommand`
+  discriminant as `i32` (unknown codes report `InvalidArgument`, never UB) plus the text argument
+  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. IME composition is
+  `kestrel_editor_set_marked_text` (UTF-16 location/length; an active composition is replaced
+  wholesale, empty text clears it) + `kestrel_editor_commit_marked_text`; any explicit command,
+  selection set, or close ends a composition with its text kept. Selections cross as single
+  UTF-16 anchor/head pairs (`kestrel_editor_set_selection_utf16` / `..._selection_utf16`).
+  `kestrel_frame(editor, first_row, row_count, width_points, out)` returns the KDL1 blob above as
+  a core-owned byte string via the editor's reused encode buffer (one copy out). The event queue
+  is polled with `kestrel_editor_next_event` (`NoEvent` = drained): buffer-changed events are
+  queued by the editor on any text change, and the `Diagnostic` / `TaskOutput` / `GitStatus`
+  kinds carry per-kind `value`/`code`/`line`/`column_utf16` fields plus a core-owned `message`
+  (severity / stream+exit code / status code + path) from crate-side producer helpers. The queue
+  caps at 1024 events (oldest dropped) and closing an editor frees unconsumed messages.
 
 ## Remote protocol
 
@@ -424,6 +490,12 @@ a host running **`kestrel-remote`** (macOS or Linux).
   `LspData`, watch/search events) reference the opening request's id and end with exactly one terminal
   `Exit` or `Error` for that id. Cancellation via `Cancel { id, target }` (acked under its own id; the
   target stream ends `Error { code: cancelled }`).
+- **Exec semantics:** `Exec` carries `program`, `args`, optional `cwd`, and `env` entries layered
+  over the daemon's inherited environment. Output streams as tagged `Output` frames (byte order
+  preserved per stream), ending with `Exit { code }` — a child killed by a signal reports
+  `128 + signo` — or `Error` (`io` when the program cannot be started, `cancelled` when aborted via
+  `Cancel`). Execs run concurrently and never block each other; when the client's pipe closes (EOF)
+  the daemon kills all running children before exiting.
 - **Capabilities:** `Exec` (run/build/test), `Pty` (interactive terminal), `Lsp` (spawn and pipe a
   language server; LSP JSON flows inside frames), `Fs` (read/write/list/stat/watch for remote projects),
   `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures
@@ -454,6 +526,28 @@ a host running **`kestrel-remote`** (macOS or Linux).
   and the `Hello`/`Pong` protocol negotiation is checked before the framed channel is handed out.
 - **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
   features multiplex over the one framed `DaemonChannel`.
+
+### Language servers over the remote protocol (`kestrel-remote::lsp`, `kestrel-lsp::remote`)
+
+- **Daemon (`LspManager`):** `LspSpawn` starts the server process on the host (`LspSpawned`, or a
+  terminal `Error`); its stdout streams back as `LspData` frames per read (no batching window —
+  every hover pays no coalescing delay) and the stream ends with exactly one `Exit` (signal deaths
+  as `128 + signo`) or `Error{cancelled}` for `Cancel`. `LspClose`/shutdown closes the server's
+  stdin first and escalates to kill after a grace period. Every hop is a bounded queue, so a slow
+  client backpressures the server itself; server stderr is drained and discarded (protocol v1 has
+  no channel for it). The daemon never parses the LSP inside the pipe.
+- **Client (`RemoteLspTransport`):** an `AsyncRead` + `AsyncWrite` byte pipe over the
+  `RemoteLspChannel` seam (per-session demux adapter in production, in-memory in tests), so
+  `kestrel-lsp`'s `LspClient` runs unchanged over a remote server. `connect` performs the
+  `LspSpawn`/`LspSpawned` handshake; a pump task moves `LspData` both ways; dropping the transport
+  drains queued writes, then sends `LspClose`. Because protocol v1 `LspData` is a JSON string, the
+  writer holds incomplete UTF-8 characters across chunks (`Utf8ChunkEncoder`) instead of mangling
+  split characters.
+- **Path/URI mapping (`UriMapping`):** optional, inside the transport. Outbound frames are
+  re-framed with URIs under the client root rewritten to the remote root (and `rootPath` paths),
+  inbound frames rewritten back, so the editor keeps its own view of the workspace while the server
+  operates on host paths. Malformed frames pass through
+  untouched (fail-open); with no mapping configured the pipe is byte-transparent.
 
 ## Language support matrix
 
@@ -541,6 +635,21 @@ text exactly); regions it cannot resync within the lookahead go to imara-diff's 
 algorithm. This keeps the per-keystroke path free of whole-file hashing/interning: a
 100k-line file with 100 scattered edits diffs in well under the 5 ms budget, and
 `LineDiffer::rediff` reuses hunks outside the edited line window entirely.
+
+## Staging (`kestrel-git::stage`)
+
+`Repository::stage_file(s)` / `unstage_file(s)` move whole files between the worktree,
+index and HEAD, and `stage_hunk(s)` / `unstage_hunk(s)` / `discard_hunk(s)` splice
+individual `diff` hunks between the index, HEAD and worktree texts. Index writes go
+through `gix::index::File::write` — the `index.lock` lock file atomically renamed over
+`.git/index` — so a crash cannot leave a truncated index; callers serialize staging
+operations on the background executor (the lock is held only for the write, like git).
+Updated entries carry zeroed stat data (safe: readers re-hash on stat mismatch; wrong stat
+data alongside changed content could look racily clean). No `.gitattributes` filters or
+line-ending conversion are applied — blobs are the exact worktree bytes, which matches an
+editor that loads/saves files itself. Hunk splicing is line-range based and validated
+(bounds/order/overlap); discarding hunks rewrites the worktree file, never the index, and
+requires an explicit confirmation flag because the reverted edits exist nowhere in git.
 
 ### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
 

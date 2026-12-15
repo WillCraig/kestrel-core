@@ -24,6 +24,7 @@
 //! unrelated buffer clamps into range instead of panicking.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use crate::Buffer;
 
@@ -167,6 +168,285 @@ impl Anchor {
             }
         }
         offset.min(buffer.len_chars())
+    }
+}
+
+impl Bias {
+    fn rank(self) -> u8 {
+        match self {
+            Bias::Left => 0,
+            Bias::Right => 1,
+        }
+    }
+}
+
+/// Resolves many anchors against `buffer` in one batch; the batch
+/// counterpart of [`Anchor::resolve`] with identical results.
+///
+/// Per-anchor resolution replays `O(edits since anchor)` per anchor,
+/// so resolving 10k anchors after 1k edits costs 10M transforms.
+/// The batch path groups anchors by version and bias and, for each
+/// group large enough to repay the setup, sweeps the group's edit
+/// slice *once* over the anchors sorted by offset: within one bias
+/// transforms preserve that order, and each edit touches a
+/// contiguous index range of the sorted array (a suffix shift plus,
+/// for a right-biased group, the anchors exactly at an insertion
+/// point; a `range-assign` to the deletion start plus a suffix
+/// shift for a deletion). Splitting by bias is essential: mixed
+/// biases are *not* order-preserving (a right-biased anchor before
+/// a character and a left-biased anchor after it collapse to the
+/// same offset under a deletion, then split at the next insertion
+/// there). A sqrt-decomposition with per-block lazy add/assign
+/// applies each edit in `O(num_blocks + block_size)` instead of
+/// `O(anchors)`, so the batch is `O(anchors + edits * sqrt(anchors))`.
+/// Small groups fall back to per-anchor replay, where the sweep's
+/// setup would not pay for itself.
+pub(crate) fn resolve_batch(buffer: &Buffer, anchors: &[Anchor]) -> Vec<usize> {
+    let mut results = vec![0usize; anchors.len()];
+    if anchors.is_empty() {
+        return results;
+    }
+    let len = buffer.len_chars();
+    // Sort anchor indices by (version, offset, bias): groups sharing a
+    // version are contiguous and already in batch-sweep order.
+    let mut order: Vec<usize> = (0..anchors.len()).collect();
+    order.sort_by_key(|&i| {
+        let anchor = &anchors[i];
+        (anchor.version, anchor.offset, anchor.bias.rank())
+    });
+
+    let mut group_start = 0;
+    while group_start < order.len() {
+        let version = anchors[order[group_start]].version;
+        let mut group_end = group_start + 1;
+        while group_end < order.len() && anchors[order[group_end]].version == version {
+            group_end += 1;
+        }
+        let group = &order[group_start..group_end];
+        // Future-version anchors and groups with no edits to replay
+        // take the plain per-anchor path (which also clamps).
+        let edits: &[Edit] = if version <= buffer.version() {
+            buffer.edit_log().edits_since(version)
+        } else {
+            &[]
+        };
+        if edits.is_empty() || group.len() < 64 {
+            for &i in group {
+                results[i] = anchors[i].resolve(buffer);
+            }
+        } else {
+            for bias in [Bias::Left, Bias::Right] {
+                // `group` is offset-sorted, so the filtered
+                // subsequence is too.
+                let sub: Vec<usize> = group
+                    .iter()
+                    .copied()
+                    .filter(|&i| anchors[i].bias == bias)
+                    .collect();
+                if sub.len() < 8 {
+                    for &i in &sub {
+                        results[i] = anchors[i].resolve(buffer);
+                    }
+                    continue;
+                }
+                let mut sweep =
+                    BatchSweep::new(sub.iter().map(|&i| anchors[i].offset as i128).collect());
+                for edit in edits {
+                    sweep.apply(*edit, bias);
+                }
+                sweep.materialize();
+                for (slot, &i) in sub.iter().enumerate() {
+                    let value = sweep.vals[slot];
+                    results[i] = if value <= 0 {
+                        0
+                    } else if value >= len as i128 {
+                        len
+                    } else {
+                        value as usize
+                    };
+                }
+            }
+        }
+        group_start = group_end;
+    }
+    results
+}
+
+/// Sorted anchors under a sequence of edits, with sqrt-decomposition
+/// lazy range-add / range-assign so each edit costs
+/// `O(num_blocks + block_size)` regardless of the anchor count.
+///
+/// Invariant: effective values stay sorted non-decreasing (every
+/// transform is monotone), which is what makes the binary searches
+/// and the contiguous-range updates valid. Values are `i128` so
+/// forged near-`usize::MAX` offsets cannot overflow mid-sweep; the
+/// final clamp to the buffer length absorbs the difference from the
+/// saturating arithmetic in [`Edit::transform`] (thresholds compared
+/// during the sweep are real buffer offsets, far from `usize::MAX`).
+struct BatchSweep {
+    /// Base values, meaningful only for blocks without an assignment.
+    vals: Vec<i128>,
+    block_size: usize,
+    lazy_add: Vec<i128>,
+    /// Whole-block collapse target, if the block was assign-updated.
+    assign: Vec<Option<i128>>,
+}
+
+impl BatchSweep {
+    fn new(sorted: Vec<i128>) -> Self {
+        let n = sorted.len();
+        // ~64 blocks: per-edit block scan and per-partial-block scan
+        // stay balanced for both small and large groups.
+        let block_size = (n / 64).clamp(16, 256);
+        let blocks = n.div_ceil(block_size);
+        Self {
+            vals: sorted,
+            block_size,
+            lazy_add: vec![0; blocks],
+            assign: vec![None; blocks],
+        }
+    }
+
+    fn effective(&self, i: usize) -> i128 {
+        let block = i / self.block_size;
+        match self.assign[block] {
+            Some(base) => base + self.lazy_add[block],
+            None => self.vals[i] + self.lazy_add[block],
+        }
+    }
+
+    /// First index whose effective value is `>= target`.
+    fn lower_bound_value(&self, target: i128) -> usize {
+        let (mut lo, mut hi) = (0, self.vals.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.effective(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn push_block(&mut self, block: usize) {
+        let start = block * self.block_size;
+        let end = (start + self.block_size).min(self.vals.len());
+        if let Some(base) = self.assign[block].take() {
+            let value = base + self.lazy_add[block];
+            for slot in &mut self.vals[start..end] {
+                *slot = value;
+            }
+            self.lazy_add[block] = 0;
+        } else if self.lazy_add[block] != 0 {
+            let add = self.lazy_add[block];
+            for slot in &mut self.vals[start..end] {
+                *slot += add;
+            }
+            self.lazy_add[block] = 0;
+        }
+    }
+
+    fn materialize(&mut self) {
+        for block in 0..self.assign.len() {
+            self.push_block(block);
+        }
+    }
+
+    fn range_add(&mut self, range: Range<usize>, delta: i128) {
+        let (l, r) = (range.start, range.end);
+        if l >= r || delta == 0 {
+            return;
+        }
+        let bs = self.block_size;
+        let (bl, br) = (l / bs, (r - 1) / bs);
+        if bl == br {
+            self.push_block(bl);
+            for slot in &mut self.vals[l..r] {
+                *slot += delta;
+            }
+            return;
+        }
+        let left_end = (bl + 1) * bs;
+        self.push_block(bl);
+        for slot in &mut self.vals[l..left_end] {
+            *slot += delta;
+        }
+        for add in &mut self.lazy_add[bl + 1..br] {
+            *add += delta;
+        }
+        let right_start = br * bs;
+        self.push_block(br);
+        for slot in &mut self.vals[right_start..r] {
+            *slot += delta;
+        }
+    }
+
+    fn range_assign(&mut self, range: Range<usize>, value: i128) {
+        let (l, r) = (range.start, range.end);
+        if l >= r {
+            return;
+        }
+        let bs = self.block_size;
+        let (bl, br) = (l / bs, (r - 1) / bs);
+        if bl == br {
+            self.push_block(bl);
+            for slot in &mut self.vals[l..r] {
+                *slot = value;
+            }
+            return;
+        }
+        let left_end = (bl + 1) * bs;
+        self.push_block(bl);
+        for slot in &mut self.vals[l..left_end] {
+            *slot = value;
+        }
+        for (assign, add) in self.assign[bl + 1..br]
+            .iter_mut()
+            .zip(&mut self.lazy_add[bl + 1..br])
+        {
+            *assign = Some(value);
+            *add = 0;
+        }
+        let right_start = br * bs;
+        self.push_block(br);
+        for slot in &mut self.vals[right_start..r] {
+            *slot = value;
+        }
+    }
+
+    /// Applies one edit to every anchor of one bias, mirroring
+    /// [`Edit::transform`] on the sorted array.
+    fn apply(&mut self, edit: Edit, bias: Bias) {
+        let n = self.vals.len();
+        match edit {
+            Edit::Insert { at, len } => {
+                if len == 0 {
+                    return;
+                }
+                let at = at as i128;
+                // Anchors past the insertion shift; a right-biased
+                // group exactly at it moves with the inserted text.
+                // Both ranges are contiguous: the array holds one
+                // bias, whose transforms preserve offset order.
+                let first_at = self.lower_bound_value(at);
+                let first_after = self.lower_bound_value(at + 1);
+                if bias == Bias::Right {
+                    self.range_add(first_at..first_after, len as i128);
+                }
+                self.range_add(first_after..n, len as i128);
+            }
+            Edit::Delete { start, end } => {
+                if end <= start {
+                    return;
+                }
+                let (start, end) = (start as i128, end as i128);
+                let first_in = self.lower_bound_value(start);
+                let first_after = self.lower_bound_value(end);
+                self.range_assign(first_in..first_after, start);
+                self.range_add(first_after..n, start - end);
+            }
+        }
     }
 }
 
@@ -517,6 +797,81 @@ mod tests {
         assert_eq!(ins.transform(2, Bias::Right), 2);
     }
 
+    // ---- batch resolution ----------------------------------------------
+
+    #[test]
+    fn batch_resolve_matches_hand_computed_cases() {
+        let mut b = Buffer::from_text("abcdefghij");
+        // 70 anchors at version 0 (past the sweep threshold), both
+        // biases at every offset, so block boundaries at 16 and the
+        // assign/add paths are all exercised.
+        let mut anchors: Vec<Anchor> = Vec::new();
+        for offset in 0..=10 {
+            for _ in 0..7 {
+                anchors.push(b.anchor_at(offset, Bias::Left));
+                anchors.push(b.anchor_at(offset, Bias::Right));
+            }
+        }
+        b.insert(3, "XYZ"); // "abcXYZdefghij"
+        b.delete(5..8); // remove "Zde" -> "abcXYfghij"
+        b.insert(0, ">>");
+        let expected: Vec<usize> = anchors.iter().map(|a| a.resolve(&b)).collect();
+        assert_eq!(b.resolve_anchors(&anchors), expected);
+        assert_eq!(b.text(), ">>abcXYfghij");
+    }
+
+    #[test]
+    fn batch_resolve_across_versions_and_empty() {
+        let mut b = Buffer::from_text("hello world");
+        let early: Vec<Anchor> = (0..70).map(|i| b.anchor_at(i % 12, Bias::Right)).collect();
+        b.insert(0, "say: ");
+        let late: Vec<Anchor> = (0..70).map(|i| b.anchor_at(i % 18, Bias::Left)).collect();
+        b.delete(0..5);
+        // Interleave the two version groups; results must come back
+        // in input order, each matching per-anchor resolution.
+        let mut mixed: Vec<Anchor> = Vec::new();
+        for pair in early.iter().zip(&late) {
+            mixed.push(*pair.0);
+            mixed.push(*pair.1);
+        }
+        let expected: Vec<usize> = mixed.iter().map(|a| a.resolve(&b)).collect();
+        assert_eq!(b.resolve_anchors(&mixed), expected);
+        assert_eq!(b.resolve_anchors(&[]), Vec::<usize>::new());
+        // Forged far-future offsets clamp exactly like `resolve`.
+        let forged = vec![Anchor::new(usize::MAX, Bias::Right)];
+        assert_eq!(b.resolve_anchors(&forged), vec![b.len_chars()]);
+    }
+
+    #[test]
+    fn batch_resolve_large_group_through_many_edits_matches() {
+        // 1,000 anchors over 200 edits: the sweep path (not the
+        // small-group fallback) must still agree anchor-for-anchor.
+        let mut b = Buffer::from_text(&"a".repeat(500));
+        let anchors: Vec<Anchor> = (0..1000)
+            .map(|i| {
+                let bias = if i % 2 == 0 { Bias::Left } else { Bias::Right };
+                b.anchor_at(i * 500 / 1000, bias)
+            })
+            .collect();
+        let mut state: u64 = 0x853c_49e6_748f_ea9b;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for i in 0..200 {
+            let pos = next() % b.len_chars().max(1);
+            if i % 3 == 2 {
+                b.delete(pos..pos + 1);
+            } else {
+                b.insert(pos, "xy");
+            }
+        }
+        let expected: Vec<usize> = anchors.iter().map(|a| a.resolve(&b)).collect();
+        assert_eq!(b.resolve_anchors(&anchors), expected);
+    }
+
     // ---- naive identity model -----------------------------------------
     //
     // The oracle below tracks buffer cells by *identity* (a linked list
@@ -817,6 +1172,46 @@ mod tests {
                     prop_assert!(r <= buffer.len_chars());
                 }
             }
+        }
+
+        /// Batch resolution must agree with per-anchor replay for
+        /// every anchor, across mixed versions and biases. The
+        /// anchor count (every offset, both biases, at two history
+        /// points) exceeds the sweep threshold on most cases.
+        #[test]
+        fn batch_resolve_matches_individual_resolve(
+            initial in prop::collection::vec(small_char(), 0..20),
+            ops in prop::collection::vec(op_strategy(), 0..40),
+        ) {
+            let initial_text: String = initial.iter().collect();
+            let mut buffer = Buffer::from_text(&initial_text);
+            let len0 = buffer.len_chars();
+            // Repeat each anchor so both version groups clear the
+            // batch sweep's size threshold and take the sweep path.
+            let mut anchors: Vec<Anchor> = Vec::new();
+            for _ in 0..4 {
+                for offset in 0..=len0 {
+                    anchors.push(buffer.anchor_at(offset, Bias::Left));
+                    anchors.push(buffer.anchor_at(offset, Bias::Right));
+                }
+            }
+            let half = ops.len() / 2;
+            let mut model = NaiveModel::new(&initial);
+            for op in &ops[..half] {
+                apply_op(&mut buffer, &mut model, op);
+            }
+            let len_mid = buffer.len_chars();
+            for _ in 0..4 {
+                for offset in 0..=len_mid {
+                    anchors.push(buffer.anchor_at(offset, Bias::Left));
+                    anchors.push(buffer.anchor_at(offset, Bias::Right));
+                }
+            }
+            for op in &ops[half..] {
+                apply_op(&mut buffer, &mut model, op);
+            }
+            let expected: Vec<usize> = anchors.iter().map(|a| a.resolve(&buffer)).collect();
+            prop_assert_eq!(buffer.resolve_anchors(&anchors), expected);
         }
     }
 }

@@ -29,7 +29,14 @@ serde = { workspace = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# Property tests for the exec output decoder invariant (chunked == one-shot lossy).
 proptest = { workspace = true }
+# Test-only: decode the fake LSP server's JSON-RPC in `lsp` tests and
+# drive a real `LspClient` in the end-to-end remote-LSP test
+# (`tests/lsp_e2e.rs`). Neither is a runtime dependency of the daemon.
+serde_json = { workspace = true }
+kestrel-lsp = { path = "../lsp" }
+lsp-types = { workspace = true }
 
 [lints]
 workspace = true

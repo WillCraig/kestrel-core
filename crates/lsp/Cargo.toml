@@ -20,6 +20,11 @@ kestrel-search = { path = "../search" }
 kestrel-buffer = { path = "../buffer" }
 kestrel-settings = { path = "../settings" }
 kestrel-syntax = { path = "../syntax" }
+# Remote LSP transport (`remote` module): the wire types an
+# `LspSpawn`/`LspData` session is piped over. `kestrel-remote-proto` is
+# the lowest crate in the workspace (serde only), so this adds no cycle
+# and pulls nothing platform-specific into the engine.
+kestrel-remote-proto = { path = "../remote-proto" }
 lsp-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
