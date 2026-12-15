@@ -27,8 +27,13 @@ pub enum GutterMark {
 }
 
 /// Classifies a hunk by its old and new line counts.
+///
+/// A degenerate empty hunk (`0` old, `0` new) classifies as
+/// [`GutterMark::Modified`]: real diffs never emit one, and "modified"
+/// is the least surprising bucket for a no-op hunk.
 pub fn gutter_for_hunk(old_lines: u32, new_lines: u32) -> GutterMark {
     match (old_lines, new_lines) {
+        (0, 0) => GutterMark::Modified,
         (0, _) => GutterMark::Added,
         (_, 0) => GutterMark::Deleted,
         _ => GutterMark::Modified,
@@ -44,14 +49,46 @@ pub enum Transport {
 }
 
 /// Picks the transport for a remote URL, including scp-style "git@host:path".
+///
+/// Scheme matching is case-insensitive (URL schemes are). Scp-like
+/// syntax requires an `@` and a `:` with no `/` before the colon, and
+/// never matches local paths: strings starting with `/`, `.`, or `~`,
+/// or a Windows drive prefix (`C:`), are always local. A bare
+/// `user@host` without a colon is not scp-like (git requires the
+/// colon) and reports as local, matching git's own parsing.
 pub fn transport_for_url(url: &str) -> Transport {
-    if url.starts_with("https://") || url.starts_with("http://") {
+    if has_scheme_prefix(url, "https://") || has_scheme_prefix(url, "http://") {
         Transport::Https
-    } else if url.starts_with("ssh://") || (url.contains('@') && url.contains(':')) {
+    } else if has_scheme_prefix(url, "ssh://") || is_scp_like(url) {
         Transport::Ssh
     } else {
         Transport::Local
     }
+}
+
+/// Case-insensitive ASCII prefix check (URL schemes are case-insensitive).
+fn has_scheme_prefix(url: &str, prefix: &str) -> bool {
+    let bytes = url.as_bytes();
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Whether `url` looks like scp-style `[user@]host:path` SSH syntax
+/// (with the `@` required, matching prior intent) rather than a local
+/// path that merely contains `@` and `:`.
+fn is_scp_like(url: &str) -> bool {
+    if url.starts_with(['/', '.', '~']) {
+        return false;
+    }
+    let bytes = url.as_bytes();
+    // Windows drive prefix, e.g. `C:\repos\...` or `C:repos\...`.
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    let Some(colon) = url.find(':') else {
+        return false;
+    };
+    let host_part = &url[..colon];
+    !host_part.contains('/') && host_part.contains('@')
 }
 
 #[cfg(test)]
@@ -63,6 +100,7 @@ mod tests {
         assert_eq!(gutter_for_hunk(0, 3), GutterMark::Added);
         assert_eq!(gutter_for_hunk(2, 0), GutterMark::Deleted);
         assert_eq!(gutter_for_hunk(2, 5), GutterMark::Modified);
+        assert_eq!(gutter_for_hunk(0, 0), GutterMark::Modified);
         assert_eq!(
             transport_for_url("git@github.com:WillCraig/kestrel.git"),
             Transport::Ssh
@@ -72,6 +110,22 @@ mod tests {
             Transport::Https
         );
         assert_eq!(transport_for_url("/tmp/repo"), Transport::Local);
+        // Schemes are case-insensitive.
+        assert_eq!(
+            transport_for_url("HTTPS://github.com/x/y"),
+            Transport::Https
+        );
+        assert_eq!(
+            transport_for_url("SSH://git@github.com/x/y"),
+            Transport::Ssh
+        );
+        // Local paths containing `@`/`:` are not scp-like.
+        assert_eq!(transport_for_url("/tmp/foo@bar:baz"), Transport::Local);
+        assert_eq!(transport_for_url("./foo@bar:baz"), Transport::Local);
+        assert_eq!(transport_for_url("~/foo@bar:baz"), Transport::Local);
+        assert_eq!(transport_for_url(r"C:\repos\@foo:bar"), Transport::Local);
+        // No colon: not scp-like (git requires it).
+        assert_eq!(transport_for_url("git@github.com"), Transport::Local);
     }
 
     /// Deterministic property sweep over the pure helpers: classification
@@ -88,24 +142,48 @@ mod tests {
             state ^= state >> 27;
             state.wrapping_mul(0x2545_F491_4F6C_DD1D)
         };
-        const ALPHABET: &[u8] = b"abc:@/.httpsgit-01239";
+        const ALPHABET: &[u8] = b"abcCHPS:@/.httpsgit-01239~\\";
+        // Independently re-encoded spec (not a call into the impl):
+        // case-insensitive schemes; scp-like needs `@` before a `:`
+        // with no preceding `/`, and excludes local-path prefixes.
+        fn spec_transport(s: &str) -> Transport {
+            let lower = s.to_ascii_lowercase();
+            if lower.starts_with("https://") || lower.starts_with("http://") {
+                return Transport::Https;
+            }
+            if lower.starts_with("ssh://") {
+                return Transport::Ssh;
+            }
+            if s.starts_with(['/', '.', '~']) {
+                return Transport::Local;
+            }
+            let b = s.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return Transport::Local;
+            }
+            match s.find(':') {
+                Some(colon) => {
+                    let host = &s[..colon];
+                    if !host.contains('/') && host.contains('@') {
+                        Transport::Ssh
+                    } else {
+                        Transport::Local
+                    }
+                }
+                None => Transport::Local,
+            }
+        }
         for _ in 0..4096 {
             let len = (next() % 24) as usize;
             let s: String = (0..len)
                 .map(|_| ALPHABET[(next() as usize) % ALPHABET.len()] as char)
                 .collect();
-            let expected = if s.starts_with("https://") || s.starts_with("http://") {
-                Transport::Https
-            } else if s.starts_with("ssh://") || (s.contains('@') && s.contains(':')) {
-                Transport::Ssh
-            } else {
-                Transport::Local
-            };
-            assert_eq!(transport_for_url(&s), expected, "url={s:?}");
+            assert_eq!(transport_for_url(&s), spec_transport(&s), "url={s:?}");
 
             let old = (next() % 4) as u32;
             let new = (next() % 4) as u32;
             let expected_gutter = match (old, new) {
+                (0, 0) => GutterMark::Modified,
                 (0, _) => GutterMark::Added,
                 (_, 0) => GutterMark::Deleted,
                 _ => GutterMark::Modified,
