@@ -10,6 +10,123 @@
 #include <stdlib.h>
 
 /**
+ * Maximum queued events; pushing past the cap drops the oldest event.
+ */
+#define MAX_PENDING_EVENTS 1024
+
+/**
+ * One editor command crossing the C boundary.
+ *
+ * Discriminants are stable ABI (append-only, like [`KestrelStatus`]).
+ * [`kestrel_editor_handle_command`] takes the discriminant as an `i32`
+ * so an unknown code from a newer shell is reported as
+ * [`KestrelStatus::InvalidArgument`] instead of being undefined
+ * behaviour; use [`KestrelCommand::as_i32`] / [`KestrelCommand::from_i32`]
+ * to convert.
+ */
+typedef enum KestrelCommand {
+  /**
+   * Replace every selection with the text argument (typing / IME commit).
+   */
+  InsertText = 0,
+  /**
+   * Paste the text argument at every selection.
+   */
+  Paste = 1,
+  /**
+   * Delete each selection, or the grapheme before the cursor.
+   */
+  Backspace = 2,
+  /**
+   * Delete each selection, or the grapheme after the cursor.
+   */
+  DeleteForward = 3,
+  /**
+   * Insert a newline plus current indentation at every selection.
+   */
+  InsertNewline = 4,
+  /**
+   * Undo one transaction (a typing burst counts as one).
+   */
+  Undo = 5,
+  /**
+   * Redo the most recently undone transaction.
+   */
+  Redo = 6,
+  /**
+   * Move one grapheme cluster left.
+   */
+  MoveLeft = 7,
+  /**
+   * Move one grapheme cluster right.
+   */
+  MoveRight = 8,
+  /**
+   * Move one line up, preserving the goal column.
+   */
+  MoveUp = 9,
+  /**
+   * Move one line down, preserving the goal column.
+   */
+  MoveDown = 10,
+  /**
+   * Move to the start of the next word.
+   */
+  MoveWordForward = 11,
+  /**
+   * Move to the start of the previous (or current) word.
+   */
+  MoveWordBackward = 12,
+  /**
+   * Move to column 0 of the current line.
+   */
+  MoveLineStart = 13,
+  /**
+   * Move to the end of the current line's content.
+   */
+  MoveLineEnd = 14,
+  /**
+   * Move to the start of the document.
+   */
+  MoveDocumentStart = 15,
+  /**
+   * Move to the end of the document.
+   */
+  MoveDocumentEnd = 16,
+} KestrelCommand;
+
+/**
+ * Kinds of [`KestrelEvent`]. Discriminants are stable ABI (append-only).
+ */
+typedef enum KestrelEventKind {
+  /**
+   * The command just applied changed the buffer text. `line` /
+   * `column_utf16` locate the primary cursor after the change;
+   * `message` is empty.
+   */
+  BufferChanged = 0,
+  /**
+   * A diagnostic (`value` = severity: 1 error, 2 warning, 3 info,
+   * 4 hint). `line` is zero-based, `column_utf16` a UTF-16 column,
+   * `message` the diagnostic text.
+   */
+  Diagnostic = 1,
+  /**
+   * Streamed task output. `value` = stream (0 stdout, 1 stderr,
+   * 2 exit notification); `code` carries the exit code when
+   * `value == 2`, else 0. `message` is the output chunk (or empty
+   * for an exit notification).
+   */
+  TaskOutput = 2,
+  /**
+   * Git working-tree status for one path. `value` = status
+   * (0 unchanged, 1 added, 2 modified, 3 deleted); `message` is the
+   * path.
+   */
+  GitStatus = 3,
+} KestrelEventKind;
+
+/**
  * Error codes returned by every fallible Kestrel export.
  *
  * The discriminants are part of the stable C ABI: they are frozen once
@@ -46,6 +163,10 @@ typedef enum KestrelStatus {
    * forged string slice with a null pointer but non-zero length).
    */
   InvalidArgument = 6,
+  /**
+   * The polled event queue was empty (see `kestrel_editor_next_event`).
+   */
+  NoEvent = 7,
 } KestrelStatus;
 
 /**
@@ -53,6 +174,16 @@ typedef enum KestrelStatus {
  * [`kestrel_buffer_free`]; never construct or inspect one directly.
  */
 typedef struct KestrelBuffer KestrelBuffer;
+
+/**
+ * Opaque editor handle. Created by [`kestrel_editor_open`], released by
+ * [`kestrel_editor_close`]; never construct or inspect one directly.
+ *
+ * An editor is foreground-thread state (see ARCHITECTURE.md): call its
+ * exports from the thread that created it, and never hold one across
+ * calls on another handle.
+ */
+typedef struct KestrelEditor KestrelEditor;
 
 /**
  * A core-owned string slice crossing the boundary.
@@ -75,6 +206,44 @@ typedef struct KestrelString {
    */
   size_t len;
 } KestrelString;
+
+/**
+ * One queued event, handed out by [`kestrel_editor_next_event`].
+ *
+ * Ownership of `message`'s bytes passes to the caller, who must
+ * release them exactly once with [`kestrel_string_free`] (an empty
+ * message is a freeable no-op). All other fields are plain values.
+ * After any error return from `kestrel_editor_next_event` the
+ * out-struct holds the zeroed event and owns nothing.
+ */
+typedef struct KestrelEvent {
+  /**
+   * What happened; see [`KestrelEventKind`] for per-kind fields.
+   */
+  enum KestrelEventKind kind;
+  /**
+   * Per-kind small integer (diagnostic severity, task stream, or
+   * git status code); see [`KestrelEventKind`].
+   */
+  uint32_t value;
+  /**
+   * Per-kind signed integer (task exit code); 0 when unused.
+   */
+  int32_t code;
+  /**
+   * Zero-based buffer line for diagnostics and buffer changes.
+   */
+  size_t line;
+  /**
+   * UTF-16 column within `line`.
+   */
+  size_t column_utf16;
+  /**
+   * Core-owned message bytes (not NUL-terminated); release with
+   * [`kestrel_string_free`] exactly once.
+   */
+  struct KestrelString message;
+} KestrelEvent;
 
 /**
  * Returns the core version as a static NUL-terminated string.
@@ -157,5 +326,188 @@ enum KestrelStatus kestrel_buffer_text(const struct KestrelBuffer *buf, struct K
  * undefined behaviour.
  */
 enum KestrelStatus kestrel_string_free(const struct KestrelString *s);
+
+/**
+ * Opens an editor over NUL-terminated UTF-8 `text` (cursor at offset 0).
+ *
+ * A null `text` opens a new, empty document. Returns null for invalid
+ * UTF-8 or on panic. Free the handle with [`kestrel_editor_close`] on
+ * the same thread that created it.
+ *
+ * # Safety
+ * `text` must be a valid NUL-terminated string, or null (empty document).
+ */
+struct KestrelEditor *kestrel_editor_open(const char *text);
+
+/**
+ * Frees an editor created by [`kestrel_editor_open`], including any
+ * unconsumed queued event messages. Null is a no-op returning
+ * [`KestrelStatus::Ok`].
+ *
+ * # Safety
+ * `ed` must come from `kestrel_editor_open` and must not be used (or
+ * freed again) afterwards.
+ */
+enum KestrelStatus kestrel_editor_close(struct KestrelEditor *ed);
+
+/**
+ * Applies the [`KestrelCommand`] with discriminant `command_code`.
+ *
+ * `text` is consumed only by InsertText/Paste (null →
+ * [`KestrelStatus::NullString`], non-UTF-8 →
+ * [`KestrelStatus::InvalidUtf8`]); other commands ignore it entirely.
+ * An unknown `command_code` reports [`KestrelStatus::InvalidArgument`]
+ * and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
+ * event is queued iff the command changed the text. Any explicit
+ * command ends an IME composition (the composed text stays).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported); `text` must be a
+ * valid NUL-terminated string when the command needs it (or null,
+ * likewise reported).
+ */
+enum KestrelStatus kestrel_editor_handle_command(struct KestrelEditor *ed,
+                                                 int32_t command_code,
+                                                 const char *text);
+
+/**
+ * Replaces every selection with NUL-terminated UTF-8 `text` (typing /
+ * IME commit at the cursor). Convenience for the InsertText command;
+ * queueing and composition rules match [`kestrel_editor_handle_command`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `text` a valid
+ * NUL-terminated string (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_insert_text(struct KestrelEditor *ed, const char *text);
+
+/**
+ * Sets or replaces IME marked (composing) text, mirroring
+ * `UITextInput.setMarkedText` at this layer.
+ *
+ * With no active composition, `text` replaces the UTF-16 range
+ * `location_utf16..location_utf16 + length_utf16` (clamped/snapped per
+ * the module docs); with an active composition the range arguments
+ * are ignored and the composition is replaced. The inserted range
+ * becomes the new composition; empty `text` deletes the range and
+ * clears the composition. Use [`kestrel_editor_commit_marked_text`]
+ * to end the composition keeping its text. Marked edits are ordinary
+ * undoable editor transactions and queue a buffer-changed event when
+ * the text changed.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `text` a valid
+ * NUL-terminated string (or null, reported as
+ * [`KestrelStatus::NullString`] — pass `""` to clear a composition).
+ */
+enum KestrelStatus kestrel_editor_set_marked_text(struct KestrelEditor *ed,
+                                                  const char *text,
+                                                  size_t location_utf16,
+                                                  size_t length_utf16);
+
+/**
+ * Ends any IME composition, keeping the composed text (the selection
+ * already sits after it). No-op when nothing is marked.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_commit_marked_text(struct KestrelEditor *ed);
+
+/**
+ * Produces the encoded display list (`KDL1` blob) for a viewport of
+ * `row_count` rows starting at `first_row`, `width_points` wide
+ * (gutter included, in points), written as a core-owned byte string
+ * to `out` — release it with [`kestrel_string_free`].
+ *
+ * Row/width sanitisation matches `Editor::frame`: absurd rows clamp
+ * to the document and a non-finite or non-positive width yields an
+ * empty but valid frame. Returns [`KestrelStatus::InvalidArgument`]
+ * for a null `out` or an unencodable frame (unreachable for the
+ * built-in shaper), [`KestrelStatus::NullHandle`] for a null editor.
+ * On error `*out` holds [`KestrelString::EMPTY`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_frame(struct KestrelEditor *ed,
+                                 size_t first_row,
+                                 size_t row_count,
+                                 float width_points,
+                                 struct KestrelString *out);
+
+/**
+ * Pops the oldest queued [`KestrelEvent`] into `out`, or returns
+ * [`KestrelStatus::NoEvent`] when the queue is empty. The shell polls
+ * this once per frame until `NoEvent`. On success the caller owns
+ * `(*out).message` and must release it exactly once with
+ * [`kestrel_string_free`]; on error `*out` holds
+ * the zeroed event and owns nothing. Null `out` reports
+ * [`KestrelStatus::InvalidArgument`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelEvent` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_next_event(struct KestrelEditor *ed, struct KestrelEvent *out);
+
+/**
+ * Number of events currently queued, or 0 for a null handle / on panic.
+ *
+ * # Safety
+ * `ed` must be a live handle from `kestrel_editor_open`, or null.
+ */
+size_t kestrel_editor_pending_events(const struct KestrelEditor *ed);
+
+/**
+ * Replaces the selection with the single UTF-16 range
+ * `anchor_utf16..head_utf16` (offsets clamp and snap per the module
+ * docs, so stale UIKit coordinates are safe). Ends any IME
+ * composition, keeping its text.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_selection_utf16(struct KestrelEditor *ed,
+                                                      size_t anchor_utf16,
+                                                      size_t head_utf16);
+
+/**
+ * Writes the primary (first) selection as UTF-16 offsets to
+ * `anchor_out` / `head_out`. Non-null outs are zeroed first, so on
+ * error they hold 0. A null out-pointer reports
+ * [`KestrelStatus::InvalidArgument`]; an editor with no selections
+ * likewise.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and each out-pointer
+ * writable for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_selection_utf16(const struct KestrelEditor *ed,
+                                                  size_t *anchor_out,
+                                                  size_t *head_out);
+
+/**
+ * Writes the editor's full text as a core-owned [`KestrelString`] to
+ * `out` (save/export path). Same ownership and error rules as
+ * `kestrel_buffer_text`: on entry `*out` is zeroed, and on success the
+ * caller owns the bytes and must free them once with
+ * [`kestrel_string_free`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_text(const struct KestrelEditor *ed, struct KestrelString *out);
+
+/**
+ * Total UTF-16 code units in the document (`UITextInput` document
+ * length), or 0 for a null handle / on panic.
+ *
+ * # Safety
+ * `ed` must be a live handle from `kestrel_editor_open`, or null.
+ */
+size_t kestrel_editor_len_utf16(const struct KestrelEditor *ed);
 
 #endif  /* KESTREL_H */

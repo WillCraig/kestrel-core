@@ -63,6 +63,10 @@ name = "buffer/anchor_resolve_10k_after_1k_edits"
 max_ns_per_iter = 100000000
 
 [[bench]]
+name = "buffer/anchor_resolve_batch_10k_after_1k_edits"
+max_ns_per_iter = 3100000 # measured ~0.78ms after batch sweep (issue #126; was ~11.7ms per-anchor); ~4x headroom
+
+[[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
 max_ns_per_iter = 5000000
 
@@ -72,7 +76,7 @@ max_ns_per_iter = 5000000 # measured 107µs
 
 [[bench]]
 name = "workloads/scroll_sweep_100k_lines"
-max_ns_per_iter = 500000000 # measured 57.3ms
+max_ns_per_iter = 120000000 # measured ~12.6ms after streaming line API (issue #126; was ~52.3ms)
 
 [[bench]]
 name = "workloads/open_100mb_log_chunked"
@@ -331,6 +335,18 @@ max_ns_per_iter = 2000000000
 name = "syntax/highlight_viewport_50_lines"
 max_ns_per_iter = 100000000
 
+# Issue #35: one-char edit in a 10k-line file, incremental reparse +
+# viewport rehighlight + commit. Measured ~8.15ms with criterion
+# --quick on a Xeon cloud VM (2026-12-15): tree-sitter's incremental
+# parse is O(top-level items) and dominates (~8ms of the iteration;
+# fresh parse of the same file is ~60ms, and a 1k-line file edits in
+# ~0.7ms here). The <1ms figure is the on-device target for typical
+# files and still needs an iPad measurement; this budget is the CI
+# ceiling (~4x the cloud-VM measurement, per file convention).
+[[bench]]
+name = "syntax/incremental_edit_10k_lines"
+max_ns_per_iter = 32000000
+
 [[bench]]
 name = "git/diff_texts_100k_lines_100_edits"
 max_ns_per_iter = 20_000_000 # measured ~4.3ms
@@ -496,6 +512,10 @@ name = "commands/parse_sequence"
 max_ns_per_iter = 20000
 
 [[bench]]
+name = "commands/palette_query"
+max_ns_per_iter = 100000 # measured ~6.2µs locally (28 commands × 4 fields); ~16x headroom
+
+[[bench]]
 name = "capi/insert_1char_100k_lines"
 # Measured ~153 ns; the Swift shell crosses this per keystroke.
 max_ns_per_iter = 2_000
@@ -589,3 +609,7 @@ frame_path = true
 name = "vim/feed_macro_play"
 max_ns_per_iter = 50000
 frame_path = true
+
+[[bench]]
+name = "remote/stream_output_1mib"
+max_ns_per_iter = 6000000
