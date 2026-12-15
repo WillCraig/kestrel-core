@@ -27,8 +27,8 @@ pub use layout::{
     DEFAULT_TAB_WIDTH,
 };
 pub use width::{
-    byte_offset_to_column, char_offset_to_column, column_to_byte_offset, column_to_char_offset,
-    display_columns, grapheme_width,
+    byte_offset_to_column, char_grapheme_width, char_offset_to_column, column_to_byte_offset,
+    column_to_char_offset, display_columns, grapheme_width,
 };
 pub use wrap::{
     wrap_line, CharWidth, ColumnWidth, MonospaceWidth, Segment, WidthProvider, WrapConfig, WrapMap,

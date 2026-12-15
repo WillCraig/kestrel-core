@@ -50,7 +50,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+
+use crate::width::grapheme_width;
 
 /// Default number of lines kept in a [`LayoutCache`].
 ///
@@ -466,7 +467,8 @@ pub trait Shaper {
 ///
 /// Every grapheme cluster advances by `size * char_width_ratio` per display
 /// column: East Asian wide and emoji graphemes count 2 columns (via
-/// `unicode-width`), combining marks count 0 and merge into their base
+/// [`grapheme_width`], the single width model shared with the wrap
+/// providers), combining marks count 0 and merge into their base
 /// cluster, and tabs advance to the next multiple of `tab_width` columns.
 /// The `font` argument is accepted but ignored (any face is treated as the
 /// monospace face); it still participates in cache keys, so different
@@ -600,7 +602,7 @@ impl Shaper for MonospaceShaper {
                 x += advance;
                 columns += tab_cols;
             } else {
-                let width_cols = UnicodeWidthStr::width(grapheme);
+                let width_cols = grapheme_width(grapheme);
                 if width_cols == 0 {
                     if let Some(last) = clusters.last_mut() {
                         // Zero-width cluster (stray combining mark, ZWJ
