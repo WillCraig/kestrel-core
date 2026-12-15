@@ -100,6 +100,28 @@ pub enum Motion {
     ParagraphForward,
     /// `{` — to the previous empty line (paragraph backward).
     ParagraphBackward,
+    /// `H` — to the top line of the screen (viewport).
+    ScreenTop,
+    /// `M` — to the middle line of the screen (viewport).
+    ScreenMiddle,
+    /// `L` — to the bottom line of the screen (viewport).
+    ScreenBottom,
+    /// `[[` — to the previous line starting with `{` in column 1.
+    SectionOpenBackward,
+    /// `]]` — to the next line starting with `{` in column 1.
+    SectionOpenForward,
+    /// `][` — to the next line starting with `}` in column 1.
+    SectionCloseForward,
+    /// `[]` — to the previous line starting with `}` in column 1.
+    SectionCloseBackward,
+    /// `[{` — to the previous unmatched `{`.
+    UnmatchedBraceBackward,
+    /// `]}` — to the next unmatched `}`.
+    UnmatchedBraceForward,
+    /// `)` — to the beginning of the next sentence.
+    SentenceForward,
+    /// `(` — to the beginning of the previous sentence.
+    SentenceBackward,
     /// `'a` — to the first non-blank of the mark's line (linewise
     /// for operators). The mark name travels with the motion;
     /// `''` is the context mark (previous jump position).
@@ -160,6 +182,17 @@ impl MotionSpec {
             | Motion::FirstNonBlank
             | Motion::ParagraphForward
             | Motion::ParagraphBackward
+            | Motion::ScreenTop
+            | Motion::ScreenMiddle
+            | Motion::ScreenBottom
+            | Motion::SectionOpenBackward
+            | Motion::SectionOpenForward
+            | Motion::SectionCloseForward
+            | Motion::SectionCloseBackward
+            | Motion::UnmatchedBraceBackward
+            | Motion::UnmatchedBraceForward
+            | Motion::SentenceForward
+            | Motion::SentenceBackward
             | Motion::MarkToExact(_) => MotionEffect::Exclusive,
             Motion::Down
             | Motion::Up
@@ -188,6 +221,14 @@ impl MotionSpec {
 }
 
 /// Whether an operator includes the character at the motion target.
+/// Which screen line an `H`/`M`/`L` motion targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenPos {
+    Top,
+    Middle,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionEffect {
     /// The target character is included in the operated range
@@ -245,18 +286,37 @@ pub struct LastFind {
 /// buffer is opened mid-line (see [`MotionContext::new`]); the default
 /// context assumes column 0, which is wrong for a first `j`/`k` from
 /// elsewhere in the line.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MotionContext {
     /// Column `j`/`k` preserves.
     pub goal_column: GoalColumn,
+    /// 0-based line at the top of the screen, for `H`/`M`/`L`
+    /// (synced from `VimState::set_viewport_top` and editor frames).
+    pub viewport_top: usize,
+    /// Screen height in lines, for `H`/`M`/`L` (synced from
+    /// `VimState::set_page_lines`).
+    pub page_lines: usize,
     /// The latest find for `;`/`,`, or `None` after a failed find.
     pub last_find: Option<LastFind>,
     /// Named marks by name (`a`–`z`, `A`–`Z`, `0`–`9`, `<`, `>`,
     /// and `'`/`` ` `` for the context mark), as `(line, col)` char
-    /// positions — snapshots, like VimState's `LastVisual`, not
-    /// adjusted as the text edits; motions clamp them into the
-    /// buffer. Two entries share the context mark: `'` and `` ` ``.
+    /// positions. `VimState` adjusts them on every text mutation
+    /// so they track the text they were set on (#575); motions
+    /// clamp them into the buffer. Two entries share the context
+    /// mark: `'` and `` ` ``.
     pub marks: std::collections::BTreeMap<char, (usize, usize)>,
+}
+
+impl Default for MotionContext {
+    fn default() -> Self {
+        Self {
+            goal_column: GoalColumn::default(),
+            viewport_top: 0,
+            page_lines: 10,
+            last_find: None,
+            marks: Default::default(),
+        }
+    }
 }
 
 impl MotionContext {
@@ -265,6 +325,8 @@ impl MotionContext {
     pub fn new(goal_column: GoalColumn) -> Self {
         Self {
             goal_column,
+            viewport_top: 0,
+            page_lines: 10,
             last_find: None,
             marks: std::collections::BTreeMap::new(),
         }
@@ -352,8 +414,19 @@ fn parse_body(rest: &str) -> Option<Motion> {
         ";" => Some(Motion::RepeatFind),
         "," => Some(Motion::RepeatFindReverse),
         "%" => Some(Motion::Percent),
+        "H" => Some(Motion::ScreenTop),
+        "M" => Some(Motion::ScreenMiddle),
+        "L" => Some(Motion::ScreenBottom),
         "}" => Some(Motion::ParagraphForward),
         "{" => Some(Motion::ParagraphBackward),
+        "[[" => Some(Motion::SectionOpenBackward),
+        "]]" => Some(Motion::SectionOpenForward),
+        "][" => Some(Motion::SectionCloseForward),
+        "[]" => Some(Motion::SectionCloseBackward),
+        "[{" => Some(Motion::UnmatchedBraceBackward),
+        "]}" => Some(Motion::UnmatchedBraceForward),
+        ")" => Some(Motion::SentenceForward),
+        "(" => Some(Motion::SentenceBackward),
         _ => parse_find_body(rest),
     }
 }
@@ -1040,6 +1113,28 @@ impl<'a> Engine<'a> {
         (from > 0).then_some(0)
     }
 
+    /// `H`/`M`/`L` (#528): land on the first non-blank of the
+    /// top/middle/bottom screen line. Counts offset from the
+    /// edges (`2H` is one below the top, `2L` one above the
+    /// bottom); `M` ignores its count. Targets clamp to the
+    /// buffer's last line.
+    fn screen_motion(&self, ctx: &MotionContext, count: usize, which: ScreenPos) -> Option<usize> {
+        let height = ctx.page_lines.max(1);
+        let top = ctx.viewport_top;
+        let line = match which {
+            ScreenPos::Top => top.saturating_add(count - 1),
+            ScreenPos::Middle => top.saturating_add(height / 2),
+            ScreenPos::Bottom => top
+                .saturating_add(height - 1)
+                .saturating_sub(count - 1)
+                .max(top),
+        };
+        let last_line = self.text.bytes().filter(|&b| b == b'\n').count();
+        let line = line.min(last_line);
+        let start = self.move_down(0, line);
+        Some(self.first_nonblank_of_line(start))
+    }
+
     fn counted_paragraph(&self, count: usize, forward: bool) -> Option<usize> {
         let mut pos = self.cursor;
         for _ in 0..count {
@@ -1047,6 +1142,146 @@ impl<'a> Engine<'a> {
                 self.paragraph_step_forward(pos)?
             } else {
                 self.paragraph_step_backward(pos)?
+            };
+        }
+        Some(pos)
+    }
+
+    // -- sections and unmatched braces ----------------------------------
+    // (`[[`/`]]`/`][`/`[]`/`[{`/`]}`, #523.)
+
+    /// One `[[`-family step: the nearest line start strictly
+    /// before (resp. after) `from`'s line whose first byte is
+    /// `brace` (Vim requires column 1).
+    fn section_step(&self, from: usize, brace: u8, forward: bool) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let cur = self.line_start_of(from);
+        if forward {
+            let mut pos = self.next_line_start(cur)?;
+            loop {
+                if bytes.get(pos) == Some(&brace) {
+                    return Some(pos);
+                }
+                pos = self.next_line_start(pos)?;
+            }
+        } else {
+            let mut pos = cur;
+            while pos > 0 {
+                pos = self.prev_line_start(pos);
+                if bytes.get(pos) == Some(&brace) {
+                    return Some(pos);
+                }
+            }
+            None
+        }
+    }
+
+    fn counted_section(&self, count: usize, brace: u8, forward: bool) -> Option<usize> {
+        let mut pos = self.cursor;
+        for _ in 0..count {
+            pos = self.section_step(pos, brace, forward)?;
+        }
+        Some(pos)
+    }
+
+    /// One `[{` step: scan backward from just before `from`,
+    /// skipping braces whose partner lies between them and
+    /// `from`; the first `{` at depth 0 is unmatched in Vim's
+    /// sense. `]}` mirrors it forward.
+    fn unmatched_brace_step(&self, from: usize, forward: bool) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let mut depth = 0i64;
+        if forward {
+            let mut i = from + 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            None
+        } else {
+            let mut i = from;
+            while i > 0 {
+                i -= 1;
+                match bytes[i] {
+                    b'}' => depth += 1,
+                    b'{' => {
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+    }
+
+    fn counted_unmatched_brace(&self, count: usize, forward: bool) -> Option<usize> {
+        let mut pos = self.cursor;
+        for _ in 0..count {
+            pos = self.unmatched_brace_step(pos, forward)?;
+        }
+        Some(pos)
+    }
+
+    // -- sentences -------------------------------------------------------
+
+    /// Byte offsets where sentences start: the first non-blank of
+    /// the buffer, and the first non-blank after each `.`/`!`/`?`
+    /// terminator followed by a blank or EOF. This mirrors the
+    /// char-level `sentence_spans` definition the `is`/`as` text
+    /// objects use (`operator.rs`), plus the trailing unterminated
+    /// sentence, which Vim motions also land on. Byte scanning is
+    /// safe: the delimiter/blank bytes never occur inside a
+    /// multi-byte char.
+    fn sentence_starts(&self) -> Vec<usize> {
+        let bytes = self.text.as_bytes();
+        let mut starts = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return starts;
+        }
+        starts.push(i);
+        while i < bytes.len() {
+            if matches!(bytes[i], b'.' | b'!' | b'?')
+                && (i + 1 >= bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'\n'))
+            {
+                let mut next = i + 1;
+                while next < bytes.len() && matches!(bytes[next], b' ' | b'\t' | b'\n') {
+                    next += 1;
+                }
+                if next < bytes.len() {
+                    starts.push(next);
+                }
+                i = next;
+            } else {
+                i += 1;
+            }
+        }
+        starts
+    }
+
+    fn counted_sentence(&self, count: usize, forward: bool) -> Option<usize> {
+        let starts = self.sentence_starts();
+        let mut pos = self.cursor;
+        for _ in 0..count {
+            pos = if forward {
+                *starts.iter().find(|&&s| s > pos)?
+            } else {
+                *starts.iter().rev().find(|&&s| s < pos)?
             };
         }
         Some(pos)
@@ -1275,8 +1510,19 @@ impl<'a> Engine<'a> {
                 Some(n) => self.percent_line(n.get()),
                 None => self.percent_bracket(),
             },
+            Motion::ScreenTop => self.screen_motion(ctx, count, ScreenPos::Top),
+            Motion::ScreenMiddle => self.screen_motion(ctx, count, ScreenPos::Middle),
+            Motion::ScreenBottom => self.screen_motion(ctx, count, ScreenPos::Bottom),
             Motion::ParagraphForward => self.counted_paragraph(count, true),
             Motion::ParagraphBackward => self.counted_paragraph(count, false),
+            Motion::SectionOpenBackward => self.counted_section(count, b'{', false),
+            Motion::SectionOpenForward => self.counted_section(count, b'{', true),
+            Motion::SectionCloseForward => self.counted_section(count, b'}', true),
+            Motion::SectionCloseBackward => self.counted_section(count, b'}', false),
+            Motion::UnmatchedBraceBackward => self.counted_unmatched_brace(count, false),
+            Motion::UnmatchedBraceForward => self.counted_unmatched_brace(count, true),
+            Motion::SentenceForward => self.counted_sentence(count, true),
+            Motion::SentenceBackward => self.counted_sentence(count, false),
             Motion::MarkToLine(ch) => {
                 let (line, _) = ctx.marks.get(&ch)?;
                 let start = self.move_down(0, *line);
@@ -1609,6 +1855,111 @@ mod tests {
             apply_seq(text, 0, &["to", "0", ";"]),
             vec![Some(3), Some(0), Some(3)]
         );
+    }
+
+    #[test]
+    fn screen_motions() {
+        // 30 uniform lines ("xx"), line i starts at byte 3i.
+        // Default context: viewport top 0, height 10.
+        let text = vec!["xx"; 30].join("\n");
+        assert_eq!(apply_keys(&text, 45, "H"), Some(0));
+        assert_eq!(apply_keys(&text, 45, "M"), Some(15));
+        assert_eq!(apply_keys(&text, 45, "L"), Some(27));
+        // Counts offset from the edges.
+        assert_eq!(apply_keys(&text, 45, "2H"), Some(3));
+        assert_eq!(apply_keys(&text, 45, "2L"), Some(24));
+        // A scrolled viewport shifts all three targets.
+        let spec = parse_motion("H").unwrap();
+        let mut ctx = MotionContext {
+            viewport_top: 10,
+            page_lines: 10,
+            ..MotionContext::default()
+        };
+        assert_eq!(apply_motion(&text, 45, spec, &mut ctx), Some(30));
+        let spec = parse_motion("M").unwrap();
+        assert_eq!(apply_motion(&text, 45, spec, &mut ctx), Some(45));
+        let spec = parse_motion("L").unwrap();
+        assert_eq!(apply_motion(&text, 45, spec, &mut ctx), Some(57));
+        // Targets clamp at the buffer end.
+        let mut ctx = MotionContext {
+            viewport_top: 28,
+            page_lines: 10,
+            ..MotionContext::default()
+        };
+        let spec = parse_motion("L").unwrap();
+        assert_eq!(apply_motion(&text, 0, spec, &mut ctx), Some(87));
+        let spec = parse_motion("M").unwrap();
+        assert_eq!(apply_motion(&text, 0, spec, &mut ctx), Some(87));
+    }
+
+    #[test]
+    fn block_motions() {
+        // Lines: `{`@0, `  a;`@2, `  if {`@7 (brace @12),
+        // `    b;`@14, `  }`@21 (brace @23), `}`@25, `{`@27,
+        // `  c;`@29, `}`@34.
+        let text = "{\n  a;\n  if {\n    b;\n  }\n}\n{\n  c;\n}";
+        assert_eq!(text.len(), 35);
+        // `[[`/`]]`: lines starting with `{` in column 1 only
+        // (the indented `if {` never counts).
+        assert_eq!(apply_keys(text, 0, "]]"), Some(27));
+        assert_eq!(apply_keys(text, 27, "]]"), None);
+        assert_eq!(apply_keys(text, 27, "[["), Some(0));
+        assert_eq!(apply_keys(text, 0, "[["), None);
+        assert_eq!(apply_keys(text, 14, "[["), Some(0));
+        assert_eq!(apply_keys(text, 14, "]]"), Some(27));
+        // `][`/`[]`: lines starting with `}` in column 1.
+        assert_eq!(apply_keys(text, 0, "]["), Some(25));
+        assert_eq!(apply_keys(text, 25, "]["), Some(34));
+        assert_eq!(apply_keys(text, 34, "]["), None);
+        assert_eq!(apply_keys(text, 34, "[]"), Some(25));
+        assert_eq!(apply_keys(text, 25, "[]"), None);
+        // `[{`: previous unmatched `{`.
+        assert_eq!(apply_keys(text, 16, "[{"), Some(12));
+        assert_eq!(apply_keys(text, 12, "[{"), Some(0));
+        assert_eq!(apply_keys(text, 32, "[{"), Some(27));
+        assert_eq!(
+            apply_keys(text, 35, "[{"),
+            None,
+            "every opener is matched before EOF"
+        );
+        // `]}`: next unmatched `}`.
+        assert_eq!(apply_keys(text, 16, "]}"), Some(23));
+        assert_eq!(apply_keys(text, 23, "]}"), Some(25));
+        assert_eq!(apply_keys(text, 25, "]}"), None);
+        assert_eq!(apply_keys(text, 0, "]}"), Some(25));
+        // Counts repeat; overshoot fails atomically.
+        assert_eq!(apply_keys(text, 16, "2[{"), Some(0));
+        assert_eq!(apply_keys(text, 0, "2]]"), None);
+    }
+
+    #[test]
+    fn sentence_motions() {
+        // Starts: One@0, Three@9, Five@21, Seven@31 (unterminated tail).
+        let text = "One two. Three four! Five six? Seven eight";
+        assert_eq!(apply_keys(text, 0, ")"), Some(9));
+        assert_eq!(apply_keys(text, 9, ")"), Some(21));
+        assert_eq!(apply_keys(text, 31, ")"), None, "no next sentence");
+        assert_eq!(apply_keys(text, 22, ")"), Some(31));
+        assert_eq!(apply_keys(text, 21, "("), Some(9));
+        assert_eq!(apply_keys(text, 22, "("), Some(21), "own sentence start");
+        assert_eq!(apply_keys(text, 9, "("), Some(0));
+        assert_eq!(apply_keys(text, 0, "("), None);
+        // Counts step repeatedly; overshoot fails atomically.
+        assert_eq!(apply_keys(text, 0, "2)"), Some(21));
+        assert_eq!(apply_keys(text, 31, "2("), Some(9));
+        assert_eq!(apply_keys(text, 0, "9)"), None);
+        // Cursor in the gap after a terminator.
+        assert_eq!(apply_keys(text, 8, ")"), Some(9));
+        assert_eq!(apply_keys(text, 8, "("), Some(0));
+        // Unterminated trailing sentence is a valid target.
+        assert_eq!(apply_keys("One. Two three", 0, ")"), Some(5));
+        assert_eq!(apply_keys("One. Two three", 5, ")"), None);
+        // No terminator at all: the whole buffer is one sentence.
+        assert_eq!(apply_keys("hello world", 3, "("), Some(0));
+        assert_eq!(apply_keys("hello world", 0, ")"), None);
+        // A terminator not followed by a blank does not split.
+        assert_eq!(apply_keys("a.b c", 0, ")"), None);
+        assert_eq!(apply_keys("a.b c", 2, "("), Some(0));
     }
 
     #[test]

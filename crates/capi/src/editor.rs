@@ -62,6 +62,7 @@
 //! [`kestrel_editor_vim_set_filename`] supplies the commentstring
 //! derivation input (issue #307), and the viewport setters
 //! [`kestrel_editor_vim_set_page_lines`] /
+//! [`kestrel_editor_vim_set_viewport_top`] /
 //! [`kestrel_editor_vim_set_wrap_width`] /
 //! [`kestrel_editor_vim_set_shiftwidth`] /
 //! [`kestrel_editor_vim_set_commentstring`] supply page size,
@@ -2124,6 +2125,14 @@ fn frame_impl(
         state,
         viewport.first_row..viewport.first_row.saturating_add(viewport.row_count),
     );
+    if let Some(bridge) = state.vim.as_mut() {
+        // The shell's viewport is the truth for `H`/`M`/`L` (#528):
+        // rows are lines when wrap is off; with wrap on the sync
+        // is approximate until the shell sends an explicit
+        // `kestrel_editor_vim_set_viewport_top`.
+        bridge.vim_mut().set_viewport_top(viewport.first_row);
+        bridge.vim_mut().set_page_lines(viewport.row_count);
+    }
     if state
         .editor
         .encode_frame(&viewport, &mut state.frame_blob)
@@ -2888,6 +2897,18 @@ fn vim_set_page_lines_impl(ed: *mut KestrelEditor, lines: usize) -> KestrelStatu
         return KestrelStatus::InvalidArgument;
     };
     bridge.vim_mut().set_page_lines(lines);
+    KestrelStatus::Ok
+}
+
+fn vim_set_viewport_top_impl(ed: *mut KestrelEditor, line: usize) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_viewport_top(line);
     KestrelStatus::Ok
 }
 
@@ -4388,6 +4409,22 @@ pub unsafe extern "C" fn kestrel_editor_vim_set_page_lines(
     lines: usize,
 ) -> KestrelStatus {
     guard_status(|| vim_set_page_lines_impl(ed, lines))
+}
+
+/// Sets the 0-based line at the top of the screen, which
+/// `H`/`M`/`L` measure from (#528). `kestrel_frame` syncs this
+/// (and the page height) from the shell viewport on every frame;
+/// call this to override between frames. Reports
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_viewport_top(
+    ed: *mut KestrelEditor,
+    line: usize,
+) -> KestrelStatus {
+    guard_status(|| vim_set_viewport_top_impl(ed, line))
 }
 
 /// Sets the soft-wrap width in columns used by `gj`/`gk` (and the
@@ -7650,6 +7687,53 @@ BUILD FAILED in 2s\n";
             // Cursor rests on the second line after the visual indent,
             // so <Esc>gcc comments that line with the explicit token.
             assert_eq!(ffi_editor_text(ed), "    a\n    /* b */");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // Viewport top drives H/M/L; zt repositions it (#528).
+        let ed = unsafe { kestrel_editor_open(text30_c.as_ptr()) };
+        unsafe {
+            assert_eq!(
+                kestrel_editor_vim_set_viewport_top(ed, 10),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_viewport_top(std::ptr::null_mut(), 10),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_vim_set_page_lines(ed, 10), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_set_viewport_top(ed, 10),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"M".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head_line(ed), 15, "M: middle of top=10 height=10");
+            // zt puts the cursor line (15) at the top: M moves to 20.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"zt".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"M".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head_line(ed), 20);
+            // A frame syncs the shell viewport (top 5, height 10):
+            // M lands on line 10.
+            let mut blob = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_frame(ed, 5, 10, 800.0, &mut blob),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"M".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head_line(ed), 10);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

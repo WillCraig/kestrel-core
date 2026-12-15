@@ -55,6 +55,7 @@
 //! assert_eq!(s.cursor(), 4);
 //! ```
 
+use crate::bridge::{common_prefix_len, common_suffix_len};
 use crate::commentary::{toggle_comment, CommentString};
 use crate::config::{Diagnostic, VimConfig};
 use crate::easymotion::{
@@ -519,6 +520,9 @@ pub struct VimState {
     /// width only fills in while this is false.
     shiftwidth_explicit: bool,
     page_lines: usize,
+    /// 0-based line at the top of the screen, for `H`/`M`/`L`
+    /// and `zt`/`zz`/`zb` (#528); synced to `motion_ctx`.
+    viewport_top: usize,
     visual: Option<VisualState>,
     last_visual: Option<LastVisual>,
     count: Option<usize>,
@@ -529,6 +533,9 @@ pub struct VimState {
     pending_mark: Option<PendingMark>,
     pending_set_mark: bool,
     pending_g: bool,
+    /// `[`/`]` seen, awaiting the second bracket-motion
+    /// character (`[[`, `[]`, `[{`, `]]`, `][`, `]}`, #523).
+    pending_bracket: Option<char>,
     pending_textobj: Option<(bool, Option<OpCtx>, Option<usize>)>,
     pending_gs_surround: bool,
     pending_visual_surround: bool,
@@ -714,6 +721,7 @@ impl VimState {
             shiftwidth: 8,
             shiftwidth_explicit: false,
             page_lines: 10,
+            viewport_top: 0,
             visual: None,
             last_visual: None,
             count: None,
@@ -724,6 +732,7 @@ impl VimState {
             pending_mark: None,
             pending_set_mark: false,
             pending_g: false,
+            pending_bracket: None,
             pending_textobj: None,
             pending_gs_surround: false,
             pending_visual_surround: false,
@@ -812,6 +821,123 @@ impl VimState {
         self.text_version = self.text_version.wrapping_add(1);
     }
 
+    /// Assigns new text, first adjusting every mark from the old
+    /// text's coordinates to the new text's (#575: marks track the
+    /// text they were set on, as in Vim — they used to be stale
+    /// `(line, col)` snapshots). The adjustment diffs old vs new
+    /// by common byte prefix/suffix rounded down to char
+    /// boundaries, the same mapping the bridge applies to editor
+    /// text. Callers keep their existing `bump_text_version`
+    /// (some bump unconditionally, some only on change) — this
+    /// method only owns the assignment.
+    fn assign_text(&mut self, new_text: String) {
+        Self::adjust_marks_between(&mut self.motion_ctx.marks, &self.text, &new_text);
+        self.text = new_text;
+    }
+
+    /// Adjusts marks for one contiguous replacement described in
+    /// char offsets of `old_text`: characters before `start` keep
+    /// their offset, characters after the replaced region shift by
+    /// `new_len - old_len` (a pure insertion at a mark therefore
+    /// pushes it onto the originally-marked character), and marks
+    /// inside the replaced region clamp to `start`.
+    fn adjust_marks_between(
+        marks: &mut std::collections::BTreeMap<char, (usize, usize)>,
+        old_text: &str,
+        new_text: &str,
+    ) {
+        if marks.is_empty() || old_text == new_text {
+            return;
+        }
+        // Byte-wise common prefix/suffix, both ends rounded down
+        // to char boundaries valid in both strings (a shared byte
+        // run can end mid-char) — mirroring the bridge's diff.
+        let old_bytes = old_text.as_bytes();
+        let new_bytes = new_text.as_bytes();
+        let mut prefix = common_prefix_len(old_bytes, new_bytes);
+        while prefix > 0
+            && !(old_text.is_char_boundary(prefix) && new_text.is_char_boundary(prefix))
+        {
+            prefix -= 1;
+        }
+        let max_suffix = (old_bytes.len() - prefix).min(new_bytes.len() - prefix);
+        let mut suffix = common_suffix_len(
+            &old_bytes[old_bytes.len() - max_suffix..],
+            &new_bytes[new_bytes.len() - max_suffix..],
+        );
+        while suffix > 0
+            && !(old_text.is_char_boundary(old_bytes.len() - suffix)
+                && new_text.is_char_boundary(new_bytes.len() - suffix))
+        {
+            suffix -= 1;
+        }
+        let start = char_of_byte(old_text, prefix);
+        let old_len = char_of_byte(old_text, old_text.len() - suffix) - start;
+        let new_len = char_of_byte(new_text, new_text.len() - suffix) - start;
+        let mapped = Self::map_mark_offsets(marks, old_text, start, old_len, new_len);
+        Self::install_mapped_marks(marks, new_text, mapped);
+    }
+
+    /// Maps every mark's offset in `old_text` through the
+    /// replacement `(start, old_len) -> new_len`, returning
+    /// `(name, new_offset)` pairs. Computed before an in-place
+    /// edit mutates the text; pair with [`Self::install_mapped_marks`].
+    fn map_mark_offsets(
+        marks: &std::collections::BTreeMap<char, (usize, usize)>,
+        old_text: &str,
+        start: usize,
+        old_len: usize,
+        new_len: usize,
+    ) -> Vec<(char, usize)> {
+        marks
+            .iter()
+            .map(|(&name, &line_col)| {
+                let offset = offset_of_line_col(old_text, line_col);
+                let mapped = if offset < start {
+                    offset
+                } else if offset >= start + old_len {
+                    offset - old_len + new_len
+                } else {
+                    start
+                };
+                (name, mapped)
+            })
+            .collect()
+    }
+
+    /// Reinstalls marks mapped by [`Self::map_mark_offsets`] as
+    /// `(line, col)` pairs in the (already mutated) `new_text`.
+    fn install_mapped_marks(
+        marks: &mut std::collections::BTreeMap<char, (usize, usize)>,
+        new_text: &str,
+        mapped: Vec<(char, usize)>,
+    ) {
+        for (name, offset) in mapped {
+            marks.insert(name, line_col_of(new_text, offset));
+        }
+    }
+
+    /// Maps marks through an in-place edit at char `start`
+    /// replacing `old_len` chars with `new_len` chars. Call
+    /// before mutating to capture the mapped offsets, then
+    /// [`Self::install_mapped_marks`] after.
+    fn mapped_marks_for_edit(
+        &self,
+        start: usize,
+        old_len: usize,
+        new_len: usize,
+    ) -> Vec<(char, usize)> {
+        Self::map_mark_offsets(&self.motion_ctx.marks, &self.text, start, old_len, new_len)
+    }
+
+    /// Installs marks mapped by [`Self::mapped_marks_for_edit`]
+    /// against the current (mutated) text.
+    fn install_marks_for_edit(&mut self, mapped: Vec<(char, usize)>) {
+        let marks = &mut self.motion_ctx.marks;
+        let text = &self.text;
+        Self::install_mapped_marks(marks, text, mapped);
+    }
+
     /// The cursor char offset.
     pub fn cursor(&self) -> usize {
         self.cursor
@@ -863,7 +989,7 @@ impl VimState {
             self.modified = true;
             self.bump_text_version();
         }
-        self.text = text.to_string();
+        self.assign_text(text.to_string());
         self.cursor = cursor.min(self.text.chars().count());
         self.visual = None;
         self.last_visual = None;
@@ -950,7 +1076,11 @@ impl VimState {
         self.filename = Some(name);
         if !self.commentstring_explicit {
             let syn = plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
-            self.commentstring = if syn.suffix.is_empty() {
+            self.commentstring = if syn.prefix.is_empty() && syn.suffix.is_empty() {
+                // Comment-less language (JSON, #533): an empty
+                // commentstring parses inactive, so gcc no-ops.
+                String::new()
+            } else if syn.suffix.is_empty() {
                 format!("{} %s", syn.prefix)
             } else {
                 format!("{} %s {}", syn.prefix, syn.suffix)
@@ -1223,6 +1353,21 @@ impl VimState {
 
     pub fn set_page_lines(&mut self, n: usize) {
         self.page_lines = n.max(2);
+        self.motion_ctx.page_lines = self.page_lines;
+    }
+
+    /// Sets the 0-based line at the top of the screen, which
+    /// `H`/`M`/`L` measure from (#528). The editor shell syncs
+    /// this (and the page height) from its frame viewport; the
+    /// standalone path takes it from `kestrel_vim_set_viewport_top`.
+    pub fn set_viewport_top(&mut self, line: usize) {
+        self.viewport_top = line;
+        self.motion_ctx.viewport_top = line;
+    }
+
+    /// The current viewport-top line (#528).
+    pub fn viewport_top(&self) -> usize {
+        self.viewport_top
     }
 
     /// The registers (clipboard=unnamedplus lives here).
@@ -1593,6 +1738,7 @@ impl VimState {
             || self.pending_z
             || self.pending_gs
             || self.pending_g
+            || self.pending_bracket.is_some()
             || self.pending_register_name
             || self.pending_macro.is_some()
             || self.pending_find.is_some()
@@ -1987,8 +2133,14 @@ impl VimState {
             return;
         }
         if self.pending_z {
-            // `z{char}` (zv opens a fold): the fold model is the
-            // shell's; consume the second char without moving.
+            // `z{char}`: `zt`/`zz`/`zb` scroll the viewport
+            // (#528); anything else (zv opens a fold — the fold
+            // model is the shell's) is consumed without moving.
+            if let Key::Char(c) = key {
+                if matches!(c, 't' | 'z' | 'b') {
+                    self.do_z_scroll(c);
+                }
+            }
             self.pending_z = false;
             return;
         }
@@ -2400,7 +2552,7 @@ impl VimState {
             .set_search_text(self.search.pattern().to_string());
         if out.text != pre_text {
             self.push_undo_snapshot(pre_text, pre_cursor);
-            self.text = out.text;
+            self.assign_text(out.text);
             self.bump_text_version();
             self.modified = true;
         }
@@ -2408,6 +2560,9 @@ impl VimState {
         self.sync_goal();
         if let Some((reg, deleted_text)) = &out.deleted {
             self.store_deleted_lines(*reg, deleted_text);
+        }
+        if let Some((reg, yanked_text)) = &out.yanked {
+            self.store_yanked_lines(*reg, yanked_text);
         }
         if let Some(body) = &out.last_substitute {
             self.last_substitute = Some(body.clone());
@@ -2456,6 +2611,24 @@ impl VimState {
                     .store(other, content.clone(), Action::Delete, true);
                 self.registers
                     .store(RegisterName::Unnamed, content, Action::Delete, true);
+            }
+        }
+    }
+
+    /// Stores `:y`-yanked lines with yank routing (the `0`
+    /// register fills; the numbered delete shift does not run).
+    fn store_yanked_lines(&mut self, reg: RegisterName, text: &str) {
+        let content = RegisterContent::linewise(text.to_string());
+        match reg {
+            RegisterName::BlackHole => {}
+            RegisterName::Unnamed => {
+                self.registers.store(reg, content, Action::Yank, false);
+            }
+            other => {
+                self.registers
+                    .store(other, content.clone(), Action::Yank, true);
+                self.registers
+                    .store(RegisterName::Unnamed, content, Action::Yank, true);
             }
         }
     }
@@ -2724,7 +2897,7 @@ impl VimState {
         let cs = CommentString::parse(&self.commentstring);
         let out = toggle_comment(&self.text, self.cursor, first, last, &cs);
         if out.changed {
-            self.text = out.text;
+            self.assign_text(out.text);
             self.bump_text_version();
             self.cursor = out.cursor;
             self.modified = true;
@@ -2757,7 +2930,7 @@ impl VimState {
         self.visual = None;
         self.mode = crate::Mode::Normal;
         if out.changed {
-            self.text = out.text;
+            self.assign_text(out.text);
             self.bump_text_version();
             self.modified = true;
             self.push_undo_snapshot_taken(pre);
@@ -3165,7 +3338,7 @@ impl VimState {
     fn apply_surround_text(&mut self, new_text: String, dot_body: Option<String>) {
         if new_text != self.text {
             self.push_undo();
-            self.text = new_text;
+            self.assign_text(new_text);
             self.bump_text_version();
             self.modified = true;
             if let Some(body) = dot_body {
@@ -3408,8 +3581,10 @@ impl VimState {
                 .char_indices()
                 .next_back()
                 .map_or(0, |(byte, _)| byte);
+            let mapped = self.mapped_marks_for_edit(self.cursor - 1, 1, 0);
             self.text.drain(start..end);
             self.bump_text_version();
+            self.install_marks_for_edit(mapped);
             self.cursor -= 1;
         }
         self.note_insert_key(key);
@@ -3439,8 +3614,10 @@ impl VimState {
         if start < self.cursor {
             let end = byte_of_char(&self.text, self.cursor);
             let begin = byte_of_char(&self.text, start);
+            let mapped = self.mapped_marks_for_edit(start, self.cursor - start, 0);
             self.text.drain(begin..end);
             self.bump_text_version();
+            self.install_marks_for_edit(mapped);
             self.cursor = start;
         }
         self.note_insert_key(key);
@@ -3469,8 +3646,10 @@ impl VimState {
         if start < self.cursor {
             let end = byte_of_char(&self.text, self.cursor);
             let begin = byte_of_char(&self.text, start);
+            let mapped = self.mapped_marks_for_edit(start, self.cursor - start, 0);
             self.text.drain(begin..end);
             self.bump_text_version();
+            self.install_marks_for_edit(mapped);
             self.cursor = start;
         }
         self.note_insert_key(key);
@@ -3561,6 +3740,8 @@ impl VimState {
         if self.mode == crate::Mode::Replace {
             // Overwrite the char at the cursor in place (#326).
             let byte = byte_of_char(&self.text, self.cursor);
+            let mapped =
+                self.mapped_marks_for_edit(self.cursor, usize::from(byte < self.text.len()), 1);
             if byte < self.text.len() {
                 let old_len = self.text[byte..]
                     .chars()
@@ -3572,6 +3753,7 @@ impl VimState {
                 self.text.push(c);
             }
             self.bump_text_version();
+            self.install_marks_for_edit(mapped);
             self.cursor += 1;
             self.note_insert_key(key);
             return;
@@ -3579,8 +3761,10 @@ impl VimState {
         // Insert in place (#326): byte offset of the char cursor,
         // String::insert memmoves the tail — no Vec<char> rebuild.
         let at = byte_of_char(&self.text, self.cursor);
+        let mapped = self.mapped_marks_for_edit(self.cursor, 0, 1);
         self.text.insert(at, c);
         self.bump_text_version();
+        self.install_marks_for_edit(mapped);
         self.cursor += 1;
         self.note_insert_key(key);
     }
@@ -3656,7 +3840,9 @@ impl VimState {
                 let extra = segment.repeat(copies);
                 let extra_len = char_len(&extra);
                 let at = byte_of_char(&self.text, self.cursor);
+                let mapped = self.mapped_marks_for_edit(self.cursor, 0, extra_len);
                 self.text.insert_str(at, &extra);
+                self.install_marks_for_edit(mapped);
                 if !extra.is_empty() {
                     self.bump_text_version();
                 }
@@ -3702,14 +3888,18 @@ impl VimState {
             if block.column > le - ls {
                 // Pad short lines with spaces up to the block column.
                 let pad = " ".repeat(block.column - (le - ls));
+                let mapped = self.mapped_marks_for_edit(le, 0, char_len(&pad));
                 let at_byte = byte_of_char(&self.text, le);
                 self.text.insert_str(at_byte, &pad);
                 self.bump_text_version();
+                self.install_marks_for_edit(mapped);
                 at = ls + block.column;
             }
+            let mapped = self.mapped_marks_for_edit(at, 0, char_len(&block.typed));
             let at_byte = byte_of_char(&self.text, at);
             self.text.insert_str(at_byte, &block.typed);
             self.bump_text_version();
+            self.install_marks_for_edit(mapped);
         }
     }
 
@@ -3801,6 +3991,11 @@ impl VimState {
                 }
                 _ => self.cancel_pending(),
             }
+            return;
+        }
+        // Pending bracket motion second character (`[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
             return;
         }
         // Pending find target char.
@@ -4106,6 +4301,9 @@ impl VimState {
             'z' => {
                 self.pending_z = true;
             }
+            '[' | ']' => {
+                self.pending_bracket = Some(c);
+            }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
                     let motion_count = self.count.take();
@@ -4117,6 +4315,36 @@ impl VimState {
             }
         }
     }
+    /// `zt`/`zz`/`zb` (#528): put the cursor line at the top /
+    /// middle / bottom of the viewport. A count offsets from the
+    /// named edge (`2zt` puts the cursor second from the top).
+    fn do_z_scroll(&mut self, c: char) {
+        let count = self.count.take().unwrap_or(1);
+        let cursor_line = line_of_char(&self.text, self.cursor);
+        let height = self.page_lines.max(1);
+        let top = match c {
+            't' => cursor_line.saturating_sub(count - 1),
+            'z' => cursor_line.saturating_sub(height / 2),
+            _ => (cursor_line + count).saturating_sub(height),
+        };
+        self.set_viewport_top(top);
+    }
+
+    /// Completes a two-character bracket motion (`[[`, `[]`,
+    /// `[{`, `]]`, `][`, `]}`) from the pending `[`/`]` char and
+    /// the arriving key (#523). Counts already typed ride along
+    /// via `parse_motion`'s count prefix; a pending operator is
+    /// still in place for `complete_motion` to consume.
+    fn complete_bracket_motion(&mut self, open: char, key: Key) {
+        let Key::Char(c2) = key else {
+            self.cancel_pending();
+            return;
+        };
+        match parse_motion(&format!("{}{}{}", self.count_prefix(), open, c2)) {
+            Some(spec) => self.complete_motion(spec),
+            None => self.cancel_pending(),
+        }
+    }
 
     fn dispatch_g_normal(&mut self, key: Key) {
         self.pending_g = false;
@@ -4124,11 +4352,13 @@ impl VimState {
             self.cancel_pending();
             return;
         };
-        // Operator `g~`/`gu`/`gU` when no operator is pending.
-        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U') {
+        // Operator `g~`/`gu`/`gU`/`gq` when no operator is pending
+        // (`gq` formats via `lsp.format`, #529).
+        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U' | 'q') {
             let op = match c {
                 '~' => Operator::ToggleCase,
                 'u' => Operator::Lowercase,
+                'q' => Operator::Format,
                 _ => Operator::Uppercase,
             };
             self.begin_operator(op);
@@ -4235,7 +4465,7 @@ impl VimState {
                 }
             }
             'J' => self.do_join(true),
-            'U' | 'u' | '~' => {
+            'U' | 'u' | '~' | 'q' => {
                 // Reached only with an operator pending (handled
                 // above otherwise): `dgu`-style is not a Vim form;
                 // cancel.
@@ -4267,6 +4497,11 @@ impl VimState {
             }
             return;
         }
+        // Pending bracket motion second character (`d[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
+            return;
+        }
         match key {
             Key::Esc | Key::Ctrl('c') => {
                 self.cancel_pending();
@@ -4276,6 +4511,9 @@ impl VimState {
             }
             Key::Char('g') => {
                 self.pending_g = true;
+            }
+            Key::Char(c @ ('[' | ']')) => {
+                self.pending_bracket = Some(c);
             }
             Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T') => {
                 let kind = match key {
@@ -4509,6 +4747,11 @@ impl VimState {
             }
             return;
         }
+        // Pending bracket motion second character (`v[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
+            return;
+        }
         if self.pending_g {
             self.pending_g = false;
             if let Key::Char(c) = key {
@@ -4548,6 +4791,12 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
+                    'q' => {
+                        // Visual `gq`: format the selection (#529).
+                        self.exit_visual();
+                        self.count = None;
+                        self.effects.push(VimEffect::Command("lsp.format".into()));
+                    }
                     'c' if self.options.commentary => {
                         self.do_visual_commentary();
                     }
@@ -4742,6 +4991,9 @@ impl VimState {
                 // the next match. Approximate: move head to next match.
                 self.do_search_repeat(c == 'N');
             }
+            '[' | ']' => {
+                self.pending_bracket = Some(c);
+            }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
                     self.count = None;
@@ -4845,7 +5097,7 @@ impl VimState {
         };
         let (_, register) = self.take_register();
         let out = apply_visual_operator(&self.text, &sel, Operator::Delete, self.shiftwidth);
-        self.text = out.text;
+        self.assign_text(out.text);
         self.bump_text_version();
         self.cursor = out.cursor;
         if out.changed {
@@ -5184,7 +5436,18 @@ impl VimState {
                 raw_spec.motion,
                 Motion::FirstLine
                     | Motion::LastLine
+                    | Motion::ScreenTop
+                    | Motion::ScreenMiddle
+                    | Motion::ScreenBottom
                     | Motion::Percent
+                    | Motion::SentenceForward
+                    | Motion::SentenceBackward
+                    | Motion::SectionOpenBackward
+                    | Motion::SectionOpenForward
+                    | Motion::SectionCloseForward
+                    | Motion::SectionCloseBackward
+                    | Motion::UnmatchedBraceBackward
+                    | Motion::UnmatchedBraceForward
                     | Motion::MarkToLine(_)
                     | Motion::MarkToExact(_)
             ) {
@@ -5389,7 +5652,7 @@ impl VimState {
     ) {
         let changed = new_text != self.text;
         let pre = (self.text.clone(), self.cursor);
-        self.text = new_text;
+        self.assign_text(new_text);
         self.bump_text_version();
         self.cursor = new_cursor;
         if changed {
@@ -5443,7 +5706,7 @@ impl VimState {
         self.visual = None;
         self.mode = crate::Mode::Normal;
         if new_text != pre.0 {
-            self.text = new_text;
+            self.assign_text(new_text);
             self.bump_text_version();
             self.cursor = new_cursor;
             self.modified = true;
@@ -5512,8 +5775,19 @@ impl VimState {
         let changed = out.changed;
         if changed {
             self.bump_text_version();
+            // Marks track the text through the in-place edit
+            // (#575): diff the pre-edit snapshot against the
+            // mutated text and move every mark accordingly.
+            if let Some((pre_text, _)) = &pre {
+                Self::adjust_marks_between(&mut self.motion_ctx.marks, pre_text, &self.text);
+            }
         }
         self.cursor = out.cursor;
+        if op == Operator::Format {
+            // `gq`: IDEA reformats the operated range (#529); the
+            // engine's text is untouched, the shell formats.
+            self.effects.push(VimEffect::Command("lsp.format".into()));
+        }
         if op.modifies_text() && changed {
             self.modified = true;
         }
@@ -5732,8 +6006,10 @@ impl VimState {
         };
         if changed {
             self.push_undo();
+            let mapped = self.mapped_marks_for_edit(self.cursor, count, char_len(&mapped_text));
             self.text.replace_range(bs..be, &mapped_text);
             self.bump_text_version();
+            self.install_marks_for_edit(mapped);
             self.modified = true;
             self.cursor = self
                 .cursor
@@ -5766,8 +6042,10 @@ impl VimState {
         let bs = byte_of_char(&self.text, self.cursor);
         let be = byte_of_char(&self.text, end);
         let replacement: String = std::iter::repeat_n(c, count).collect();
+        let mapped = self.mapped_marks_for_edit(self.cursor, count, count);
         self.text.replace_range(bs..be, &replacement);
         self.bump_text_version();
+        self.install_marks_for_edit(mapped);
         self.modified = true;
         // Cursor lands on the last replaced char.
         self.cursor = end - 1;
@@ -5890,7 +6168,7 @@ impl VimState {
             lines.insert(insert_at + i, line);
         }
         self.push_undo();
-        self.text = lines.join("\n");
+        self.assign_text(lines.join("\n"));
         self.bump_text_version();
         let new_cursor_line = map_line(cursor_lc.0);
         if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
@@ -5942,6 +6220,14 @@ impl VimState {
                     }
                     t
                 };
+                // `set ideajoin` (Will's config): IDEA's join lines
+                // strips trailing blanks before joining instead of
+                // keeping them the way Vim's J does (issue #527).
+                if self.options.ideajoin {
+                    while matches!(joined.last(), Some(c) if is_blank(*c)) {
+                        joined.pop();
+                    }
+                }
                 let join_pos = joined.len();
                 if !no_space
                     && !joined.is_empty()
@@ -5967,7 +6253,7 @@ impl VimState {
         let mut out: Vec<char> = chars[..start].to_vec();
         out.extend_from_slice(&joined);
         out.extend_from_slice(&chars[delete_end..]);
-        self.text = out.iter().collect();
+        self.assign_text(out.iter().collect());
         self.bump_text_version();
         self.modified = true;
         self.cursor = start + joined_cursor;
@@ -6032,7 +6318,7 @@ impl VimState {
             let _: Vec<char> = out.splice(bs..be, replacement).collect();
             first_start = num_start;
         }
-        self.text = out.iter().collect();
+        self.assign_text(out.iter().collect());
         self.bump_text_version();
         self.modified = true;
         self.cursor = first_start;
@@ -6062,7 +6348,7 @@ impl VimState {
         };
         self.push_undo();
         let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, count);
-        self.text = text;
+        self.assign_text(text);
         self.bump_text_version();
         self.cursor = cursor;
         self.modified = true;
@@ -6090,14 +6376,14 @@ impl VimState {
         self.push_undo();
         // Delete selection (char/line/block), then put at its start.
         let out = apply_visual_operator(&self.text, &sel, Operator::Delete, self.shiftwidth);
-        self.text = out.text;
+        self.assign_text(out.text);
         self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = self.registers.get(register) {
             let after = matches!(content.kind, crate::register::RegisterKind::Charwise)
                 && matches!(sel.kind, VisualKind::Char);
             let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, 1);
-            self.text = text;
+            self.assign_text(text);
             self.bump_text_version();
             self.cursor = cursor;
         }
@@ -6112,7 +6398,7 @@ impl VimState {
     fn do_undo(&mut self) {
         if let Some((text, cursor)) = self.undo_stack.pop_back() {
             self.redo_stack.push_back((self.text.clone(), self.cursor));
-            self.text = text;
+            self.assign_text(text);
             self.bump_text_version();
             self.cursor = cursor;
             self.modified = true;
@@ -6124,7 +6410,7 @@ impl VimState {
     fn do_redo(&mut self) {
         if let Some((text, cursor)) = self.redo_stack.pop_back() {
             self.undo_stack.push_back((self.text.clone(), self.cursor));
-            self.text = text;
+            self.assign_text(text);
             self.bump_text_version();
             self.cursor = cursor;
             self.modified = true;
@@ -6540,7 +6826,7 @@ impl VimState {
         let pre = (self.text.clone(), self.cursor);
         let out = apply_visual_operator(&self.text, &sel, op, self.shiftwidth);
         let changed = out.changed || out.text != self.text;
-        self.text = out.text;
+        self.assign_text(out.text);
         self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = out.content.clone() {
@@ -6686,7 +6972,7 @@ impl VimState {
                 for (i, ch) in indent.iter().enumerate() {
                     out.insert(le + 1 + i, *ch);
                 }
-                self.text = out.iter().collect();
+                self.assign_text(out.iter().collect());
                 self.bump_text_version();
                 self.cursor = le + 1 + indent.len();
                 (self.cursor, ())
@@ -6703,7 +6989,7 @@ impl VimState {
                     out.insert(ls + i, *ch);
                 }
                 out.insert(ls + indent.len(), '\n');
-                self.text = out.iter().collect();
+                self.assign_text(out.iter().collect());
                 self.bump_text_version();
                 self.cursor = ls + indent.len();
                 (self.cursor, ())
@@ -6787,6 +7073,7 @@ impl VimState {
         self.pending_mark = None;
         self.pending_set_mark = false;
         self.pending_g = false;
+        self.pending_bracket = None;
         self.pending_textobj = None;
         self.pending_gs_surround = false;
         self.pending_sneak = None;
@@ -6807,6 +7094,7 @@ impl VimState {
         self.pending_set_mark = false;
         self.pending_textobj = None;
         self.pending_g = false;
+        self.pending_bracket = None;
         self.pending_visual_surround = false;
         self.pending_gs_visual = false;
         self.pending_gs = false;
@@ -7101,6 +7389,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Uppercase, 'U')
             | (Operator::Lowercase, 'u')
             | (Operator::ToggleCase, '~')
+            | (Operator::Format, 'q')
     )
 }
 
@@ -7207,7 +7496,18 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::RepeatFindReverse => ",".into(),
         Motion::Percent => "%".into(),
         Motion::ParagraphForward => "}".into(),
+        Motion::ScreenTop => "H".into(),
+        Motion::ScreenMiddle => "M".into(),
+        Motion::ScreenBottom => "L".into(),
         Motion::ParagraphBackward => "{".into(),
+        Motion::SentenceForward => ")".into(),
+        Motion::SentenceBackward => "(".into(),
+        Motion::SectionOpenBackward => "[[".into(),
+        Motion::SectionOpenForward => "]]".into(),
+        Motion::SectionCloseForward => "][".into(),
+        Motion::SectionCloseBackward => "[]".into(),
+        Motion::UnmatchedBraceBackward => "[{".into(),
+        Motion::UnmatchedBraceForward => "]}".into(),
         Motion::MarkToLine(c) => format!("'{}", notation_char(c)),
         Motion::MarkToExact(c) => format!("`{}", notation_char(c)),
     }
@@ -7225,6 +7525,7 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::AnyQuote => 'q',
         crate::operator::TextObjectKind::AnyBracket => 'b',
         crate::operator::TextObjectKind::Argument => 'a',
+        crate::operator::TextObjectKind::Tag => 't',
     };
     format!("{inner}{c}")
 }
@@ -7246,6 +7547,7 @@ impl OpKeys for Operator {
             Operator::ToggleCase => "g~",
             Operator::Lowercase => "gu",
             Operator::Uppercase => "gU",
+            Operator::Format => "gq",
         }
     }
 
@@ -8203,6 +8505,61 @@ mod tests {
         assert_eq!(s.mode(), crate::Mode::Insert);
         s.feed("X");
         assert_eq!(s.text(), "hXallo");
+    }
+
+    #[test]
+    fn marks_follow_text_when_lines_above_are_deleted() {
+        // Regression (#575): marks used to be stale (line, col)
+        // snapshots. Deleting line 1 must shift the mark on
+        // 'target' up with its line, as in Vim.
+        let mut s = st("l1\nl2\ntarget\nl4");
+        s.feed("jjma");
+        s.feed("ggdd");
+        assert_eq!(s.text(), "l2\ntarget\nl4");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 3, "mark followed 'target' to line 2");
+        // Undo restores the deleted line; the mark follows back.
+        s.feed("u");
+        assert_eq!(s.text(), "l1\nl2\ntarget\nl4");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 6, "mark followed 'target' back to line 3");
+    }
+
+    #[test]
+    fn marks_follow_text_when_lines_are_inserted_above() {
+        // Regression (#575): inserting a line above the mark shifts
+        // it down with its text.
+        let mut s = st("l1\ntarget\nl3");
+        s.feed("jma");
+        s.feed("ggOinserted<Esc>");
+        assert_eq!(s.text(), "inserted\nl1\ntarget\nl3");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 12, "mark followed 'target' to line 3");
+    }
+
+    #[test]
+    fn mark_address_after_edit_uses_adjusted_line() {
+        // Regression (#575): an ex mark address after an edit above
+        // the mark resolves to the mark's adjusted line, so :'a,$d
+        // deletes the marked line and below — not whatever line
+        // now sits at the mark's stale number.
+        let mut s = st("l1\nl2\ntarget\nl4");
+        s.feed("jjma");
+        s.feed("ggdd");
+        s.feed("gg:'a,$d<CR>");
+        assert_eq!(s.text(), "l2");
+    }
+
+    #[test]
+    fn mark_at_replaced_char_stays_at_edit_start() {
+        // Regression (#575): a mark inside a replaced region clamps
+        // to the region start (now holding the replacement text).
+        let mut s = st("abcd");
+        s.feed("llma"); // mark on 'c' (offset 2)
+        s.feed("rx");
+        assert_eq!(s.text(), "abxd");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 2);
     }
 
     #[test]
