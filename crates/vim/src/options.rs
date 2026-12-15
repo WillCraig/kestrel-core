@@ -6,8 +6,9 @@
 //! abbreviations and a few neighbours such as `shiftwidth`/`wrapscan`
 //! the engine already honours); anything else is an `E518` error the
 //! loader reports as a warning with its line number instead of
-//! aborting. IDEA-only options (`ideajoin`, `ideaput`, …) are accepted
-//! and ignored, matching the issue checklist.
+//! aborting. IDEA-only options (`ideaput`, …) are accepted and
+//! ignored, matching the issue checklist; `ideajoin` is honoured
+//! by `J` (#527).
 
 use crate::search::SearchOptions;
 
@@ -47,7 +48,8 @@ pub struct VimOptions {
     pub unnamedplus: bool,
     /// `clipboard=ideaput` — accepted, IDEA-only, has no effect here.
     pub ideaput: bool,
-    /// `ideajoin` — accepted, IDEA-only, has no effect here.
+    /// `ideajoin` — IDEA-style join lines: `J` strips trailing
+    /// blanks from the accumulated text before joining (#527).
     pub ideajoin: bool,
     /// `idearefactormode` — accepted, IDEA-only, stored verbatim.
     pub idearefactormode: String,
