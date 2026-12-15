@@ -2654,6 +2654,7 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::Word => 'w',
         crate::operator::TextObjectKind::BigWord => 'W',
         crate::operator::TextObjectKind::Paragraph => 'p',
+        crate::operator::TextObjectKind::Sentence => 's',
         crate::operator::TextObjectKind::Quote(q) => q,
         crate::operator::TextObjectKind::Bracket(o) => o,
     };

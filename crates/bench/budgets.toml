@@ -63,6 +63,10 @@ name = "buffer/anchor_resolve_10k_after_1k_edits"
 max_ns_per_iter = 100000000
 
 [[bench]]
+name = "buffer/anchor_resolve_batch_10k_after_1k_edits"
+max_ns_per_iter = 3100000 # measured ~0.78ms after batch sweep (issue #126; was ~11.7ms per-anchor); ~4x headroom
+
+[[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
 max_ns_per_iter = 5000000
 
@@ -571,3 +575,29 @@ frame_path = true
 [[bench]]
 name = "git/status_10k_files"
 max_ns_per_iter = 600000000
+# Vim key-sequence engine (issues #51/#52): one iteration is a fresh
+# VimState over a small snippet plus a multi-key gesture. Measured
+# 2026-12-15 (criterion --quick): feed_dw ~1.6µs, feed_ciw_insert ~4.5µs,
+# feed_dot_repeat ~2.7µs, feed_macro_play ~3.0µs. The 50µs cap keeps every
+# gesture far under the <50µs-per-keystroke target (#96) with ~10x
+# headroom for shared CI runners.
+
+[[bench]]
+name = "vim/feed_dw"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_ciw_insert"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_dot_repeat"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_macro_play"
+max_ns_per_iter = 50000
+frame_path = true
