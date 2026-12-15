@@ -34,6 +34,9 @@ portable-pty = "0.9"
 russh = "0.66"
 # Async runtime russh is built on (MIT).
 tokio = { version = "1", features = ["net", "time", "io-util", "sync", "rt"] }
+# Unix-only: process-group kill for exec children (issue #404).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 # Generic frame decoding in client::FrameStream (already a workspace dep
 # via kestrel-remote-proto).
 serde = { workspace = true }
