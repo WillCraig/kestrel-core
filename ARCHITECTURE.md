@@ -548,7 +548,10 @@ advertised.
   `KestrelExternalChange` Unchanged / ExternalOnly (safe reload) / LocalOnly / Conflict
   (shell prompts; core never merges) / Deleted (null `disk_bytes`) — encoding/BOM
   agnostic.   `kestrel_editor_mark_saved` records the saved state after the shell writes
-  `save_bytes` output itself. Atomic save + load info (issue #452):
+  `save_bytes` output itself; while a capture is pending it only adopts when the live
+  buffer still matches the captured content, so an edit landing during the shell's
+  asynchronous write stays dirty instead of reading falsely clean (issue #642).
+  Atomic save + load info (issue #452):
   `kestrel_editor_save_to_path(ed, path)` serializes via `Buffer::to_bytes` and writes
   through `LocalFs::write_atomic` rooted at the parent directory (temp + fsync + rename,
   permissions preserved; a live final-component symlink is written through to its target,
