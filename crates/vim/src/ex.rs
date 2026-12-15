@@ -1049,9 +1049,12 @@ fn parse_global(
 /// What the shell must do after an ex command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExEffect {
-    /// Write the buffer (`:w`); `path` overrides the file name.
+    /// Write the buffer (`:w`); `path` is the `:w file` argument
+    /// when given, else the current file name (`ctx.filename`),
+    /// else `None` (unnamed buffer).
     Write {
-        /// Target path, if `:w file` named one.
+        /// Target path: the explicit argument, or the current
+        /// file name for a bare `:w` (issue #684).
         path: Option<String>,
     },
     /// Quit the buffer/window (`:q`).
@@ -1062,7 +1065,8 @@ pub enum ExEffect {
         only_if_modified: bool,
         /// `!` was given.
         force: bool,
-        /// Optional `:wq file` path.
+        /// Target path: the explicit `:wq file` argument, or the
+        /// current file name for a bare `:wq`/`:x` (issue #684).
         path: Option<String>,
     },
     /// Open/reload a file (`:e`).
@@ -1158,9 +1162,17 @@ pub fn execute_ex(
 ) -> ExOutcome {
     let chars_all: Vec<char> = text.chars().collect();
     let cursor = clamp_normal_cursor(&chars_all, cursor);
+    // A bare `:w`/`:wq` targets the current file (issue #684);
+    // only an unnamed buffer yields `path: None`.
+    let write_path = |path: &Option<String>| -> Option<String> {
+        path.clone()
+            .or_else(|| ctx.filename.map(ToString::to_string))
+    };
     match cmd {
         ExCommand::Write { path } => ExOutcome {
-            effects: vec![ExEffect::Write { path: path.clone() }],
+            effects: vec![ExEffect::Write {
+                path: write_path(path),
+            }],
             ..ExOutcome::unchanged(text, cursor)
         },
         ExCommand::Quit { force } => {
@@ -1184,7 +1196,7 @@ pub fn execute_ex(
             effects: vec![ExEffect::WriteQuit {
                 only_if_modified: *only_if_modified,
                 force: *force,
-                path: path.clone(),
+                path: write_path(path),
             }],
             ..ExOutcome::unchanged(text, cursor)
         },
@@ -2807,6 +2819,57 @@ mod tests {
         let out = run("a\nb\nc\nd", ":2,3d");
         assert_eq!(out.text, "a\nd");
         assert_eq!(out.deleted.unwrap().1, "b\nc");
+    }
+
+    #[test]
+    fn bare_write_effects_carry_current_filename() {
+        // Issue #684: a bare `:w`/`:wq`/`:x` must carry the current
+        // file name, not `path: None`; an explicit argument still
+        // wins, and an unnamed buffer stays `None`.
+        let exec = |cmd_line: &str, filename: Option<&str>| {
+            let mut search = SearchState::default();
+            let cmd = parse_ex(cmd_line).unwrap();
+            let ctx = ExContext {
+                filename,
+                modified: true,
+                last_substitute: None,
+                marks: &[],
+            };
+            execute_ex("code\n", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true).effects
+        };
+        let named = Some("/aoc/src/main/java/Day15.java");
+        assert_eq!(
+            exec(":w", named),
+            vec![ExEffect::Write {
+                path: named.map(ToString::to_string)
+            }]
+        );
+        assert_eq!(
+            exec(":wq", named),
+            vec![ExEffect::WriteQuit {
+                only_if_modified: false,
+                force: false,
+                path: named.map(ToString::to_string)
+            }]
+        );
+        assert_eq!(
+            exec(":x", named),
+            vec![ExEffect::WriteQuit {
+                only_if_modified: true,
+                force: false,
+                path: named.map(ToString::to_string)
+            }]
+        );
+        assert_eq!(
+            exec(":w other.java", named),
+            vec![ExEffect::Write {
+                path: Some("other.java".to_string())
+            }]
+        );
+        assert_eq!(
+            exec(":w", None),
+            vec![ExEffect::Write { path: None }]
+        );
     }
 
     #[test]

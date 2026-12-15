@@ -347,6 +347,36 @@ fn ex_sequences_and_effects() {
         }
     ));
 
+    // Issue #684: with a filename set, bare `:w`/`:wq`/`ZZ` carry
+    // it instead of `path: None`.
+    let mut s = st("x");
+    s.set_filename("/aoc/src/main/java/Day15.java");
+    let fx = s.feed(":w<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::Write {
+            path: Some("/aoc/src/main/java/Day15.java".into())
+        }]
+    );
+    let fx = s.feed(":wq<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::WriteQuit {
+            only_if_modified: false,
+            force: false,
+            path: Some("/aoc/src/main/java/Day15.java".into())
+        }]
+    );
+    let fx = s.feed("ZZ");
+    assert_eq!(
+        fx,
+        vec![VimEffect::WriteQuit {
+            only_if_modified: true,
+            force: false,
+            path: Some("/aoc/src/main/java/Day15.java".into())
+        }]
+    );
+
     let mut s = st("x");
     let fx = s.feed(":e other.txt<CR>");
     assert_eq!(

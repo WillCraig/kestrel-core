@@ -2275,7 +2275,8 @@ impl VimState {
                 Key::Char('Z') => self.effects.push(VimEffect::WriteQuit {
                     only_if_modified: true,
                     force: false,
-                    path: None,
+                    // `ZZ` writes the current file (issue #684).
+                    path: self.filename.clone(),
                 }),
                 Key::Char('Q') => self.effects.push(VimEffect::Quit),
                 _ => {}

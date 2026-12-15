@@ -32,9 +32,12 @@
 //!
 //! [`kestrel_vim_feed`] / [`kestrel_vim_feed_at`] /
 //! [`kestrel_vim_poll_at`] write a JSON array of effects:
-//! `{"kind":"write","path":string|null}`,
+//! `{"kind":"write","path":string|null}` (a bare `:w` carries the
+//! current filename when one is set, #684; `null` only for an
+//! unnamed buffer),
 //! `{"kind":"quit"}`,
-//! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null}`,
+//! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null}`
+//! (same bare-form filename rule),
 //! `{"kind":"edit","path":string|null,"force":bool}`,
 //! `{"kind":"open_file","path":string,"raw":string}` (`gf` on the
 //! file name under the cursor, #531: `path` is resolved against
