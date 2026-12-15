@@ -931,8 +931,9 @@ enum KestrelStatus kestrel_editor_line_col_for_offset_utf16(const struct Kestrel
  * [`EditorState::push_problems`]): path resolved root-relative,
  * 1-based line/char-column converted to 0-based line + UTF-16
  * column — measured against this editor's buffer when the
- * resolved path matches the editor's Vim filename, else the
- * char-column fallback. Drain with
+ * resolved path matches the editor's filename
+ * ([`kestrel_editor_set_filename`]), else the char-column
+ * fallback. Drain with
  * [`kestrel_editor_next_event`]. Malformed JSON (not an array, a
  * bad severity/coordinate) is `InvalidArgument` and queues
  * nothing.
@@ -1700,10 +1701,31 @@ enum KestrelStatus kestrel_editor_vim_feed_at(struct KestrelEditor *ed,
 enum KestrelStatus kestrel_editor_vim_poll_at(struct KestrelEditor *ed, uint64_t at_ms);
 
 /**
+ * Names the editor's file (issue #662): the shell calls this on
+ * open-file, with Vim on or off. The name is stored on the editor
+ * independent of the Vim bridge, so it survives Vim off/on
+ * toggles; when Vim is (or later becomes) enabled it seeds the
+ * bridge's filename (commentstring/shiftwidth derivation,
+ * commentary `gcc`/`gc`, `%`). Independently of Vim, it is what
+ * [`kestrel_editor_push_problems_json`] matches resolved problem
+ * paths against when measuring columns against this buffer.
+ * Reports [`KestrelStatus::NullString`] for a null `name` and
+ * [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any error
+ * the previously stored name (if any) is kept.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `name` must
+ * be a valid NUL-terminated string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_filename(struct KestrelEditor *ed, const char *name);
+
+/**
  * Sets the buffer filename on the editor's Vim engine, deriving
  * its commentstring (used by commentary `gcc`/`gc`) from the
- * extension (#307). Reports
- * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ * extension (#307). Since issue #662 this shares the editor-owned
+ * store with [`kestrel_editor_set_filename`]: it succeeds with Vim
+ * disabled too, and the stored name is applied to the bridge when
+ * Vim is enabled.
  *
  * # Safety
  * `ed` must be a live handle (or null, reported), and `name` must

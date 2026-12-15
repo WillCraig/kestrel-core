@@ -59,7 +59,9 @@
 //! reloads the shipped default.
 //! [`kestrel_editor_vim_feed_at`] / [`kestrel_editor_vim_poll_at`] carry
 //! the shell's monotonic clock for `timeoutlen` expiry, and
-//! [`kestrel_editor_vim_set_filename`] supplies the commentstring
+//! [`kestrel_editor_set_filename`] names the file (issue #662;
+//! the Vim export [`kestrel_editor_vim_set_filename`] shares the
+//! same editor-owned store) and supplies the commentstring
 //! derivation input (issue #307), and the viewport setters
 //! [`kestrel_editor_vim_set_page_lines`] /
 //! [`kestrel_editor_vim_set_viewport_top`] /
@@ -262,6 +264,13 @@ struct EditorState {
     events: VecDeque<KestrelEvent>,
     /// Live Vim bridge when Vim mode is enabled (issue #205).
     vim: Option<VimBridge>,
+    /// Buffer filename supplied by the shell
+    /// ([`kestrel_editor_set_filename`], issue #662), independent of
+    /// the Vim bridge: it survives Vim off/on toggles, seeds the
+    /// bridge when Vim is enabled, and is what
+    /// [`kestrel_editor_push_problems_json`] measures problem
+    /// columns against. `None` until the shell names the file.
+    filename: Option<String>,
     /// Effects of the most recent Vim feed, awaiting drain via
     /// `kestrel_editor_vim_effects` (#306).
     vim_effects: Vec<VimEffect>,
@@ -1844,6 +1853,7 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             editor,
             events: VecDeque::new(),
             vim: None,
+            filename: None,
             vim_effects: Vec::new(),
             marked: None,
             frame_blob: Vec::new(),
@@ -2440,6 +2450,12 @@ fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
             // jj, smartcase, plugin gates), not Vim defaults. The
             // shell can replace it via `kestrel_editor_vim_load_ideavimrc`.
             bridge.vim_mut().load_shipped_ideavimrc();
+            // A filename named while Vim was off (issue #662) seeds
+            // the fresh bridge: commentstring/shiftwidth derivation
+            // and `%` must not depend on the shell's enable order.
+            if let Some(filename) = state.filename.clone() {
+                bridge.vim_mut().set_filename(filename);
+            }
             bridge.sync_display_options(&mut state.editor);
             state.vim = Some(bridge);
         }
@@ -2896,7 +2912,7 @@ fn vim_poll_at_impl(ed: *mut KestrelEditor, at_ms: u64) -> KestrelStatus {
     KestrelStatus::Ok
 }
 
-fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> KestrelStatus {
+fn editor_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
         return KestrelStatus::NullHandle;
@@ -2909,11 +2925,19 @@ fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> Kestrel
         return KestrelStatus::InvalidUtf8;
     };
     let name = valid.to_owned();
-    let Some(bridge) = state.vim.as_mut() else {
-        return KestrelStatus::InvalidArgument;
-    };
-    bridge.vim_mut().set_filename(name);
+    state.filename = Some(name.clone());
+    if let Some(bridge) = state.vim.as_mut() {
+        bridge.vim_mut().set_filename(name);
+    }
     KestrelStatus::Ok
+}
+
+fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> KestrelStatus {
+    // The filename lives on the editor (issue #662), not only on
+    // the Vim bridge, so the Vim export shares the plain setter:
+    // it also succeeds with Vim disabled, and the stored name is
+    // applied to the bridge when Vim is later enabled.
+    editor_set_filename_impl(ed, name)
 }
 
 fn vim_set_workspace_root_impl(ed: *mut KestrelEditor, root: *const c_char) -> KestrelStatus {
@@ -3514,8 +3538,9 @@ fn problem_from_value(value: &serde_json::Value) -> Option<Problem> {
 /// [`EditorState::push_problems`]): path resolved root-relative,
 /// 1-based line/char-column converted to 0-based line + UTF-16
 /// column — measured against this editor's buffer when the
-/// resolved path matches the editor's Vim filename, else the
-/// char-column fallback. Drain with
+/// resolved path matches the editor's filename
+/// ([`kestrel_editor_set_filename`]), else the char-column
+/// fallback. Drain with
 /// [`kestrel_editor_next_event`]. Malformed JSON (not an array, a
 /// bad severity/coordinate) is `InvalidArgument` and queues
 /// nothing.
@@ -3562,13 +3587,18 @@ pub unsafe extern "C" fn kestrel_editor_push_problems_json(
             }
         }
         // Measure columns against this editor's buffer only when the
-        // resolved path names this editor's file (its Vim filename).
+        // resolved path names this editor's file. The stored editor
+        // filename (issue #662) is authoritative so measurement
+        // works with Vim off too; the bridge's name is the fallback
+        // for a name set some other way.
         let buffer = state.editor.snapshot();
-        let filename = state
-            .vim
-            .as_ref()
-            .and_then(|bridge| bridge.vim().filename())
-            .map(str::to_string);
+        let filename = state.filename.clone().or_else(|| {
+            state
+                .vim
+                .as_ref()
+                .and_then(|bridge| bridge.vim().filename())
+                .map(str::to_string)
+        });
         let buffer_for = |path: &str| -> Option<Buffer> {
             let name = filename.as_deref()?;
             let suffix = format!("/{path}");
@@ -4488,10 +4518,35 @@ pub unsafe extern "C" fn kestrel_editor_vim_poll_at(
     guard_status(|| vim_poll_at_impl(ed, at_ms))
 }
 
+/// Names the editor's file (issue #662): the shell calls this on
+/// open-file, with Vim on or off. The name is stored on the editor
+/// independent of the Vim bridge, so it survives Vim off/on
+/// toggles; when Vim is (or later becomes) enabled it seeds the
+/// bridge's filename (commentstring/shiftwidth derivation,
+/// commentary `gcc`/`gc`, `%`). Independently of Vim, it is what
+/// [`kestrel_editor_push_problems_json`] matches resolved problem
+/// paths against when measuring columns against this buffer.
+/// Reports [`KestrelStatus::NullString`] for a null `name` and
+/// [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any error
+/// the previously stored name (if any) is kept.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `name` must
+/// be a valid NUL-terminated string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_filename(
+    ed: *mut KestrelEditor,
+    name: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| editor_set_filename_impl(ed, name))
+}
+
 /// Sets the buffer filename on the editor's Vim engine, deriving
 /// its commentstring (used by commentary `gcc`/`gc`) from the
-/// extension (#307). Reports
-/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+/// extension (#307). Since issue #662 this shares the editor-owned
+/// store with [`kestrel_editor_set_filename`]: it succeeds with Vim
+/// disabled too, and the stored name is applied to the bridge when
+/// Vim is enabled.
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported), and `name` must
@@ -7818,9 +7873,12 @@ BUILD FAILED in 2s\n";
                 kestrel_editor_vim_poll_at(ed, 0),
                 KestrelStatus::InvalidArgument
             );
+            // Since #662 the filename is editor-owned: setting it
+            // with Vim disabled succeeds (and is applied when Vim
+            // is enabled below), instead of InvalidArgument.
             assert_eq!(
                 kestrel_editor_vim_set_filename(ed, c"script.py".as_ptr()),
-                KestrelStatus::InvalidArgument
+                KestrelStatus::Ok
             );
             assert_eq!(
                 kestrel_editor_vim_feed_at(std::ptr::null_mut(), c"gcc".as_ptr(), 0),
@@ -7866,6 +7924,81 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
             assert_eq!(ffi_editor_text(ed), "x = 1");
             assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn editor_filename_without_vim_measures_problem_columns() {
+        // #662: with Vim off the shell can still name the file, and
+        // push_problems measures the column against this buffer:
+        // line 2 is `x😀yz`, problem col 3 (chars) is `y`, whose
+        // UTF-16 column is 3 — not the char fallback's 2.
+        let ed = unsafe { kestrel_editor_open(c"ab\nx\u{1F600}yz\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_filename(ed, c"/aoc/src/main/java/Day15.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_filename(std::ptr::null_mut(), c"Day15.java".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_set_filename(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            let bad_utf8 = CString::new(vec![0xff_u8]).unwrap();
+            assert_eq!(
+                kestrel_editor_set_filename(ed, bad_utf8.as_ptr()),
+                KestrelStatus::InvalidUtf8
+            );
+            while ffi_next_event(ed).is_some() {}
+            let problems = r#"[{"severity":"error","message":"m","file":"/aoc/src/main/java/Day15.java","line":2,"col":3,"code":null,"kind":"java","context":[]}]"#;
+            assert_eq!(
+                kestrel_editor_push_problems_json(
+                    ed,
+                    CString::new(problems).unwrap().as_ptr(),
+                    c"/aoc".as_ptr(),
+                ),
+                KestrelStatus::Ok
+            );
+            let ev = ffi_next_event(ed).expect("one diagnostic");
+            assert_eq!(ev.0, KestrelEventKind::Diagnostic);
+            assert_eq!(ev.3, 1, "0-based line");
+            assert_eq!(ev.4, 3, "UTF-16 column measured against the buffer");
+            assert_eq!(ev.6, "src/main/java/Day15.java");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn editor_filename_survives_vim_toggle_for_commentary() {
+        // #662: a filename named with Vim off seeds the bridge on
+        // enable, and survives an off/on toggle — `gcc` on a
+        // Python file keeps `#` (before the fix the toggle dropped
+        // the name and gcc fell back to the `//` default).
+        let ed = unsafe { kestrel_editor_open(c"x = 1".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_filename(ed, c"script.py".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gcc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "# x = 1");
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 0), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gcc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "x = 1", "gcc still uncomments with #");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
