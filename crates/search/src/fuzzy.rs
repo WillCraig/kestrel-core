@@ -197,6 +197,74 @@ pub fn fuzzy_top_k<'a, C: AsRef<str> + Sync>(
         .collect()
 }
 
+/// Score every candidate against `query`, returning one alignment score
+/// per candidate (`None` for non-matches), in input order.
+///
+/// This is the batch counterpart of [`fuzzy_top_k`] for callers that
+/// rank by more than the fuzzy score alone (the file finder adds
+/// recency/open-buffer boosts, then applies its own tie-breaking): it
+/// computes exactly the same scores as [`fuzzy_score`] /
+/// [`fuzzy_match`], reusing scratch buffers per worker and scoring in
+/// parallel over scoped threads when there are enough candidates to
+/// amortise spawning them. An empty query scores every candidate `0`.
+///
+/// # Examples
+///
+/// ```
+/// use kestrel_search::fuzzy_batch_scores;
+///
+/// let paths = ["src/main.rs", "README.md"];
+/// let scores = fuzzy_batch_scores("mrs", &paths);
+/// assert!(scores[0].is_some());
+/// assert_eq!(scores[1], None);
+/// ```
+pub fn fuzzy_batch_scores<C: AsRef<str> + Sync>(query: &str, candidates: &[C]) -> Vec<Option<i32>> {
+    let mut scores = vec![None; candidates.len()];
+    if candidates.is_empty() {
+        return scores;
+    }
+    let case_sensitive = is_case_sensitive(query);
+    let workers = parallel_workers(candidates.len());
+    if workers <= 1 {
+        let mut scratch = Scratch::default();
+        for (slot, candidate) in scores.iter_mut().zip(candidates.iter()) {
+            *slot =
+                score_only_with_scratch(query, candidate.as_ref(), case_sensitive, &mut scratch);
+        }
+        return scores;
+    }
+    let chunk_size = candidates.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rest_scores: &mut [Option<i32>] = &mut scores;
+        let mut rest_candidates: &[C] = candidates;
+        let mut handles = Vec::new();
+        while !rest_candidates.is_empty() {
+            let take = chunk_size.min(rest_candidates.len());
+            let (cand_chunk, cand_rest) = rest_candidates.split_at(take);
+            let (score_chunk, score_rest) = std::mem::take(&mut rest_scores).split_at_mut(take);
+            rest_scores = score_rest;
+            rest_candidates = cand_rest;
+            handles.push(scope.spawn(move || {
+                let mut scratch = Scratch::default();
+                for (slot, candidate) in score_chunk.iter_mut().zip(cand_chunk.iter()) {
+                    *slot = score_only_with_scratch(
+                        query,
+                        candidate.as_ref(),
+                        case_sensitive,
+                        &mut scratch,
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            // As in `fuzzy_top_k`, a panicking worker leaves its chunk
+            // unscored (`None`) instead of poisoning the caller.
+            let _ = handle.join();
+        }
+    });
+    scores
+}
+
 fn parallel_workers(candidate_count: usize) -> usize {
     if candidate_count < MIN_PARALLEL_CANDIDATES {
         return 1;
@@ -906,6 +974,31 @@ mod tests {
                 "{q:?} vs {c:?}"
             );
         }
+    }
+
+    #[test]
+    fn batch_scores_agree_with_match() {
+        let long = "a".repeat(64);
+        let candidates = [
+            "src/main.rs",
+            "src/models.rs",
+            "README.md",
+            "src/Mé.rs",
+            "",
+            long.as_str(),
+        ];
+        for query in ["", "mrs", "Mé", "xyz", "a"] {
+            let batch = fuzzy_batch_scores(query, &candidates);
+            assert_eq!(batch.len(), candidates.len());
+            for (i, candidate) in candidates.iter().enumerate() {
+                assert_eq!(
+                    batch[i],
+                    fuzzy_match(query, candidate).map(|m| m.score),
+                    "{query:?} vs {candidate:?}"
+                );
+            }
+        }
+        assert!(fuzzy_batch_scores::<&str>("mrs", &[]).is_empty());
     }
 
     /// Independent recomputation of an alignment's score from its indices,

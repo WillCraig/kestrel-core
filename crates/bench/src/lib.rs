@@ -91,6 +91,10 @@ mod tests {
             "search/project_50k_files/literal/50000",
             "search/project_50k_files/regex/50000",
             "search/project_50k_files/streaming_parallel/50000",
+            // File finder (issue #56) hot paths over 100k paths.
+            "search/finder_query_100k",
+            "search/finder_query_empty_100k",
+            "search/finder_update_100k",
         ] {
             assert!(
                 budgets.contains(bench),

@@ -93,3 +93,10 @@ path = "fuzz_targets/project_search.rs"
 [[bin]]
 name = "replace_preview"
 path = "fuzz_targets/replace_preview.rs"
+
+[[bin]]
+name = "finder"
+path = "fuzz_targets/finder.rs"
+test = false
+doc = false
+bench = false

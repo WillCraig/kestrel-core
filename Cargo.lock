@@ -1226,6 +1226,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "kestrel-project",
  "proptest",
 ]
 

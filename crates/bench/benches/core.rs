@@ -11,6 +11,7 @@ use kestrel_project::{FileTree, ScanOptions};
 use kestrel_render::encode::{
     decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
 };
+use kestrel_search::finder::{FinderConfig, FinderIndex};
 use kestrel_search::project::{
     collect_matches, search_streaming, CancellationToken, CaseSensitivity, SearchOptions,
 };
@@ -176,6 +177,31 @@ fn search_benches(c: &mut Criterion) {
     });
     c.bench_function("search/fuzzy_top_k_100k_k100", |b| {
         b.iter(|| fuzzy_top_k(black_box("modfile"), &paths_100k, black_box(100)))
+    });
+
+    // Incremental file finder (issue #56) over the same 100k paths: a
+    // few paths carry recency/open state, as in a live session. The
+    // per-keystroke query budget is 16 ms (ARCHITECTURE.md).
+    let mut finder = FinderIndex::from_paths(&paths_100k_refs, FinderConfig::default());
+    finder.record_access_at(Path::new("src/main.rs"), 1_000_000);
+    finder.set_open_at(Path::new("src/models.rs"), true, 1_000_500);
+    c.bench_function("search/finder_query_100k", |b| {
+        b.iter(|| finder.query_at(black_box("mrs"), black_box(10), black_box(1_000_000)))
+    });
+    c.bench_function("search/finder_query_empty_100k", |b| {
+        b.iter(|| finder.query_at(black_box(""), black_box(10), black_box(1_000_000)))
+    });
+    // One add + rename + remove cycle (net-zero, so the index is back
+    // to its initial state for the next iteration): the fs-event cost
+    // the index must absorb off the keystroke path.
+    c.bench_function("search/finder_update_100k", |b| {
+        let scratch = Path::new("src/__bench_scratch__.rs");
+        let renamed = Path::new("src/__bench_scratch_renamed__.rs");
+        b.iter(|| {
+            black_box(finder.add(black_box(scratch)));
+            black_box(finder.rename(black_box(scratch), black_box(renamed)));
+            black_box(finder.remove(black_box(renamed)));
+        })
     });
 }
 
