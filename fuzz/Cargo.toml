@@ -1,0 +1,18 @@
+[package]
+name = "kestrel-tasks-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Detached from the main workspace: fuzz targets need nightly + libFuzzer
+# and must not slow down or break `cargo test --workspace` on stable.
+# Run with: cargo +nightly fuzz run parse_tasks_file
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kestrel-tasks = { path = "../crates/tasks" }
+
+[[bin]]
+name = "parse_tasks_file"
+path = "fuzz_targets/parse_tasks_file.rs"

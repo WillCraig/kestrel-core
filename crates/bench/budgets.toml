@@ -1,0 +1,32 @@
+# Per-benchmark mean-time budgets in milliseconds, for GitHub-hosted
+# runners (see "Benchmark gate in CI" in ARCHITECTURE.md; enforcement by
+# the perf-harness issue). Until that gate lands these are the intended
+# ceilings: each value leaves roughly 10-50x headroom over the local
+# measurement noted beside it, to absorb slow/shared runners while still
+# catching order-of-magnitude regressions.
+#
+# Local measurements: criterion, --sample-size 30, this VM (2026-12-15).
+
+[[bench]]
+name = "buffer/insert_middle_100k_lines"
+max_ms = 0.01 # measured 122 ns
+
+[[bench]]
+name = "buffer/load_100k_lines"
+max_ms = 30.0 # measured 3.02 ms
+
+[[bench]]
+name = "search/fuzzy_10k_paths"
+max_ms = 15.0 # measured 1.13 ms
+
+[[bench]]
+name = "tasks/parse_50_tasks"
+max_ms = 1.0 # measured 31 us
+
+[[bench]]
+name = "tasks/expand_50_tasks"
+max_ms = 0.5 # measured 17.6 us
+
+[[bench]]
+name = "tasks/detect_10k_paths"
+max_ms = 5.0 # measured 367 us
