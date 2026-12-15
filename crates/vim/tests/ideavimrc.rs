@@ -847,6 +847,7 @@ fn highlightedyank_emits_yank_ranges_when_set() {
     assert_eq!(yank_ranges(&fx), vec![vec![(0, 5)]]);
 }
 
+#[test]
 fn uncommented_move_line_action_mappings_move_lines() {
     // Issue #457: the shipped file's optional <A-j>/<A-k> block,
     // with the comment markers removed, must move lines (the
