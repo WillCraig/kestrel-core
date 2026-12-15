@@ -1626,11 +1626,20 @@ impl VimState {
                     self.push_count_digit(c);
                 }
                 Key::Char(c) => {
-                    let total = multiply_counts(count, self.count.take());
-                    let digits = total.map(|n| n.to_string()).unwrap_or_default();
+                    // Only the post-entry count goes into the
+                    // parsed spec; `complete_motion` multiplies it
+                    // by the recovered pre-entry `count` itself
+                    // (folding both here double-counted: `2gsaw`
+                    // wrapped four words).
+                    let _ = count;
+                    let digits = self.count.take().map(|n| n.to_string()).unwrap_or_default();
                     match parse_motion(&format!("{digits}{c}")) {
                         Some(parsed) => {
-                            self.pending_surround = None;
+                            // Keep `pending_surround` set: the
+                            // surround branch in `complete_motion`
+                            // recovers its count from it (#211).
+                            // Clearing it here made `gsa{motion}`
+                            // a silent no-op.
                             self.complete_motion(parsed);
                         }
                         None => {
@@ -1945,12 +1954,24 @@ impl VimState {
             return;
         }
         if matches!(self.pending_surround, Some(SurroundPending::Motion { .. })) {
-            self.pending_surround = None;
+            // Recover the count typed before the Plug entry for
+            // the dot body (#211): replays as `gsa{total}gj{target}`
+            // (the `gsa` prefix re-enters this same Plug path).
+            let pre_count = match self.pending_surround.take() {
+                Some(SurroundPending::Motion { count }) => count,
+                _ => None,
+            };
+            let total = multiply_counts(pre_count, Some(count)).unwrap_or(1);
+            let digits = if total > 1 {
+                total.to_string()
+            } else {
+                String::new()
+            };
             let range = self.range_between_display(target);
             self.pending_surround = Some(SurroundPending::Char(SurroundJob::WrapRange {
                 start: range.start,
                 end: range.end,
-                dot: None,
+                dot: Some(format!("gsa{}{}", digits, if down { "gj" } else { "gk" })),
             }));
             return;
         }
@@ -3343,11 +3364,34 @@ impl VimState {
             };
             let spec = effective_spec(raw_spec, count);
             match range_for_motion(&self.text, self.cursor, spec, &mut self.motion_ctx) {
-                Some(range) => {
+                Some(mut range) => {
+                    // Mirror the operator path: motion ranges drop
+                    // trailing blanks (`ys2w` wraps "hello there").
+                    if range.kind == RangeKind::Charwise {
+                        let chars = to_chars(&self.text);
+                        while range.end > range.start
+                            && matches!(chars.get(range.end - 1), Some(' ' | '\t'))
+                        {
+                            range.end -= 1;
+                        }
+                    }
+                    // Dot-repeat for motion-surround (#211): the
+                    // operator path records `ys{motion}{target}`;
+                    // the Plug/`gsa` delegation path used to drop
+                    // it (`dot: None`). The `gsa` prefix replays
+                    // through this same Plug path.
+                    let total =
+                        multiply_counts(count, raw_spec.count.map(NonZeroUsize::get)).unwrap_or(1);
+                    let digits = if total > 1 {
+                        total.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let dot = format!("gsa{}{}", digits, motion_body_keys(raw_spec.motion));
                     self.pending_surround = Some(SurroundPending::Char(SurroundJob::WrapRange {
                         start: range.start,
                         end: range.end,
-                        dot: None,
+                        dot: Some(dot),
                     }));
                 }
                 None => self.cancel_pending_counts(),
@@ -3494,10 +3538,19 @@ impl VimState {
             let total = multiply_counts(count, self.take_op_motion_count).unwrap_or(1);
             match range_for_text_object(&self.text, self.cursor, spec, total) {
                 Some(range) => {
+                    // Dot-repeat for text-object surround (#211),
+                    // mirroring the motion site above. No trailing
+                    // blank trim: `ysaw` keeps its blank (corpus).
+                    let digits = if total > 1 {
+                        total.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let dot = format!("gsa{}{}", digits, text_object_keys(spec));
                     self.pending_surround = Some(SurroundPending::Char(SurroundJob::WrapRange {
                         start: range.start,
                         end: range.end,
-                        dot: None,
+                        dot: Some(dot),
                     }));
                 }
                 None => self.cancel_pending_counts(),
