@@ -1683,6 +1683,26 @@ fn execute_substitute(
             remember,
         )
     };
+    // The range resolves BEFORE an empty :s pattern is filled from
+    // @/: a pattern-address range (`:/foo/s//bar/`) sets @/ while
+    // resolving, and the empty pattern then reuses that — Vim 9.1
+    // probed, the same ordering `execute_global` applies (#599,
+    // issue #715).
+    let mut chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let cur_line = line_of(&chars, cursor);
+    let (first, last) = match range {
+        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return ExOutcome {
+                    message: Some(e),
+                    ..ExOutcome::unchanged(text, cursor)
+                };
+            }
+        },
+        None => (cur_line, cur_line),
+    };
     let pattern = if pattern.is_empty() {
         search.pattern().to_string()
     } else {
@@ -1710,84 +1730,92 @@ fn execute_substitute(
             }
         }
     };
-    let mut chars: Vec<char> = text.chars().collect();
-    let ranges = line_ranges(&chars);
-    let cur_line = line_of(&chars, cursor);
-    let (first, last) = match range {
-        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
-            Ok(pair) => pair,
-            Err(e) => {
-                return ExOutcome {
-                    message: Some(e),
-                    ..ExOutcome::unchanged(text, cursor)
-                };
-            }
-        },
-        None => (cur_line, cur_line),
-    };
-    let mut substituted = 0usize;
+    // Plan in document order: the `c`-flag confirmer is consulted
+    // match by match from the top of the range down (Vim prompts
+    // in that order — issue #716), and scripted answers queue in
+    // the same order. Applying the accepted edits is a separate
+    // bottom-up pass so earlier-line offsets stay put above a
+    // splice. Without `g` only each line's first match is
+    // eligible — even when the confirmer rejects it (probed).
+    struct PlannedMatch {
+        start: usize,
+        end: usize,
+        repl: String,
+        accept: bool,
+    }
+    let mut plans: Vec<(usize, Vec<PlannedMatch>)> = Vec::new();
     let mut match_no = 0usize;
-    let mut printed_lines: Vec<String> = Vec::new();
-    let mut first_sub_line: Option<usize> = None;
-    // Work bottom-up line by line so offsets in earlier lines stay put.
-    for li in (first..=last).rev() {
+    let mut counted = 0usize;
+    for li in first..=last {
         let (ls, le) = ranges[li];
         let line_text: String = chars[ls..le].iter().collect();
-        let mut rebuilt = String::new();
-        let mut last_byte = 0usize;
-        let mut line_count = 0usize;
-        let mut spans: Vec<(usize, usize, Vec<Option<String>>)> = Vec::new();
-        for caps in re.captures_iter(&line_text) {
+        let mut planned: Vec<PlannedMatch> = Vec::new();
+        for (idx, caps) in re.captures_iter(&line_text).enumerate() {
+            if !flags.global && idx > 0 {
+                break;
+            }
+            match_no += 1;
             let whole = caps.get(0).unwrap();
             let groups: Vec<Option<String>> = caps
                 .iter()
                 .map(|g| g.map(|m| m.as_str().to_string()))
                 .collect();
-            spans.push((whole.start(), whole.end(), groups));
-        }
-        for (idx, (ms, me, groups)) in spans.into_iter().enumerate() {
-            if !flags.global && idx > 0 {
-                rebuilt.push_str(&line_text[last_byte..]);
-                // Byte length, not the char count `le - ls`: the
-                // trailing append below slices `line_text` by
-                // bytes, and a char count lands mid-char (or
-                // short) on multibyte lines (#412).
-                last_byte = line_text.len();
-                break;
-            }
-            match_no += 1;
             let repl = expand_replacement(&groups, &replacement);
             let accept = if flags.confirm {
-                confirm(match_no, &line_text[ms..me], &repl)
+                confirm(match_no, &line_text[whole.start()..whole.end()], &repl)
             } else {
                 true
             };
             if flags.count_only {
-                substituted += 1;
-                continue;
+                counted += 1;
             }
-            if accept {
-                rebuilt.push_str(&line_text[last_byte..ms]);
-                rebuilt.push_str(&repl);
-                last_byte = me;
-                line_count += 1;
-                first_sub_line = Some(li);
-            }
+            planned.push(PlannedMatch {
+                start: whole.start(),
+                end: whole.end(),
+                repl,
+                accept,
+            });
         }
-        if flags.count_only {
-            // Counting happened in the match loop above.
-        } else if line_count > 0 {
-            rebuilt.push_str(&line_text[last_byte..]);
-            substituted += line_count;
-            if flags.print_lines {
-                printed_lines.push(rebuilt.clone());
-            }
-            let new_line: Vec<char> = rebuilt.chars().collect();
-            splice(&mut chars, ls..le, &new_line);
-        }
+        plans.push((li, planned));
     }
-    printed_lines.reverse();
+    let mut substituted = counted;
+    let mut printed_lines: Vec<String> = Vec::new();
+    let mut first_sub_line: Option<usize> = None;
+    if !flags.count_only {
+        // Apply bottom-up line by line so offsets in earlier lines
+        // stay put. Splicing slices `line_text` by byte offsets
+        // from the regex matches, never char counts (#412).
+        for (li, planned) in plans.iter().rev() {
+            let (ls, le) = ranges[*li];
+            let line_text: String = chars[ls..le].iter().collect();
+            let mut rebuilt = String::new();
+            let mut last_byte = 0usize;
+            let mut line_count = 0usize;
+            for m in planned {
+                if m.accept {
+                    rebuilt.push_str(&line_text[last_byte..m.start]);
+                    rebuilt.push_str(&m.repl);
+                    last_byte = m.end;
+                    line_count += 1;
+                    first_sub_line = Some(*li);
+                }
+            }
+            if line_count > 0 {
+                rebuilt.push_str(&line_text[last_byte..]);
+                substituted += line_count;
+                if flags.print_lines {
+                    printed_lines.push(rebuilt.clone());
+                }
+                let new_line: Vec<char> = rebuilt.chars().collect();
+                splice(&mut chars, ls..le, &new_line);
+            }
+        }
+        printed_lines.reverse();
+    }
     if substituted == 0 && !flags.count_only {
+        // Vim stores the pattern in @/ even when nothing matched
+        // (probed, with and without the `e` flag; issue #715).
+        let _ = search.set_pattern(&pattern, SearchDirection::Forward);
         return ExOutcome {
             message: if flags.suppress_error {
                 None
@@ -2146,6 +2174,83 @@ mod tests {
         });
         assert_eq!(out.text, "bar foo");
         assert_eq!(out.substituted, 1);
+    }
+
+    #[test]
+    fn substitute_empty_pattern_reuses_range_set_pattern() {
+        // Regression (issue #715, Vim 9.1 probed): the address
+        // range resolves first, so `:/foo/` sets @/='foo' and the
+        // empty :s pattern reuses it — not the preset @/='bar'.
+        let cmd = parse_ex(":/foo/s//BAZ/").unwrap();
+        let mut search = SearchState::default();
+        search
+            .set_pattern("bar", SearchDirection::Forward)
+            .unwrap();
+        let ctx = ExContext {
+            filename: None,
+            modified: false,
+            last_substitute: None,
+            marks: &[],
+        };
+        // Cursor on the 'bar' line (char 4); /foo/ lands strictly
+        // after it, on line 3.
+        let out = execute_ex("foo\nbar\nfoo", 4, &mut search, &cmd, &ctx, &mut |_, _, _| true);
+        assert_eq!(out.text, "foo\nbar\nBAZ");
+        assert_eq!(search.pattern(), "foo");
+    }
+
+    #[test]
+    fn failed_substitute_still_sets_search_register() {
+        // Regression (issue #715, Vim 9.1 probed): a not-found :s
+        // stores its pattern in @/ anyway — with the `e` flag too.
+        let ctx = ExContext {
+            filename: None,
+            modified: false,
+            last_substitute: None,
+            marks: &[],
+        };
+        let mut search = SearchState::default();
+        let cmd = parse_ex(":s/zzz/BAZ/").unwrap();
+        let out = execute_ex("foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
+        assert!(out.message.unwrap().starts_with("E486"));
+        assert_eq!(search.pattern(), "zzz");
+
+        let mut search = SearchState::default();
+        let cmd = parse_ex(":s/zzz/BAZ/e").unwrap();
+        let out = execute_ex("foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
+        assert_eq!(out.message, None);
+        assert_eq!(search.pattern(), "zzz");
+    }
+
+    #[test]
+    fn confirm_flag_consults_in_document_order() {
+        // Regression (issue #716, Vim 9.1 probed): confirmations
+        // run top-down, so answers y,n,n replace only the first
+        // line's match — planning is document-ordered even though
+        // application splices bottom-up.
+        let cmd = parse_ex(":%s/foo/bar/gc").unwrap();
+        let mut search = SearchState::default();
+        let ctx = ExContext {
+            filename: None,
+            modified: false,
+            last_substitute: None,
+            marks: &[],
+        };
+        let mut answers = vec![true, false, false].into_iter();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = execute_ex(
+            "foo one\nfoo two\nfoo three",
+            0,
+            &mut search,
+            &cmd,
+            &ctx,
+            &mut |no, _, _| {
+                seen.borrow_mut().push(no);
+                answers.next().unwrap_or(false)
+            },
+        );
+        assert_eq!(out.text, "bar one\nfoo two\nfoo three");
+        assert_eq!(*seen.borrow(), vec![1, 2, 3]);
     }
 
     #[test]
