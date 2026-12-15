@@ -1786,6 +1786,22 @@ enum KestrelStatus kestrel_vim_load_shipped_ideavimrc(struct KestrelVim *vim,
 enum KestrelStatus kestrel_vim_set_cursor(struct KestrelVim *vim, size_t pos);
 
 /**
+ * Replaces the buffer text (keeps the mode and registers; drops
+ * visual selections and pending operators) and moves the cursor
+ * to char offset `cursor` exactly (no Normal-mode clamp, so a
+ * shell caret at end-of-line in Insert mode round-trips). This is
+ * the sync entry point for edits made outside Vim (IME-committed
+ * text, Pencil selections, undo): the shell calls it when its
+ * text diverges, instead of recreating the handle and losing
+ * registers/macros. `modified` becomes true iff the text changed.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `text` must be
+ * a valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_set_text(struct KestrelVim *vim, const char *text, size_t cursor);
+
+/**
  * Sets the current file name (for `%` and `:e %`).
  *
  * # Safety
