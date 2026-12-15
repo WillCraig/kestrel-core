@@ -1,0 +1,29 @@
+# Absolute bench budgets for GitHub-hosted runners (see ARCHITECTURE.md
+# "Benchmark gate in CI"). Each entry names a criterion bench and the maximum
+# allowed mean time in nanoseconds per iteration on CI hardware. Values sit
+# well above local measurements (roughly 20x) so the gate catches
+# order-of-magnitude regressions without flaking on runner noise; tighten
+# them as the bench gate matures. Local reference (short-sample criterion
+# run, remote-proto added in issue #14): encode_exec 230 ns, decode_exec
+# 992 ns, decode_hello 814 ns, decode_stream_100_frames 38.0 us,
+# encode_error 102 ns.
+
+[[bench]]
+name = "remote-proto/encode_exec"
+max_ns = 5_000
+
+[[bench]]
+name = "remote-proto/decode_exec"
+max_ns = 20_000
+
+[[bench]]
+name = "remote-proto/decode_hello"
+max_ns = 20_000
+
+[[bench]]
+name = "remote-proto/decode_stream_100_frames"
+max_ns = 500_000
+
+[[bench]]
+name = "remote-proto/encode_error"
+max_ns = 2_000

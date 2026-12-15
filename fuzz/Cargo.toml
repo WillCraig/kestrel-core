@@ -1,0 +1,21 @@
+[package]
+name = "kestrel-remote-proto-fuzz"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+kestrel-remote-proto = { path = "../crates/remote-proto" }
+libfuzzer-sys = "0.4"
+
+# Detached from the workspace (cargo-fuzz manages this manifest itself)
+# and excluded from the workspace build.
+[workspace]
+
+[[bin]]
+name = "decode_request"
+path = "fuzz_targets/decode_request.rs"
+
+[[bin]]
+name = "decode_response"
+path = "fuzz_targets/decode_response.rs"

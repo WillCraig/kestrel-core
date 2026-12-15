@@ -151,13 +151,19 @@ a host running **`kestrel-remote`** (macOS or Linux).
   socket for LAN use later. Auth via SSH keys stored in the iPad Keychain.
 - **Framing:** 4-byte big-endian length + JSON (`kestrel-remote-proto`). A binary encoding (e.g.
   postcard) can replace JSON behind the same framing once the schema settles.
-- **Handshake:** client sends `Ping`; daemon replies `Pong { protocol, version }`. Major-version mismatch
-  aborts with a clear message.
-- **Multiplexing:** every request carries an `id`; streamed responses (`Output`) reference it and end
-  with `Exit` or `Error`. Cancellation via `Cancel { id }`.
+- **Handshake:** client sends `Hello { protocol, version, capabilities }`; daemon replies
+  `Pong { protocol, version, capabilities }` with the negotiated major and the intersection of both
+  capability sets, or a terminal `Error { code: unsupported_protocol }`. Major-version mismatch aborts
+  with a clear message. Negotiation rules (major-only, no silent downgrade, additive fields within a
+  major, capabilities gate features) are documented on the `kestrel-remote-proto` crate.
+- **Multiplexing:** every message carries a request `id`; streamed responses (`Output`, `PtyOutput`,
+  `LspData`, watch/search events) reference the opening request's id and end with exactly one terminal
+  `Exit` or `Error` for that id. Cancellation via `Cancel { id, target }` (acked under its own id; the
+  target stream ends `Error { code: cancelled }`).
 - **Capabilities:** `Exec` (run/build/test), `Pty` (interactive terminal), `Lsp` (spawn and pipe a
-  language server; LSP JSON flows inside frames), `Fs` (read/write/list/watch for remote projects),
-  `Search` (ripgrep-style search executed on the host).
+  language server; LSP JSON flows inside frames), `Fs` (read/write/list/stat/watch for remote projects),
+  `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures
+  and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   restricts `Fs` to configured roots.
 

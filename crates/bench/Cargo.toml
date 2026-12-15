@@ -13,9 +13,14 @@ kestrel-buffer = { path = "../buffer" }
 [dev-dependencies]
 criterion = { workspace = true }
 kestrel-search = { path = "../search" }
+kestrel-remote-proto = { path = "../remote-proto" }
 
 [[bench]]
 name = "core"
+harness = false
+
+[[bench]]
+name = "remote_proto"
 harness = false
 
 [lints]
