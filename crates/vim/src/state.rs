@@ -4443,13 +4443,13 @@ impl VimState {
             self.cancel_pending();
             return;
         };
-        // Operator `g~`/`gu`/`gU`/`gq` when no operator is pending
-        // (`gq` formats via `lsp.format`, #529).
-        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U' | 'q') {
+        // Operator `g~`/`gu`/`gU`/`gq`/`gw` when no operator is pending
+        // (`gq`/`gw` format via `lsp.format`, #529/#621).
+        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U' | 'q' | 'w') {
             let op = match c {
                 '~' => Operator::ToggleCase,
                 'u' => Operator::Lowercase,
-                'q' => Operator::Format,
+                'q' | 'w' => Operator::Format,
                 _ => Operator::Uppercase,
             };
             self.begin_operator(op);
@@ -4895,14 +4895,17 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
-                    'q' => {
-                        // Visual `gq`: format the selection (#529).
+                    'q' | 'w' => {
+                        // Visual `gq`/`gw`: format the selection (#529, #621).
                         self.exit_visual();
                         self.count = None;
                         self.effects.push(VimEffect::Command("lsp.format".into()));
                     }
                     'n' => self.do_gn(false),
                     'N' => self.do_gn(true),
+                    'u' => self.do_visual_operator(Operator::Lowercase),
+                    'U' => self.do_visual_operator(Operator::Uppercase),
+                    '~' => self.do_visual_operator(Operator::ToggleCase),
                     'f' | 'F' => {
                         // Visual `gf`: leave Visual and open the
                         // file under the cursor (#531, like `gq`).
@@ -7730,6 +7733,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Lowercase, 'u')
             | (Operator::ToggleCase, '~')
             | (Operator::Format, 'q')
+            | (Operator::Format, 'w')
     )
 }
 
