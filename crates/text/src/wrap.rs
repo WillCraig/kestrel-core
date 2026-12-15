@@ -14,8 +14,11 @@
 //! - A word that does not fit on a row with earlier words moves whole to the
 //!   next row. A word (or leading whitespace) that does not fit on an
 //!   otherwise empty row is hard-broken at the width boundary.
-//! - A single character wider than a whole row is placed anyway (its row
-//!   overflows) so wrapping always makes progress.
+//! - Breaks only ever land on extended grapheme cluster boundaries, and
+//!   widths are measured per cluster (see [`WidthProvider`]), so segment
+//!   byte ranges always align with the caret/render model's clusters. A
+//!   single cluster wider than a whole row is placed anyway (its row
+//!   overflows whole) so wrapping always makes progress.
 //! - Continuation rows preserve the leading indentation of the logical line:
 //!   they start at the indent width instead of column 0. If the indent is at
 //!   least the wrap width, or preservation is disabled, the continuation
@@ -35,13 +38,22 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Supplies the advance width of characters in wrap units.
 ///
-/// Implementations must be pure functions of the character (and, for tab
-/// stops, the current pen position). The wrapping code sanitizes results:
-/// a non-finite or non-positive advance is treated as 0, so a misbehaving
-/// provider degrades to "everything fits" instead of hanging or panicking.
+/// Wrapping measures and breaks per *extended grapheme cluster*, never
+/// per scalar, so a provider that can measure a whole cluster (a ZWJ
+/// emoji sequence is one glyph, a base plus combining marks is one
+/// glyph) should override [`WidthProvider::cluster_width_of`]. The
+/// required [`WidthProvider::advance`] is the per-scalar fallback the
+/// default cluster measurement sums over.
+///
+/// Implementations must be pure functions of the character/cluster (and,
+/// for tab stops, the current pen position). The wrapping code sanitizes
+/// results: a non-finite or non-positive advance is treated as 0, so a
+/// misbehaving provider degrades to "everything fits" instead of hanging
+/// or panicking.
 pub trait WidthProvider {
     /// Advance width of `ch` when the pen is at `at_x` in wrap units.
     ///
@@ -49,12 +61,33 @@ pub trait WidthProvider {
     /// stop; other characters normally ignore it.
     fn advance(&self, ch: char, at_x: f64) -> f64;
 
-    /// Total advance of `s` starting with the pen at `at_x`.
+    /// Advance width of one extended grapheme cluster `cluster` when the
+    /// pen is at `at_x` in wrap units.
+    ///
+    /// The default sums the per-scalar [`advance`](WidthProvider::advance)
+    /// over the cluster's scalars, which preserves the behaviour of
+    /// per-scalar providers. Providers that know true cluster widths
+    /// (the built-ins, or a shell measuring with CoreText) override this
+    /// so e.g. a ZWJ sequence measures as one wide glyph instead of the
+    /// sum of its scalars.
+    fn cluster_width_of(&self, cluster: &str, at_x: f64) -> f64 {
+        let mut x = at_x;
+        let mut total = 0.0;
+        for ch in cluster.chars() {
+            let w = sanitize_width(self.advance(ch, x));
+            x += w;
+            total += w;
+        }
+        total
+    }
+
+    /// Total advance of `s` starting with the pen at `at_x`, measured
+    /// per grapheme cluster.
     fn width_of(&self, s: &str, at_x: f64) -> f64 {
         let mut x = at_x;
         let mut total = 0.0;
-        for ch in s.chars() {
-            let w = sanitize_width(self.advance(ch, x));
+        for cluster in s.graphemes(true) {
+            let w = sanitize_width(self.cluster_width_of(cluster, x));
             x += w;
             total += w;
         }
@@ -71,17 +104,26 @@ impl<P: WidthProvider + ?Sized> WidthProvider for Box<P> {
     fn advance(&self, ch: char, at_x: f64) -> f64 {
         (**self).advance(ch, at_x)
     }
+    fn cluster_width_of(&self, cluster: &str, at_x: f64) -> f64 {
+        (**self).cluster_width_of(cluster, at_x)
+    }
 }
 
 impl<P: WidthProvider + ?Sized> WidthProvider for Arc<P> {
     fn advance(&self, ch: char, at_x: f64) -> f64 {
         (**self).advance(ch, at_x)
     }
+    fn cluster_width_of(&self, cluster: &str, at_x: f64) -> f64 {
+        (**self).cluster_width_of(cluster, at_x)
+    }
 }
 
 impl<P: WidthProvider + ?Sized> WidthProvider for &P {
     fn advance(&self, ch: char, at_x: f64) -> f64 {
         (**self).advance(ch, at_x)
+    }
+    fn cluster_width_of(&self, cluster: &str, at_x: f64) -> f64 {
+        (**self).cluster_width_of(cluster, at_x)
     }
 }
 
@@ -112,14 +154,13 @@ fn to_next_stop(at_x: f64, stop: f64) -> f64 {
     }
 }
 
-/// Column-based widths: a non-tab scalar advances by its
-/// [`char_grapheme_width`](crate::width::char_grapheme_width) — the same
-/// single width model the shaper uses — so wide CJK/emoji scalars are
-/// 2 columns and combining/control scalars are 0; tabs advance to the
-/// next multiple of `tab_width` columns. Wrap widths are then columns
-/// (e.g. 80.0). Measurement is per scalar (see the `WidthProvider`
-/// docs), so a multi-scalar grapheme such as a ZWJ sequence measures as
-/// the sum of its scalars' widths rather than one cluster width.
+/// Column-based widths: a non-tab grapheme cluster advances by its
+/// [`grapheme_width`](crate::width::grapheme_width) — the same width model
+/// `display_columns` and the shaper use — so wide CJK/emoji clusters are
+/// 2 columns, a base plus combining marks is 1, a ZWJ sequence is 2, and
+/// all-control clusters are 0; tabs advance to the next multiple of
+/// `tab_width` columns. Wrap widths are then columns (e.g. 80.0) and
+/// agree with `display_columns` for the same text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnWidth {
     /// Tab stop interval in columns, at least 1.
@@ -143,16 +184,23 @@ impl WidthProvider for ColumnWidth {
             crate::width::char_grapheme_width(ch) as f64
         }
     }
+
+    fn cluster_width_of(&self, cluster: &str, at_x: f64) -> f64 {
+        if cluster == "\t" {
+            to_next_stop(at_x, self.tab_width.max(1) as f64)
+        } else {
+            crate::width::grapheme_width(cluster) as f64
+        }
+    }
 }
 
-/// Fixed-pitch pixel/point widths: a non-tab scalar advances by
-/// `char_width` times its
-/// [`char_grapheme_width`](crate::width::char_grapheme_width) — the same
-/// single width model the shaper uses — so wide CJK/emoji scalars cost
-/// `2 * char_width` and combining/control scalars cost 0; tabs advance
-/// to the next multiple of `tab_width`. Wrap widths are then in the same
-/// unit as `char_width` (e.g. points). Measurement is per scalar, like
-/// [`ColumnWidth`].
+/// Fixed-pitch pixel/point widths: a non-tab grapheme cluster advances by
+/// `char_width` times its [`grapheme_width`](crate::width::grapheme_width)
+/// — the same width model the shaper uses — so wide CJK/emoji clusters
+/// cost `2 * char_width`, a base plus combining marks costs one
+/// `char_width`, and all-control clusters cost 0; tabs advance to the
+/// next multiple of `tab_width`. Wrap widths are then in the same unit
+/// as `char_width` (e.g. points).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonospaceWidth {
     /// Advance of one display column of a non-tab character.
@@ -182,6 +230,18 @@ impl WidthProvider for MonospaceWidth {
             }
         } else {
             sanitize_width(self.char_width) * crate::width::char_grapheme_width(ch) as f64
+        }
+    }
+
+    fn cluster_width_of(&self, cluster: &str, at_x: f64) -> f64 {
+        if cluster == "\t" {
+            if self.tab_width.is_finite() && self.tab_width > 0.0 {
+                to_next_stop(at_x, self.tab_width)
+            } else {
+                sanitize_width(self.char_width)
+            }
+        } else {
+            sanitize_width(self.char_width) * crate::width::grapheme_width(cluster) as f64
         }
     }
 }
@@ -257,15 +317,16 @@ impl<P> WrapConfig<P> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
     /// Byte range within the logical line (terminator excluded). Segments
-    /// of a line partition it contiguously.
+    /// of a line partition it contiguously, and every boundary is an
+    /// extended grapheme cluster boundary.
     pub byte_range: Range<usize>,
     /// Virtual leading width of this row: 0 for a line's first row, the
     /// preserved indent for continuation rows.
     pub indent_width: f64,
     /// Rendered width of this row including `indent_width`, excluding any
     /// trailing separator bytes assigned to this segment (see module docs).
-    /// May exceed the wrap width only for a row holding a single character
-    /// wider than the row.
+    /// May exceed the wrap width only for a row holding a single grapheme
+    /// cluster wider than the row.
     pub width: f64,
 }
 
@@ -542,19 +603,21 @@ fn strip_line_ending(line: &str) -> &str {
         .unwrap_or(line)
 }
 
-fn is_separator(ch: char) -> bool {
-    ch == ' ' || ch == '\t'
+/// A grapheme cluster is a separator only if it is exactly a space or tab
+/// (a space carrying a combining mark is a word cluster, not a break).
+fn is_separator_cluster(cluster: &str) -> bool {
+    cluster == " " || cluster == "\t"
 }
 
-fn char_advance<P: WidthProvider>(provider: &P, ch: char, at_x: f64) -> f64 {
-    sanitize_width(provider.advance(ch, at_x))
+fn cluster_advance<P: WidthProvider>(provider: &P, cluster: &str, at_x: f64) -> f64 {
+    sanitize_width(provider.cluster_width_of(cluster, at_x))
 }
 
 fn slice_width<P: WidthProvider>(s: &str, provider: &P, at_x: f64) -> f64 {
     let mut x = at_x;
     let mut total = 0.0;
-    for ch in s.chars() {
-        let w = char_advance(provider, ch, x);
+    for cluster in s.graphemes(true) {
+        let w = cluster_advance(provider, cluster, x);
         x += w;
         total += w;
     }
@@ -563,8 +626,11 @@ fn slice_width<P: WidthProvider>(s: &str, provider: &P, at_x: f64) -> f64 {
 
 fn leading_indent_width<P: WidthProvider>(line: &str, provider: &P) -> f64 {
     let mut x = 0.0;
-    for ch in line.chars().take_while(|&c| is_separator(c)) {
-        x += char_advance(provider, ch, x);
+    for cluster in line
+        .graphemes(true)
+        .take_while(|&c| is_separator_cluster(c))
+    {
+        x += cluster_advance(provider, cluster, x);
     }
     x
 }
@@ -589,19 +655,21 @@ fn wrap_line_into<P: WidthProvider>(line: &str, config: &WrapConfig<P>, out: &mu
     let mut row_has_char = false;
     let mut pending_sep: Option<Range<usize>> = None;
 
-    let mut chars = line.char_indices().peekable();
-    while let Some(&(bidx, ch)) = chars.peek() {
-        if is_separator(ch) {
-            while matches!(chars.peek(), Some(&(_, c)) if is_separator(c)) {
-                chars.next();
+    // Iterate extended grapheme clusters: segment boundaries must never
+    // fall inside a cluster, whatever the provider's per-scalar widths.
+    let mut clusters = line.grapheme_indices(true).peekable();
+    while let Some(&(bidx, cluster)) = clusters.peek() {
+        if is_separator_cluster(cluster) {
+            while matches!(clusters.peek(), Some(&(_, c)) if is_separator_cluster(c)) {
+                clusters.next();
             }
-            let end = chars.peek().map_or(line.len(), |&(i, _)| i);
+            let end = clusters.peek().map_or(line.len(), |&(i, _)| i);
             pending_sep = Some(bidx..end);
         } else {
-            while matches!(chars.peek(), Some(&(_, c)) if !is_separator(c)) {
-                chars.next();
+            while matches!(clusters.peek(), Some(&(_, c)) if !is_separator_cluster(c)) {
+                clusters.next();
             }
-            let end = chars.peek().map_or(line.len(), |&(i, _)| i);
+            let end = clusters.peek().map_or(line.len(), |&(i, _)| i);
             let word = bidx..end;
             let sep_range = pending_sep.take();
             let sep_w = sep_range
@@ -624,9 +692,9 @@ fn wrap_line_into<P: WidthProvider>(line: &str, config: &WrapConfig<P>, out: &mu
             } else if !has_word && sep_range.is_some() && x + sep_w > max {
                 // Leading whitespace wider than a row: hard-break it.
                 let r = sep_range.expect("checked is_some above");
-                for (off, c) in line[r.clone()].char_indices() {
+                for (off, cluster) in line[r.clone()].grapheme_indices(true) {
                     let byte = r.start + off;
-                    let w = char_advance(provider, c, x);
+                    let w = cluster_advance(provider, cluster, x);
                     if x + w > max && row_has_char {
                         out.push(Segment {
                             byte_range: row_start..byte,
@@ -648,9 +716,12 @@ fn wrap_line_into<P: WidthProvider>(line: &str, config: &WrapConfig<P>, out: &mu
             }
 
             // Place the word, hard-breaking if it alone overflows the row.
-            for (off, c) in line[word.clone()].char_indices() {
+            // (`word` starts at a cluster boundary after a separator or at
+            // the line start, so re-segmenting the slice yields the same
+            // clusters the main loop saw.)
+            for (off, cluster) in line[word.clone()].grapheme_indices(true) {
                 let byte = word.start + off;
-                let w = char_advance(provider, c, x);
+                let w = cluster_advance(provider, cluster, x);
                 if x + w > max && row_has_char {
                     out.push(Segment {
                         byte_range: row_start..byte,
@@ -676,9 +747,9 @@ fn wrap_line_into<P: WidthProvider>(line: &str, config: &WrapConfig<P>, out: &mu
             }
         } else {
             // Whitespace-only line: hard-break the whitespace itself.
-            for (off, c) in line[r.clone()].char_indices() {
+            for (off, cluster) in line[r.clone()].grapheme_indices(true) {
                 let byte = r.start + off;
-                let w = char_advance(provider, c, x);
+                let w = cluster_advance(provider, cluster, x);
                 if x + w > max && row_has_char {
                     out.push(Segment {
                         byte_range: row_start..byte,
@@ -744,20 +815,35 @@ mod tests {
                     "segments of line {li} must be contiguous"
                 );
             }
+            // Every segment boundary must be a grapheme cluster boundary:
+            // caret/render code is built on clusters and must never be
+            // handed a range that starts or ends mid-cluster.
+            let boundaries: Vec<usize> = stripped
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .chain(std::iter::once(stripped.len()))
+                .collect();
             for s in segs {
                 assert!(s.width >= s.indent_width);
+                assert!(
+                    boundaries.contains(&s.byte_range.start)
+                        && boundaries.contains(&s.byte_range.end),
+                    "segment {:?} of line {li} {stripped:?} splits a grapheme cluster",
+                    s.byte_range
+                );
                 if width_bounded && max.is_finite() && s.width > max + 1e-9 {
-                    // Only a segment rendering a single character may
-                    // overflow: that char (e.g. a tab wider than the row)
-                    // is placed anyway to guarantee progress.
+                    // Only a segment rendering a single grapheme cluster
+                    // may overflow: that cluster (e.g. an emoji wider
+                    // than the row) is placed whole anyway to guarantee
+                    // progress.
                     let slice = &stripped[s.byte_range.clone()];
                     let rendered_end = slice
-                        .char_indices()
+                        .grapheme_indices(true)
                         .rev()
-                        .find(|&(_, c)| !is_separator(c))
-                        .map_or(slice.len(), |(i, c)| i + c.len_utf8());
+                        .find(|&(_, c)| !is_separator_cluster(c))
+                        .map_or(slice.len(), |(i, c)| i + c.len());
                     assert_eq!(
-                        slice[..rendered_end].chars().count(),
+                        slice[..rendered_end].graphemes(true).count(),
                         1,
                         "segment width {} exceeds wrap width {max} for {slice:?}",
                         s.width
@@ -1100,6 +1186,83 @@ mod tests {
     }
 
     #[test]
+    fn built_in_providers_measure_whole_clusters() {
+        // Multi-scalar clusters measure as one glyph, matching
+        // display_columns — not as the sum of their scalars.
+        let cols = ColumnWidth::new(4);
+        assert_eq!(cols.cluster_width_of("e\u{301}", 0.0), 1.0);
+        assert_eq!(cols.cluster_width_of("\u{301}", 0.0), 0.0);
+        assert_eq!(cols.width_of("e\u{301}x", 0.0), 2.0);
+        assert_eq!(cols.width_of("👨‍👩‍👧‍👦", 0.0), 2.0);
+        assert_eq!(cols.width_of("🇺🇸", 0.0), 2.0);
+        assert_eq!(cols.width_of("👋🏽", 0.0), 2.0);
+        let line = "a中e\u{301}👨‍👩‍👧‍👦🇺🇸b";
+        assert_eq!(
+            cols.width_of(line, 0.0),
+            crate::width::display_columns(line, 4) as f64
+        );
+
+        let mono = MonospaceWidth::new(10.0, 40.0);
+        assert_eq!(mono.cluster_width_of("e\u{301}", 0.0), 10.0);
+        assert_eq!(mono.width_of("👨‍👩‍👧‍👦x", 0.0), 30.0);
+
+        // Boxed/Arc/reference wrappers forward the cluster measurement
+        // instead of falling back to per-scalar advance sums.
+        let boxed: Box<dyn WidthProvider> = Box::new(ColumnWidth::new(4));
+        assert_eq!(boxed.width_of("👨‍👩‍👧‍👦", 0.0), 2.0);
+        let shared = std::sync::Arc::new(ColumnWidth::new(4));
+        assert_eq!(shared.width_of("🇺🇸", 0.0), 2.0);
+        let cols_ref = &cols;
+        assert_eq!(cols_ref.width_of("e\u{301}", 0.0), 1.0);
+    }
+
+    #[test]
+    fn wrap_never_splits_grapheme_clusters() {
+        fn ranges_of(line: &str, width: f64) -> Vec<(Range<usize>, f64)> {
+            let segs = wrap_line(line, &cols(width));
+            segs.iter()
+                .map(|s| (s.byte_range.clone(), s.width))
+                .collect()
+        }
+
+        // Base + combining mark stay together on one row at width 1
+        // (issue probe: previously the mark got its own row).
+        assert_eq!(ranges_of("e\u{301}x", 1.0), vec![(0..3, 1.0), (3..4, 1.0)]);
+
+        // ZWJ family emoji is one cluster of width 2: fits with `x` at
+        // width 3, breaks whole at width 2 and width 1 (overflow row),
+        // never mid-sequence.
+        let family = "👨‍👩‍👧‍👦";
+        let line = format!("{family}x");
+        let fam_len = family.len();
+        assert_eq!(ranges_of(&line, 3.0), vec![(0..line.len(), 3.0)]);
+        assert_eq!(
+            ranges_of(&line, 2.0),
+            vec![(0..fam_len, 2.0), (fam_len..line.len(), 1.0)]
+        );
+        assert_eq!(
+            ranges_of(&line, 1.0),
+            vec![(0..fam_len, 2.0), (fam_len..line.len(), 1.0)]
+        );
+
+        // Regional-indicator flag likewise.
+        let flag = "🇺🇸";
+        let line = format!("{flag}x");
+        assert_eq!(
+            ranges_of(&line, 1.0),
+            vec![(0..flag.len(), 2.0), (flag.len()..line.len(), 1.0)]
+        );
+
+        // A long word of clusters hard-breaks only between clusters.
+        let line = format!("{family}{family}{family}");
+        let segs = wrap_line(&line, &cols(3.0));
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].byte_range, 0..fam_len);
+        assert_eq!(segs[2].byte_range.end, line.len());
+        assert!(segs.iter().all(|s| s.width == 2.0));
+    }
+
+    #[test]
     fn custom_provider_supplies_measured_advances() {
         // Proportional provider: 'W' is wide, CJK double, space escapable
         // via the closure. Indent uses the provider too.
@@ -1188,6 +1351,9 @@ mod tests {
                 "compute(input, 42);",
                 "é",
                 "中",
+                "e\u{301}",
+                "👨‍👩‍👧‍👦",
+                "🇺🇸",
                 "aaaaaaaa",
             ],
             0..14,
