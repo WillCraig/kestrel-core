@@ -22,6 +22,7 @@
 use std::fmt;
 use std::ops::Range;
 
+use crate::movement::{next_grapheme, prev_grapheme};
 use crate::{Buffer, Selection, SelectionSet};
 
 /// One primitive replacement: substitute `text` for the chars in `range`.
@@ -51,9 +52,11 @@ impl Edit {
         self.text.chars().count()
     }
 
-    /// Number of chars removed by this edit.
+    /// Number of chars removed by this edit. Saturates at 0 for a
+    /// reversed range instead of underflowing: `Edit` is a plain data
+    /// holder, and a malformed hand-built edit must not panic here.
     pub fn removed_chars(&self) -> usize {
-        self.range.end - self.range.start
+        self.range.end.saturating_sub(self.range.start)
     }
 }
 
@@ -405,21 +408,43 @@ pub fn insert_text(
     Ok(execute(buffer, normalized, planned))
 }
 
+/// Splits clipboard text into lines on CRLF, LF or CR breaks, matching
+/// [`str::lines`] semantics (a trailing break is a terminator, not an
+/// extra empty line) plus the lone-CR breaks `str::lines` misses.
+fn paste_lines(clipboard: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = clipboard;
+    while !rest.is_empty() {
+        match rest.find(['\r', '\n']) {
+            Some(i) => {
+                lines.push(&rest[..i]);
+                let after = &rest[i..];
+                rest = after.strip_prefix("\r\n").unwrap_or_else(|| &after[1..]);
+            }
+            None => {
+                lines.push(rest);
+                break;
+            }
+        }
+    }
+    lines
+}
+
 /// Pastes `clipboard` at every selection.
 ///
 /// When there is more than one selection and the clipboard holds exactly
 /// one line per selection, each selection receives its own line (a trailing
 /// newline on the clipboard is a terminator, not an extra empty line;
-/// `\r\n` line endings are accepted). Otherwise the whole clipboard is
-/// pasted verbatim at every selection — including a single selection,
-/// where a trailing newline is preserved.
+/// CRLF, LF and CR line endings are accepted). Otherwise the whole
+/// clipboard is pasted verbatim at every selection — including a single
+/// selection, where a trailing newline is preserved.
 pub fn paste(
     buffer: &mut Buffer,
     selections: &SelectionSet,
     clipboard: &str,
 ) -> Result<EditOutcome, EditError> {
     let normalized = prepare(buffer, selections)?;
-    let lines: Vec<&str> = clipboard.lines().collect();
+    let lines = paste_lines(clipboard);
     let distribute = normalized.len() > 1 && lines.len() == normalized.len();
     let planned = normalized
         .iter()
@@ -436,18 +461,51 @@ pub fn paste(
     Ok(execute(buffer, normalized, planned))
 }
 
-/// Deletes each non-empty selection, or the single char before each cursor.
-/// A cursor at offset 0 deletes nothing. Cursors land where the deleted
-/// text started; cursors that deletions bring together merge into one.
+/// Text window around `pos` for grapheme-boundary lookups: the previous
+/// line plus the line containing `pos`, returned with its char start.
+///
+/// The previous line is included so backspace at a line start can delete
+/// the preceding line break. Grapheme clusters never span a line break
+/// (breaks are controls; the CRLF pair lies inside one line's range), so
+/// boundaries computed inside this window match document boundaries.
+fn grapheme_window(buffer: &Buffer, pos: usize) -> (usize, String) {
+    let line_idx = buffer.line_of_char(pos);
+    let window_start = buffer.line_start_char(line_idx.saturating_sub(1));
+    let window_end = buffer.line_range_char(line_idx).end;
+    (window_start, buffer.slice(window_start..window_end))
+}
+
+/// Collapsed-cursor deletion ranges may overlap when two cursors sit
+/// inside the same grapheme cluster (both reach back to the cluster
+/// start). Clamp each range start to the previous range's end so the
+/// ascending, non-overlapping invariant `execute` requires always
+/// holds; ranges from non-empty selections are already disjoint after
+/// normalisation and pass through unchanged.
+fn clamp_overlapping_starts(planned: &mut [Planned]) {
+    let mut prev_end = 0usize;
+    for plan in planned.iter_mut() {
+        if plan.range.start < prev_end {
+            plan.range.start = prev_end;
+        }
+        prev_end = plan.range.end;
+    }
+}
+
+/// Deletes each non-empty selection, or the grapheme cluster before each
+/// cursor. A cursor at offset 0 deletes nothing. Cursors land where the
+/// deleted text started; cursors that deletions bring together merge
+/// into one.
 pub fn backspace(buffer: &mut Buffer, selections: &SelectionSet) -> Result<EditOutcome, EditError> {
     let normalized = prepare(buffer, selections)?;
-    let planned = normalized
+    let mut planned: Vec<Planned> = normalized
         .iter()
         .map(|sel| {
             let range = if sel.start() < sel.end() {
                 sel.start()..sel.end()
             } else if sel.start() > 0 {
-                sel.start() - 1..sel.start()
+                let (window_start, window) = grapheme_window(buffer, sel.start());
+                let boundary = prev_grapheme(&window, sel.start() - window_start);
+                window_start + boundary..sel.start()
             } else {
                 sel.start()..sel.start()
             };
@@ -458,25 +516,29 @@ pub fn backspace(buffer: &mut Buffer, selections: &SelectionSet) -> Result<EditO
             }
         })
         .collect();
+    clamp_overlapping_starts(&mut planned);
     Ok(execute(buffer, normalized, planned))
 }
 
-/// Deletes each non-empty selection, or the single char after each cursor.
-/// A cursor at the end of the buffer deletes nothing. Cursors land where
-/// the deleted text started; cursors that deletions bring together merge.
+/// Deletes each non-empty selection, or the grapheme cluster after each
+/// cursor. A cursor at the end of the buffer deletes nothing. Cursors
+/// land where the deleted text started; cursors that deletions bring
+/// together merge.
 pub fn delete_forward(
     buffer: &mut Buffer,
     selections: &SelectionSet,
 ) -> Result<EditOutcome, EditError> {
     let len_chars = buffer.len_chars();
     let normalized = prepare(buffer, selections)?;
-    let planned = normalized
+    let mut planned: Vec<Planned> = normalized
         .iter()
         .map(|sel| {
             let range = if sel.start() < sel.end() {
                 sel.start()..sel.end()
             } else if sel.start() < len_chars {
-                sel.start()..sel.start() + 1
+                let (window_start, window) = grapheme_window(buffer, sel.start());
+                let boundary = next_grapheme(&window, sel.start() - window_start);
+                sel.start()..window_start + boundary
             } else {
                 sel.start()..sel.start()
             };
@@ -487,6 +549,7 @@ pub fn delete_forward(
             }
         })
         .collect();
+    clamp_overlapping_starts(&mut planned);
     Ok(execute(buffer, normalized, planned))
 }
 
@@ -504,11 +567,15 @@ pub fn insert_newline(
 /// Like [`insert_newline`], but the indentation after each newline is
 /// decided by `indent_hook`.
 ///
+/// The inserted break uses the buffer's detected line ending
+/// ([`Buffer::line_ending`](crate::Buffer::line_ending); LF for mixed or
+/// break-less buffers), so Enter never mixes endings in a CRLF/CR file.
 /// The hook is called once per normalised selection, in ascending order,
 /// entirely before any edit is applied, so it always sees the pre-edit
-/// buffer. It returns the indentation text to insert after the `'\n'`
-/// (possibly empty); the cursor lands after it. A hook that needs the
-/// current indent as a starting point can build on `ctx.line_indent`.
+/// buffer and a `line` with no terminator (LF, CRLF and CR all stripped).
+/// It returns the indentation text to insert after the break (possibly
+/// empty); the cursor lands after it. A hook that needs the current
+/// indent as a starting point can build on `ctx.line_indent`.
 pub fn insert_newline_with_hook<F>(
     buffer: &mut Buffer,
     selections: &SelectionSet,
@@ -524,10 +591,10 @@ where
         let line_idx = buffer.line_of_char(offset);
         let line_start = buffer.line_start_char(line_idx);
         let raw_line = buffer.line(line_idx);
-        let line = raw_line
-            .strip_suffix('\n')
-            .map(|s| s.strip_suffix('\r').unwrap_or(s))
-            .unwrap_or(&raw_line);
+        // Strip any of LF / CRLF / CR terminators so the hook never sees
+        // the break as part of the line text.
+        let line = raw_line.strip_suffix('\n').unwrap_or(&raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let indent_bytes: usize = line
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
@@ -541,10 +608,13 @@ where
             column: offset - line_start,
         };
         let indent = indent_hook(&ctx);
-        let cursor_after = 1 + indent.chars().count();
+        // Use the buffer's detected line ending (LF fallback for
+        // mixed/no-break buffers) so Enter never mixes endings.
+        let newline = buffer.line_ending().newline_str();
+        let cursor_after = newline.chars().count() + indent.chars().count();
         planned.push(Planned {
             range: sel.start()..sel.end(),
-            replacement: format!("\n{indent}"),
+            replacement: format!("{newline}{indent}"),
             cursor_after,
         });
     }
@@ -555,6 +625,16 @@ where
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)] // the reversed range is the point
+    fn removed_chars_saturates_on_reversed_range() {
+        // A hand-built malformed edit must not panic (debug overflow)
+        // or wrap to a huge count (release): it reports 0.
+        let edit = Edit::new(9..4, "x");
+        assert_eq!(edit.removed_chars(), 0);
+        assert_eq!(Edit::new(0..usize::MAX, "").removed_chars(), usize::MAX);
+    }
 
     fn cursors_at(positions: &[usize]) -> SelectionSet {
         let mut set = SelectionSet::default();
@@ -628,6 +708,102 @@ mod tests {
     }
 
     #[test]
+    fn backspace_deletes_whole_grapheme_clusters() {
+        // Regression (#105): deletion used to remove one scalar, splitting
+        // clusters. A collapsed cursor deletes to the previous grapheme
+        // boundary instead.
+        // e + combining acute: one cluster, two chars.
+        let mut buffer = Buffer::from_text("e\u{301}");
+        let outcome = backspace(&mut buffer, &cursors_at(&[2])).unwrap();
+        assert_eq!(buffer.text(), "");
+        assert_eq!(cursor_positions(&outcome.selections), vec![0]);
+
+        // Family emoji: 7 scalars (ZWJ sequence), one grapheme. The old
+        // behaviour left a dangling trailing ZWJ.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let mut buffer = Buffer::from_text(family);
+        let outcome = backspace(&mut buffer, &cursors_at(&[7])).unwrap();
+        assert_eq!(buffer.text(), "");
+        assert_eq!(cursor_positions(&outcome.selections), vec![0]);
+        // Undo restores the cluster intact.
+        outcome.transaction.apply_inverse(&mut buffer);
+        assert_eq!(buffer.text(), family);
+
+        // Skin-tone emoji after text.
+        let mut buffer = Buffer::from_text("x👍🏽");
+        backspace(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "x");
+    }
+
+    #[test]
+    fn delete_forward_deletes_whole_grapheme_clusters() {
+        // Flag: two regional indicators, one grapheme. The old behaviour
+        // deleted the first indicator and left a lone 🇸.
+        let mut buffer = Buffer::from_text("🇺🇸x");
+        let outcome = delete_forward(&mut buffer, &cursors_at(&[0])).unwrap();
+        assert_eq!(buffer.text(), "x");
+        assert_eq!(cursor_positions(&outcome.selections), vec![0]);
+
+        // Combining sequence at the cursor.
+        let mut buffer = Buffer::from_text("e\u{301}x");
+        delete_forward(&mut buffer, &cursors_at(&[0])).unwrap();
+        assert_eq!(buffer.text(), "x");
+    }
+
+    #[test]
+    fn grapheme_deletion_treats_crlf_as_one_break() {
+        // Backspace just after a CRLF deletes the pair (old behaviour
+        // deleted only \n and left a lone \r, corrupting the ending).
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        let outcome = backspace(&mut buffer, &cursors_at(&[4])).unwrap();
+        assert_eq!(buffer.text(), "abcd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+
+        // Delete-forward just before a CRLF deletes the pair.
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        let outcome = delete_forward(&mut buffer, &cursors_at(&[2])).unwrap();
+        assert_eq!(buffer.text(), "abcd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+
+        // Lone CR: backspace at the next line start joins the lines.
+        let mut buffer = Buffer::from_text("ab\rcd");
+        backspace(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "abcd");
+
+        // A caret mid-CRLF (between \r and \n) deletes only as far as the
+        // next boundary in the deletion direction.
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        backspace(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "ab\ncd");
+
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        delete_forward(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "ab\rcd");
+    }
+
+    #[test]
+    fn grapheme_deletion_with_cursors_inside_one_cluster_never_overlaps() {
+        // Two carets inside the same cluster would naively plan
+        // overlapping ranges (execute requires ascending,
+        // non-overlapping ranges). The ranges are clamped sequential:
+        // each char is deleted at most once and undo restores the text.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let mut buffer = Buffer::from_text(family);
+        let outcome = backspace(&mut buffer, &cursors_at(&[2, 5])).unwrap();
+        assert_eq!(buffer.len_chars(), 2);
+        assert_eq!(cursor_positions(&outcome.selections), vec![0]);
+        outcome.transaction.apply_inverse(&mut buffer);
+        assert_eq!(buffer.text(), family);
+
+        let mut buffer = Buffer::from_text(family);
+        let outcome = delete_forward(&mut buffer, &cursors_at(&[1, 4])).unwrap();
+        assert_eq!(buffer.len_chars(), 1);
+        assert_eq!(cursor_positions(&outcome.selections), vec![1]);
+        outcome.transaction.apply_inverse(&mut buffer);
+        assert_eq!(buffer.text(), family);
+    }
+
+    #[test]
     fn delete_forward_merges_cursors_brought_together() {
         let mut buffer = Buffer::from_text("abcd");
         let outcome = delete_forward(&mut buffer, &cursors_at(&[1, 2])).unwrap();
@@ -660,6 +836,28 @@ mod tests {
     }
 
     #[test]
+    fn paste_distributes_cr_and_mixed_lines() {
+        // Regression (#106): str::lines() does not split on a lone \r, so a
+        // CR clipboard was pasted whole at every cursor.
+        let mut buffer = Buffer::from_text("..");
+        let outcome = paste(&mut buffer, &cursors_at(&[0, 1]), "a\rb\r").unwrap();
+        assert_eq!(buffer.text(), "a.b.");
+        assert_eq!(cursor_positions(&outcome.selections), vec![1, 3]);
+
+        // Mixed endings distribute line by line too.
+        let mut buffer = Buffer::from_text("...");
+        let outcome = paste(&mut buffer, &cursors_at(&[0, 1, 2]), "a\rb\nc\r\n").unwrap();
+        assert_eq!(buffer.text(), "a.b.c.");
+        assert_eq!(cursor_positions(&outcome.selections), vec![1, 3, 5]);
+
+        // A single cursor still pastes CR text verbatim.
+        let mut buffer = Buffer::from_text("-");
+        let outcome = paste(&mut buffer, &cursors_at(&[0]), "aa\r").unwrap();
+        assert_eq!(buffer.text(), "aa\r-");
+        assert_eq!(cursor_positions(&outcome.selections), vec![3]);
+    }
+
+    #[test]
     fn paste_falls_back_to_whole_clipboard_when_line_count_differs() {
         let mut buffer = Buffer::from_text("xy");
         let outcome = paste(&mut buffer, &cursors_at(&[0, 1]), "aa\nbb\ncc").unwrap();
@@ -686,6 +884,60 @@ mod tests {
         let outcome = insert_newline(&mut buffer, &cursors_at(&[3, 9, 11])).unwrap();
         assert_eq!(buffer.text(), "  a\n  \n    b\n    \nc\n");
         assert_eq!(cursor_positions(&outcome.selections), vec![6, 17, 20]);
+    }
+
+    #[test]
+    fn newline_uses_the_buffers_line_ending() {
+        // Regression (#106): insert_newline always inserted "\n", mixing
+        // endings. It now uses the buffer's detected ending.
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[1])).unwrap();
+        assert_eq!(buffer.text(), "a\r\nb\r\ncd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![3]);
+
+        let mut buffer = Buffer::from_text("ab\rcd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[1])).unwrap();
+        assert_eq!(buffer.text(), "a\rb\rcd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+
+        // Indent still follows the inserted CRLF, cursor after it.
+        let mut buffer = Buffer::from_text("  ab\r\ncd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "  a\r\n  b\r\ncd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![7]);
+
+        // LF buffers are unchanged.
+        let mut buffer = Buffer::from_text("ab\ncd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[1])).unwrap();
+        assert_eq!(buffer.text(), "a\nb\ncd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+    }
+
+    #[test]
+    fn newline_context_line_has_no_terminator_for_cr_either() {
+        // Regression (#106): for a CR-terminated line the hook saw the
+        // trailing \r as part of the line text.
+        use std::cell::RefCell;
+        for (text, expected) in [
+            ("  ab\ncd", "  ab"),
+            ("  ab\r\ncd", "  ab"),
+            ("  ab\rcd", "  ab"),
+            ("  ab", "  ab"),
+        ] {
+            let mut buffer = Buffer::from_text(text);
+            let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
+            insert_newline_with_hook(&mut buffer, &cursors_at(&[2]), |ctx| {
+                seen.borrow_mut()
+                    .push(format!("{}|{}", ctx.line, ctx.line_indent));
+                String::new()
+            })
+            .unwrap();
+            assert_eq!(
+                &*seen.borrow(),
+                &[format!("{expected}|  ")],
+                "text {text:?}"
+            );
+        }
     }
 
     #[test]
@@ -807,6 +1059,31 @@ mod tests {
         ]
     }
 
+    /// Oracle clipboard splitter: CRLF/LF/CR breaks, trailing break is a
+    /// terminator. Written as a char scan independent of the production
+    /// `paste_lines` byte scan so a shared misunderstanding is less likely.
+    fn oracle_paste_lines(text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push(std::mem::take(&mut cur));
+                }
+                '\n' => out.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
     /// Reference model: planned replacements computed independently from the
     /// original chars, then spliced into a Vec<char> from the end.
     fn naive_applied_from_end(
@@ -816,7 +1093,7 @@ mod tests {
     ) -> (String, Vec<usize>) {
         let original_chars: Vec<char> = original.chars().collect();
         let paste_lines: Vec<String> = match op {
-            Op::Paste(text) => text.lines().map(str::to_owned).collect(),
+            Op::Paste(text) => oracle_paste_lines(text),
             _ => Vec::new(),
         };
         let mut planned: Vec<(Range<usize>, Vec<char>, usize)> = Vec::new();

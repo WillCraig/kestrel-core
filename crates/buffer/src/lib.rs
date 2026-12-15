@@ -255,8 +255,12 @@ impl Buffer {
     }
 
     /// Returns line "idx" including its trailing newline, if any.
+    ///
+    /// `idx` clamps to the last line (consistent with the [`index`] module):
+    /// a viewport off-by-one past the end returns the final line instead of
+    /// panicking on the foreground thread.
     pub fn line(&self, idx: usize) -> String {
-        self.rope.line(idx).to_string()
+        self.rope.line(idx.min(self.line_count() - 1)).to_string()
     }
 
     /// Returns the whole buffer as a String (O(n); avoid on hot paths).
@@ -279,6 +283,49 @@ mod tests {
         assert_eq!(b.text(), "kestrel\nworld");
         assert_eq!(b.version(), 2);
         assert!(!b.is_empty());
+    }
+
+    #[test]
+    fn line_breaks_follow_ropey_cr_lines_semantics() {
+        // Characterizes the line indexing `Buffer` exposes today. The
+        // workspace enables ropey's `cr_lines` but not `unicode_lines`, so
+        // only LF, CRLF (one break) and CR end a line, and a trailing break
+        // still starts a final empty line. VT, FF, NEL, LS and PS are
+        // ordinary characters. Pinned by the `rope_edits` fuzz target
+        // (issue #31), whose model must agree exactly; the minimized fuzz
+        // input is fuzz/corpus/rope_edits/seed-007.
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[""]),
+            ("a\n", &["a\n", ""]),
+            ("a\r\nb", &["a\r\n", "b"]),
+            ("a\rb", &["a\r", "b"]),
+            ("a\u{b}b", &["a\u{b}b"]),
+            ("a\u{c}b", &["a\u{c}b"]),
+            ("a\u{85}b", &["a\u{85}b"]),
+            ("a\u{2028}b", &["a\u{2028}b"]),
+            ("a\u{2029}b", &["a\u{2029}b"]),
+        ];
+        for (text, expected_lines) in cases {
+            let buffer = Buffer::from_text(text);
+            assert_eq!(buffer.line_count(), expected_lines.len(), "{text:?}");
+            for (idx, expected) in expected_lines.iter().enumerate() {
+                assert_eq!(buffer.line(idx), *expected, "{text:?} line {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn line_clamps_out_of_range_index_to_last_line() {
+        // Regression (#107): line(99) used to panic inside ropey. The
+        // index module clamps, so the read accessor clamps too.
+        let b = Buffer::from_text("a\nb");
+        assert_eq!(b.line(99), "b");
+        assert_eq!(b.line(usize::MAX), "b");
+        let empty = Buffer::from_text("");
+        assert_eq!(empty.line(0), "");
+        assert_eq!(empty.line(99), "");
+        let trailing = Buffer::from_text("a\n");
+        assert_eq!(trailing.line(2), "");
     }
 
     #[test]
