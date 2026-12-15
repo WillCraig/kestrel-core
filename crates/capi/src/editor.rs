@@ -1021,12 +1021,13 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     // A Vim feed is an explicit command: it ends any IME composition
     // the same way apply_command does (the composed text stays).
     state.marked = None;
-    // Compare editor text, not the Vim snapshot: bridge.feed first
-    // reseeds a diverged snapshot from the editor, so a snapshot
-    // comparison both misses real changes (feed restores the old
-    // snapshot text) and invents spurious ones (motion-only feed
-    // after an external edit).
-    let before = state.editor.buffer().text();
+    // Change detection via the editor buffer version (#326): it
+    // bumps on every mutation, so a delta across the feed means
+    // the text changed — no whole-document snapshots. This keeps
+    // the editor-text semantics the snapshot comparison got wrong
+    // (missed changes where feed restores snapshot text, spurious
+    // events for motion-only feeds after an external edit).
+    let version_before = state.editor.buffer().version();
     // Disjoint field borrows: the bridge and the editor it drives.
     // The effects are retained for `kestrel_editor_vim_effects`
     // (#306) instead of being dropped: they carry the command ids
@@ -1038,8 +1039,7 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
         bridge.feed(&mut state.editor, &notation)
     };
     state.vim_effects = effects;
-    let changed = state.editor.buffer().text() != before;
-    if changed {
+    if state.editor.buffer().version() != version_before {
         state.push_buffer_changed();
     }
     KestrelStatus::Ok

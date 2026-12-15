@@ -2022,6 +2022,32 @@ enum KestrelStatus kestrel_tasks_parse_problems(const char *text, struct Kestrel
 enum KestrelStatus kestrel_tasks_strip_ansi(const char *text, struct KestrelString *out);
 
 /**
+ * Parses Gradle console test events (`Day01Test > part1() PASSED`,
+ * with failure detail under `FAILED` lines) in complete output
+ * `text` and writes the test-results JSON (see the module docs) to
+ * `out`: every test, its outcome, and failure message/`file:line`
+ * where reported. Lines that are not test events are ignored, so
+ * full task output can be passed verbatim.
+ *
+ * # Safety
+ * Same contract as [`kestrel_tasks_parse_file`].
+ */
+enum KestrelStatus kestrel_tasks_parse_test_results_console(const char *text,
+                                                            struct KestrelString *out);
+
+/**
+ * Parses one JUnit XML report (a `build/test-results/test/TEST-*.xml`
+ * file's contents) and writes the test-suites JSON (see the module
+ * docs) to `out`. Malformed XML is [`KestrelStatus::InvalidArgument`]
+ * with `out` zeroed.
+ *
+ * # Safety
+ * Same contract as [`kestrel_tasks_parse_file`].
+ */
+enum KestrelStatus kestrel_tasks_parse_test_results_junit_xml(const char *text,
+                                                              struct KestrelString *out);
+
+/**
  * Creates a Vim state over `text` (null opens an empty buffer;
  * invalid UTF-8 returns null). Free with [`kestrel_vim_close`].
  *

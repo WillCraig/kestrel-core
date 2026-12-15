@@ -156,7 +156,7 @@ impl MatcherKind {
     /// The matcher kind implied by a source-file extension, for the
     /// shared `path:line:col: severity:` shape. Unknown extensions
     /// return `None` (the parser then falls back to its enabled set).
-    fn from_extension(path: &str) -> Option<MatcherKind> {
+    pub(crate) fn from_extension(path: &str) -> Option<MatcherKind> {
         let ext = path.rsplit('.').next()?;
         if !ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '+') {
             return None;
@@ -210,7 +210,7 @@ impl Problem {
         self.file.is_some() && self.line.is_some()
     }
 
-    fn new(severity: Severity, message: String, kind: MatcherKind) -> Self {
+    pub(crate) fn new(severity: Severity, message: String, kind: MatcherKind) -> Self {
         Self {
             severity,
             message,
@@ -223,7 +223,7 @@ impl Problem {
         }
     }
 
-    fn located(
+    pub(crate) fn located(
         severity: Severity,
         message: String,
         kind: MatcherKind,
@@ -1514,7 +1514,7 @@ fn parse_java_frame(trimmed: &str) -> Option<Option<(String, u32)>> {
 /// `location` is `None` for native/unknown-source frames. The bare
 /// form must carry a location so stray parenthesised lines inside a
 /// JUnit report are not mistaken for frames.
-fn parse_java_frame_full(trimmed: &str) -> Option<(String, Option<(String, u32)>)> {
+pub(crate) fn parse_java_frame_full(trimmed: &str) -> Option<(String, Option<(String, u32)>)> {
     let bare = !trimmed.starts_with("at ");
     let rest = trimmed.strip_prefix("at ").unwrap_or(trimmed);
     let open = rest.rfind('(')?;
@@ -1537,7 +1537,7 @@ fn parse_java_frame_full(trimmed: &str) -> Option<(String, Option<(String, u32)>
 /// Framework classes whose frames JUnit/Gradle prints before the
 /// user's own code; a failure anchors at the first frame that is
 /// *not* one of these.
-fn is_framework_class(class: &str) -> bool {
+pub(crate) fn is_framework_class(class: &str) -> bool {
     class.starts_with("org.junit.")
         || class.starts_with("org.opentest4j.")
         || class.starts_with("java.")
@@ -1565,7 +1565,7 @@ fn parse_junit_header(line: &str, trimmed: &str) -> Option<String> {
 /// Parses a JUnit exception line (indented under the header, or the
 /// console's `=> …` form): `org.opentest4j.AssertionFailedError:
 /// expected: <42> but was: <41>`. Returns `(exception class, text)`.
-fn parse_junit_exception(trimmed: &str) -> Option<(String, String)> {
+pub(crate) fn parse_junit_exception(trimmed: &str) -> Option<(String, String)> {
     let text = trimmed.strip_prefix("=> ").unwrap_or(trimmed);
     let colon = text.find(':')?;
     let head = &text[..colon];
@@ -1583,7 +1583,7 @@ fn parse_junit_exception(trimmed: &str) -> Option<(String, String)> {
 }
 
 /// Gradle's run summary: `1 test completed, 1 failed`.
-fn is_junit_summary_line(trimmed: &str) -> bool {
+pub(crate) fn is_junit_summary_line(trimmed: &str) -> bool {
     trimmed.starts_with(|c: char| c.is_ascii_digit())
         && trimmed.contains(" test")
         && trimmed.contains("failed")

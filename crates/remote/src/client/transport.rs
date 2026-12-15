@@ -257,15 +257,18 @@ impl SshConnection {
 /// Connects with retries: exponential backoff with jitter between attempts.
 ///
 /// `max_attempts` counts total tries (so `1` means "no retry"). The last
-/// error is returned when attempts are exhausted. Host-key rejections are
-/// retried like any other failure — with a strict verifier they will keep
-/// failing, which is the safe outcome; with a prompting callback the user
-/// may fix the prompt between attempts.
+/// error is returned when attempts are exhausted. Permanent failures
+/// fail fast instead of burning the whole backoff schedule: a changed
+/// or rejected host key can never succeed on retry (and a prompting
+/// verifier must not be re-prompted for the same key), and retrying a
+/// rejected key risks server-side account lockout. Everything else
+/// (refused connection, timeout, reset) is treated as transient.
 ///
 /// # Errors
 ///
-/// The [`Error`] from the final failed attempt, or [`Error::Timeout`] if
-/// `max_attempts == 0`.
+/// The [`Error`] from the final failed attempt — or from the first
+/// attempt for a permanent failure (see above) — or [`Error::Timeout`]
+/// if `max_attempts == 0`.
 pub async fn connect_with_backoff(
     config: &ConnectionConfig,
     policy: &super::backoff::BackoffPolicy,
@@ -287,10 +290,40 @@ pub async fn connect_with_backoff(
         attempt += 1;
         match SshConnection::connect(config).await {
             Ok(conn) => return Ok(conn),
-            Err(e) if attempt >= max_attempts => return Err(e),
+            Err(e) if attempt >= max_attempts || is_permanent(&e) => return Err(e),
             Err(_) => {
                 tokio::time::sleep(backoff.next_delay()).await;
             }
         }
+    }
+}
+
+/// Whether retrying `connect` after `error` can never succeed and the
+/// backoff loop should fail fast instead (see
+/// [`connect_with_backoff`]).
+fn is_permanent(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::HostKeyChanged { .. } | Error::HostKeyRejected { .. } | Error::AuthFailed
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_permanent;
+    use crate::client::error::Error;
+
+    #[test]
+    fn permanent_failures_fail_fast() {
+        assert!(is_permanent(&Error::AuthFailed));
+        assert!(is_permanent(&Error::HostKeyRejected {
+            fingerprint: "x".to_string()
+        }));
+        assert!(is_permanent(&Error::HostKeyChanged {
+            fingerprint: "x".to_string(),
+            line: 1
+        }));
+        assert!(!is_permanent(&Error::Timeout));
+        assert!(!is_permanent(&Error::Closed));
     }
 }

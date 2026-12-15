@@ -12,6 +12,24 @@ pub(crate) fn to_chars(text: &str) -> Vec<char> {
     text.chars().collect()
 }
 
+/// Byte offset of char offset `char_idx` in `text`, clamped to
+/// `text.len()` past the end. ASCII text (the common case for code)
+/// answers in O(1) after the SIMD `is_ascii` scan; other text scans
+/// char boundaries from the start. Lets single-char edits mutate
+/// the `String` in place instead of rebuilding it from a
+/// whole-document `Vec<char>` per keystroke (#326).
+pub(crate) fn byte_of_char(text: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    if text.is_ascii() {
+        return char_idx.min(text.len());
+    }
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
 /// Collects a char range back into a `String`.
 ///
 /// The range is clamped to the slice: callers derive ranges from
