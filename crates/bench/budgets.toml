@@ -435,6 +435,38 @@ max_ns_per_iter = 2_000_000
 name = "editor/undo_multi_cursor_100"
 max_ns_per_iter = 500_000
 
+# Syntax structure benches (issue #36): bracket index build + lookup,
+# newline indent suggestion and fold ranges over a ~1,000-line Rust
+# source. Values are generous ceilings for shared CI runners over
+# the numbers measured when added (see the PR).
+
+[[bench]]
+name = "syntax/brackets/build_1k_lines"
+max_ns_per_iter = 3_000_000 # measured 171µs
+
+[[bench]]
+name = "syntax/brackets/lookup_1k_lines"
+max_ns_per_iter = 1_000_000 # measured 51µs (all pairs in the sample)
+
+[[bench]]
+name = "syntax/indent/suggest_1k_lines"
+max_ns_per_iter = 3_000_000 # measured 139µs (one suggestion per line end)
+
+[[bench]]
+name = "syntax/fold/ranges_1k_lines"
+max_ns_per_iter = 100_000_000 # measured 6.2ms (fresh parse + fold query)
+
+# Completion (issue #38): local re-filter of 5,000 server items per
+# keystroke. Measured ~828us (criterion, sample-size 30, cloud VM);
+# the acceptance budget is < 2 ms, this entry leaves CI headroom.
+[[bench]]
+name = "lsp/completion_refilter_5k"
+max_ns_per_iter = 4_000_000 # measured ~828µs; acceptance < 2ms
+
+[[bench]]
+name = "lsp/snippet_expand"
+max_ns_per_iter = 50_000 # measured ~1.35µs
+
 [[bench]]
 name = "vim/operator_delete_word"
 max_ns_per_iter = 50000
@@ -442,6 +474,10 @@ max_ns_per_iter = 50000
 [[bench]]
 name = "vim/visual_block_delete"
 max_ns_per_iter = 100000
+
+[[bench]]
+name = "vim/keystroke_to_edit"
+max_ns_per_iter = 50000
 
 [[bench]]
 name = "commands/dispatch_bound"
@@ -519,3 +555,7 @@ frame_path = true
 
 # Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
 # Whole-file loads are not frame-path work.
+
+[[bench]]
+name = "git/status_10k_files"
+max_ns_per_iter = 600000000

@@ -491,8 +491,15 @@ pub fn apply_put(
             } else {
                 (insert_at, Vec::new())
             };
+            let eof_append = !prefix.is_empty();
             let mut insertion = prefix;
             insertion.extend(block.iter().copied());
+            if eof_append && insertion.last() == Some(&'\n') {
+                // Pasting after the final line without a break: the
+                // block's trailing newline would leave a phantom
+                // empty line at EOF (Vim pastes whole lines).
+                insertion.pop();
+            }
             splice(&mut chars, insert_at..insert_at, &insertion);
             // Cursor: first non-blank of the first inserted line.
             let start = if after {
