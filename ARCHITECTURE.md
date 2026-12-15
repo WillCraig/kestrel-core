@@ -1117,4 +1117,13 @@ one key-sequence replay engine on top:
   emits a `VimEffect::UnconsumedKey` (JSON `unconsumed_key` +
   `last_unconsumed_key` in the status JSON), and the editor-path
   feeds return the appended `KestrelStatus::Unconsumed` so the
-  shell can fall back to its own handling for that key.
+  shell can fall back to its own handling for that key. Display
+  options sync from `VimOptions` onto the editor on every apply
+  and after ideavimrc loads (#519): `wrap` → `set_wrap_enabled`,
+  `number`/`relativenumber` → gutter presence plus absolute/
+  relative gutter numbering (relative shows distances, the cursor
+  line absolute or `0`), so `<leader>uw`/`ul`/`uL` and `:set`
+  toggles change the next frame; the shell can also drive the
+  same switches directly via `kestrel_editor_set_wrap_enabled` /
+  `..._set_show_gutter` / `..._set_absolute_line_numbers` /
+  `..._set_relative_line_numbers`.

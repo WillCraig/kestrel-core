@@ -2,6 +2,8 @@
 //! applied to [`VimState`], feeding key sequences and asserting
 //! text, cursor, mode, registers and emitted command ids.
 
+use kestrel_editor::Editor;
+use kestrel_vim::bridge::VimBridge;
 use kestrel_vim::config::VimConfig;
 use kestrel_vim::state::{Key, VimEffect, VimState};
 use kestrel_vim::Mode;
@@ -921,6 +923,48 @@ fn user_config_overrides_shipped_leader() {
 }
 
 #[test]
+fn shipped_display_toggles_sync_to_editor_rendering() {
+    // Issue #519: <leader>uw/ul/uL toggled VimOptions (and emitted
+    // shell command effects) but never reached the Editor's frame
+    // configuration, so wrap/gutter rendering never changed.
+    let mut editor = Editor::from_text("l1\nl2\nl3");
+    let mut bridge = VimBridge::new(&editor);
+    assert!(bridge.vim_mut().load_shipped_ideavimrc().is_empty());
+    bridge.sync_display_options(&mut editor);
+    // Shipped: nowrap, number + relativenumber on.
+    assert!(!editor.wrap_enabled());
+    assert!(editor.config().show_gutter);
+    assert!(editor.config().absolute_line_numbers);
+    assert!(editor.config().relative_line_numbers);
+
+    // <leader>uw turns soft wrap on in the editor, through the feed.
+    bridge.feed(&mut editor, " uw");
+    assert!(editor.wrap_enabled(), "wrap! reached the Editor");
+    bridge.feed(&mut editor, " uw");
+    assert!(!editor.wrap_enabled());
+
+    // <leader>ul drops absolute numbers; the gutter stays (relative).
+    bridge.feed(&mut editor, " ul");
+    assert!(
+        editor.config().show_gutter,
+        "relativenumber keeps the gutter"
+    );
+    assert!(!editor.config().absolute_line_numbers);
+    assert!(editor.config().relative_line_numbers);
+
+    // <leader>uL drops relative too: both off hides the gutter.
+    bridge.feed(&mut editor, " uL");
+    assert!(!editor.config().show_gutter);
+    assert!(!editor.config().absolute_line_numbers);
+    assert!(!editor.config().relative_line_numbers);
+
+    // Typed :set toggles sync the same way.
+    bridge.feed(&mut editor, ":set number!<CR>");
+    assert!(editor.config().show_gutter);
+    assert!(editor.config().absolute_line_numbers);
+}
+
+#[test]
 fn insert_ctrl_r_inserts_register_and_ctrl_o_runs_one_normal_command() {
     // Issue #518: both keys used to fall through to literal text.
 
@@ -1158,6 +1202,167 @@ fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
     s.set_cursor(5);
     s.feed(".");
     assert_eq!(s.text(), "{X} {X} {c}");
+}
+
+#[test]
+fn jump_list_ctrl_o_ctrl_i_and_search_landings() {
+    // Issue #520: <C-o>/<C-i> moved nothing (no list was recorded).
+    let text: Vec<String> = (0..30).map(|i| format!("line{i} xx")).collect();
+    let text = text.join("\n");
+    let last_line_start = text.rfind('\n').unwrap() + 1;
+
+    let mut s = shipped(&text);
+    s.feed("G");
+    assert_eq!(s.cursor(), last_line_start);
+    assert_eq!(s.jump_positions(), &[0], "G records its origin");
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 0, "<C-o> jumps back");
+    s.feed("<C-i>");
+    assert_eq!(s.cursor(), last_line_start, "<C-i> jumps forward");
+    s.feed("<C-o>");
+    s.feed("<Tab>");
+    assert_eq!(s.cursor(), last_line_start, "Tab is <C-i> in Normal");
+
+    // Counts walk multiple entries.
+    let mut s = shipped(&text);
+    s.feed("10jG");
+    s.feed("gg");
+    assert_eq!(s.cursor(), 0);
+    s.feed("2<C-o>");
+    assert_eq!(
+        s.cursor(),
+        text.find("line10").unwrap(),
+        "two jumps back: gg origin (last line), then G origin (line 10)"
+    );
+    s.feed("2<C-i>");
+    assert_eq!(s.cursor(), 0);
+
+    // A new jump mid-history truncates the forward entries.
+    let mut s = shipped(&text);
+    s.feed("G");
+    s.feed("<C-o>");
+    s.feed("5jG");
+    s.feed("<C-i>");
+    assert_eq!(
+        s.cursor(),
+        last_line_start,
+        "forward history was truncated by the new jump"
+    );
+
+    // Search landings record their origin; n records again.
+    let mut s = shipped("alpha beta gamma beta delta");
+    s.feed("/beta<CR>");
+    assert_eq!(s.cursor(), 6);
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 0, "back to the search origin");
+    s.feed("<C-i>");
+    assert_eq!(s.cursor(), 6);
+    s.feed("n");
+    assert_eq!(s.cursor(), 17);
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 6, "n recorded its own origin");
+
+    // Empty list: no-op, no panic.
+    let mut s = shipped("abc");
+    s.feed("<C-o><C-i>");
+    assert_eq!(s.cursor(), 0);
+}
+
+#[test]
+fn change_list_g_semicolon_g_comma() {
+    // Issue #520: g;/g, moved nothing (no list was recorded).
+    let mut s = shipped("aaa bbb\nccc ddd\neee fff");
+    s.feed("dw");
+    assert_eq!(s.text(), "bbb\nccc ddd\neee fff");
+    assert_eq!(s.change_positions(), &[0], "dw recorded at its start");
+    s.feed("j");
+    s.feed("g;");
+    assert_eq!(s.cursor(), 0, "g; returns to the last change");
+    s.feed("g,");
+    assert_eq!(s.cursor(), 4, "g, returns forward (start of line 2) ");
+
+    // Insert sessions record once, at the session start.
+    s.feed("G");
+    s.feed("i");
+    let line3_start = s.text().rfind('\n').unwrap() + 1;
+    s.feed("XYZ<Esc>");
+    s.feed("gg");
+    s.feed("g;");
+    assert_eq!(
+        s.cursor(),
+        line3_start,
+        "insert session recorded at its start"
+    );
+    s.feed("g,");
+    assert_eq!(
+        s.cursor(),
+        0,
+        "forward returns to the pre-gg present position"
+    );
+
+    // Two edits: g; steps back through both, counts included.
+    let mut s = shipped("one two\nthree four");
+    s.feed("dw");
+    s.feed("j");
+    s.feed("dw");
+    s.feed("gg");
+    s.feed("2g;");
+    assert_eq!(s.cursor(), 0, "two changes back lands on the first edit");
+    s.feed("g;");
+    assert_eq!(s.cursor(), 0, "already at the oldest change: no-op");
+
+    // Empty list: no-op.
+    let mut s = shipped("abc");
+    s.feed("g;g,");
+    assert_eq!(s.cursor(), 0);
+}
+
+#[test]
+fn ctrl_w_o_equalize_and_friends() {
+    // Issue #521: <C-w>o/= and the resize/move subcommands were
+    // silently swallowed.
+    let mut s = shipped("hello");
+    assert_eq!(commands(&s.feed("<C-w>o")), vec!["window.closeOthers"]);
+    assert_eq!(commands(&s.feed("<C-w>=")), vec!["window.equalizeSizes"]);
+    assert_eq!(commands(&s.feed("<C-w>p")), vec!["window.focusPrevious"]);
+    // <C-w><C-h> is <C-w>h.
+    assert_eq!(commands(&s.feed("<C-w><C-h>")), vec!["window.focusLeft"]);
+    assert_eq!(commands(&s.feed("<C-w><C-w>")), vec!["window.cycleFocus"]);
+    // Existing subcommands unchanged.
+    assert_eq!(commands(&s.feed("<C-w>s")), vec!["window.splitBelow"]);
+    assert_eq!(commands(&s.feed("<C-w>c")), vec!["window.close"]);
+
+    // Move/rotate/resize subcommands report instead of vanishing.
+    for (keys, title) in [
+        ("<C-w>H", "Move Split"),
+        ("<C-w>J", "Move Split"),
+        ("<C-w>r", "Rotate Splits"),
+        ("<C-w>x", "Exchange Splits"),
+        ("<C-w>t", "Open Tab"),
+        ("<C-w>+", "Resize Split"),
+        ("<C-w>-", "Resize Split"),
+        ("<C-w>_", "Resize Split"),
+        ("<C-w>|", "Resize Split"),
+    ] {
+        let mut s = shipped("hello");
+        let fx = s.feed(keys);
+        assert!(commands(&fx).is_empty(), "{keys}: {fx:?}");
+        assert_eq!(
+            messages(&fx),
+            vec![format!("Not available yet: {title}")],
+            "{keys}"
+        );
+    }
+
+    // The new command ids are registered shell specs.
+    let specs = kestrel_vim::keymap_vim::ideavim_command_specs();
+    for id in [
+        "window.closeOthers",
+        "window.equalizeSizes",
+        "window.focusPrevious",
+    ] {
+        assert!(specs.iter().any(|sp| sp.id == id && !sp.stub), "{id}");
+    }
 }
 
 #[test]
