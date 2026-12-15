@@ -686,3 +686,13 @@ max_ns_per_iter = 10000000
 name = "vim/feed_dia"
 max_ns_per_iter = 50000
 frame_path = true
+
+# End-to-end Vim insert typing through the C API (issues #317/#326;
+# criterion --quick, cloud VM): ~116µs after the bridge version
+# fast-path + byte diff and the in-place insert-mode edits (was
+# ~1.59ms). The dw leg stays at its #317 ceiling until the
+# operator-path rebuild issue lands.
+[[bench]]
+name = "e2e/capi_vim_insert_to_frame_java10k"
+max_ns_per_iter = 4_000_000
+frame_path = true
