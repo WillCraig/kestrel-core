@@ -1,30 +1,78 @@
-# Absolute per-benchmark time budgets for GitHub-hosted runners (see
-# ARCHITECTURE.md, "Benchmark gate in CI").
+# Absolute per-benchmark budgets for the CI bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
+# the backlog; until it lands in CI, this file is the declarative record
+# of the cap each bench must stay under on GitHub-hosted runners. PRs
+# that add a hot-path bench add an entry here and quote measured numbers
+# in the PR.
 #
-# Each entry maps a criterion benchmark ID to its maximum allowed mean
-# time in milliseconds. Budgets are set generously above local (fast
-# workstation) medians to absorb shared-runner variance; the stricter
-# protection is the PR regression gate comparing against main. When a
-# budget is raised, justify it in the PR.
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
 #
-# Local medians recorded 2026-12-15 (linux x86_64, criterion, sample 20-30):
-#   buffer/insert_middle_100k_lines  ~0.00014 ms
-#   buffer/load_100k_lines           ~4.41 ms
-#   search/fuzzy_10k_paths           ~1.11 ms
-#   remote/frame_decode_response     ~0.00027 ms
-#   remote/frame_decode_chunked      ~0.00040 ms
-#   remote/parse_uname_sm            ~0.000028 ms
-#   remote/shell_quote_path          ~0.000062 ms
-#   remote/backoff_delay             ~0.000021 ms
-#   remote/known_hosts_lookup_1k     ~0.088 ms
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Remote-client
+# entries (issue #16) use looser multiples (~10-20x) because they also
+# cover file I/O on shared runners. Tighten as runner numbers
+# accumulate; overriding a budget needs a written justification in the
+# PR and Will's approval (ARCHITECTURE.md).
 
-[budgets]
-"buffer/insert_middle_100k_lines" = 0.01
-"buffer/load_100k_lines" = 50.0
-"search/fuzzy_10k_paths" = 10.0
-"remote/frame_decode_response" = 0.01
-"remote/frame_decode_chunked" = 0.01
-"remote/parse_uname_sm" = 0.005
-"remote/shell_quote_path" = 0.005
-"remote/backoff_delay" = 0.005
-"remote/known_hosts_lookup_1k" = 2.0
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+
+# Entries from benches/core.rs (pre-existing scaffold benches), measured
+# 2026-12-15 with the same criterion run as the remote entries below.
+[[bench]]
+name = "buffer/insert_middle_100k_lines"
+max_ns_per_iter = 10_000 # measured ~137 ns
+
+[[bench]]
+name = "buffer/load_100k_lines"
+max_ns_per_iter = 50_000_000 # measured ~4.41 ms
+
+[[bench]]
+name = "search/fuzzy_10k_paths"
+max_ns_per_iter = 10_000_000 # measured ~1.11 ms
+
+# Remote SSH client (issue #16), measured 2026-12-15, criterion
+# sample-size 30, linux x86_64 workstation.
+[[bench]]
+name = "remote/frame_decode_response"
+max_ns_per_iter = 10_000 # measured ~271 ns
+
+[[bench]]
+name = "remote/frame_decode_chunked"
+max_ns_per_iter = 10_000 # measured ~400 ns
+
+[[bench]]
+name = "remote/parse_uname_sm"
+max_ns_per_iter = 5_000 # measured ~28 ns
+
+[[bench]]
+name = "remote/shell_quote_path"
+max_ns_per_iter = 5_000 # measured ~62 ns
+
+[[bench]]
+name = "remote/backoff_delay"
+max_ns_per_iter = 5_000 # measured ~21 ns
+
+[[bench]]
+name = "remote/known_hosts_lookup_1k"
+max_ns_per_iter = 2_000_000 # measured ~88 µs

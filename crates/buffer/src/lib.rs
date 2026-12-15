@@ -2,9 +2,16 @@
 //!
 //! Backed by ropey today. ARCHITECTURE.md describes the plan to evaluate a
 //! custom SumTree rope with anchors and snapshots.
+//!
+//! [`mod@index`] provides the offset conversions every other crate builds
+//! on: char <-> byte <-> UTF-16 <-> [`Point`], all O(log n) and clamping
+//! instead of panicking.
 
 use ropey::Rope;
 use std::ops::Range;
+
+pub mod index;
+pub use index::Point;
 
 /// A mutable text buffer.
 #[derive(Debug, Clone, Default)]
