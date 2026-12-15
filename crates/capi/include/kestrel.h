@@ -1288,6 +1288,30 @@ enum KestrelStatus kestrel_lsp_did_save_params_json(const char *uri,
                                                     struct KestrelString *out);
 
 /**
+ * Normalizes a `WorkspaceEdit` result (rename, code actions that
+ * return edits) into a flat operations JSON array the shell can
+ * apply: each operation is `{kind:"text_edits", uri,
+ * expected_version, edits:[{range, new_text, annotation_id}]}` or
+ * `{kind:"create_file"|"rename_file"|"delete_file", ...flags}` in
+ * the validated plan order — text edits within a document are in
+ * descending range order, safe to apply sequentially. JSON `null`
+ * yields `"[]"` with [`KestrelStatus::Ok`]. Malformed documents and
+ * edits that fail plan validation (overlapping ranges, reversed
+ * ranges, undefined annotation ids) report
+ * [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * The matching request params are
+ * [`kestrel_lsp_position_params_json`] plus a `newText` field the
+ * shell adds.
+ *
+ * # Safety
+ * `response_json` must be a valid NUL-terminated string or null
+ * (reported); `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_normalize_workspace_edit_json(const char *response_json,
+                                                             struct KestrelString *out);
+
+/**
  * Creates a remote-workspace handle (no requests pending).
  *
  * # Safety
