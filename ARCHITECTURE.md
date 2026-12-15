@@ -149,7 +149,12 @@ settings file.
 - Strings cross as NUL-terminated UTF-8 in, and core-owned `(ptr, len)` slices out, valid until the next
   call on the same handle unless documented.
 - Positions cross the boundary as **UTF-16 offsets** for UIKit text input (UITextInput) and as
-  **char offsets** internally; the buffer keeps both indexes.
+  **char offsets** internally; the buffer keeps both indexes. `kestrel-buffer`'s index module is the
+  single implementation of every conversion between char, byte, UTF-16 and `Point { line, col }`
+  offsets, with `col` counted in UTF-16 code units (LSP-style). All conversions clamp out-of-range
+  input instead of panicking, snap mid-character offsets down to the owning char, and run in O(log n)
+  rope seeks. Line breaks are exactly LF, CRLF and CR (ropey's `cr_lines` feature — never
+  `unicode_lines`, whose extra breaks would diverge from LSP positions).
 - No panics cross the boundary: every exported function catches unwinds and returns an error code.
 - Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
   with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
