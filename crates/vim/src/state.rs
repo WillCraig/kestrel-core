@@ -5622,6 +5622,36 @@ mod tests {
     }
 
     #[test]
+    fn bracket_object_count_beyond_depth_clamps() {
+        // Vim clamps to the outermost pair instead of cancelling.
+        let mut s = st("f(a, b) g");
+        s.set_cursor(3);
+        s.feed("d2i(");
+        assert_eq!(s.text(), "f() g");
+        let mut s = st("f(a, b) g");
+        s.set_cursor(3);
+        s.feed("d5i(");
+        assert_eq!(s.text(), "f() g");
+    }
+
+    #[test]
+    fn visual_put_on_empty_buffer_does_not_panic() {
+        let mut s = st("");
+        s.feed("vp");
+        assert_eq!(s.text(), "");
+        let mut s = st("abc\n");
+        s.set_cursor(4);
+        s.feed("vp");
+        assert_eq!(s.text(), "abc\n");
+        // Selections handed to the editor stay in bounds.
+        let mut s = st("");
+        s.feed("v");
+        let selections = s.visual_selections();
+        assert_eq!(selections.len(), 1);
+        assert_eq!(selections[0], 0..0);
+    }
+
+    #[test]
     fn arrow_keys_move_in_normal_with_counts_and_operators() {
         let mut s = st("one\ntwo\nthree");
         s.feed("<Down><Down>");
