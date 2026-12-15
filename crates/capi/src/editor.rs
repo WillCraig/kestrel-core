@@ -3582,6 +3582,13 @@ fn problem_from_value(value: &serde_json::Value) -> Option<Problem> {
 /// bad severity/coordinate) is `InvalidArgument` and queues
 /// nothing.
 ///
+/// Bare stack-frame filenames (`Day15.java` from a JVM trace or a
+/// Gradle JUnit line, issue #594) resolve against this editor's
+/// own filename when it matches by file name — the runtime-error
+/// in the file being edited needs no shell-supplied file list.
+/// Frames naming *other* files need
+/// [`kestrel_editor_push_problems_json_known`].
+///
 /// # Safety
 /// `ed` must be a live handle (or null, reported); the strings
 /// must be valid NUL-terminated UTF-8 (or null, likewise reported).
@@ -3596,54 +3603,133 @@ pub unsafe extern "C" fn kestrel_editor_push_problems_json(
         let Ok(state) = (unsafe { state_mut(ed) }) else {
             return KestrelStatus::NullHandle;
         };
-        // SAFETY: caller guarantees the string contract.
-        let Ok(text) = (unsafe { required_string(problems_json) }) else {
-            return if problems_json.is_null() {
+        let (Some(text), Some(root)) = (
+            (unsafe { required_string(problems_json) }).ok(),
+            (unsafe { required_string(root) }).ok(),
+        ) else {
+            return if problems_json.is_null() || root.is_null() {
                 KestrelStatus::NullString
             } else {
                 KestrelStatus::InvalidUtf8
             };
         };
-        // SAFETY: caller guarantees the string contract.
-        let Ok(root) = (unsafe { required_string(root) }) else {
-            return if root.is_null() {
-                KestrelStatus::NullString
-            } else {
-                KestrelStatus::InvalidUtf8
-            };
-        };
-        let parsed: Result<Vec<serde_json::Value>, _> = serde_json::from_str(&text);
-        let Ok(entries) = parsed else {
-            return KestrelStatus::InvalidArgument;
-        };
-        let mut problems = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            match problem_from_value(entry) {
-                Some(problem) => problems.push(problem),
-                None => return KestrelStatus::InvalidArgument,
-            }
-        }
-        // Measure columns against this editor's buffer only when the
-        // resolved path names this editor's file. The stored editor
-        // filename (issue #662) is authoritative so measurement
-        // works with Vim off too; the bridge's name is the fallback
-        // for a name set some other way.
-        let buffer = state.editor.snapshot();
-        let filename = state.filename.clone().or_else(|| {
-            state
-                .vim
-                .as_ref()
-                .and_then(|bridge| bridge.vim().filename())
-                .map(str::to_string)
-        });
-        let buffer_for = |path: &str| -> Option<Buffer> {
-            let name = filename.as_deref()?;
-            let suffix = format!("/{path}");
-            (name == path || name.ends_with(&suffix)).then(|| buffer.clone())
-        };
-        state.push_problems(&problems, &root, &[], &buffer_for);
-        KestrelStatus::Ok
+        queue_problems_json(state, &text, &root, &[])
     })
+}
+
+/// [`kestrel_editor_push_problems_json`] plus shell-supplied known
+/// files for resolving bare filenames (issue #594):
+/// `known_paths_json` is a JSON array of workspace path strings —
+/// the same list the shell passes to
+/// [`kestrel_tasks_run_plan_json`](crate::tasks::kestrel_tasks_run_plan_json)
+/// (absolute entries strip `root`; relative entries are
+/// root-relative as written). A bare problem file such as
+/// `Day15Test.java` (Gradle JUnit console form) matches the first
+/// known path with that file name. This editor's own filename is
+/// consulted first, so a runtime frame in the file being edited
+/// resolves even with an empty/null list. Null `known_paths_json`
+/// means no shell-known files. Malformed JSON (either argument)
+/// is `InvalidArgument` and queues nothing.
+///
+/// # Safety
+/// Same contract as [`kestrel_editor_push_problems_json`], plus
+/// `known_paths_json` valid NUL-terminated UTF-8 or null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_push_problems_json_known(
+    ed: *mut KestrelEditor,
+    problems_json: *const c_char,
+    root: *const c_char,
+    known_paths_json: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        let (Some(text), Some(root)) = (
+            (unsafe { required_string(problems_json) }).ok(),
+            (unsafe { required_string(root) }).ok(),
+        ) else {
+            return if problems_json.is_null() || root.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let known: Vec<PathBuf> = if known_paths_json.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: caller guarantees the string contract.
+            let Ok(known_text) = (unsafe { required_string(known_paths_json) }) else {
+                return KestrelStatus::InvalidUtf8;
+            };
+            let parsed: Result<Vec<serde_json::Value>, _> = serde_json::from_str(&known_text);
+            let Ok(entries) = parsed else {
+                return KestrelStatus::InvalidArgument;
+            };
+            let mut paths = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                let Some(path) = entry.as_str() else {
+                    return KestrelStatus::InvalidArgument;
+                };
+                paths.push(PathBuf::from(path));
+            }
+            paths
+        };
+        queue_problems_json(state, &text, &root, &known)
+    })
+}
+
+/// Parses `problems_json` and queues its `Diagnostic` events
+/// (shared by the old and known-paths exports). `known_files` are
+/// the shell-supplied candidates for bare-filename resolution;
+/// this editor's own filename is prepended so the file being
+/// edited wins a basename collision (#594).
+fn queue_problems_json(
+    state: &mut EditorState,
+    text: &str,
+    root: &str,
+    known_files: &[PathBuf],
+) -> KestrelStatus {
+    let parsed: Result<Vec<serde_json::Value>, _> = serde_json::from_str(text);
+    let Ok(entries) = parsed else {
+        return KestrelStatus::InvalidArgument;
+    };
+    let mut problems = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        match problem_from_value(entry) {
+            Some(problem) => problems.push(problem),
+            None => return KestrelStatus::InvalidArgument,
+        }
+    }
+    // Measure columns against this editor's buffer only when the
+    // resolved path names this editor's file. The stored editor
+    // filename (issue #662) is authoritative so measurement
+    // works with Vim off too; the bridge's name is the fallback
+    // for a name set some other way.
+    let buffer = state.editor.snapshot();
+    let filename = state.filename.clone().or_else(|| {
+        state
+            .vim
+            .as_ref()
+            .and_then(|bridge| bridge.vim().filename())
+            .map(str::to_string)
+    });
+    let buffer_for = |path: &str| -> Option<Buffer> {
+        let name = filename.as_deref()?;
+        let suffix = format!("/{path}");
+        (name == path || name.ends_with(&suffix)).then(|| buffer.clone())
+    };
+    // The editor's own file is the first bare-name candidate
+    // (#594): a stack frame naming the file being edited resolves
+    // with no shell file list at all.
+    let mut known: Vec<PathBuf> = Vec::with_capacity(known_files.len() + 1);
+    if let Some(name) = &filename {
+        known.push(PathBuf::from(name));
+    }
+    known.extend(known_files.iter().cloned());
+    state.push_problems(&problems, root, &known, &buffer_for);
+    KestrelStatus::Ok
 }
 
 /// Writes the editor's full text as a core-owned [`KestrelString`] to
@@ -6147,6 +6233,108 @@ mod tests {
                 ),
                 KestrelStatus::NullHandle
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn push_problems_bare_filenames_resolve_via_editor_and_known_paths() {
+        // Issue #594: JVM stack frames and Gradle JUnit lines name
+        // files bare (`Day15.java:23`). The pre-#594 export queued
+        // those with an empty path even when the editor's own file
+        // was the match; the known-paths export now resolves other
+        // files (test frames) from the shell's file list.
+        let ed = unsafe { kestrel_editor_open(c"class Day15 {\n    boom\n}\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_filename(ed, c"/aoc/src/main/java/Day15.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+            let cs = |text: &str| CString::new(text).unwrap();
+
+            // Old export: bare frame in the edited file resolves
+            // against the editor filename core-side, and the column
+            // is measured against this buffer (char col 5 on the
+            // boom line = UTF-16 col 4).
+            let problems = r#"[
+                {"severity":"error","message":"boom","file":"Day15.java","line":2,"col":5,"code":null,"kind":"java"}
+            ]"#;
+            assert_eq!(
+                kestrel_editor_push_problems_json(ed, cs(problems).as_ptr(), cs("/aoc").as_ptr()),
+                KestrelStatus::Ok
+            );
+            let ev = ffi_next_event(ed).expect("bare-frame diagnostic");
+            assert_eq!(ev.6, "src/main/java/Day15.java", "editor-file match");
+            assert_eq!((ev.3, ev.4), (1, 4));
+            assert!(ffi_next_event(ed).is_none());
+
+            // Known-paths export: a test-file frame resolves from the
+            // shell list (absolute entries strip the root; relative
+            // entries pass through as written); an unknown bare name
+            // still queues, located but path-less.
+            let problems = r#"[
+                {"severity":"error","message":"assert","file":"Day15Test.java","line":8,"col":1,"code":null,"kind":"java"},
+                {"severity":"error","message":"elsewhere","file":"Ghost.java","line":1,"col":1,"code":null,"kind":"java"}
+            ]"#;
+            assert_eq!(
+                kestrel_editor_push_problems_json_known(
+                    ed,
+                    cs(problems).as_ptr(),
+                    cs("/aoc").as_ptr(),
+                    cs(r#"["/aoc/src/test/java/Day15Test.java"]"#).as_ptr(),
+                ),
+                KestrelStatus::Ok
+            );
+            let ev = ffi_next_event(ed).expect("test-frame diagnostic");
+            assert_eq!(ev.6, "src/test/java/Day15Test.java");
+            let ev = ffi_next_event(ed).expect("unknown-file diagnostic");
+            assert_eq!(ev.6, "", "unresolved bare name queues path-less");
+            assert!(ffi_next_event(ed).is_none());
+
+            // Relative known entries resolve as written.
+            assert_eq!(
+                kestrel_editor_push_problems_json_known(
+                    ed,
+                    cs(r#"[{"severity":"error","message":"assert","file":"Day15Test.java","line":8,"col":1,"code":null,"kind":"java"}]"#).as_ptr(),
+                    cs("/aoc").as_ptr(),
+                    cs(r#"["src/test/java/Day15Test.java"]"#).as_ptr(),
+                ),
+                KestrelStatus::Ok
+            );
+            let ev = ffi_next_event(ed).expect("relative known diagnostic");
+            assert_eq!(ev.6, "src/test/java/Day15Test.java");
+            assert!(ffi_next_event(ed).is_none());
+
+            // Null known list = editor-file matching only; malformed
+            // known JSON refuses and queues nothing.
+            assert_eq!(
+                kestrel_editor_push_problems_json_known(
+                    ed,
+                    cs(problems).as_ptr(),
+                    cs("/aoc").as_ptr(),
+                    std::ptr::null(),
+                ),
+                KestrelStatus::Ok
+            );
+            let ev = ffi_next_event(ed).expect("null-known diagnostic");
+            assert_eq!(ev.6, "", "Day15Test.java unknown without a list");
+            let _ = ffi_next_event(ed);
+            assert!(ffi_next_event(ed).is_none());
+            for bad_known in ["{oops", r#"{"a":1}"#, "[1,2]"] {
+                assert_eq!(
+                    kestrel_editor_push_problems_json_known(
+                        ed,
+                        cs(problems).as_ptr(),
+                        cs("/aoc").as_ptr(),
+                        cs(bad_known).as_ptr(),
+                    ),
+                    KestrelStatus::InvalidArgument,
+                    "known paths {bad_known}"
+                );
+                assert!(ffi_next_event(ed).is_none(), "nothing queued");
+            }
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

@@ -534,7 +534,11 @@ advertised.
   `Output` chunks and the exit notification as `TaskOutput` events. From the
   shell, runner problems reach the queue via `kestrel_editor_push_problems_json`
   (issue #514; column measurement uses this editor's buffer when the resolved
-  path matches its filename, else the char-column fallback). The filename is
+  path matches its filename, else the char-column fallback). Bare stack-frame
+  filenames (`Day15.java:23`, Gradle JUnit lines) resolve against the editor's
+  own filename first, then the shell-supplied list of
+  `kestrel_editor_push_problems_json_known` (issue #594; same known-paths
+  shape as the run-plan export). The filename is
   editor-owned (`kestrel_editor_set_filename`, issue #662 — the Vim export
   shares the same store): settable with Vim off, applied to the bridge when
   Vim is enabled, and survives Vim toggles, so open order never matters.
