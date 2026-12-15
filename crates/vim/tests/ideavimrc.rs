@@ -1094,6 +1094,7 @@ fn zz_zq_write_quit_effects() {
             only_if_modified: true,
             force: false,
             path: None,
+            range: None,
         }],
         "ZZ mirrors :x"
     );
@@ -1107,6 +1108,7 @@ fn zz_zq_write_quit_effects() {
             only_if_modified: true,
             force: false,
             path: None,
+            range: None,
         }],
         "ZZ on a clean buffer still quits (shell skips the write)"
     );
