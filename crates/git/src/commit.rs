@@ -81,7 +81,7 @@ pub struct CommitOptions {
 /// A commit read back through `gix`, for display and for amend's
 /// author/message preservation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitInfo {
+pub struct CommitDetails {
     pub oid: String,
     pub tree_oid: String,
     pub parents: Vec<String>,
@@ -324,7 +324,7 @@ impl Repository {
 
     /// The commit HEAD points at, read back through `gix`, or `None`
     /// when HEAD is unborn (no commits yet) or cannot be resolved.
-    pub fn head_commit(&self) -> Result<Option<CommitInfo>, GitError> {
+    pub fn head_commit(&self) -> Result<Option<CommitDetails>, GitError> {
         match self.inner().head_commit() {
             Ok(commit) => Ok(Some(commit_info_from(&commit)?)),
             Err(_) => Ok(None),
@@ -332,7 +332,7 @@ impl Repository {
     }
 
     /// Reads the commit with hex id `oid` through `gix`.
-    pub fn commit_info(&self, oid: &str) -> Result<CommitInfo, GitError> {
+    pub fn commit_info(&self, oid: &str) -> Result<CommitDetails, GitError> {
         let oid = gix::hash::ObjectId::from_hex(oid.as_bytes())
             .map_err(|e| GitError::Object(format!("invalid object id {oid:?}: {e}")))?;
         let commit = self
@@ -574,7 +574,7 @@ fn resolve_message(options: &CommitOptions, fallback: Option<&str>) -> Result<St
     }
 }
 
-fn commit_info_from(commit: &gix::Commit<'_>) -> Result<CommitInfo, GitError> {
+fn commit_info_from(commit: &gix::Commit<'_>) -> Result<CommitDetails, GitError> {
     let author = commit
         .author()
         .map_err(|e| GitError::Object(format!("author: {e}")))?;
@@ -584,7 +584,7 @@ fn commit_info_from(commit: &gix::Commit<'_>) -> Result<CommitInfo, GitError> {
     let message_raw = commit
         .message_raw()
         .map_err(|e| GitError::Object(format!("message: {e}")))?;
-    Ok(CommitInfo {
+    Ok(CommitDetails {
         oid: commit.id().detach().to_string(),
         tree_oid: commit
             .tree_id()

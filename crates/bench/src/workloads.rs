@@ -53,7 +53,9 @@ pub const TYPING_REPLAY_BUDGET: BenchBudget = BenchBudget {
 /// Scroll sweep over a 100k-line file at a 48-line viewport (frame path).
 pub const SCROLL_SWEEP_BUDGET: BenchBudget = BenchBudget {
     name: "workloads/scroll_sweep_100k_lines",
-    max_ns_per_iter: 500_000_000,
+    // Tightened from 500ms after the streaming line API (issue #126):
+    // measured ~12.6ms locally, was ~52.3ms via per-line `Buffer::line`.
+    max_ns_per_iter: 120_000_000,
 };
 /// Chunked open of the 100 MB log fixture (the large-file path).
 pub const OPEN_LOG_BUDGET: BenchBudget = BenchBudget {
@@ -439,9 +441,11 @@ pub struct ScrollStats {
 }
 
 /// Models a scroll sweep: starting at line 0, repeatedly "draws" a
-/// viewport of `viewport_lines` lines (reading each via [`Buffer::line`],
-/// the current per-line API a frame would use) and advances by
-/// `step_lines`. Zero viewport/step are treated as 1.
+/// viewport of `viewport_lines` lines and advances by `step_lines`.
+/// Each frame streams its lines through
+/// [`Buffer::for_each_line_in_range`] (one seek per frame, borrowed
+/// chunk slices, no per-line allocation). Zero viewport/step are
+/// treated as 1.
 pub fn scroll_sweep(buffer: &Buffer, viewport_lines: usize, step_lines: usize) -> ScrollStats {
     let viewport = viewport_lines.max(1);
     let step = step_lines.max(1);
@@ -450,9 +454,9 @@ pub fn scroll_sweep(buffer: &Buffer, viewport_lines: usize, step_lines: usize) -
     let mut start = 0;
     while start < total {
         let end = (start + viewport).min(total);
-        for idx in start..end {
-            stats.chars_read += buffer.line(idx).chars().count();
-        }
+        buffer.for_each_line_in_range(start..end, |line| {
+            stats.chars_read += line.chars().count();
+        });
         stats.lines_read += end - start;
         stats.frames += 1;
         start += step;
