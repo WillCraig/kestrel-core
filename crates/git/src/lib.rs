@@ -9,10 +9,12 @@
 
 pub mod diff;
 pub mod repo;
+pub mod stage;
 pub mod status;
 
 pub use diff::{diff_lines, diff_texts, diff_window, EditWindow, Hunk, LineDiffer};
 pub use repo::{AheadBehind, GitError, Repository};
+pub use stage::{apply_hunks_to, discard_hunk_text, stage_hunk_text, unstage_hunk_text};
 pub use status::{
     CancelToken, FileIndexStatus, FileStatusEntry, FileWorktreeStatus, StatusOptions, StatusTask,
     UntrackedFiles,
