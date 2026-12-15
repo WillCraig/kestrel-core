@@ -1303,7 +1303,15 @@ impl LocalFs {
         // is a plain prefix check once the walk finishes.
         // Nonexistent tail components stay lexical: the OS would
         // ENOENT on a `..` through them, and the lexical sibling
-        // is the lenient, write-friendly reading.
+        // is the lenient, write-friendly reading. A *dangling
+        // symlink* component is the exception (issue #587):
+        // canonicalize fails for it exactly like a nonexistent
+        // tail, but lexically popping it for a following `..`
+        // writes a different file than the OS path denotes —
+        // `link/../evil` with link -> missing must fail ENOENT,
+        // not land in the lexical parent. (`..` after a symlink
+        // whose target exists never reaches this check: the walk
+        // canonicalised it away above.)
         let mut cur = PathBuf::new();
         for component in joined.components() {
             match component {
@@ -1311,6 +1319,13 @@ impl LocalFs {
                 Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
                 Component::CurDir => {}
                 Component::ParentDir => {
+                    if std::fs::symlink_metadata(&cur).is_ok_and(|md| md.file_type().is_symlink()) {
+                        return Err(FsError::new(
+                            FsErrorKind::NotFound,
+                            path,
+                            "path traverses a dangling symlink",
+                        ));
+                    }
                     cur.pop();
                 }
                 Component::Normal(name) => {
@@ -2219,6 +2234,43 @@ mod tests {
                 "write dotdot after escaping symlink"
             ),
             FsErrorKind::OutsideRoot
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_dotdot_after_dangling_symlink_fails_not_found() {
+        // Regression (issue #587): `link/../evil.txt` with link
+        // dangling used to resolve lexically to root/evil.txt and
+        // write it — a different file than the OS path denotes
+        // (ENOENT). Resolution must fail instead, and no file may
+        // appear at the lexical sibling.
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        symlink("missing-target", temp.path().join("link")).unwrap();
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link/../evil.txt"), b"pwned")),
+                "write dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert!(
+            !temp.path().join("evil.txt").exists(),
+            "the lexical sibling must not be created"
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(Path::new("link/../evil.txt"))),
+                "read dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        // Ending *at* the dangling link keeps its existing
+        // behaviour (the OS ENOENT on read).
+        assert_eq!(
+            err_kind(block_on(fs.read(Path::new("link"))), "read dangling link"),
+            FsErrorKind::NotFound
         );
     }
 
