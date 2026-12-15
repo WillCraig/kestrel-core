@@ -1,22 +1,29 @@
 [package]
-name = "kestrel-text-fuzz"
-description = "cargo-fuzz targets for kestrel-text (not part of the workspace build)"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
+name = "kestrel-fuzz"
+version = "0.0.0"
 publish = false
+edition = "2021"
 
-[workspace]
+[package.metadata]
+cargo-fuzz = true
 
 [dependencies]
-kestrel-text = { path = "../crates/text" }
 libfuzzer-sys = "0.4"
+unicode-segmentation = "1"
+kestrel-text = { path = "../crates/text" }
+
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
+[workspace]
+
+[[bin]]
+name = "width"
+path = "fuzz_targets/width.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "wrap_text"
 path = "fuzz_targets/wrap_text.rs"
 test = false
 doc = false
-
-[profile.release]
-debug = 1

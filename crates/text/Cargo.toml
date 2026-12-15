@@ -8,12 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
 
 [dev-dependencies]
-# Property tests for WrapMap invariants (partition, mapping, incremental
-# edits). MIT/Apache-2.0, dev-only: not shipped in the library.
-proptest = "1"
-
+proptest = { workspace = true }
 
 [lints]
 workspace = true
