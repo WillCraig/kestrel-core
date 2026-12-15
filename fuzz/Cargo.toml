@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 unicode-segmentation = "1"
 kestrel-text = { path = "../crates/text" }
+kestrel-capi = { path = "../crates/capi" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -19,5 +20,11 @@ kestrel-text = { path = "../crates/text" }
 [[bin]]
 name = "width"
 path = "fuzz_targets/width.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "capi_insert"
+path = "fuzz_targets/capi_insert.rs"
 test = false
 doc = false

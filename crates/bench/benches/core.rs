@@ -1,9 +1,14 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use kestrel_bench::{mixed_width_lines, sample_text};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
+use kestrel_capi::{
+    kestrel_buffer_free, kestrel_buffer_insert, kestrel_buffer_len_chars, kestrel_buffer_new,
+    kestrel_buffer_text, kestrel_string_free, KestrelStatus, KestrelString,
+};
 use kestrel_search::fuzzy_score;
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
+use std::ffi::CString;
 
 fn buffer_benches(c: &mut Criterion) {
     let text = sample_text(100_000);
@@ -278,6 +283,50 @@ fn layout_benches(c: &mut Criterion) {
     });
 }
 
+/// FFI hot paths (#28): the Swift shell crosses this boundary per keystroke,
+/// so insert/len/out-string costs — including the panic guard — are budgeted
+/// in budgets.toml.
+fn capi_benches(c: &mut Criterion) {
+    let text = sample_text(100_000);
+    let whole = CString::new(text.clone()).unwrap();
+    let one = CString::new("x").unwrap();
+
+    // One handle per bench closure; the setup insert is outside the timing.
+    let buf = kestrel_buffer_new();
+    assert!(!buf.is_null());
+    assert_eq!(
+        unsafe { kestrel_buffer_insert(buf, 0, whole.as_ptr()) },
+        KestrelStatus::Ok
+    );
+    let mid = unsafe { kestrel_buffer_len_chars(buf) } / 2;
+
+    c.bench_function("capi/insert_1char_100k_lines", |b| {
+        b.iter(|| {
+            assert_eq!(
+                unsafe { kestrel_buffer_insert(black_box(buf), black_box(mid), one.as_ptr()) },
+                KestrelStatus::Ok
+            )
+        });
+    });
+    c.bench_function("capi/len_chars_100k_lines", |b| {
+        b.iter(|| black_box(unsafe { kestrel_buffer_len_chars(black_box(buf)) }));
+    });
+    c.bench_function("capi/text_out_100k_lines", |b| {
+        b.iter(|| {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe { kestrel_buffer_text(black_box(buf), &mut out) },
+                KestrelStatus::Ok
+            );
+            let len = black_box(out.len);
+            assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+            len
+        });
+    });
+
+    assert_eq!(unsafe { kestrel_buffer_free(buf) }, KestrelStatus::Ok);
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -285,6 +334,7 @@ criterion_group!(
     search_benches,
     anchor_benches,
     text_benches,
-    layout_benches
+    layout_benches,
+    capi_benches
 );
 criterion_main!(benches);

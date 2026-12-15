@@ -58,3 +58,20 @@ max_ns_per_iter = 2000000
 [[bench]]
 name = "text/hit_test_column_for_x"
 max_ns_per_iter = 50000
+
+# --- capi FFI hot paths (#28), measured 2026-12-15 on a cloud VM ---
+
+[[bench]]
+name = "capi/insert_1char_100k_lines"
+# Measured ~153 ns; the Swift shell crosses this per keystroke.
+max_ns_per_iter = 2_000
+
+[[bench]]
+name = "capi/len_chars_100k_lines"
+# Measured ~3 ns.
+max_ns_per_iter = 100
+
+[[bench]]
+name = "capi/text_out_100k_lines"
+# Measured ~17.9 ms (allocates + copies + frees ~4 MB).
+max_ns_per_iter = 100_000_000
