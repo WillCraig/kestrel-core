@@ -2740,6 +2740,20 @@ impl VimState {
         invert: bool,
         inner: &str,
     ) {
+        // Vim resolves the range BEFORE the :g pattern replaces
+        // @/ (issue #599; twin of `execute_global` in ex.rs).
+        // No range on `:g`/`:v` means the whole buffer (unlike
+        // `:normal`, whose default is the cursor line).
+        let (first, last) = match range {
+            Some(_) => match self.resolve_ex_range(range) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.effects.push(VimEffect::Message(e));
+                    return;
+                }
+            },
+            None => (0, self.line_count_now() - 1),
+        };
         let pat = if pattern.is_empty() {
             self.search.pattern().to_string()
         } else {
@@ -2759,21 +2773,10 @@ impl VimState {
                 return;
             }
         };
-        // Vim: `:g` sets the search pattern (probed via getreg('/')).
+        // Vim: `:g` sets the search pattern (probed via getreg('/')),
+        // after the range has resolved (issue #599).
         let _ = self.search.set_pattern(&pat, SearchDirection::Forward);
         self.registers.set_search_text(pat.clone());
-        // No range on `:g`/`:v` means the whole buffer (unlike
-        // `:normal`, whose default is the cursor line).
-        let (first, last) = match range {
-            Some(_) => match self.resolve_ex_range(range) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    self.effects.push(VimEffect::Message(e));
-                    return;
-                }
-            },
-            None => (0, self.line_count_now() - 1),
-        };
         let mut matched: Vec<usize> = Vec::new();
         for li in first..=last {
             let (ls, le) = line_range_by_index_char(&self.text, li);
@@ -8662,6 +8665,19 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, VimEffect::Message(m) if m == "E486: Pattern not found: zzz")));
+    }
+
+    #[test]
+    fn global_resolves_range_before_setting_its_pattern_via_feed() {
+        // Regression (#599), VimState-layer twin: the range
+        // resolves against the preset @/ (bb -> line 2) before
+        // the :g pattern (cc) replaces it, so nothing matches
+        // and nothing is deleted.
+        let mut s = st("aa x\nbb x\ncc x\ndd x");
+        s.feed("/bb<CR>");
+        s.feed("gg");
+        s.feed("://g/cc/d<CR>");
+        assert_eq!(s.text(), "aa x\nbb x\ncc x\ndd x");
     }
 
     #[test]

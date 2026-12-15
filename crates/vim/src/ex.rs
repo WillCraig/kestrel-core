@@ -241,13 +241,26 @@ fn pattern_address_line(
             );
             Ok(li)
         }
-        None => Err(if wrapscan {
-            format!("E486: Pattern not found: {effective}")
-        } else if backward {
-            format!("E384: Search hit TOP without match for: {effective}")
-        } else {
-            format!("E385: Search hit BOTTOM without match for: {effective}")
-        }),
+        None => {
+            // Vim stores the pattern in @/ even when it is not
+            // found, so a following empty pattern reuses it
+            // (issue #599).
+            let _ = search.set_pattern(
+                &effective,
+                if backward {
+                    SearchDirection::Backward
+                } else {
+                    SearchDirection::Forward
+                },
+            );
+            Err(if wrapscan {
+                format!("E486: Pattern not found: {effective}")
+            } else if backward {
+                format!("E384: Search hit TOP without match for: {effective}")
+            } else {
+                format!("E385: Search hit BOTTOM without match for: {effective}")
+            })
+        }
     }
 }
 
@@ -280,10 +293,9 @@ fn resolve_expr_aware(
 
 /// Resolves a range pattern-aware. Both ends search independently
 /// from the cursor line (Vim-probed: in `:/aa/,/bb/` the second
-/// address does not start from the first address's line). A
-/// pattern-involving range whose end lands above its start reports
-/// `E493: Backwards range given`; purely numeric/mark ranges keep
-/// the legacy end-ordering of [`AddressRange::resolve`].
+/// address does not start from the first address's line). Vim
+/// auto-swaps backwards ranges of every flavour, pattern
+/// addresses included, so the pair is unordered (issue #599).
 fn resolve_range_aware(
     range: &AddressRange,
     cursor_line: usize,
@@ -293,11 +305,6 @@ fn resolve_range_aware(
 ) -> Result<(usize, usize), String> {
     let a = resolve_expr_aware(&range.start, cursor_line, lines, mark_lines, search)?;
     let b = resolve_expr_aware(&range.end, cursor_line, lines, mark_lines, search)?;
-    let patterned = matches!(range.start.base, LineBase::Pattern { .. })
-        || matches!(range.end.base, LineBase::Pattern { .. });
-    if patterned && b < a {
-        return Err("E493: Backwards range given".into());
-    }
     Ok((a.min(b), a.max(b)))
 }
 
@@ -1313,6 +1320,24 @@ fn execute_global(
     ctx: &ExContext<'_>,
     confirm: &mut dyn FnMut(usize, &str, &str) -> bool,
 ) -> ExOutcome {
+    // Vim resolves the range BEFORE the :g pattern replaces
+    // @/: an empty // in the range reuses the preset pattern,
+    // and an empty :g pattern reuses whatever pattern the
+    // range just set (issue #599).
+    let chars0: Vec<char> = text.chars().collect();
+    let ranges0 = line_ranges(&chars0);
+    let (first, last) = match range {
+        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return ExOutcome {
+                    message: Some(e),
+                    ..ExOutcome::unchanged(text, cursor)
+                };
+            }
+        },
+        None => (0, ranges0.len() - 1),
+    };
     let pattern_eff = if pattern.is_empty() {
         search.pattern().to_string()
     } else {
@@ -1334,22 +1359,9 @@ fn execute_global(
             };
         }
     };
-    // Vim: `:g` sets the search pattern (probed via getreg('/')).
+    // Vim: `:g` sets the search pattern (probed via getreg('/')),
+    // after the range has resolved (issue #599).
     let _ = search.set_pattern(&pattern_eff, SearchDirection::Forward);
-    let chars0: Vec<char> = text.chars().collect();
-    let ranges0 = line_ranges(&chars0);
-    let (first, last) = match range {
-        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
-            Ok(pair) => pair,
-            Err(e) => {
-                return ExOutcome {
-                    message: Some(e),
-                    ..ExOutcome::unchanged(text, cursor)
-                };
-            }
-        },
-        None => (0, ranges0.len() - 1),
-    };
     let matched: Vec<usize> = (first..=last)
         .filter(|&li| {
             let line: String = chars0[ranges0[li].0..ranges0[li].1].iter().collect();
@@ -2245,13 +2257,55 @@ mod tests {
     }
 
     #[test]
-    fn pattern_backwards_range_errors() {
-        // Vim-probed: E493 (the typed command trails the message in
-        // real Vim; this layer reports the bare form).
+    fn pattern_backwards_range_swaps() {
+        // Regression (#599): Vim auto-swaps backwards pattern
+        // ranges exactly like numeric ones; there is no E493.
         let text = "aa\nbb\ncc\ndd\nee\nff";
-        let (out, _) = run_search(text, ":/ff/,/bb/s/x/y/", 0, SearchOptions::default(), None);
-        assert_eq!(out.message.as_deref(), Some("E493: Backwards range given"));
+        let (out, _) = run_search(text, ":/ff/,/bb/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.message, None);
+        assert_eq!(out.text, "aa");
+    }
+
+    #[test]
+    fn global_resolves_range_before_setting_its_pattern() {
+        // Regression (#599): Vim resolves the :g range first
+        // (an empty // reuses the preset @/), then sets @/ to
+        // the :g pattern. Setting @/ first resolved // against
+        // cc and deleted the wrong line.
+        let text = "aa x\nbb x\ncc x\ndd x";
+        let (out, search) = run_search(text, "://g/cc/d", 0, SearchOptions::default(), Some("bb"));
         assert_eq!(out.text, text);
+        assert_eq!(search.pattern(), "cc");
+        // Empty :g pattern reuses the pattern the range set.
+        let (out, search) = run_search(text, ":/aa/g//d", 0, SearchOptions::default(), Some("bb"));
+        assert_eq!(out.text, "bb x\ncc x\ndd x");
+        assert_eq!(search.pattern(), "aa");
+    }
+
+    #[test]
+    fn failed_pattern_address_sets_search_pattern() {
+        // Regression (#599): Vim stores the pattern in @/ even
+        // when it is not found, so a following // reuses it
+        // (and fails the same way) instead of the older preset.
+        let text = "l1\nl2\nl3\nl4\nl5";
+        let (out, search) = run_search(text, ":/zz/", 0, SearchOptions::default(), Some("l2"));
+        assert_eq!(out.message.as_deref(), Some("E486: Pattern not found: zz"));
+        assert_eq!(search.pattern(), "zz");
+    }
+
+    #[test]
+    fn pattern_address_smartcase_counts_non_ascii_uppercase() {
+        // Regression (#599): É is uppercase for smartcase, so
+        // the address is case-sensitive and wraps back to its
+        // own line instead of the lowercase match above it.
+        let text = "éclair\nÉclair\nzz";
+        let options = SearchOptions {
+            ignorecase: true,
+            smartcase: true,
+            ..SearchOptions::default()
+        };
+        let (out, _) = run_search(text, ":/É/", 7, options, None);
+        assert_eq!(out.cursor, 7);
     }
 
     #[test]
