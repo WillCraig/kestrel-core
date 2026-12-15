@@ -6,18 +6,32 @@
 //! `include_str!`). [`LanguageRegistry::builtin`](crate::LanguageRegistry::builtin)
 //! registers every definition listed here.
 //!
-//! To add a language (Swift, C, C++, Python, TypeScript): create a module
+//! To add a language: create a module
 //! here following [`rust`]'s shape, add its `highlights.scm` under
 //! `queries/`, and list its definition in [`builtin_definitions`]. The
 //! registry, parser, and highlighter need no changes.
 
 use crate::parser::LanguageDefinition;
 
+pub mod blood;
+pub mod c;
+pub mod cpp;
+pub mod python;
 pub mod rust;
+pub mod swift;
+pub mod typescript;
 
 /// Every grammar definition shipped in the builtin registry.
-pub fn builtin_definitions() -> [LanguageDefinition; 1] {
-    [rust::definition()]
+pub fn builtin_definitions() -> [LanguageDefinition; 7] {
+    [
+        rust::definition(),
+        swift::definition(),
+        c::definition(),
+        cpp::definition(),
+        python::definition(),
+        typescript::definition(),
+        typescript::tsx_definition(),
+    ]
 }
 
 #[cfg(test)]
@@ -49,6 +63,8 @@ mod tests {
             Language::Blood.grammar_status(),
             GrammarStatus::AwaitingUpstream
         );
-        assert_eq!(Language::Swift.grammar_status(), GrammarStatus::Planned);
+        assert_eq!(Language::Swift.grammar_status(), GrammarStatus::Ready);
+        assert_eq!(Language::Python.grammar_status(), GrammarStatus::Ready);
+        assert_eq!(Language::Tsx.grammar_status(), GrammarStatus::Ready);
     }
 }

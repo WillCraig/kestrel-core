@@ -122,6 +122,10 @@ name = "syntax_incremental"
 path = "fuzz_targets/syntax_incremental.rs"
 
 [[bin]]
+name = "syntax_blood"
+path = "fuzz_targets/syntax_blood.rs"
+
+[[bin]]
 name = "lsp_framing"
 path = "fuzz_targets/lsp_framing.rs"
 
