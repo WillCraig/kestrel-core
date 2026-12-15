@@ -19,12 +19,12 @@ kestrel-buffer = { path = "../buffer" }
 kestrel-editor = { path = "../editor" }
 kestrel-project = { path = "../project" }
 kestrel-search = { path = "../search" }
+kestrel-remote = { path = "../remote" }
+kestrel-remote-proto = { path = "../remote-proto" }
 kestrel-text = { path = "../text" }
 kestrel-render = { path = "../render" }
-kestrel-remote-proto = { path = "../remote-proto" }
 kestrel-theme = { path = "../theme" }
 kestrel-settings = { path = "../settings" }
-kestrel-remote = { path = "../remote" }
 proptest = { workspace = true }
 # Completion bench (issue #38) builds real CompletionItems to re-filter.
 lsp-types = { workspace = true }
@@ -42,6 +42,18 @@ name = "core"
 harness = false
 
 [[bench]]
+name = "remote"
+harness = false
+
+[[bench]]
+name = "remote_proto"
+harness = false
+
+[[bench]]
+name = "remote_stream"
+harness = false
+
+[[bench]]
 name = "wrap"
 harness = false
 
@@ -49,20 +61,9 @@ harness = false
 name = "movement"
 harness = false
 
-
-[[bench]]
-name = "remote_proto"
-harness = false
-
-
-[[bench]]
-name = "remote"
-harness = false
-
 [[bench]]
 name = "pty"
 harness = false
-
 
 [[bench]]
 name = "workloads"
@@ -90,3 +91,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "vim"
+harness = false

@@ -6,9 +6,11 @@
 //! the daemon. The daemon binary itself is in `main.rs`.
 
 pub mod client;
+pub mod exec;
 pub mod lsp;
 pub mod pty;
 
+pub use exec::ExecManager;
 pub use lsp::{LspConfig, LspError, LspManager};
 pub use pty::{OutputBatcher, PtyConfig, PtyError, PtyManager};
 
@@ -21,11 +23,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Handles one request. Scaffold: the `Hello` handshake is implemented
 /// (protocol negotiation + capability intersection); every other operation
 /// answers `NotImplemented` until its daemon issue lands. `Cancel` is
-/// acked (no in-flight table exists yet to abort from). PTY requests are
-/// an exception: the binary intercepts them for [`pty::PtyManager`]
+/// acked (no in-flight table exists yet to abort from). PTY, `Exec` and
+/// LSP requests are the exception: the binary intercepts them for
+/// [`pty::PtyManager`], [`exec::ExecManager`] and [`lsp::LspManager`]
 /// (stateful streaming) before this stateless fallback, so they never
-/// reach the `NotImplemented` arm below in the running daemon. LSP
-/// requests get the same treatment via [`lsp::LspManager`].
+/// reach the `NotImplemented` arm below in the running daemon.
 pub fn handle(req: &Request) -> Vec<Response> {
     match req {
         Request::Hello {

@@ -69,6 +69,15 @@ pub enum GitError {
     Object(String),
     /// The operation was cancelled through its [`CancelToken`].
     Cancelled,
+    /// A branch or reference name is not valid.
+    InvalidRefName(String),
+    /// The named branch or revision could not be found.
+    BranchNotFound(String),
+    /// A checkout would overwrite uncommitted changes at these
+    /// repository-relative paths.
+    CheckoutConflict(Vec<PathBuf>),
+    /// A reference transaction (create/delete/update) failed.
+    RefEdit(String),
 }
 
 impl fmt::Display for GitError {
@@ -89,6 +98,14 @@ impl fmt::Display for GitError {
             GitError::Walk(m) => write!(f, "commit walk failed: {m}"),
             GitError::Object(m) => write!(f, "failed to read object: {m}"),
             GitError::Cancelled => write!(f, "operation cancelled"),
+            GitError::InvalidRefName(m) => write!(f, "invalid branch or reference name: {m}"),
+            GitError::BranchNotFound(m) => write!(f, "branch or revision not found: {m}"),
+            GitError::CheckoutConflict(paths) => write!(
+                f,
+                "checkout would overwrite uncommitted changes in {} path(s)",
+                paths.len()
+            ),
+            GitError::RefEdit(m) => write!(f, "reference update failed: {m}"),
         }
     }
 }
@@ -108,7 +125,11 @@ impl std::error::Error for GitError {
             GitError::MergeBase(_)
             | GitError::Walk(_)
             | GitError::Object(_)
-            | GitError::Cancelled => None,
+            | GitError::Cancelled
+            | GitError::InvalidRefName(_)
+            | GitError::BranchNotFound(_)
+            | GitError::CheckoutConflict(_)
+            | GitError::RefEdit(_) => None,
         }
     }
 }
@@ -357,7 +378,7 @@ impl Repository {
 
     /// Count commits reachable from `tip`, optionally pruning the walk at
     /// (and excluding) `prune`.
-    fn count_commits(
+    pub(crate) fn count_commits(
         &self,
         tip: gix::hash::ObjectId,
         prune: Option<gix::hash::ObjectId>,

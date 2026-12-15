@@ -1,7 +1,7 @@
 //! kestrel-remote binary. Usage: kestrel-remote --version | --stdio
 //!
-//! `--stdio` serves framed requests on stdin/stdout until EOF. PTY
-//! requests are handed to a [`PtyManager`] and LSP requests to an
+//! `--stdio` serves framed requests on stdin/stdout until EOF. PTY, `Exec` and
+//! LSP requests are handed to a [`PtyManager`], [`ExecManager`] and
 //! [`LspManager`], whose output frames arrive on
 //! a bounded channel drained by a forwarder thread — the only other
 //! writer to stdout, under the same lock as the synchronous replies — so
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use kestrel_remote::exec::ExecManager;
 use kestrel_remote::lsp::LspManager;
 use kestrel_remote::pty::PtyManager;
 use kestrel_remote::{handle, VERSION};
@@ -79,6 +80,7 @@ fn serve_stdio() -> io::Result<()> {
         }
         let _ = done_tx.send(());
     });
+    let exec = ExecManager::new(pty_tx.clone());
     let manager = PtyManager::new(pty_tx.clone());
     // Language-server sessions share the same bounded output channel
     // and forwarder thread: their frames multiplex by id exactly like
@@ -102,9 +104,10 @@ fn serve_stdio() -> io::Result<()> {
                             // Cancel's own id (via `handle` below).
                             if let Request::Cancel { target, .. } = &req {
                                 manager.cancel(*target);
+                                exec.kill(*target);
                                 lsp_manager.cancel(*target);
                             }
-                            if manager.handle(&req) {
+                            if manager.handle(&req) || exec.handle(&req) {
                                 continue;
                             }
                             if lsp_manager.handle(&req) {
@@ -144,9 +147,11 @@ fn serve_stdio() -> io::Result<()> {
     // their terminal frames: the forwarder ends once every sender — the
     // manager's (dropped here) and each session thread's — is gone.
     manager.shutdown();
+    exec.shutdown();
     drop(manager);
     lsp_manager.shutdown();
     drop(lsp_manager);
+    drop(exec);
     let _ = done_rx.recv_timeout(SHUTDOWN_GRACE);
     Ok(())
 }

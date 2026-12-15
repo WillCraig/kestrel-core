@@ -10,6 +10,11 @@ publish = false
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The palette reuses the file finder's fuzzy matcher (smart-case
+# subsequence scoring with highlight indices) instead of growing a
+# second one. kestrel-search is this workspace's own MIT crate; no
+# new external dependency.
+kestrel-search = { path = "../search" }
 
 [dev-dependencies]
 proptest = { workspace = true }
