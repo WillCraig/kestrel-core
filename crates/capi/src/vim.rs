@@ -198,6 +198,7 @@ fn operator_name(operator: Operator) -> &'static str {
         Operator::ToggleCase => "g~",
         Operator::Lowercase => "gu",
         Operator::Uppercase => "gU",
+        Operator::Format => "gq",
     }
 }
 
