@@ -135,6 +135,10 @@ name = "lsp_framing"
 path = "fuzz_targets/lsp_framing.rs"
 
 [[bin]]
+name = "lsp_remote_mapping"
+path = "fuzz_targets/lsp_remote_mapping.rs"
+
+[[bin]]
 name = "diff_lines"
 path = "fuzz_targets/diff_lines.rs"
 test = false

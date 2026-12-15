@@ -1,7 +1,8 @@
 //! kestrel-remote binary. Usage: kestrel-remote --version | --stdio
 //!
 //! `--stdio` serves framed requests on stdin/stdout until EOF. PTY
-//! requests are handed to a [`PtyManager`], whose output frames arrive on
+//! requests are handed to a [`PtyManager`] and LSP requests to an
+//! [`LspManager`], whose output frames arrive on
 //! a bounded channel drained by a forwarder thread — the only other
 //! writer to stdout, under the same lock as the synchronous replies — so
 //! interactive output streams as it happens and a slow client exercises
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use kestrel_remote::lsp::LspManager;
 use kestrel_remote::pty::PtyManager;
 use kestrel_remote::{handle, VERSION};
 use kestrel_remote_proto::{decode, encode, try_encode, ErrorCode, Request, Response};
@@ -77,7 +79,11 @@ fn serve_stdio() -> io::Result<()> {
         }
         let _ = done_tx.send(());
     });
-    let manager = PtyManager::new(pty_tx);
+    let manager = PtyManager::new(pty_tx.clone());
+    // Language-server sessions share the same bounded output channel
+    // and forwarder thread: their frames multiplex by id exactly like
+    // PTY frames.
+    let lsp_manager = LspManager::new(pty_tx);
 
     let mut stdin = io::stdin().lock();
     let mut buf = Vec::new();
@@ -96,8 +102,12 @@ fn serve_stdio() -> io::Result<()> {
                             // Cancel's own id (via `handle` below).
                             if let Request::Cancel { target, .. } = &req {
                                 manager.cancel(*target);
+                                lsp_manager.cancel(*target);
                             }
                             if manager.handle(&req) {
+                                continue;
+                            }
+                            if lsp_manager.handle(&req) {
                                 continue;
                             }
                             let mut out = stdout.lock().unwrap();
@@ -135,6 +145,8 @@ fn serve_stdio() -> io::Result<()> {
     // manager's (dropped here) and each session thread's — is gone.
     manager.shutdown();
     drop(manager);
+    lsp_manager.shutdown();
+    drop(lsp_manager);
     let _ = done_rx.recv_timeout(SHUTDOWN_GRACE);
     Ok(())
 }

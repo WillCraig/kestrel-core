@@ -6,8 +6,10 @@
 //! the daemon. The daemon binary itself is in `main.rs`.
 
 pub mod client;
+pub mod lsp;
 pub mod pty;
 
+pub use lsp::{LspConfig, LspError, LspManager};
 pub use pty::{OutputBatcher, PtyConfig, PtyError, PtyManager};
 
 use kestrel_remote_proto::{
@@ -20,9 +22,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (protocol negotiation + capability intersection); every other operation
 /// answers `NotImplemented` until its daemon issue lands. `Cancel` is
 /// acked (no in-flight table exists yet to abort from). PTY requests are
-/// the exception: the binary intercepts them for [`pty::PtyManager`]
+/// an exception: the binary intercepts them for [`pty::PtyManager`]
 /// (stateful streaming) before this stateless fallback, so they never
-/// reach the `NotImplemented` arm below in the running daemon.
+/// reach the `NotImplemented` arm below in the running daemon. LSP
+/// requests get the same treatment via [`lsp::LspManager`].
 pub fn handle(req: &Request) -> Vec<Response> {
     match req {
         Request::Hello {
