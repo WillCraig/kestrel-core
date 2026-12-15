@@ -210,6 +210,7 @@ use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
 use kestrel_theme::Theme;
 use kestrel_vim::bridge::VimBridge;
+use kestrel_vim::easymotion::{valid_target, EasymotionKind};
 use kestrel_vim::state::VimEffect;
 use kestrel_vim::Mode;
 
@@ -2635,6 +2636,74 @@ fn vim_which_key_hints_impl(ed: *mut KestrelEditor, out: *mut KestrelString) -> 
     unsafe { json_out(out, &value) }
 }
 
+fn vim_easymotion_labels_impl(ed: *mut KestrelEditor, out: *mut KestrelString) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_ref() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    let value = crate::vim::easymotion_labels_value(bridge.vim());
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { json_out(out, &value) }
+}
+
+fn vim_easymotion_begin_impl(
+    ed: *mut KestrelEditor,
+    kind: i32,
+    target: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(kind) = EasymotionKind::from_code(kind) else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // SAFETY: caller guarantees `target` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(target) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let target = valid.to_owned();
+    if !valid_target(kind, &target) {
+        return KestrelStatus::InvalidArgument;
+    }
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().begin_easymotion(kind, &target);
+    let value = crate::vim::easymotion_labels_value(bridge.vim());
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { json_out(out, &value) }
+}
+
+fn vim_set_easymotion_overlay_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_easymotion_overlay(enabled != 0);
+    KestrelStatus::Ok
+}
+
 fn vim_set_clipboard_callbacks_impl(
     ed: *mut KestrelEditor,
     get: crate::vim::KestrelVimClipboardGetCallback,
@@ -3096,6 +3165,103 @@ pub unsafe extern "C" fn kestrel_editor_selection_utf16(
         // SAFETY: checked non-null above and writable per the contract.
         unsafe { *head_out = buffer.char_to_utf16(selection.head) };
         KestrelStatus::Ok
+    })
+}
+
+/// UTF-16 offset of a 1-based `line`/`col` in `buffer`, or `None`
+/// when `line` is not ≥ 1. `col` counts Unicode scalar chars (the
+/// units task [`Problem`](kestrel_tasks::Problem) columns carry —
+/// see the tasks module docs), not UTF-16 units or bytes; `col <= 1`
+/// is the line start. Line and column clamp to the document (and to
+/// the line's end) exactly like the buffer index, so stale problem
+/// coordinates after further edits are safe to jump with.
+fn caret_offset_utf16_for_line_col(buffer: &Buffer, line: i32, col: i32) -> Option<usize> {
+    if line < 1 {
+        return None;
+    }
+    let line0 = (line as usize - 1).min(buffer.line_count().saturating_sub(1));
+    let col1 = u32::try_from(col.max(1)).unwrap_or(1);
+    Some(buffer.line_start_utf16(line0) + char_col_to_utf16(buffer, line0, col1))
+}
+
+/// Writes the UTF-16 offset of the 1-based problem-style `line`/`col`
+/// (issue #512: jump-to-error after a task run) to `out`: `col`
+/// counts Unicode scalar chars from the line start (`col <= 1` is
+/// the line start, so a problem with no reported column jumps to
+/// its line start when the shell passes 1 or -1). Out-of-range
+/// lines/columns clamp to the document per the buffer index.
+/// `line < 1` reports [`KestrelStatus::InvalidArgument`] with `*out`
+/// zeroed; a null `out` likewise reports `InvalidArgument`.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out`
+/// writable for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_offset_utf16_for_line_col(
+    ed: *const KestrelEditor,
+    line: i32,
+    col: i32,
+    out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        if !out.is_null() {
+            // SAFETY: caller guarantees a non-null out is writable.
+            unsafe { *out = 0 };
+        }
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        let Ok(state) = (unsafe { state_ref(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        let Some(offset) = caret_offset_utf16_for_line_col(state.editor.buffer(), line, col) else {
+            return KestrelStatus::InvalidArgument;
+        };
+        // SAFETY: checked non-null above and writable per the contract.
+        unsafe { *out = offset };
+        KestrelStatus::Ok
+    })
+}
+
+/// Places a caret at the 1-based problem-style `line`/`col` (issue
+/// #512): the jump-to-error twin of
+/// [`kestrel_editor_offset_utf16_for_line_col`] — same coordinate
+/// units and clamping, replacing the selection with a single caret
+/// there. Ends any IME composition, keeping its text, like
+/// [`kestrel_editor_set_selection_utf16`]. `line < 1` reports
+/// [`KestrelStatus::InvalidArgument`] and changes nothing.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_selection_line_col(
+    ed: *mut KestrelEditor,
+    line: i32,
+    col: i32,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        let buffer = state.editor.buffer();
+        let Some(offset) = caret_offset_utf16_for_line_col(buffer, line, col) else {
+            return KestrelStatus::InvalidArgument;
+        };
+        let caret = buffer.utf16_to_char(offset);
+        state.marked = None;
+        let mut set = SelectionSet::default();
+        set.add(Selection {
+            anchor: caret,
+            head: caret,
+        });
+        match state.editor.handle(EditorCommand::SetSelections(set)) {
+            Ok(_) => KestrelStatus::Ok,
+            Err(kestrel_editor::EditError::SelectionOutOfBounds { .. }) => {
+                KestrelStatus::OutOfRange
+            }
+        }
     })
 }
 
@@ -3790,6 +3956,67 @@ pub unsafe extern "C" fn kestrel_editor_vim_which_key_hints(
     out: *mut KestrelString,
 ) -> KestrelStatus {
     guard_status(|| vim_which_key_hints_impl(ed, out))
+}
+
+/// Writes the pending easymotion labels (issue #473) as a JSON
+/// array `[{"label": string, "offset": char offset}]` — the same
+/// shape as [`crate::vim::kestrel_vim_easymotion_labels`] (and the
+/// `easymotion_labels` field of [`kestrel_editor_vim_status`]).
+/// Empty unless a label session is pending; the shell draws each
+/// label at its offset and the next fed keypress resolves it.
+/// Reports [`KestrelStatus::InvalidArgument`] when Vim mode is
+/// disabled or `out` is null.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` must
+/// be writable for one [`KestrelString`] (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_easymotion_labels(
+    ed: *mut KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| vim_easymotion_labels_impl(ed, out))
+}
+
+/// Begins an easymotion label session on the editor's Vim engine
+/// (issue #473) and writes the offered labels JSON to `out`. Same
+/// contracts as [`crate::vim::kestrel_vim_easymotion_begin`]:
+/// `kind` 0 = two-char target, 1 = one-char; a pending operator
+/// is captured; exactly one match jumps immediately, none leaves
+/// the text untouched (both write `[]`). Reports
+/// [`KestrelStatus::InvalidArgument`] for an unknown kind, a
+/// wrong-length target, Vim disabled, or null `out`.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported); `target` must
+/// be a valid NUL-terminated string (or null, reported); `out`
+/// must be writable for one [`KestrelString`] (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_easymotion_begin(
+    ed: *mut KestrelEditor,
+    kind: i32,
+    target: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| vim_easymotion_begin_impl(ed, kind, target, out))
+}
+
+/// Opts in/out of the easymotion label overlay on the editor's
+/// Vim engine (issue #473): when enabled (nonzero), a typed
+/// forward sneak gesture labels every match and waits for a label
+/// keypress instead of landing on the first match (sneak must be
+/// enabled for the typed gesture). The opt-in survives bridge
+/// reseeds from external edits. Reports
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_easymotion_overlay(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| vim_set_easymotion_overlay_impl(ed, enabled))
 }
 
 /// Installs pasteboard callbacks for `clipboard=unnamedplus`
@@ -4851,6 +5078,77 @@ mod tests {
                     invalid.as_ptr().cast()
                 ),
                 KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn line_col_offset_and_jump_use_char_columns_and_clamp() {
+        // Issue #512: task Problem coordinates are 1-based lines with
+        // 1-based char columns. Line 2 is `x😀yz`: char col 3 is the
+        // `y` (chars x=1, 😀=2, y=3), at UTF-16 offset
+        // line1 "ab\n" (3) + x (1) + 😀 (2) = 6.
+        let ed = unsafe { kestrel_editor_open(c"ab\nx\u{1F600}yz\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let offset = |line: i32, col: i32| {
+                let mut out = usize::MAX;
+                let st = kestrel_editor_offset_utf16_for_line_col(ed, line, col, &mut out);
+                (st, out)
+            };
+            assert_eq!(offset(1, 1), (KestrelStatus::Ok, 0));
+            assert_eq!(offset(2, 1), (KestrelStatus::Ok, 3));
+            assert_eq!(offset(2, 3), (KestrelStatus::Ok, 6), "char col 3 = y");
+            assert_eq!(offset(2, 4), (KestrelStatus::Ok, 7), "char col 4 = z");
+            // col <= 1 (incl. the -1 "no column" shell sends) = line start.
+            assert_eq!(offset(2, 0), (KestrelStatus::Ok, 3));
+            assert_eq!(offset(2, -1), (KestrelStatus::Ok, 3));
+            // Overshooting col clamps like the buffer index: to the
+            // line end including its terminator (offset 9, the start
+            // of the final empty line).
+            assert_eq!(offset(2, 99), (KestrelStatus::Ok, 9));
+            // Overshooting line clamps to the last line (empty, at 9).
+            assert_eq!(offset(99, 5), (KestrelStatus::Ok, 9));
+            // line < 1 is InvalidArgument with the out zeroed.
+            assert_eq!(offset(0, 1), (KestrelStatus::InvalidArgument, 0));
+            assert_eq!(offset(-3, 1), (KestrelStatus::InvalidArgument, 0));
+            // Null out / null handle.
+            assert_eq!(
+                kestrel_editor_offset_utf16_for_line_col(ed, 1, 1, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            let mut out = 7usize;
+            assert_eq!(
+                kestrel_editor_offset_utf16_for_line_col(std::ptr::null(), 1, 1, &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(out, 0);
+
+            // The jump places a caret at the converted offset.
+            assert_eq!(
+                kestrel_editor_set_selection_line_col(ed, 2, 3),
+                KestrelStatus::Ok
+            );
+            let (mut anchor, mut head) = (9, 9);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (6, 6));
+            // …and refuses line < 1 without moving the caret.
+            assert_eq!(
+                kestrel_editor_set_selection_line_col(ed, 0, 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (6, 6));
+            assert_eq!(
+                kestrel_editor_set_selection_line_col(std::ptr::null_mut(), 1, 1),
+                KestrelStatus::NullHandle
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
@@ -7192,6 +7490,98 @@ BUILD FAILED in 2s\n";
                 KestrelStatus::Ok
             );
             assert_eq!(clip.sets, sets_before);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_easymotion_through_c_abi() {
+        // #473: begin/labels/setter on the editor path mirror the
+        // pure kestrel_vim_* easymotion exports, and a label fed
+        // through kestrel_editor_vim_feed resolves the jump.
+        unsafe fn status_json(ed: *mut KestrelEditor) -> serde_json::Value {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe { kestrel_editor_vim_status(ed, &mut out) },
+                KestrelStatus::Ok
+            );
+            serde_json::from_str(&unsafe { take_ffi_string(&out) }).unwrap()
+        }
+
+        let ed = unsafe { kestrel_editor_open(c"axaxax".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            // Vim disabled: InvalidArgument across the easymotion surface.
+            assert_eq!(
+                kestrel_editor_vim_easymotion_begin(ed, 1, c"a".as_ptr(), &mut out),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_easymotion_labels(ed, &mut out),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_easymotion_overlay(ed, 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_easymotion_begin(
+                    std::ptr::null_mut(),
+                    1,
+                    c"a".as_ptr(),
+                    &mut out
+                ),
+                KestrelStatus::NullHandle
+            );
+
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_set_easymotion_overlay(ed, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                status_json(ed)["easymotion_overlay"],
+                serde_json::json!(true)
+            );
+
+            // Bad kind / wrong-length target are rejected, no state change.
+            assert_eq!(
+                kestrel_editor_vim_easymotion_begin(ed, 9, c"a".as_ptr(), &mut out),
+                KestrelStatus::InvalidArgument
+            );
+
+            assert_eq!(
+                kestrel_editor_vim_easymotion_begin(ed, 1, c"a".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            let expected = serde_json::json!([
+                {"label": "a", "offset": 2},
+                {"label": "s", "offset": 4},
+            ]);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&take_ffi_string(&out)).unwrap(),
+                expected
+            );
+            assert_eq!(
+                kestrel_editor_vim_easymotion_labels(ed, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&take_ffi_string(&out)).unwrap(),
+                expected
+            );
+            assert_eq!(status_json(ed)["easymotion_labels"], expected);
+
+            // The label keypress resolves through the normal feed.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"s".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let status = status_json(ed);
+            assert_eq!(status["cursor"], serde_json::json!(4));
+            assert_eq!(status["easymotion_labels"], serde_json::json!([]));
+
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
