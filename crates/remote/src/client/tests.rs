@@ -725,6 +725,74 @@ async fn connect_with_backoff_succeeds_on_first_attempt() {
 }
 
 #[tokio::test]
+async fn connect_with_backoff_fails_fast_on_auth_rejection() {
+    // A rejected key is permanent: with a slow policy, retrying to
+    // max_attempts would sleep 400ms + 800ms + 1600ms first. Fail-fast
+    // returns AuthFailed well under the first backoff interval sum.
+    let mut state = test_state();
+    state.accept_auth = false;
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let config = config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    );
+    let slow = BackoffPolicy {
+        initial: Duration::from_millis(400),
+        max: Duration::from_secs(30),
+        multiplier: 2.0,
+        jitter: 0.0,
+    };
+    let started = Instant::now();
+    let result = connect_with_backoff(&config, &slow, 4).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(Error::AuthFailed)),
+        "expected AuthFailed, got {result:?}",
+        result = result.map(|_| "connected")
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "auth rejection was retried (elapsed {elapsed:?}); expected fail-fast"
+    );
+}
+
+#[tokio::test]
+async fn connect_with_backoff_fails_fast_on_changed_host_key() {
+    let (addr, _state, host_pub) = start_fake_server(test_state()).await;
+    let tmp = TempDir::new();
+    let path = tmp.known_hosts();
+    // Pre-seed known_hosts with a *different* key for this host:port.
+    let other = Identity::generate_ed25519().unwrap().public_key();
+    russh::keys::known_hosts::learn_known_hosts_path("127.0.0.1", addr.port(), &other, &path)
+        .unwrap();
+    let _ = host_pub;
+    let config = config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        Arc::new(KnownHostsVerifier::strict(path)),
+    );
+    let slow = BackoffPolicy {
+        initial: Duration::from_millis(400),
+        max: Duration::from_secs(30),
+        multiplier: 2.0,
+        jitter: 0.0,
+    };
+    let started = Instant::now();
+    let result = connect_with_backoff(&config, &slow, 4).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(Error::HostKeyChanged { .. })),
+        "expected HostKeyChanged, got {result:?}",
+        result = result.map(|_| "connected")
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "changed host key was retried (elapsed {elapsed:?}); expected fail-fast"
+    );
+}
+
+#[tokio::test]
 async fn connect_with_backoff_zero_attempts_is_error() {
     let tmp = TempDir::new();
     let config = ConnectionConfig::new(
