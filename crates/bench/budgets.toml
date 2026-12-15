@@ -1,22 +1,141 @@
-# Absolute benchmark budgets for GitHub-hosted runners (see ARCHITECTURE.md,
-# "Benchmark gate in CI"). Each [[bench]] entry names a criterion benchmark
-# by its full id and caps its median wall time. Values carry large headroom
-# over the numbers measured when the benchmark was added — the gate is meant
-# to catch order-of-magnitude regressions, not noise. Until the gate lands,
-# CI runs a bench smoke only.
+# Absolute per-benchmark budgets for the CI bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
+# the backlog; until it lands in CI, this file is the declarative record
+# of the cap each bench must stay under on GitHub-hosted runners. PRs
+# that add a hot-path bench add an entry here and quote measured numbers
+# in the PR.
+#
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
+#
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Tighten as
+# runner numbers accumulate; overriding a budget needs a written
+# justification in the PR and Will's approval (ARCHITECTURE.md).
+
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_after_1k_edits"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_no_edits"
+max_ns_per_iter = 5000000
+
+[[bench]]
+name = "text/layout_viewport_60_cold"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "text/layout_viewport_60_warm"
+max_ns_per_iter = 250000
+
+[[bench]]
+name = "text/layout_viewport_60_cold_no_cache"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "text/hit_test_column_for_x"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "text/rewrap_100k_lines"
+max_ns_per_iter = 1000000000
+
+[[bench]]
+name = "text/incremental_edit_100k_lines"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "movement/next_grapheme_line_sweep"
+max_ns_per_iter = 20_000 # measured 2.51 µs for a full 51-grapheme line sweep (~49 ns/step)
+
+[[bench]]
+name = "movement/prev_grapheme_line_sweep"
+max_ns_per_iter = 20_000 # measured 2.56 µs
+
+[[bench]]
+name = "movement/next_word_start_subword_line"
+max_ns_per_iter = 30_000 # measured 3.75 µs for a full subword sweep of one line
+
+[[bench]]
+name = "movement/smart_line_start_line"
+max_ns_per_iter = 2_000 # measured 127 ns for one smart-home call
+
+[[bench]]
+name = "movement/move_down_10k_lines_mid"
+max_ns_per_iter = 1_500_000 # measured 157 µs; dominated by &str char<->byte conversion to the cursor
+
+[[bench]]
+name = "movement/prev_grapheme_100k_doc_end"
+max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see movement.rs module docs)
+
+[[bench]]
+name = "render/encode_60_line_viewport"
+# Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_exec"
+max_ns_per_iter = 5000
+
+[[bench]]
+name = "remote-proto/decode_exec"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_hello"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_stream_100_frames"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_error"
+max_ns_per_iter = 2000
+
+[[bench]]
+name = "buffer/load_streaming_10mb"
+max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
+
+[[bench]]
+name = "buffer/load_streaming_100mb"
+max_ns_per_iter = 1000000000 # measured ~224ms for a full streaming load
 
 [[bench]]
 name = "fs/fakefs_write_read_4k"
-max_ms = 1.0
+max_ns_per_iter = 1000000
 
 [[bench]]
 name = "fs/fakefs_read_dir_1000"
-max_ms = 10.0
+max_ns_per_iter = 10000000
 
 [[bench]]
 name = "fs/localfs_write_atomic_64k"
-max_ms = 25.0
+max_ns_per_iter = 25000000
 
 [[bench]]
 name = "fs/localfs_read_64k"
-max_ms = 5.0
+max_ns_per_iter = 5000000

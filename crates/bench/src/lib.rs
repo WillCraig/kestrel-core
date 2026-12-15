@@ -11,6 +11,22 @@ pub fn sample_text(lines: usize) -> String {
     s
 }
 
+/// Generates `lines` lines cycling through ASCII code, CJK, emoji ZWJ
+/// sequences, combining accents and tab-indented text, for display-width
+/// benchmarks (`kestrel-text`).
+pub fn mixed_width_lines(lines: usize) -> Vec<String> {
+    const TEMPLATES: [&str; 5] = [
+        "    let value_{i} = compute(input, 42);",
+        "// 中文注释：计算偏移量 {i} 并返回列宽结果",
+        "let label = \"👨‍👩‍👧‍👦👋🏽🇺🇸\"; // {i}",
+        "let café = résumé(\"e\u{301}\", {i});",
+        "\tfn step_{i}(x: i32) -> i32 {\tx + {i}\t}",
+    ];
+    (0..lines)
+        .map(|i| TEMPLATES[i % TEMPLATES.len()].replace("{i}", &i.to_string()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
