@@ -405,6 +405,31 @@ fn surround_ys_cs_ds_visual_and_aliases() {
 }
 
 #[test]
+fn surround_bbra_alias_replay() {
+    // Issue #458: b/B/r/a alias ), }, ], > (documented
+    // vim-surround targets/replacements) through the shipped
+    // config's ys/ds/cs/S gestures.
+    let mut s = shipped("hello world");
+    s.feed("ysiwb");
+    assert_eq!(s.text(), "(hello) world");
+    let mut s = shipped("hello world");
+    s.feed("yssB");
+    assert_eq!(s.text(), "{hello world}");
+    let mut s = shipped("hello world");
+    s.feed("viwSr");
+    assert_eq!(s.text(), "[hello] world");
+    let mut s = shipped("(hi) ok");
+    s.feed("dsb");
+    assert_eq!(s.text(), "hi ok");
+    let mut s = shipped("{hi} ok");
+    s.feed("dsB");
+    assert_eq!(s.text(), "hi ok");
+    let mut s = shipped("\"hi\" ok");
+    s.feed("cs\"a");
+    assert_eq!(s.text(), "<hi> ok");
+}
+
+#[test]
 fn surround_plugin_without_mappings_fallback() {
     // `set surround` alone (no ys/cs/ds mappings): the built-in
     // operator+S handling still provides the gestures.
@@ -456,13 +481,20 @@ fn mini_ai_and_arg_text_objects() {
 }
 
 #[test]
-fn argument_text_object_is_always_available() {
-    // ia/aa are engine text objects since #182 (argtextobj landed on
-    // main), so they work without the argtextobj plugin option.
+fn argument_text_object_gated_on_argtextobj_option() {
+    // #462: `ia`/`aa` are gated on `set argtextobj` like the other
+    // bundled IdeaVim plugins (#351) — inert without the option
+    // (this supersedes the #182 always-available pin).
     let mut s = VimState::new("f(a, b)");
     s.set_cursor(3);
     s.feed("dia");
-    assert_eq!(s.text(), "f(, b)");
+    assert_eq!(s.text(), "f(a, b)", "ia inert by default");
+
+    let mut s = VimState::new("f(a, b)");
+    s.load_ideavimrc("set argtextobj\n");
+    s.set_cursor(3);
+    s.feed("dia");
+    assert_eq!(s.text(), "f(, b)", "ia live with set argtextobj");
 }
 
 #[test]
@@ -779,6 +811,47 @@ fn operator_search_motion() {
     // match, exclusive of it — "one " + the target "two" remains.
     assert_eq!(s.text(), "one two");
     assert_eq!(s.cursor(), 4);
+}
+
+#[test]
+fn highlightedyank_emits_yank_ranges_when_set() {
+    // Issue #459: operator, visual, and line yanks emit
+    // YankHighlight char ranges only under `set highlightedyank`.
+    let yank_ranges = |fx: &[VimEffect]| -> Vec<Vec<(usize, usize)>> {
+        fx.iter()
+            .filter_map(|e| match e {
+                VimEffect::YankHighlight { ranges } => Some(ranges.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut s = VimState::new("hello world\nsecond");
+    assert!(s.load_ideavimrc("set highlightedyank\n").is_empty());
+    let fx = s.feed("yiw");
+    assert_eq!(yank_ranges(&fx), vec![vec![(0, 5)]]);
+    let fx = s.feed("yy");
+    assert_eq!(yank_ranges(&fx), vec![vec![(0, 11)]], "whole first line");
+    let fx = s.feed("viwy");
+    assert_eq!(yank_ranges(&fx), vec![vec![(0, 5)]], "visual yank");
+    // Deletes/changes never emit it.
+    let fx = s.feed("diw");
+    assert!(yank_ranges(&fx).is_empty(), "{fx:?}");
+
+    // Off by default and after `set nohighlightedyank`.
+    let mut s = VimState::new("hello world");
+    let fx = s.feed("yiw");
+    assert!(yank_ranges(&fx).is_empty(), "{fx:?}");
+    let mut s = VimState::new("hello world");
+    assert!(s
+        .load_ideavimrc("set highlightedyank\nset nohighlightedyank\n")
+        .is_empty());
+    let fx = s.feed("yiw");
+    assert!(yank_ranges(&fx).is_empty(), "{fx:?}");
+    // Typed :set toggles it live, like the other boolean options.
+    s.feed(":set highlightedyank<CR>");
+    let fx = s.feed("yiw");
+    assert_eq!(yank_ranges(&fx), vec![vec![(0, 5)]]);
 }
 
 #[test]
