@@ -1876,8 +1876,8 @@ fn execute_substitute(
     let mut plans: Vec<(usize, Vec<PlannedMatch>)> = Vec::new();
     let mut match_no = 0usize;
     let mut counted = 0usize;
-    for li in first..=last {
-        let (ls, le) = ranges[li];
+    for (off, &(ls, le)) in ranges[first..=last].iter().enumerate() {
+        let li = first + off;
         let line_text: String = chars[ls..le].iter().collect();
         let mut planned: Vec<PlannedMatch> = Vec::new();
         for (idx, caps) in re.captures_iter(&line_text).enumerate() {
