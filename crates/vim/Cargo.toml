@@ -8,6 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+regex = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 
 [lints]

@@ -4,7 +4,12 @@
 //! `.gitignore`/`.ignore` and the default ignored dirs, producing a
 //! [`scan::FileTree`] with stable entry ids that supports incremental
 //! single-directory rescans.
+//!
+//! The [`fs`] module holds the rooted async filesystem abstraction
+//! ([`fs::Fs`], [`fs::LocalFs`], [`fs::FakeFs`]) shared by local and
+//! remote project code.
 
+pub mod fs;
 pub mod scan;
 
 pub use scan::{EntryId, EntryKind, FileEntry, FileTree, RescanReport, ScanError, ScanOptions};

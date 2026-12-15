@@ -226,6 +226,19 @@ pub enum SyntaxError {
     /// parse was cancelled). With a successfully constructed [`Parser`]
     /// this does not happen for ordinary input.
     ParseFailed,
+    /// A fold query failed to compile against its grammar (issue #36).
+    FoldQuery {
+        /// Zero-based query row containing the error.
+        row: usize,
+        /// Zero-based query column containing the error.
+        column: usize,
+        /// tree-sitter's error kind (`NodeType`, `Field`, `Capture`, ...).
+        kind: String,
+    },
+    /// No fold query is registered for this language (Blood today:
+    /// folding falls back to lexical bracket pairs, see
+    /// `crate::fold::fold_ranges_best_effort`).
+    NoFoldQuery(Language),
 }
 
 impl fmt::Display for SyntaxError {
@@ -241,6 +254,12 @@ impl fmt::Display for SyntaxError {
                 write!(f, "highlight query error ({kind}) at {row}:{column}")
             }
             SyntaxError::ParseFailed => write!(f, "tree-sitter produced no tree"),
+            SyntaxError::FoldQuery { row, column, kind } => {
+                write!(f, "fold query error ({kind}) at {row}:{column}")
+            }
+            SyntaxError::NoFoldQuery(language) => {
+                write!(f, "no fold query for {}", language.name())
+            }
         }
     }
 }
@@ -539,11 +558,17 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_has_rust_only() {
+    fn builtin_registry_has_ready_languages() {
         let registry = LanguageRegistry::builtin();
         assert!(registry.is_registered(Language::Rust));
-        assert!(!registry.is_registered(Language::Swift));
-        assert_eq!(registry.len(), 1);
+        assert!(registry.is_registered(Language::Swift));
+        assert!(registry.is_registered(Language::C));
+        assert!(registry.is_registered(Language::Cpp));
+        assert!(registry.is_registered(Language::Python));
+        assert!(registry.is_registered(Language::TypeScript));
+        assert!(registry.is_registered(Language::Tsx));
+        assert!(!registry.is_registered(Language::Blood));
+        assert_eq!(registry.len(), 7);
         let definition = registry.get(Language::Rust).unwrap();
         assert_eq!(definition.language(), Language::Rust);
         assert_eq!(definition.name(), "Rust");
@@ -553,10 +578,21 @@ mod tests {
                 .map(|d| d.language()),
             Some(Language::Rust)
         );
-        assert_eq!(registry.definition_for_path("main.swift"), None);
         assert_eq!(
-            registry.parser(Language::Swift).map(|_| ()),
-            Err(SyntaxError::UnknownLanguage(Language::Swift))
+            registry
+                .definition_for_path("main.swift")
+                .map(|d| d.language()),
+            Some(Language::Swift)
+        );
+        assert_eq!(
+            registry
+                .definition_for_path("app.tsx")
+                .map(|d| d.language()),
+            Some(Language::Tsx)
+        );
+        assert_eq!(
+            registry.parser(Language::Blood).map(|_| ()),
+            Err(SyntaxError::UnknownLanguage(Language::Blood))
         );
     }
 
