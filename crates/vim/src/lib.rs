@@ -8,10 +8,18 @@
 //! * [`operator`] — operators over motions/text objects.
 //! * [`visual`] — visual selections; blockwise selections are the
 //!   per-line ranges the editor maps onto multi-cursor selections.
+//! * [`search`] — `/`/`?` patterns with Vim-regex translation, `n`/`N`,
+//!   `*`/`#`, highlight/incsearch state.
+//! * [`ex`] — `:` command parsing/execution (`:w`, `:q`, `:s///`, …).
+//! * [`state`] — [`state::VimState`], the key-sequence replay engine
+//!   tying the layers together (counts, dot-repeat, macros).
 
+pub mod ex;
 pub mod motion;
 pub mod operator;
 pub mod register;
+pub mod search;
+pub mod state;
 pub mod text;
 pub mod visual;
 

@@ -12,6 +12,8 @@ use kestrel_capi::{
 };
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_git::Repository;
+use kestrel_lsp::completion::{expand_snippet, CompletionSession, TriggerPolicy};
 use kestrel_lsp::{encode_message, FrameDecoder};
 use kestrel_project::{FileTree, ScanOptions};
 use kestrel_render::encode::{
@@ -23,7 +25,7 @@ use kestrel_search::project::{
 };
 use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
 use kestrel_settings::{jsonc, Settings, SettingsStack};
-use kestrel_syntax::{Language, LanguageRegistry, Parser};
+use kestrel_syntax::{ByteEdit, IncrementalSession, Language, LanguageRegistry, Parser};
 use kestrel_tasks::defaults::detect_kinds;
 use kestrel_tasks::spec::{parse_tasks_file, TaskContext, TaskGroup, TaskSpec, TasksFile};
 use kestrel_terminal::Terminal;
@@ -32,11 +34,14 @@ use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use kestrel_vim::operator::{apply_operator_motion, Operator};
+use kestrel_vim::state::VimState;
 use kestrel_vim::visual::{apply_visual_operator, VisualKind, VisualState};
+use lsp_types::CompletionItem;
 use std::ffi::CString;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 /// Synthetic file contents of at least `target` bytes (repeated code lines).
@@ -277,6 +282,19 @@ fn anchor_benches(c: &mut Criterion) {
                 anchors
                     .iter()
                     .map(|anchor| anchor.resolve(&edited))
+                    .sum::<usize>(),
+            )
+        })
+    });
+
+    // Batch counterpart (issue #126): one sweep of the edit log for
+    // all 10k anchors instead of a replay per anchor.
+    c.bench_function("buffer/anchor_resolve_batch_10k_after_1k_edits", |b| {
+        b.iter(|| {
+            black_box(
+                edited
+                    .resolve_anchors(black_box(&anchors))
+                    .iter()
                     .sum::<usize>(),
             )
         })
@@ -841,6 +859,53 @@ fn syntax_benches(c: &mut Criterion) {
             )
         })
     });
+
+    // Incremental reparse + viewport rehighlight after a one-char edit
+    // in a 10k-line file (issue #35 budget: < 1 ms). Setup parses the
+    // file once, prepares the edited source snapshot, and per iteration
+    // clones the session (refcount-cheap: tree and source are shared,
+    // only the small highlight cache copies), applies the edit, runs
+    // the background-shaped job, and commits. The timed section is
+    // apply_edit + run (incremental reparse + ~800-byte viewport
+    // highlight) + commit.
+    {
+        let mut session = IncrementalSession::new(*definition).unwrap();
+        let mut setup_parser = Parser::new(*definition).unwrap();
+        let source_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(source.as_bytes());
+        session
+            .parse_initial(&mut setup_parser, std::sync::Arc::clone(&source_arc), 0)
+            .unwrap();
+        // Replace the 'C' of a mid-file type name with 'x': syntax stays
+        // valid, so the old tree is error-free and the incremental path
+        // (not the #128 full-parse fallback) is measured.
+        let edit_at = source.find("Counter1000").unwrap();
+        let edit = ByteEdit::new(edit_at..edit_at + 1, b"x".to_vec());
+        let new_source: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let viewport = edit_at.saturating_sub(400)..(edit_at + 400).min(source.len());
+        let token = kestrel_syntax::CancellationToken::new();
+        c.bench_function("syntax/incremental_edit_10k_lines", |b| {
+            b.iter_batched(
+                || {
+                    let parser = Parser::new(*definition).unwrap();
+                    let mut session = session.clone();
+                    let job = session.apply_edit(
+                        edit.clone(),
+                        std::sync::Arc::clone(&new_source),
+                        1,
+                        Some(viewport.clone()),
+                    );
+                    (session, parser, job)
+                },
+                |(mut session, mut parser, job)| {
+                    let result = job.run(&mut parser, &highlighter, &token).unwrap();
+                    session.commit(result);
+                    black_box(session.committed_version())
+                },
+                BatchSize::SmallInput,
+            )
+        });
+    }
 }
 
 fn lsp_benches(c: &mut Criterion) {
@@ -871,6 +936,26 @@ fn lsp_benches(c: &mut Criterion) {
             let mut dec = FrameDecoder::new();
             dec.feed(black_box(&framed8)).unwrap_or_default().len()
         })
+    });
+
+    // Completion local re-filter (issue #38): 5,000 server items, query
+    // matches every one (worst case for scoring + sorting), top 100
+    // kept. The acceptance budget is < 2 ms per keystroke.
+    let items: Vec<CompletionItem> = (0..5_000)
+        .map(|i| CompletionItem {
+            label: format!("symbol_{i}"),
+            ..Default::default()
+        })
+        .collect();
+    let session = CompletionSession::from_items(TriggerPolicy::default(), items, false);
+    c.bench_function("lsp/completion_refilter_5k", |b| {
+        b.iter(|| session.refilter(black_box("symb"), black_box(100)).len())
+    });
+
+    // Snippet expansion on a realistic function-signature snippet.
+    let snippet = "fn ${1:name}(${2:args: ${3:&self}}) -> ${4:void} { $0 }";
+    c.bench_function("lsp/snippet_expand", |b| {
+        b.iter(|| expand_snippet(black_box(snippet)).text.len())
     });
 }
 
@@ -916,6 +1001,14 @@ fn vim_benches(c: &mut Criterion) {
                 &mut op_ctx,
                 4,
             )
+        })
+    });
+    c.bench_function("vim/keystroke_to_edit", |b| {
+        // One Normal-mode keystroke-to-edit through the full replay
+        // engine (issue #52/#96 hot path): fresh state, feed "dw".
+        b.iter(|| {
+            let mut s = VimState::new(black_box(&small));
+            s.feed("dw").len()
         })
     });
     c.bench_function("vim/visual_block_delete", |b| {
@@ -1120,6 +1213,43 @@ fn terminal_benches(c: &mut Criterion) {
     group.finish();
 }
 
+fn build_10k_repo() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kestrel-bench-status-10k-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("bench fixture requires the git CLI");
+        assert!(status.success(), "git {args:?} failed in bench setup");
+    };
+
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "kestrel-bench@example.com"]);
+    git(&["config", "user.name", "Kestrel Bench"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    for i in 0..10_000 {
+        let sub = dir.join(format!("dir_{}", i / 100));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(format!("file_{i}.txt")), format!("content {i}\n")).unwrap();
+    }
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "bench seed"]);
+    dir
+}
+
+fn git_benches(c: &mut Criterion) {
+    let dir = build_10k_repo();
+    let repo = Repository::open(&dir).expect("open 10k-file bench repo");
+    c.bench_function("git/status_10k_files", |b| {
+        b.iter(|| black_box(repo.status().unwrap().len()));
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -1142,6 +1272,7 @@ criterion_group!(
     commands_benches,
     capi_benches,
     tasks_benches,
-    terminal_benches
+    terminal_benches,
+    git_benches
 );
 criterion_main!(benches);
