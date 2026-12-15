@@ -144,6 +144,21 @@ watch events) so every behaviour is testable without touching disk. The trait
 uses boxed futures and needs no async runtime; `block_on` drives it from
 synchronous callers.
 
+### Crash recovery (`kestrel-project::recovery`, issue #451)
+
+Unsaved work survives a jetsam/crash/power loss via a swap-style store: the shell
+periodically snapshots each dirty buffer's encoded bytes (`Buffer::to_bytes`) with
+`RecoveryStore::save` — one `<id>.krec` file per buffer (single-line JSON header +
+payload), written through `write_atomic` so an interrupted snapshot never tears the
+previous one. Ids fingerprint the caller's key (target path, or a per-buffer UUID for
+untitled buffers), so re-saves overwrite in place. On launch the shell `list()`s the
+store (corrupt/truncated files are reported by name, never fatal), compares each
+payload against the file on disk, and offers restore for entries that diverge;
+`discard` clears accepted/clean entries and `prune` caps entry count/bytes
+oldest-first. The header parser (`parse_recovery_file`) is total and fuzzed
+(`recovery_parse`): bad JSON, wrong version, id/key mismatch, and length mismatches
+are typed errors, never panics or silent wrong-buffer restores.
+
 ### Project search (`kestrel-search::project`)
 
 The ripgrep-class engine behind project search (issue #20), built on the

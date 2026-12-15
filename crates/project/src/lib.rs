@@ -7,9 +7,12 @@
 //!
 //! The [`fs`] module holds the rooted async filesystem abstraction
 //! ([`fs::Fs`], [`fs::LocalFs`], [`fs::FakeFs`]) shared by local and
-//! remote project code.
+//! remote project code. The [`recovery`] module is the crash-recovery
+//! swap store built on it: durable snapshots of unsaved buffers the
+//! shell lists and restores after a jetsam/crash (issue #451).
 
 pub mod fs;
+pub mod recovery;
 pub mod scan;
 
 pub use scan::{EntryId, EntryKind, FileEntry, FileTree, RescanReport, ScanError, ScanOptions};

@@ -29,6 +29,7 @@ kestrel-commands = { path = "../crates/commands" }
 kestrel-capi = { path = "../crates/capi" }
 kestrel-tasks = { path = "../crates/tasks" }
 kestrel-terminal = { path = "../crates/terminal" }
+kestrel-project = { path = "../crates/project" }
 serde = "1"
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
@@ -64,6 +65,12 @@ path = "fuzz_targets/decode_response.rs"
 [[bin]]
 name = "load"
 path = "fuzz_targets/load.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "recovery_parse"
+path = "fuzz_targets/recovery_parse.rs"
 test = false
 doc = false
 
