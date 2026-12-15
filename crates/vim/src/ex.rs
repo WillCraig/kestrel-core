@@ -13,10 +13,15 @@
 //!
 //! Addresses: `%`, `:n`, `:$`, `:.`, relative `:+n`/`:-n` and chained
 //! offsets (`:2+3`), ranges `a,b`, offsets on either end
-//! (`:.,$s`, `:1,2+1s`), and mark addresses (`'a`, `` `a ``,
+//! (`:.,$s`, `:1,2+1s`), mark addresses (`'a`, `` `a ``,
 //! `'<,'>`, `''`) resolved against [`ExContext::marks`] (an unset
-//! mark reports `E20: Mark not set`). Pattern addresses (`:/pat/`)
-//! are not supported in this layer.
+//! mark reports `E20: Mark not set`), and pattern addresses
+//! (`:/pat/`, `:?pat?`, #421): the next line literally after (resp.
+//! before) the cursor line matching the Vim regex — the cursor
+//! line itself is only reached by wrapping (`wrapscan`), failing
+//! which the search reports `E385`/`E384` (or `E486` after a full
+//! wrap). Pattern addresses honour `ignorecase`/`smartcase` and
+//! set the search pattern, like Vim.
 //!
 //! `:s` details ([`SubFlags`]): `g` all matches per line (default: first
 //! per line), `i` ignore case / `I` case-sensitive (overriding
@@ -59,7 +64,7 @@ use crate::text::*;
 
 /// A line address expression: a base plus a signed offset, e.g. `2+3`,
 /// `$`, `.`, `+1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineExpr {
     /// The base line kind.
     pub base: LineBase,
@@ -68,7 +73,7 @@ pub struct LineExpr {
 }
 
 /// The anchor of a [`LineExpr`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineBase {
     /// Absolute 1-based line number.
     Absolute(u32),
@@ -80,6 +85,17 @@ pub enum LineBase {
     /// equivalent as ex addresses; `'<`/`'>` are the visual marks
     /// and `''` the context mark).
     Mark(char),
+    /// `/pat/` or `?pat?` (#421) — the next line matching `pat`
+    /// strictly after (resp. before) the cursor line, wrapping
+    /// back to the cursor line only when `wrapscan` allows it.
+    /// An empty pattern reuses the last search pattern.
+    Pattern {
+        /// The Vim-regex pattern as typed, with the address
+        /// delimiter already unescaped (`\/` → `/`).
+        pattern: String,
+        /// `?pat?` searches backward; `/pat/` forward.
+        backward: bool,
+    },
 }
 
 impl LineExpr {
@@ -103,6 +119,9 @@ impl LineExpr {
                 .iter()
                 .find(|(name, _)| *name == ch)
                 .map_or(cursor_line.min(last) as i64, |(_, line)| *line as i64),
+            // The legacy resolver has no buffer/search to search
+            // with; pattern-aware callers use `resolve_range_lines`.
+            LineBase::Pattern { .. } => cursor_line.min(last) as i64,
         };
         base.saturating_add(self.offset).clamp(0, last as i64) as usize
     }
@@ -118,7 +137,7 @@ impl LineExpr {
 }
 
 /// An optional ex address range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressRange {
     /// First address.
     pub start: LineExpr,
@@ -147,19 +166,169 @@ impl AddressRange {
     }
 }
 
-/// Resolves `range` against `text`/`cursor` (the marks-aware form
-/// of [`AddressRange::resolve`] used by executors that hold the
-/// buffer, including the VimState `:g`/`:normal` layer).
+/// The buffer's lines without terminators, for pattern addresses.
+fn buffer_lines(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    line_ranges(&chars)
+        .iter()
+        .map(|&(ls, le)| chars[ls..le].iter().collect())
+        .collect()
+}
+
+/// Resolves one pattern address (`/pat/` forward, `?pat?` backward)
+/// to a 0-based line index (Vim 9.1 probed, #421): the first line
+/// *strictly after* (resp. before) the cursor line matching the
+/// pattern — a match on the cursor line itself is only found by
+/// wrapping (`wrapscan`), which may land back on the cursor line.
+/// Honours `ignorecase`/`smartcase` via the search options, and on
+/// success sets the search pattern (and direction), as Vim does.
+/// No match reports `E486` after a full wrap, or `E385`/`E384`
+/// ("Search hit BOTTOM/TOP") when `wrapscan` is off.
+fn pattern_address_line(
+    pattern: &str,
+    backward: bool,
+    cursor_line: usize,
+    lines: &[String],
+    search: &mut SearchState,
+) -> Result<usize, String> {
+    let effective = if pattern.is_empty() {
+        search.pattern().to_string()
+    } else {
+        pattern.to_string()
+    };
+    if effective.is_empty() {
+        return Err("E35: No previous regular expression".into());
+    }
+    let cursor_line = cursor_line.min(lines.len().saturating_sub(1));
+    let (found, wrapscan) = {
+        let options = search.options();
+        let case = case_sensitivity(&effective, &options);
+        let re = compile_with_case(&effective, case)?;
+        let wrapscan = options.wrapscan;
+        let found = if backward {
+            (0..cursor_line)
+                .rev()
+                .find(|&li| re.is_match(&lines[li]))
+                .or_else(|| {
+                    wrapscan
+                        .then(|| {
+                            (cursor_line..lines.len())
+                                .rev()
+                                .find(|&li| re.is_match(&lines[li]))
+                        })
+                        .flatten()
+                })
+        } else {
+            ((cursor_line + 1)..lines.len())
+                .find(|&li| re.is_match(&lines[li]))
+                .or_else(|| {
+                    wrapscan
+                        .then(|| (0..=cursor_line).find(|&li| re.is_match(&lines[li])))
+                        .flatten()
+                })
+        };
+        (found, wrapscan)
+    };
+    match found {
+        Some(li) => {
+            let _ = search.set_pattern(
+                &effective,
+                if backward {
+                    SearchDirection::Backward
+                } else {
+                    SearchDirection::Forward
+                },
+            );
+            Ok(li)
+        }
+        None => Err(if wrapscan {
+            format!("E486: Pattern not found: {effective}")
+        } else if backward {
+            format!("E384: Search hit TOP without match for: {effective}")
+        } else {
+            format!("E385: Search hit BOTTOM without match for: {effective}")
+        }),
+    }
+}
+
+/// Resolves one address expression against the buffer lines,
+/// pattern-aware (see [`pattern_address_line`]). Non-pattern bases
+/// go through the legacy [`LineExpr::resolve`] with the `E20` check.
+fn resolve_expr_aware(
+    expr: &LineExpr,
+    cursor_line: usize,
+    lines: &[String],
+    mark_lines: &[(char, usize)],
+    search: &mut SearchState,
+) -> Result<usize, String> {
+    match &expr.base {
+        LineBase::Pattern { pattern, backward } => {
+            let line = pattern_address_line(pattern, *backward, cursor_line, lines, search)?;
+            let last = lines.len().saturating_sub(1);
+            Ok((line as i64)
+                .saturating_add(expr.offset)
+                .clamp(0, last as i64) as usize)
+        }
+        _ => {
+            if expr.missing_mark(mark_lines).is_some() {
+                return Err("E20: Mark not set".into());
+            }
+            Ok(expr.resolve(cursor_line, lines.len(), mark_lines))
+        }
+    }
+}
+
+/// Resolves a range pattern-aware. Both ends search independently
+/// from the cursor line (Vim-probed: in `:/aa/,/bb/` the second
+/// address does not start from the first address's line). A
+/// pattern-involving range whose end lands above its start reports
+/// `E493: Backwards range given`; purely numeric/mark ranges keep
+/// the legacy end-ordering of [`AddressRange::resolve`].
+fn resolve_range_aware(
+    range: &AddressRange,
+    cursor_line: usize,
+    lines: &[String],
+    mark_lines: &[(char, usize)],
+    search: &mut SearchState,
+) -> Result<(usize, usize), String> {
+    let a = resolve_expr_aware(&range.start, cursor_line, lines, mark_lines, search)?;
+    let b = resolve_expr_aware(&range.end, cursor_line, lines, mark_lines, search)?;
+    let patterned = matches!(range.start.base, LineBase::Pattern { .. })
+        || matches!(range.end.base, LineBase::Pattern { .. });
+    if patterned && b < a {
+        return Err("E493: Backwards range given".into());
+    }
+    Ok((a.min(b), a.max(b)))
+}
+
+/// Resolves `range` against `text`/`cursor` (the marks- and
+/// pattern-aware form of [`AddressRange::resolve`] used by
+/// executors that hold the buffer and search state, including the
+/// VimState `:g`/`:normal` layer).
 pub(crate) fn resolve_range_lines(
     range: &AddressRange,
     text: &str,
     cursor: usize,
     mark_lines: &[(char, usize)],
+    search: &mut SearchState,
 ) -> Result<(usize, usize), String> {
-    let chars: Vec<char> = text.chars().collect();
-    let ranges = line_ranges(&chars);
-    let cursor_line = line_of(&chars, cursor.min(chars.len()));
-    range.resolve(cursor_line, ranges.len(), mark_lines)
+    let lines = buffer_lines(text);
+    let cursor_line = line_of_char(text, cursor);
+    resolve_range_aware(range, cursor_line, &lines, mark_lines, search)
+}
+
+/// Resolves a single address (standalone pattern goto `:/pat/`)
+/// against `text`/`cursor`; see [`resolve_range_lines`].
+pub(crate) fn resolve_line_lines(
+    expr: &LineExpr,
+    text: &str,
+    cursor: usize,
+    mark_lines: &[(char, usize)],
+    search: &mut SearchState,
+) -> Result<usize, String> {
+    let lines = buffer_lines(text);
+    let cursor_line = line_of_char(text, cursor);
+    resolve_expr_aware(expr, cursor_line, &lines, mark_lines, search)
 }
 
 /// `:s` flag set.
@@ -402,7 +571,7 @@ fn parse_address_range(s: &str) -> Result<(Option<AddressRange>, &str), String> 
     }
     Ok((
         Some(AddressRange {
-            start: first,
+            start: first.clone(),
             end: first,
         }),
         rest1,
@@ -429,6 +598,8 @@ fn parse_line_expr(s: &str) -> Result<(Option<LineExpr>, &str), String> {
         }
         Some('$') => (LineBase::Dollar, &s[1..]),
         Some('.') => (LineBase::Dot, &s[1..]),
+        Some('/') => parse_pattern_address(s, false)?,
+        Some('?') => parse_pattern_address(s, true)?,
         Some('+') | Some('-') => (LineBase::Dot, s),
         Some('\'') | Some('`') => {
             let mut it = s[1..].chars();
@@ -462,6 +633,39 @@ fn parse_line_expr(s: &str) -> Result<(Option<LineExpr>, &str), String> {
         }
     }
     Ok((Some(LineExpr { base, offset }), rest))
+}
+
+/// Parses a `/pat/` (forward) or `?pat?` (backward) address starting
+/// at the opening delimiter of `s` (#421). A backslash-escaped
+/// delimiter is a literal character in the pattern (`\/` → `/`);
+/// any other escape sequence passes through untouched for the
+/// regex translator (`\?`, `\\`, `\d`, …). An unterminated address
+/// reports `E16: Invalid address`.
+fn parse_pattern_address(s: &str, backward: bool) -> Result<(LineBase, &str), String> {
+    let delim = if backward { '?' } else { '/' };
+    let mut pattern = String::new();
+    let mut chars = s.char_indices();
+    let _ = chars.next(); // opening delimiter
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some((_, escaped)) if escaped == delim => pattern.push(delim),
+                Some((_, other)) => {
+                    pattern.push('\\');
+                    pattern.push(other);
+                }
+                None => return Err("E16: Invalid address".into()),
+            }
+        } else if ch == delim {
+            return Ok((
+                LineBase::Pattern { pattern, backward },
+                &s[i + ch.len_utf8()..],
+            ));
+        } else {
+            pattern.push(ch);
+        }
+    }
+    Err("E16: Invalid address".into())
 }
 
 fn parse_substitute(range: Option<AddressRange>, args: &str) -> Result<ExCommand, String> {
@@ -763,12 +967,21 @@ pub fn execute_ex(
                     ..ExOutcome::unchanged(text, cursor)
                 }
             } else {
-                let ranges = line_ranges(&chars_all);
-                let cur_line = line_of(&chars_all, cursor);
-                let li = expr.resolve(cur_line, ranges.len(), ctx.marks);
-                ExOutcome {
-                    cursor: first_nonblank(&chars_all, ranges[li]),
-                    ..ExOutcome::unchanged(text, cursor)
+                // Pattern-aware (also sets @/ for pattern
+                // addresses); non-pattern bases resolve exactly
+                // as before.
+                match resolve_line_lines(expr, text, cursor, ctx.marks, search) {
+                    Ok(li) => {
+                        let ranges = line_ranges(&chars_all);
+                        ExOutcome {
+                            cursor: first_nonblank(&chars_all, ranges[li]),
+                            ..ExOutcome::unchanged(text, cursor)
+                        }
+                    }
+                    Err(message) => ExOutcome {
+                        message: Some(message),
+                        ..ExOutcome::unchanged(text, cursor)
+                    },
                 }
             }
         }
@@ -784,7 +997,7 @@ pub fn execute_ex(
             ..ExOutcome::unchanged(text, cursor)
         },
         ExCommand::Delete { range, register } => {
-            execute_delete(text, cursor, *range, *register, ctx)
+            execute_delete(text, cursor, search, range.clone(), *register, ctx)
         }
         ExCommand::Global {
             range,
@@ -792,7 +1005,15 @@ pub fn execute_ex(
             invert,
             cmd,
         } => execute_global(
-            text, cursor, search, *range, pattern, *invert, cmd, ctx, confirm,
+            text,
+            cursor,
+            search,
+            range.clone(),
+            pattern,
+            *invert,
+            cmd,
+            ctx,
+            confirm,
         ),
         ExCommand::Normal { .. } => ExOutcome {
             // Executed by the VimState replay layer (it feeds keys);
@@ -810,7 +1031,7 @@ pub fn execute_ex(
             text,
             cursor,
             search,
-            *range,
+            range.clone(),
             pattern,
             replacement,
             *flags,
@@ -830,6 +1051,7 @@ pub fn execute_ex(
 fn execute_delete(
     text: &str,
     cursor: usize,
+    search: &mut SearchState,
     range: Option<AddressRange>,
     register: Option<RegisterName>,
     ctx: &ExContext<'_>,
@@ -838,7 +1060,7 @@ fn execute_delete(
     let ranges = line_ranges(&chars);
     let cur_line = line_of(&chars, cursor);
     let (first, last) = match range {
-        Some(r) => match r.resolve(cur_line, ranges.len(), ctx.marks) {
+        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
             Ok(pair) => pair,
             Err(e) => {
                 return ExOutcome {
@@ -919,7 +1141,7 @@ fn execute_global(
     let chars0: Vec<char> = text.chars().collect();
     let ranges0 = line_ranges(&chars0);
     let (first, last) = match range {
-        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks) {
+        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
             Ok(pair) => pair,
             Err(e) => {
                 return ExOutcome {
@@ -1087,7 +1309,7 @@ fn execute_substitute(
     let ranges = line_ranges(&chars);
     let cur_line = line_of(&chars, cursor);
     let (first, last) = match range {
-        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks) {
+        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks, search) {
             Ok(pair) => pair,
             Err(e) => {
                 return ExOutcome {
@@ -1331,6 +1553,7 @@ pub fn expand_replacement(groups: &[Option<String>], template: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::SearchOptions;
 
     fn run(text: &str, cmd_line: &str) -> ExOutcome {
         let cmd = parse_ex(cmd_line).unwrap();
@@ -1614,6 +1837,221 @@ mod tests {
         let out = run_marks("one\ntwo", ":'z", &[]);
         assert_eq!(out.message.as_deref(), Some("E20: Mark not set"));
         assert_eq!(out.cursor, 0);
+    }
+
+    /// Runs a command with a chosen cursor/options/preset search
+    /// pattern, returning the outcome and the mutated search state
+    /// (pattern addresses read options and set `@/`).
+    fn run_search(
+        text: &str,
+        cmd_line: &str,
+        cursor: usize,
+        options: SearchOptions,
+        preset: Option<&str>,
+    ) -> (ExOutcome, SearchState) {
+        let cmd = parse_ex(cmd_line).unwrap();
+        let mut search = SearchState::new(options);
+        if let Some(p) = preset {
+            search.set_pattern(p, SearchDirection::Forward).unwrap();
+        }
+        let ctx = ExContext {
+            filename: None,
+            modified: false,
+            last_substitute: None,
+            marks: &[],
+        };
+        let out = execute_ex(text, cursor, &mut search, &cmd, &ctx, &mut |_, _, _| true);
+        (out, search)
+    }
+
+    #[test]
+    fn pattern_addresses_parse() {
+        assert!(matches!(
+            parse_ex(":/bb/s/bb/XX/g").unwrap(),
+            ExCommand::Substitute {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Pattern {
+                            pattern: ref p,
+                            backward: false
+                        },
+                        offset: 0,
+                    },
+                    ..
+                }),
+                ..
+            } if p == "bb"
+        ));
+        assert!(matches!(
+            parse_ex(":?aa?,$s/x/y/").unwrap(),
+            ExCommand::Substitute {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Pattern { backward: true, .. },
+                        ..
+                    },
+                    ..
+                }),
+                ..
+            }
+        ));
+        // Offsets apply after the found line.
+        assert!(matches!(
+            parse_ex(":/bb/+1").unwrap(),
+            ExCommand::GotoLine(LineExpr {
+                base: LineBase::Pattern { .. },
+                offset: 1,
+            })
+        ));
+        // An escaped delimiter is a literal; other escapes pass through.
+        assert!(matches!(
+            parse_ex(":/a\\/b/s/x/y/").unwrap(),
+            ExCommand::Substitute {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Pattern { pattern: ref p, .. },
+                        ..
+                    },
+                    ..
+                }),
+                ..
+            } if p == "a/b"
+        ));
+        assert_eq!(
+            parse_ex(":/bb").err().as_deref(),
+            Some("E16: Invalid address")
+        );
+    }
+
+    #[test]
+    fn pattern_substitute_searches_strictly_below_cursor_line() {
+        // Vim-probed (#421): the cursor line's own match is skipped;
+        // the next matching line below is the address.
+        let text = "aa bb\ncc dd\nbb ee\nff gg";
+        let (out, search) = run_search(text, ":/bb/s/bb/XX/g", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "aa bb\ncc dd\nXX ee\nff gg");
+        assert_eq!(out.substituted, 1);
+        assert_eq!(search.pattern(), "bb");
+        assert_eq!(search.direction(), SearchDirection::Forward);
+    }
+
+    #[test]
+    fn pattern_goto_wraps_back_to_cursor_line() {
+        // Only match is on the cursor line: wrapscan circles back.
+        let text = "aa bb\ncc dd\nee ff";
+        let (out, _) = run_search(text, ":/bb/", 6, SearchOptions::default(), None);
+        assert_eq!(out.cursor, 0);
+    }
+
+    #[test]
+    fn pattern_backward_searches_strictly_above() {
+        let text = "aa bb\ncc dd\nbb ee\nff gg";
+        let (out, search) = run_search(text, ":?bb?", 12, SearchOptions::default(), None);
+        assert_eq!(out.cursor, 0);
+        assert_eq!(search.pattern(), "bb");
+        assert_eq!(search.direction(), SearchDirection::Backward);
+        let (out, _) = run_search(text, ":?bb?,$s/ff/FF/", 12, SearchOptions::default(), None);
+        assert_eq!(out.text, "aa bb\ncc dd\nbb ee\nFF gg");
+    }
+
+    #[test]
+    fn pattern_address_offsets_apply_after_found_line() {
+        let text = "aa bb\ncc dd\nbb ee\nff gg";
+        let (out, _) = run_search(text, ":/bb/+1", 0, SearchOptions::default(), None);
+        assert_eq!(out.cursor, 18);
+        let (out, _) = run_search(text, ":/bb/-1", 0, SearchOptions::default(), None);
+        assert_eq!(out.cursor, 6);
+    }
+
+    #[test]
+    fn pattern_no_match_messages() {
+        let text = "aa bb\ncc dd\nee ff";
+        // wrapscan on: a full circle finds nothing -> E486.
+        let (out, _) = run_search(text, ":/zz/s/a/b/", 0, SearchOptions::default(), None);
+        assert_eq!(out.message.as_deref(), Some("E486: Pattern not found: zz"));
+        assert_eq!(out.text, text);
+        // wrapscan off: hits the buffer edge first.
+        let nowrap = SearchOptions {
+            wrapscan: false,
+            ..SearchOptions::default()
+        };
+        let (out, _) = run_search(text, ":/bb/s/bb/XX/", 0, nowrap, None);
+        assert_eq!(
+            out.message.as_deref(),
+            Some("E385: Search hit BOTTOM without match for: bb")
+        );
+        assert_eq!(out.text, text);
+        let (out, _) = run_search(text, ":?zz?s/a/b/", 0, nowrap, None);
+        assert_eq!(
+            out.message.as_deref(),
+            Some("E384: Search hit TOP without match for: zz")
+        );
+    }
+
+    #[test]
+    fn pattern_addresses_honour_case_options() {
+        let text = "aa bb\ncc dd\nbb ee\nff gg";
+        let insensitive = SearchOptions {
+            ignorecase: true,
+            ..SearchOptions::default()
+        };
+        let (out, _) = run_search(text, ":/BB/s/bb/XX/g", 0, insensitive, None);
+        assert_eq!(out.text, "aa bb\ncc dd\nXX ee\nff gg");
+        // smartcase: an uppercase pattern stays case-sensitive.
+        let smart = SearchOptions {
+            ignorecase: true,
+            smartcase: true,
+            ..SearchOptions::default()
+        };
+        let (out, _) = run_search(text, ":/BB/s/bb/XX/g", 0, smart, None);
+        assert_eq!(out.message.as_deref(), Some("E486: Pattern not found: BB"));
+        assert_eq!(out.text, text);
+    }
+
+    #[test]
+    fn pattern_empty_reuses_last_search_pattern() {
+        let text = "aa bb\ncc dd\nbb ee\nff gg";
+        let (out, _) = run_search(
+            text,
+            "://s/bb/XX/g",
+            0,
+            SearchOptions::default(),
+            Some("bb"),
+        );
+        assert_eq!(out.text, "aa bb\ncc dd\nXX ee\nff gg");
+        let (out, _) = run_search(text, "://", 0, SearchOptions::default(), None);
+        assert_eq!(
+            out.message.as_deref(),
+            Some("E35: No previous regular expression")
+        );
+    }
+
+    #[test]
+    fn pattern_substitute_pattern_overwrites_address_pattern() {
+        // Vim-probed: the address sets @/, then :s sets it again.
+        let text = "aa bb\ncc dd\nbb cc\nff gg";
+        let (out, search) = run_search(text, ":/bb/s/cc/DD/", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "aa bb\ncc dd\nbb DD\nff gg");
+        assert_eq!(search.pattern(), "cc");
+    }
+
+    #[test]
+    fn pattern_backwards_range_errors() {
+        // Vim-probed: E493 (the typed command trails the message in
+        // real Vim; this layer reports the bare form).
+        let text = "aa\nbb\ncc\ndd\nee\nff";
+        let (out, _) = run_search(text, ":/ff/,/bb/s/x/y/", 0, SearchOptions::default(), None);
+        assert_eq!(out.message.as_deref(), Some("E493: Backwards range given"));
+        assert_eq!(out.text, text);
+    }
+
+    #[test]
+    fn pattern_delete_and_regex_pattern() {
+        let text = "aa bb\ncc dd\nbb ee\nff gg";
+        let (out, _) = run_search(text, ":/bb/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "aa bb\ncc dd\nff gg");
+        let (out, _) = run_search(text, ":/b./s/bb/XX/g", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "aa bb\ncc dd\nXX ee\nff gg");
     }
 
     #[test]

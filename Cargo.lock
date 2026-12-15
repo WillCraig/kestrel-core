@@ -2710,6 +2710,7 @@ dependencies = [
  "kestrel-editor",
  "kestrel-git",
  "kestrel-lsp",
+ "kestrel-project",
  "kestrel-remote",
  "kestrel-remote-proto",
  "kestrel-render",
@@ -2783,6 +2784,8 @@ version = "0.1.0"
 dependencies = [
  "ignore",
  "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

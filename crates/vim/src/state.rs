@@ -250,6 +250,14 @@ pub enum VimEffect {
     /// built-in Insert Ctrl keys (`<C-H>`/`<C-W>`/`<C-U>`/`<C-C>`)
     /// never produce this effect.
     UnconsumedKey(Key),
+    /// A completed yank under `set highlightedyank` (#459): the
+    /// shell flashes these char ranges briefly. Only emitted when
+    /// the option is on; ranges are `[start, end)` char offsets in
+    /// the (unchanged) buffer, one per visual segment.
+    YankHighlight {
+        /// Yanked char ranges.
+        ranges: Vec<(usize, usize)>,
+    },
 }
 
 impl From<&ExEffect> for VimEffect {
@@ -1991,11 +1999,17 @@ impl VimState {
         }
     }
 
-    fn resolve_ex_range(&self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
+    fn resolve_ex_range(&mut self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
         match range {
             Some(r) => {
                 let marks = self.mark_lines_vec();
-                crate::ex::resolve_range_lines(&r, &self.text, self.cursor, &marks)
+                crate::ex::resolve_range_lines(
+                    &r,
+                    &self.text,
+                    self.cursor,
+                    &marks,
+                    &mut self.search,
+                )
             }
             None => {
                 let li = line_of_char(&self.text, self.cursor);
@@ -2047,7 +2061,7 @@ impl VimState {
         match cmd {
             ExCommand::Normal { range, keys } => {
                 let keys = keys.clone();
-                match self.resolve_ex_range(*range) {
+                match self.resolve_ex_range(range.clone()) {
                     Ok((first, last)) => {
                         let mut delta: i64 = 0;
                         for li in first..=last {
@@ -2071,7 +2085,7 @@ impl VimState {
                 let inner = inner.clone();
                 let pattern = pattern.clone();
                 let invert = *invert;
-                let range = *range;
+                let range = range.clone();
                 self.run_global_lines(range, &pattern, invert, &inner);
             }
             _ => {}
@@ -4579,14 +4593,16 @@ impl VimState {
         self.clamp_cursor();
     }
 
-    /// Resolves a text object under the `mini-ai` option (#351):
-    /// with the option off, `iq`/`aq` do not exist and `ib`/`ab`
-    /// fall back to the classic paren-only objects. Dot-repeat
-    /// bodies keep the as-typed spec, so replay re-applies the
-    /// gate under whatever the option then is.
+    /// Resolves a text object under the `mini-ai`/`argtextobj`
+    /// options (#351, #462): with `mini-ai` off, `iq`/`aq` do not
+    /// exist and `ib`/`ab` fall back to the classic paren-only
+    /// objects; with `argtextobj` off, `ia`/`aa` do not exist.
+    /// Dot-repeat bodies keep the as-typed spec, so replay
+    /// re-applies the gate under whatever the options then are.
     fn text_object_range(&self, spec: TextObjectSpec, count: usize) -> Option<OpRange> {
         let spec = match spec.kind {
             TextObjectKind::AnyQuote if !self.options.mini_ai => return None,
+            TextObjectKind::Argument if !self.options.argtextobj => return None,
             TextObjectKind::AnyBracket if !self.options.mini_ai => TextObjectSpec {
                 kind: TextObjectKind::Bracket('('),
                 outer: spec.outer,
@@ -4844,6 +4860,14 @@ impl VimState {
         self.sync_goal();
     }
 
+    /// Emits the yank-highlight effect when `set highlightedyank`
+    /// is on (#459); empty ranges are dropped.
+    fn emit_yank_highlight(&mut self, ranges: Vec<(usize, usize)>) {
+        if self.options.highlightedyank && ranges.iter().any(|(s, e)| e > s) {
+            self.effects.push(VimEffect::YankHighlight { ranges });
+        }
+    }
+
     fn execute_operator(
         &mut self,
         op: Operator,
@@ -4882,6 +4906,9 @@ impl VimState {
                 }
             }
             _ => {}
+        }
+        if op == Operator::Yank {
+            self.emit_yank_highlight(vec![(range.start, range.end)]);
         }
         if op.modifies_text() && changed {
             if let Some(pre) = pre {
@@ -5756,6 +5783,10 @@ impl VimState {
             if matches!(op, Operator::Delete | Operator::Change | Operator::Yank) {
                 self.registers.store(register, content, action, large);
             }
+        }
+        if op == Operator::Yank {
+            let ranges: Vec<(usize, usize)> = sel.ranges.iter().map(|r| (r.start, r.end)).collect();
+            self.emit_yank_highlight(ranges);
         }
         if changed && op.modifies_text() {
             self.modified = true;
@@ -7257,6 +7288,28 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, VimEffect::Message(m) if m == "E20: Mark not set")));
+    }
+
+    #[test]
+    fn pattern_address_in_ex_command() {
+        // `:/three/` goes to the next line matching `three` below
+        // the cursor line, first non-blank column (#421).
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":/three/<CR>");
+        assert_eq!(s.cursor(), 8);
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        // A range substitutes on the found line only; the same text
+        // on the cursor line is not part of the range.
+        let mut s = st("two\ntwo\ntwo");
+        s.feed(":/two/s/two/TWO/<CR>");
+        assert_eq!(s.text(), "two\nTWO\ntwo");
+        // No match at all surfaces E486 and changes nothing.
+        let mut s = st("aa\nbb");
+        let fx = s.feed(":/zzz/<CR>");
+        assert_eq!(s.text(), "aa\nbb");
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, VimEffect::Message(m) if m == "E486: Pattern not found: zzz")));
     }
 
     #[test]
