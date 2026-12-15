@@ -17,11 +17,12 @@ use kestrel_commands::{Keystroke, Modifiers};
 use kestrel_vim::{transition, Mode};
 use libfuzzer_sys::fuzz_target;
 
-const MODES: [Mode; 5] = [
+const MODES: [Mode; 6] = [
     Mode::Normal,
     Mode::Insert,
     Mode::Visual,
     Mode::VisualLine,
+    Mode::VisualBlock,
     Mode::Replace,
 ];
 
@@ -111,10 +112,22 @@ fuzz_target!(|data: &[u8]| {
                     "i" | "a" | "o" | "O" | "I" | "A" => Mode::Insert,
                     "v" => Mode::Visual,
                     "V" => Mode::VisualLine,
+                    // Ctrl-V enters visual-block (Vim semantics); the
+                    // engine gained VisualBlock after this table was
+                    // first written (fuzzer found the stale row).
+                    "<C-V>" => Mode::VisualBlock,
                     "R" => Mode::Replace,
                     _ => Mode::Normal,
                 };
                 assert_eq!(next, expected, "normal-mode table for {key:?}");
+            }
+            if *key == "<C-V>" {
+                let expected = match mode {
+                    Mode::Visual => Mode::VisualBlock,
+                    Mode::VisualBlock => Mode::Visual,
+                    _ => next,
+                };
+                assert_eq!(next, expected, "<C-V> row for {mode:?}");
             }
         }
     }
