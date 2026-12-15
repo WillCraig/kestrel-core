@@ -32,9 +32,11 @@
 //!
 //! [`kestrel_vim_feed`] / [`kestrel_vim_feed_at`] /
 //! [`kestrel_vim_poll_at`] write a JSON array of effects:
-//! `{"kind":"write","path":string|null}`,
+//! `{"kind":"write","path":string|null,"range":[first,last]|null}`
+//! (`range` is the 0-based inclusive line range of a ranged write
+//! like `:1,2w`, #645; `null` = whole buffer),
 //! `{"kind":"quit"}`,
-//! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null}`,
+//! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null,"range":[first,last]|null}`,
 //! `{"kind":"edit","path":string|null,"force":bool}`,
 //! `{"kind":"open_file","path":string,"raw":string}` (`gf` on the
 //! file name under the cursor, #531: `path` is resolved against
@@ -296,19 +298,21 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
     serde_json::json!(effects
         .iter()
         .map(|effect| match effect {
-            VimEffect::Write { path } => {
-                serde_json::json!({"kind": "write", "path": path})
+            VimEffect::Write { path, range } => {
+                serde_json::json!({"kind": "write", "path": path, "range": range})
             }
             VimEffect::Quit => serde_json::json!({"kind": "quit"}),
             VimEffect::WriteQuit {
                 only_if_modified,
                 force,
                 path,
+                range,
             } => serde_json::json!({
                 "kind": "write_quit",
                 "only_if_modified": only_if_modified,
                 "force": force,
                 "path": path,
+                "range": range,
             }),
             VimEffect::Edit { path, force } => serde_json::json!({
                 "kind": "edit", "path": path, "force": force,
@@ -1452,6 +1456,39 @@ mod tests {
     }
 
     #[test]
+    fn ranged_write_effect_json_carries_range() {
+        // Issue #645: `:1,2w` must tell the shell WHICH lines to
+        // write; a bare :w carries range:null (whole buffer).
+        let vim = unsafe { kestrel_vim_new(c"a\nb\nc".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            let effects = feed_json(vim, ":2,3w<CR>");
+            assert_eq!(
+                effects,
+                serde_json::json!([{"kind": "write", "path": null, "range": [1, 2]}])
+            );
+            let effects = feed_json(vim, ":1,2wq<CR>");
+            assert_eq!(
+                effects,
+                serde_json::json!([{
+                    "kind": "write_quit",
+                    "only_if_modified": false,
+                    "force": false,
+                    "path": null,
+                    "range": [0, 1],
+                }])
+            );
+            // E481 over the wire: :2noh errors and clears nothing.
+            let effects = feed_json(vim, ":2noh<CR>");
+            assert_eq!(
+                effects,
+                serde_json::json!([{"kind": "message", "text": "E481: No range allowed"}])
+            );
+            let _ = kestrel_vim_close(vim);
+        }
+    }
+
+    #[test]
     fn feed_edits_status_and_effects_round_trip() {
         let vim = unsafe { kestrel_vim_new(c"hello world\nfoo bar".as_ptr()) };
         assert!(!vim.is_null());
@@ -1499,7 +1536,7 @@ mod tests {
             let effects = feed_json(vim, ":w<CR>");
             assert_eq!(
                 effects,
-                serde_json::json!([{"kind": "write", "path": null}])
+                serde_json::json!([{"kind": "write", "path": null, "range": null}])
             );
             assert_eq!(kestrel_vim_mark_saved(vim), KestrelStatus::Ok);
             assert_eq!(status_json(vim)["modified"], false);

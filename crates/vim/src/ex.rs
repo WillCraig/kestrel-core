@@ -167,6 +167,33 @@ impl AddressRange {
     }
 }
 
+/// The haystack pattern matching runs against (issue #644): the
+/// buffer text with each CRLF collapsed to LF, so a trailing `\r`
+/// reads as line ending (a dos file's `$` anchors right after the
+/// last content char) while genuine `\n`s — which patterns may span
+/// via `\n` — stay in place. Line numbering is unaffected (same
+/// `\n` count), so a match's line in the haystack is its line in
+/// the buffer.
+fn pattern_haystack(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// 0-based line index of every match start of `re` in `haystack`,
+/// in order (issue #644). `line_count` clamps a final empty match
+/// at EOF onto the last line.
+fn match_start_lines(re: &regex::Regex, haystack: &str, line_count: usize) -> Vec<usize> {
+    let last = line_count.saturating_sub(1);
+    re.find_iter(haystack)
+        .map(|m| {
+            haystack[..m.start()]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+                .min(last)
+        })
+        .collect()
+}
+
 /// The buffer's lines without terminators, for pattern addresses.
 fn buffer_lines(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
@@ -185,11 +212,16 @@ fn buffer_lines(text: &str) -> Vec<String> {
 /// success sets the search pattern (and direction), as Vim does.
 /// No match reports `E486` after a full wrap, or `E385`/`E384`
 /// ("Search hit BOTTOM/TOP") when `wrapscan` is off.
+///
+/// Matching runs over the whole buffer (issue #644), so patterns
+/// containing `\n` match across lines and resolve to the line the
+/// match starts on; see [`pattern_haystack`].
 fn pattern_address_line(
     pattern: &str,
     backward: bool,
     cursor_line: usize,
-    lines: &[String],
+    text: &str,
+    line_count: usize,
     search: &mut SearchState,
 ) -> Result<usize, String> {
     let effective = if pattern.is_empty() {
@@ -200,31 +232,35 @@ fn pattern_address_line(
     if effective.is_empty() {
         return Err("E35: No previous regular expression".into());
     }
-    let cursor_line = cursor_line.min(lines.len().saturating_sub(1));
+    let cursor_line = cursor_line.min(line_count.saturating_sub(1));
     let (found, wrapscan) = {
         let options = search.options();
         let case = case_sensitivity(&effective, &options);
         let re = compile_with_case(&effective, case)?;
         let wrapscan = options.wrapscan;
+        // Match starts in document order (lines non-decreasing), so
+        // the per-line strictly-after/before scan and its wrap are
+        // `find`/`rfind` over the start lines (issue #644).
+        let starts = match_start_lines(&re, &pattern_haystack(text), line_count);
         let found = if backward {
-            (0..cursor_line)
+            starts
+                .iter()
                 .rev()
-                .find(|&li| re.is_match(&lines[li]))
+                .copied()
+                .find(|&li| li < cursor_line)
                 .or_else(|| {
                     wrapscan
-                        .then(|| {
-                            (cursor_line..lines.len())
-                                .rev()
-                                .find(|&li| re.is_match(&lines[li]))
-                        })
+                        .then(|| starts.iter().rev().copied().find(|&li| li >= cursor_line))
                         .flatten()
                 })
         } else {
-            ((cursor_line + 1)..lines.len())
-                .find(|&li| re.is_match(&lines[li]))
+            starts
+                .iter()
+                .copied()
+                .find(|&li| li > cursor_line)
                 .or_else(|| {
                     wrapscan
-                        .then(|| (0..=cursor_line).find(|&li| re.is_match(&lines[li])))
+                        .then(|| starts.iter().copied().find(|&li| li <= cursor_line))
                         .flatten()
                 })
         };
@@ -277,6 +313,7 @@ fn pattern_address_line(
 fn resolve_expr_aware(
     expr: &LineExpr,
     cursor_line: usize,
+    text: &str,
     lines: &[String],
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
@@ -284,7 +321,8 @@ fn resolve_expr_aware(
 ) -> Result<usize, String> {
     match &expr.base {
         LineBase::Pattern { pattern, backward } => {
-            let line = pattern_address_line(pattern, *backward, cursor_line, lines, search)?;
+            let line =
+                pattern_address_line(pattern, *backward, cursor_line, text, lines.len(), search)?;
             let last = lines.len().saturating_sub(1);
             Ok((line as i64)
                 .saturating_add(expr.offset)
@@ -352,12 +390,29 @@ fn resolve_nonpattern_checked(
 fn resolve_range_aware(
     range: &AddressRange,
     cursor_line: usize,
+    text: &str,
     lines: &[String],
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
 ) -> Result<(usize, usize), String> {
-    let a = resolve_expr_aware(&range.start, cursor_line, lines, mark_lines, search, false)?;
-    let b = resolve_expr_aware(&range.end, cursor_line, lines, mark_lines, search, false)?;
+    let a = resolve_expr_aware(
+        &range.start,
+        cursor_line,
+        text,
+        lines,
+        mark_lines,
+        search,
+        false,
+    )?;
+    let b = resolve_expr_aware(
+        &range.end,
+        cursor_line,
+        text,
+        lines,
+        mark_lines,
+        search,
+        false,
+    )?;
     Ok((a.min(b), a.max(b)))
 }
 
@@ -374,7 +429,7 @@ pub(crate) fn resolve_range_lines(
 ) -> Result<(usize, usize), String> {
     let lines = buffer_lines(text);
     let cursor_line = line_of_char(text, cursor);
-    resolve_range_aware(range, cursor_line, &lines, mark_lines, search)
+    resolve_range_aware(range, cursor_line, text, &lines, mark_lines, search)
 }
 
 /// Resolves a single address (standalone pattern goto `:/pat/`)
@@ -395,6 +450,7 @@ pub(crate) fn resolve_line_lines(
     resolve_expr_aware(
         expr,
         cursor_line,
+        text,
         &lines,
         mark_lines,
         search,
@@ -430,10 +486,13 @@ pub struct SubFlags {
 /// A parsed ex command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
-    /// `:w [file]`, `:write`.
+    /// `:w [file]`, `:write`. An explicit range (`:1,2w`) writes
+    /// only those lines (issue #645); `None` is the whole buffer.
     Write {
         /// Optional path argument.
         path: Option<String>,
+        /// Explicit address range as typed (resolved at execution).
+        range: Option<AddressRange>,
     },
     /// `:q[!]`, `:quit[!]`.
     Quit {
@@ -449,6 +508,9 @@ pub enum ExCommand {
         only_if_modified: bool,
         /// Optional path argument (`:wq file`).
         path: Option<String>,
+        /// Explicit address range as typed (resolved at execution);
+        /// `None` writes the whole buffer (issue #645).
+        range: Option<AddressRange>,
     },
     /// `:e[!] [file]`, `:edit[!]`.
     Edit {
@@ -586,22 +648,37 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
     Ok(match name {
         "w" | "write" => ExCommand::Write {
             path: nonempty(args),
+            range,
         },
-        "q" | "quit" => ExCommand::Quit { force },
+        "q" | "quit" => {
+            // Vim E481 (issue #645): :quit takes no range.
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::Quit { force }
+        }
         "wq" => ExCommand::WriteQuit {
             force,
             only_if_modified: false,
             path: nonempty(args),
+            range,
         },
         "x" => ExCommand::WriteQuit {
             force,
             only_if_modified: true,
             path: nonempty(args),
+            range,
         },
-        "e" | "edit" => ExCommand::Edit {
-            path: nonempty(args),
-            force,
-        },
+        "e" | "edit" => {
+            // Vim E481 (issue #645): :edit takes no range.
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::Edit {
+                path: nonempty(args),
+                force,
+            }
+        }
         // Vim `bd[elete]` truncations (#532, Vim-9.1-probed: `bde`,
         // `bdel`, … all work; bare `b` is `:buffer`, handled
         // elsewhere/unknown here). The leading address range was
@@ -613,7 +690,14 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
             name: nonempty(args),
             force,
         },
-        "noh" | "nohl" | "nohls" | "nohlse" | "nohlsearch" => ExCommand::NoHighlight,
+        "noh" | "nohl" | "nohls" | "nohlse" | "nohlsearch" => {
+            // Vim E481 (issue #645): :noh takes no range — `:2noh`
+            // must error instead of silently clearing highlight.
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::NoHighlight
+        }
         "s" | "substitute" => parse_substitute(range, args)?,
         "d" | "del" | "delete" => parse_delete(range, args)?,
         "m" | "move" => parse_move_copy(range, args, name, true)?,
@@ -1050,9 +1134,14 @@ fn parse_global(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExEffect {
     /// Write the buffer (`:w`); `path` overrides the file name.
+    /// `range` is the resolved 0-based inclusive line range for a
+    /// ranged write (`:1,2w` writes those lines only, issue #645);
+    /// `None` writes the whole buffer.
     Write {
         /// Target path, if `:w file` named one.
         path: Option<String>,
+        /// Resolved line range to write, if one was typed.
+        range: Option<(usize, usize)>,
     },
     /// Quit the buffer/window (`:q`).
     Quit,
@@ -1064,6 +1153,8 @@ pub enum ExEffect {
         force: bool,
         /// Optional `:wq file` path.
         path: Option<String>,
+        /// Resolved line range to write (see [`ExEffect::Write`]).
+        range: Option<(usize, usize)>,
     },
     /// Open/reload a file (`:e`).
     Edit {
@@ -1145,6 +1236,22 @@ impl ExOutcome {
     }
 }
 
+/// Resolves an optional typed range for :w/:wq (issue #645) to the
+/// 0-based inclusive line pair the effect carries; `None` (no range
+/// typed) stays `None` (whole buffer).
+fn resolve_optional_range(
+    range: &Option<AddressRange>,
+    text: &str,
+    cursor: usize,
+    ctx: &ExContext<'_>,
+    search: &mut SearchState,
+) -> Result<Option<(usize, usize)>, String> {
+    match range {
+        Some(r) => resolve_range_lines(r, text, cursor, ctx.marks, search).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Executes a parsed command. `confirm` is consulted per match when
 /// the `c` flag is set: `(match_number, matched_text, replacement) ->
 /// accept`.
@@ -1159,10 +1266,21 @@ pub fn execute_ex(
     let chars_all: Vec<char> = text.chars().collect();
     let cursor = clamp_normal_cursor(&chars_all, cursor);
     match cmd {
-        ExCommand::Write { path } => ExOutcome {
-            effects: vec![ExEffect::Write { path: path.clone() }],
-            ..ExOutcome::unchanged(text, cursor)
-        },
+        ExCommand::Write { path, range } => {
+            match resolve_optional_range(range, text, cursor, ctx, search) {
+                Ok(range) => ExOutcome {
+                    effects: vec![ExEffect::Write {
+                        path: path.clone(),
+                        range,
+                    }],
+                    ..ExOutcome::unchanged(text, cursor)
+                },
+                Err(message) => ExOutcome {
+                    message: Some(message),
+                    ..ExOutcome::unchanged(text, cursor)
+                },
+            }
+        }
         ExCommand::Quit { force } => {
             if ctx.modified && !force {
                 ExOutcome {
@@ -1180,13 +1298,21 @@ pub fn execute_ex(
             force,
             only_if_modified,
             path,
-        } => ExOutcome {
-            effects: vec![ExEffect::WriteQuit {
-                only_if_modified: *only_if_modified,
-                force: *force,
-                path: path.clone(),
-            }],
-            ..ExOutcome::unchanged(text, cursor)
+            range,
+        } => match resolve_optional_range(range, text, cursor, ctx, search) {
+            Ok(range) => ExOutcome {
+                effects: vec![ExEffect::WriteQuit {
+                    only_if_modified: *only_if_modified,
+                    force: *force,
+                    path: path.clone(),
+                    range,
+                }],
+                ..ExOutcome::unchanged(text, cursor)
+            },
+            Err(message) => ExOutcome {
+                message: Some(message),
+                ..ExOutcome::unchanged(text, cursor)
+            },
         },
         ExCommand::BufferDelete { range, name, force } => ExOutcome {
             // The target (buffer number/range/name) is surfaced
@@ -1552,11 +1678,15 @@ fn execute_global(
     // Vim: `:g` sets the search pattern (probed via getreg('/')),
     // after the range has resolved (issue #599).
     let _ = search.set_pattern(&pattern_eff, SearchDirection::Forward);
+    // Candidate lines are the lines a match STARTS on, computed
+    // over the whole buffer so `\n` patterns select their start
+    // line and CRLF lines lose their `\r` for `$` (issue #644).
+    let mut has_match = vec![false; ranges0.len()];
+    for li in match_start_lines(&re, &pattern_haystack(text), ranges0.len()) {
+        has_match[li] = true;
+    }
     let matched: Vec<usize> = (first..=last)
-        .filter(|&li| {
-            let line: String = chars0[ranges0[li].0..ranges0[li].1].iter().collect();
-            re.is_match(&line) != invert
-        })
+        .filter(|&li| has_match[li] != invert)
         .collect();
     if cmd_str.trim().is_empty() {
         // Bare `:g/pat/` prints the selected lines (Vim-probed).
@@ -2003,7 +2133,13 @@ mod tests {
 
     #[test]
     fn parse_common_commands() {
-        assert_eq!(parse_ex("w").unwrap(), ExCommand::Write { path: None });
+        assert_eq!(
+            parse_ex("w").unwrap(),
+            ExCommand::Write {
+                path: None,
+                range: None,
+            }
+        );
         assert!(matches!(
             parse_ex("wq").unwrap(),
             ExCommand::WriteQuit {
@@ -2027,6 +2163,76 @@ mod tests {
         assert!(matches!(parse_ex("no").unwrap(), ExCommand::Unknown { .. }));
         assert!(matches!(parse_ex("2").unwrap(), ExCommand::GotoLine(_)));
         assert!(matches!(parse_ex("$").unwrap(), ExCommand::GotoLine(_)));
+    }
+
+    #[test]
+    fn write_carries_explicit_range() {
+        // Regression (issue #645): `:1,2w file` writes lines 1-2 only
+        // in Vim; the range must survive parsing instead of being
+        // silently dropped (whole-buffer write).
+        match parse_ex("1,2w /tmp/x").unwrap() {
+            ExCommand::Write { path, range } => {
+                assert_eq!(path.as_deref(), Some("/tmp/x"));
+                let range = range.expect("explicit range carried");
+                assert_eq!(range.start.base, LineBase::Absolute(1));
+                assert_eq!(range.end.base, LineBase::Absolute(2));
+            }
+            other => panic!("expected Write, got {other:?}"),
+        }
+        match parse_ex("w").unwrap() {
+            ExCommand::Write { range, .. } => assert_eq!(range, None),
+            other => panic!("expected Write, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ranged_write_effect_carries_resolved_lines() {
+        // The effect handed to the shell carries the resolved
+        // 0-based inclusive line range (None = whole buffer).
+        let out = run("a\nb\nc", ":2,3w /tmp/x");
+        assert_eq!(
+            out.effects,
+            vec![ExEffect::Write {
+                path: Some("/tmp/x".to_string()),
+                range: Some((1, 2)),
+            }]
+        );
+        let out = run("a\nb", ":w");
+        assert_eq!(
+            out.effects,
+            vec![ExEffect::Write {
+                path: None,
+                range: None,
+            }]
+        );
+        // :wq takes the same ranged write (plus quit).
+        let out = run("a\nb\nc", ":1wq");
+        assert_eq!(
+            out.effects,
+            vec![ExEffect::WriteQuit {
+                only_if_modified: false,
+                force: false,
+                path: None,
+                range: Some((0, 0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn no_range_allowed_commands_reject_explicit_range() {
+        // Regression (issue #645): Vim E481 — `:2noh` must not
+        // silently clear highlighting, and :q/:e take no range
+        // either. Bare forms stay valid (covered elsewhere).
+        for cmd in ["2noh", "1,2q", "2e foo.rs", "%noh"] {
+            assert_eq!(
+                parse_ex(cmd).err().as_deref(),
+                Some("E481: No range allowed"),
+                "{cmd}"
+            );
+        }
+        assert!(parse_ex("noh").is_ok());
+        assert!(parse_ex("q").is_ok());
+        assert!(parse_ex("e foo.rs").is_ok());
     }
 
     #[test]
@@ -2656,6 +2862,67 @@ mod tests {
             out.message.as_deref(),
             Some("E384: Search hit TOP without match for: zz")
         );
+    }
+
+    #[test]
+    fn multiline_pattern_address_matches_across_lines() {
+        // Regression (issue #644): a pattern containing \n spans
+        // lines; the address is the line the match STARTS on. Per-line
+        // matching could never find it (no single line contains \n).
+        let text = "l1\nfoo\nbar\nl4";
+        let (out, _) = run_search(text, ":/foo\\nbar/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "l1\nbar\nl4");
+        // Bare goto lands at the match-start line (offset of "foo").
+        let (out, _) = run_search(text, ":/foo\\nbar/", 0, SearchOptions::default(), None);
+        assert_eq!(out.cursor, 3);
+        // Backward finds the same start line from below.
+        let (out, _) = run_search(
+            text,
+            ":?foo\\nbar?",
+            text.len(),
+            SearchOptions::default(),
+            None,
+        );
+        assert_eq!(out.cursor, 3);
+    }
+
+    #[test]
+    fn multiline_global_selects_match_start_lines() {
+        // Regression (issue #644): :g with a \n pattern selects each
+        // line a match starts on (Vim semantics), not lines that
+        // contain the whole pattern.
+        let text = "a foo\nbar x\nmid\nfoo\nbar y";
+        let (out, _) = run_search(text, ":g/foo\\nbar/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "bar x\nmid\nbar y");
+    }
+
+    #[test]
+    fn crlf_pattern_address_dollar_anchor_matches() {
+        // Regression (issue #644): in a CRLF buffer the trailing \r
+        // is line-ending, not content, so $ anchors after "foo x".
+        // Pre-fix the line text was "foo x\r" and /foo x$/ missed.
+        let text = "l1\r\nfoo x\r\nbar\r\nl4";
+        let (out, _) = run_search(text, ":/foo x$/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "l1\r\nbar\r\nl4");
+        // Backward direction honors the same anchor.
+        let (out, _) = run_search(
+            text,
+            ":?foo x$?",
+            text.len(),
+            SearchOptions::default(),
+            None,
+        );
+        assert_eq!(out.cursor, 4);
+    }
+
+    #[test]
+    fn crlf_global_dollar_anchor_matches() {
+        // Regression (issue #644): :g candidates strip the CRLF's \r
+        // the same way, so $-anchored patterns hit dos lines. The
+        // surviving bytes keep their CRLF endings exactly.
+        let text = "foo1\r\nbar\r\nfoo2\r\n";
+        let (out, _) = run_search(text, ":g/foo.$/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "bar\r\n");
     }
 
     #[test]
