@@ -40,6 +40,8 @@
 //! assert_eq!(s.next("one two one two", 12, 1), Some((4, 7)));
 //! ```
 
+use std::sync::{Arc, Mutex};
+
 use regex::Regex;
 
 /// Search behaviour options (Vim defaults unless noted).
@@ -620,6 +622,9 @@ fn push_escaped_literal(out: &mut String, c: char) {
     out.push(c);
 }
 
+/// Cached compiled regex: `(pattern, ignorecase, smartcase, regex)`.
+type CachedRegex = (String, bool, bool, Regex);
+
 /// Last search state: pattern, direction, highlight, history, options.
 #[derive(Debug, Clone)]
 pub struct SearchState {
@@ -628,6 +633,14 @@ pub struct SearchState {
     highlight: bool,
     history: Vec<String>,
     options: SearchOptions,
+    /// Single-entry compiled-regex cache: `(pattern, ignorecase,
+    /// smartcase, regex)`. Repeated polls with the unchanged pattern
+    /// (incsearch preview while typing, hlsearch `all_matches` per
+    /// frame, `n`/`N` repeats, the accept-path double compile) reuse
+    /// it instead of `Regex::new` per call (issue #466). `Arc` so
+    /// `Clone` shares the entry; keyed lookups stay correct when a
+    /// clone's options diverge.
+    cache: Arc<Mutex<Option<CachedRegex>>>,
 }
 
 impl Default for SearchState {
@@ -645,6 +658,7 @@ impl SearchState {
             highlight: false,
             history: Vec::new(),
             options,
+            cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -684,10 +698,30 @@ impl SearchState {
         self.highlight = false;
     }
 
+    /// The compiled regex for `pattern` under the current options,
+    /// served from the single-entry cache when the pattern and case
+    /// flags are unchanged (issue #466). A poisoned cache lock
+    /// degrades to a fresh compile rather than failing the search.
+    fn compiled(&self, pattern: &str) -> Result<Regex, String> {
+        let flags = (self.options.ignorecase, self.options.smartcase);
+        if let Ok(cache) = self.cache.lock() {
+            if let Some((cached_pattern, ic, sc, re)) = cache.as_ref() {
+                if cached_pattern == pattern && (*ic, *sc) == flags {
+                    return Ok(re.clone());
+                }
+            }
+        }
+        let re = compile(pattern, &self.options)?;
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = Some((pattern.to_string(), flags.0, flags.1, re.clone()));
+        }
+        Ok(re)
+    }
+
     /// Records a new search pattern+direction. Compiles it first;
     /// on error the previous state is kept and the error returned.
     pub fn set_pattern(&mut self, pattern: &str, direction: SearchDirection) -> Result<(), String> {
-        compile(pattern, &self.options)?;
+        self.compiled(pattern)?;
         self.pattern = pattern.to_string();
         self.direction = direction;
         self.highlight = true;
@@ -726,7 +760,7 @@ impl SearchState {
         if self.pattern.is_empty() {
             return None;
         }
-        let re = compile(&self.pattern, &self.options).ok()?;
+        let re = self.compiled(&self.pattern).ok()?;
         let mut cur = from;
         let mut found = None;
         for _ in 0..count.clamp(1, 100_000) {
@@ -753,7 +787,7 @@ impl SearchState {
         if pattern.is_empty() {
             return None;
         }
-        let re = compile(pattern, &self.options).ok()?;
+        let re = self.compiled(pattern).ok()?;
         find_once(text, &re, origin, dir, self.options.wrapscan, true)
     }
 
@@ -761,7 +795,7 @@ impl SearchState {
     /// by the regex engine's own iteration; empty matches advance by
     /// one char so this always terminates.
     pub fn all_matches(&self, text: &str) -> Vec<(usize, usize)> {
-        let Ok(re) = compile(&self.pattern, &self.options) else {
+        let Ok(re) = self.compiled(&self.pattern) else {
             return Vec::new();
         };
         // Convert match byte ranges to char ranges with a running
@@ -1141,6 +1175,42 @@ mod tests {
             s.incsearch_match("one two", 0, "(", SearchDirection::Forward),
             None
         );
+    }
+
+    /// Issue #466: the compiled-regex cache must key on the case
+    /// flags too — flipping `ignorecase` with the same pattern has
+    /// to recompile, not serve the stale sensitive regex.
+    #[test]
+    fn compiled_cache_respects_case_option_changes() {
+        let mut s = SearchState::new(SearchOptions {
+            ignorecase: false,
+            smartcase: false,
+            wrapscan: true,
+            hlsearch: true,
+            incsearch: true,
+        });
+        // Sensitive: "ONE" does not match "one" (and caches the regex).
+        assert_eq!(
+            s.incsearch_match("one two", 0, "ONE", SearchDirection::Forward),
+            None
+        );
+        s.set_options(SearchOptions {
+            ignorecase: true,
+            ..SearchOptions::default()
+        });
+        assert_eq!(
+            s.incsearch_match("one two", 0, "ONE", SearchDirection::Forward),
+            Some((0, 3)),
+            "case-flag change recompiles instead of serving the cache"
+        );
+        // And the unchanged-pattern repeat stays correct via the cache.
+        assert_eq!(
+            s.incsearch_match("one two", 0, "ONE", SearchDirection::Forward),
+            Some((0, 3))
+        );
+        s.set_pattern("two", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("one two one two", 0, 1), Some((4, 7)));
+        assert_eq!(s.next("one two one two", 0, 1), Some((4, 7)));
     }
 
     #[test]

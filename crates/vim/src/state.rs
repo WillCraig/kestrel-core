@@ -254,6 +254,14 @@ pub enum VimEffect {
     /// built-in Insert Ctrl keys (`<C-H>`/`<C-W>`/`<C-U>`/`<C-C>`)
     /// never produce this effect.
     UnconsumedKey(Key),
+    /// A completed yank under `set highlightedyank` (#459): the
+    /// shell flashes these char ranges briefly. Only emitted when
+    /// the option is on; ranges are `[start, end)` char offsets in
+    /// the (unchanged) buffer, one per visual segment.
+    YankHighlight {
+        /// Yanked char ranges.
+        ranges: Vec<(usize, usize)>,
+    },
 }
 
 impl From<&ExEffect> for VimEffect {
@@ -465,6 +473,12 @@ const MAX_EXPANSIONS_PER_FEED: usize = 512;
 /// The full Vim replay state over one buffer.
 pub struct VimState {
     text: String,
+    /// Bumped at every text mutation site (issue #410): the bridge
+    /// compares it against the version at its last sync to prove
+    /// "Vim text unchanged" in O(1) instead of copying + comparing
+    /// the whole document per feed. Wrapping arithmetic: equality
+    /// after 2^64 mutations is the only aliasing risk.
+    text_version: u64,
     cursor: usize,
     mode: crate::Mode,
     motion_ctx: MotionContext,
@@ -642,6 +656,7 @@ impl VimState {
     pub fn with_options(text: &str, search_options: SearchOptions) -> Self {
         Self {
             text: text.to_string(),
+            text_version: 0,
             cursor: 0,
             mode: crate::Mode::Normal,
             motion_ctx: MotionContext::default(),
@@ -720,6 +735,25 @@ impl VimState {
         &self.text
     }
 
+    /// Monotonic counter bumped at every text mutation (issue
+    /// #410). Two reads with no mutation in between prove the text
+    /// is byte-identical; a changed text always reads unequal
+    /// (modulo 2^64 wraparound). The bridge uses this to skip the
+    /// whole-document copy/compare on motion-only feeds.
+    pub fn text_version(&self) -> u64 {
+        self.text_version
+    }
+
+    /// Records a text mutation. Called immediately after every
+    /// `self.text` assignment or in-place edit below — a missed
+    /// call makes the bridge's unchanged-text fast path stale, so
+    /// new mutation sites must bump here (the bridge proptest
+    /// catches misses: editor text must equal Vim text after
+    /// every feed).
+    fn bump_text_version(&mut self) {
+        self.text_version = self.text_version.wrapping_add(1);
+    }
+
     /// The cursor char offset.
     pub fn cursor(&self) -> usize {
         self.cursor
@@ -769,6 +803,7 @@ impl VimState {
     pub fn replace_text(&mut self, text: &str, cursor: usize) {
         if text != self.text.as_str() {
             self.modified = true;
+            self.bump_text_version();
         }
         self.text = text.to_string();
         self.cursor = cursor.min(self.text.chars().count());
@@ -903,6 +938,20 @@ impl VimState {
     /// Whether the sneak motion currently owns `s`/`S`.
     pub fn sneak_enabled(&self) -> bool {
         self.sneak_enabled
+    }
+
+    /// Whether `set easymotion` is in force (#460). The option is
+    /// accepted and stored; `<Plug>(easymotion-…)` resolution is
+    /// not gated on it (see `enter_plug`).
+    pub fn easymotion_enabled(&self) -> bool {
+        self.options.easymotion
+    }
+
+    /// Whether a vim-surround operator (`ys`/`ds`/`cs`, #98) is
+    /// currently awaiting its delimiter — easymotion plugs must
+    /// not hijack that pending state (#460).
+    fn pending_operator_surround_active(&self) -> bool {
+        matches!(&self.pending_operator, Some(o) if o.surround.is_some())
     }
     /// The current commentstring value.
     pub fn commentstring(&self) -> &str {
@@ -1334,7 +1383,13 @@ impl VimState {
         }
     }
 
-    fn effective_timeout(&self) -> bool {
+    /// Whether pending mappings currently expire after
+    /// `timeoutlen`: the base `timeout` option, unless an
+    /// `InsertEnter`/`InsertLeave` autocmd override is in force for
+    /// the current mode (the shipped ideavimrc derives exactly
+    /// that switching, #461). The shell reads this rather than the
+    /// base option when driving expiry UI.
+    pub fn effective_timeout(&self) -> bool {
         match self.mode {
             crate::Mode::Insert | crate::Mode::Replace => {
                 self.insert_timeout.unwrap_or(self.options.timeout)
@@ -1456,6 +1511,22 @@ impl VimState {
     }
 
     fn emit_action(&mut self, action_id: &str) {
+        // Move-line actions resolve to the engine's built-in
+        // move-line (#210, issue #457): the editor has no
+        // move-lines command for the shell to fulfil, and a bare
+        // command effect would shadow the built-in `<A-j>`/`<A-k>`
+        // gestures the mapping exists to invoke.
+        match action_id {
+            "MoveLineDown" => {
+                self.do_move_line_key('j');
+                return;
+            }
+            "MoveLineUp" => {
+                self.do_move_line_key('k');
+                return;
+            }
+            _ => {}
+        }
         match action_to_command(action_id) {
             Some(info) if info.stub => {
                 self.effects.push(VimEffect::Message(format!(
@@ -1500,6 +1571,50 @@ impl VimState {
             }
             "CSurround" => {
                 self.pending_surround = Some(SurroundPending::ChangeOld);
+            }
+            // Easymotion entry points (#460): resolve through the
+            // existing pending-sneak / pending-find machinery
+            // (first-match landing, like sneak; the label overlay
+            // is a separate open item). Unlike the surround plugs
+            // these are not gated on `set easymotion`: mapping a
+            // `<Plug>` is itself the opt-in, and the option is
+            // accepted/stored for configs that set it. A pending
+            // surround operator keeps its pending state instead.
+            "(easymotion-s)" => {
+                if self.pending_operator_surround_active() {
+                    self.effects.push(VimEffect::Message(
+                        "Unsupported <Plug> mapping: <Plug>(easymotion-s) during surround".into(),
+                    ));
+                } else {
+                    let op = self.pending_operator.take();
+                    let motion_count = self.count.take();
+                    self.pending_sneak = Some(PendingSneak {
+                        backward: false,
+                        buf: String::new(),
+                        op,
+                        motion_count,
+                    });
+                }
+            }
+            "(easymotion-f)" => {
+                if self.pending_operator_surround_active() {
+                    self.effects.push(VimEffect::Message(
+                        "Unsupported <Plug> mapping: <Plug>(easymotion-f) during surround".into(),
+                    ));
+                } else {
+                    let op = self.pending_operator.take();
+                    let motion_count = self.count.take();
+                    self.pending_find = Some(PendingFind {
+                        kind: FindOf::ToNext,
+                        op,
+                        motion_count,
+                    });
+                }
+            }
+            other if other.starts_with("(easymotion-") => {
+                self.effects.push(VimEffect::Message(format!(
+                    "Unsupported <Plug> mapping: <Plug>{other} (easymotion label jumps are not available yet; use <Plug>(easymotion-s) or f instead)"
+                )));
             }
             other => {
                 self.effects.push(VimEffect::Message(format!(
@@ -1946,6 +2061,7 @@ impl VimState {
         if out.text != pre_text {
             self.push_undo_snapshot(pre_text, pre_cursor);
             self.text = out.text;
+            self.bump_text_version();
             self.modified = true;
         }
         self.cursor = out.cursor;
@@ -2004,11 +2120,17 @@ impl VimState {
         }
     }
 
-    fn resolve_ex_range(&self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
+    fn resolve_ex_range(&mut self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
         match range {
             Some(r) => {
                 let marks = self.mark_lines_vec();
-                crate::ex::resolve_range_lines(&r, &self.text, self.cursor, &marks)
+                crate::ex::resolve_range_lines(
+                    &r,
+                    &self.text,
+                    self.cursor,
+                    &marks,
+                    &mut self.search,
+                )
             }
             None => {
                 let li = line_of_char(&self.text, self.cursor);
@@ -2060,7 +2182,7 @@ impl VimState {
         match cmd {
             ExCommand::Normal { range, keys } => {
                 let keys = keys.clone();
-                match self.resolve_ex_range(*range) {
+                match self.resolve_ex_range(range.clone()) {
                     Ok((first, last)) => {
                         let mut delta: i64 = 0;
                         for li in first..=last {
@@ -2084,7 +2206,7 @@ impl VimState {
                 let inner = inner.clone();
                 let pattern = pattern.clone();
                 let invert = *invert;
-                let range = *range;
+                let range = range.clone();
                 self.run_global_lines(range, &pattern, invert, &inner);
             }
             _ => {}
@@ -2236,6 +2358,7 @@ impl VimState {
         let out = toggle_comment(&self.text, self.cursor, first, last, &cs);
         if out.changed {
             self.text = out.text;
+            self.bump_text_version();
             self.cursor = out.cursor;
             self.modified = true;
             self.push_undo_snapshot_taken(pre);
@@ -2268,6 +2391,7 @@ impl VimState {
         self.mode = crate::Mode::Normal;
         if out.changed {
             self.text = out.text;
+            self.bump_text_version();
             self.modified = true;
             self.push_undo_snapshot_taken(pre);
         }
@@ -2674,6 +2798,7 @@ impl VimState {
         if new_text != self.text {
             self.push_undo();
             self.text = new_text;
+            self.bump_text_version();
             self.modified = true;
             if let Some(body) = dot_body {
                 self.last_change = Some(DotChange {
@@ -2882,6 +3007,7 @@ impl VimState {
                 .next_back()
                 .map_or(0, |(byte, _)| byte);
             self.text.drain(start..end);
+            self.bump_text_version();
             self.cursor -= 1;
         }
         self.note_insert_key(key);
@@ -2912,6 +3038,7 @@ impl VimState {
             let end = byte_of_char(&self.text, self.cursor);
             let begin = byte_of_char(&self.text, start);
             self.text.drain(begin..end);
+            self.bump_text_version();
             self.cursor = start;
         }
         self.note_insert_key(key);
@@ -2941,6 +3068,7 @@ impl VimState {
             let end = byte_of_char(&self.text, self.cursor);
             let begin = byte_of_char(&self.text, start);
             self.text.drain(begin..end);
+            self.bump_text_version();
             self.cursor = start;
         }
         self.note_insert_key(key);
@@ -3015,6 +3143,7 @@ impl VimState {
             } else {
                 self.text.push(c);
             }
+            self.bump_text_version();
             self.cursor += 1;
             self.note_insert_key(key);
             return;
@@ -3023,6 +3152,7 @@ impl VimState {
         // String::insert memmoves the tail — no Vec<char> rebuild.
         let at = byte_of_char(&self.text, self.cursor);
         self.text.insert(at, c);
+        self.bump_text_version();
         self.cursor += 1;
         self.note_insert_key(key);
     }
@@ -3098,6 +3228,9 @@ impl VimState {
                 let extra_len = char_len(&extra);
                 let at = byte_of_char(&self.text, self.cursor);
                 self.text.insert_str(at, &extra);
+                if !extra.is_empty() {
+                    self.bump_text_version();
+                }
                 self.cursor += extra_len;
             }
         }
@@ -3141,10 +3274,12 @@ impl VimState {
                 let pad = " ".repeat(block.column - (le - ls));
                 let at_byte = byte_of_char(&self.text, le);
                 self.text.insert_str(at_byte, &pad);
+                self.bump_text_version();
                 at = ls + block.column;
             }
             let at_byte = byte_of_char(&self.text, at);
             self.text.insert_str(at_byte, &block.typed);
+            self.bump_text_version();
         }
     }
 
@@ -3391,7 +3526,11 @@ impl VimState {
             });
             return;
         }
-        if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() {
+        // Repeat keys off `last_sneak` alone (#460): it is only set
+        // by a completed sneak/easymotion jump (and cleared when
+        // sneak is disabled or a find motion runs), so non-sneak
+        // users see no change.
+        if (c == ';' || c == ',') && self.last_sneak.is_some() {
             let motion_count = self.count.take();
             self.do_sneak_repeat(c == ',', None, motion_count);
             return;
@@ -3494,7 +3633,17 @@ impl VimState {
             }
             'J' => self.do_join(false),
             ':' => {
-                self.pending_ex = Some(String::new());
+                // A typed count becomes the range `.,.+count-1`
+                // (Vim probed: `2:s/...` rewrites the cursor line
+                // and the next one, `2:<CR>` goes to the next line).
+                // Taking the count also stops it leaking into
+                // whatever key follows the ex command.
+                self.register_prefix = None;
+                let prefilled = match self.count.take() {
+                    Some(n) if n > 1 => format!(".,.+{}", n - 1),
+                    _ => String::new(),
+                };
+                self.pending_ex = Some(prefilled);
             }
             '/' => self.begin_search(SearchDirection::Forward),
             '?' => self.begin_search(SearchDirection::Backward),
@@ -3736,9 +3885,7 @@ impl VimState {
                     motion_count: self.count.take(),
                 });
             }
-            Key::Char(c)
-                if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() =>
-            {
+            Key::Char(c) if (c == ';' || c == ',') && self.last_sneak.is_some() => {
                 let op = self.pending_operator.take();
                 let motion_count = self.count.take();
                 self.do_sneak_repeat(c == ',', op, motion_count);
@@ -4043,7 +4190,7 @@ impl VimState {
                     motion_count: self.count.take(),
                 });
             }
-            ';' | ',' if self.sneak_enabled && self.last_sneak.is_some() => {
+            ';' | ',' if self.last_sneak.is_some() => {
                 let motion_count = self.count.take();
                 self.do_sneak_repeat(c == ',', None, motion_count);
             }
@@ -4217,6 +4364,7 @@ impl VimState {
         let (_, register) = self.take_register();
         let out = apply_visual_operator(&self.text, &sel, Operator::Delete, self.shiftwidth);
         self.text = out.text;
+        self.bump_text_version();
         self.cursor = out.cursor;
         if out.changed {
             self.modified = true;
@@ -4568,14 +4716,16 @@ impl VimState {
         self.clamp_cursor();
     }
 
-    /// Resolves a text object under the `mini-ai` option (#351):
-    /// with the option off, `iq`/`aq` do not exist and `ib`/`ab`
-    /// fall back to the classic paren-only objects. Dot-repeat
-    /// bodies keep the as-typed spec, so replay re-applies the
-    /// gate under whatever the option then is.
+    /// Resolves a text object under the `mini-ai`/`argtextobj`
+    /// options (#351, #462): with `mini-ai` off, `iq`/`aq` do not
+    /// exist and `ib`/`ab` fall back to the classic paren-only
+    /// objects; with `argtextobj` off, `ia`/`aa` do not exist.
+    /// Dot-repeat bodies keep the as-typed spec, so replay
+    /// re-applies the gate under whatever the options then are.
     fn text_object_range(&self, spec: TextObjectSpec, count: usize) -> Option<OpRange> {
         let spec = match spec.kind {
             TextObjectKind::AnyQuote if !self.options.mini_ai => return None,
+            TextObjectKind::Argument if !self.options.argtextobj => return None,
             TextObjectKind::AnyBracket if !self.options.mini_ai => TextObjectSpec {
                 kind: TextObjectKind::Bracket('('),
                 outer: spec.outer,
@@ -4740,6 +4890,7 @@ impl VimState {
         let changed = new_text != self.text;
         let pre = (self.text.clone(), self.cursor);
         self.text = new_text;
+        self.bump_text_version();
         self.cursor = new_cursor;
         if changed {
             self.modified = true;
@@ -4793,6 +4944,7 @@ impl VimState {
         self.mode = crate::Mode::Normal;
         if new_text != pre.0 {
             self.text = new_text;
+            self.bump_text_version();
             self.cursor = new_cursor;
             self.modified = true;
             self.push_undo_snapshot_taken(pre);
@@ -4831,6 +4983,14 @@ impl VimState {
         self.sync_goal();
     }
 
+    /// Emits the yank-highlight effect when `set highlightedyank`
+    /// is on (#459); empty ranges are dropped.
+    fn emit_yank_highlight(&mut self, ranges: Vec<(usize, usize)>) {
+        if self.options.highlightedyank && ranges.iter().any(|(s, e)| e > s) {
+            self.effects.push(VimEffect::YankHighlight { ranges });
+        }
+    }
+
     fn execute_operator(
         &mut self,
         op: Operator,
@@ -4850,6 +5010,9 @@ impl VimState {
         // sets it unconditionally (empty ranges included), exactly
         // like the old `out.changed || out.text != self.text` test.
         let changed = out.changed;
+        if changed {
+            self.bump_text_version();
+        }
         self.cursor = out.cursor;
         if op.modifies_text() && changed {
             self.modified = true;
@@ -4866,6 +5029,9 @@ impl VimState {
                 }
             }
             _ => {}
+        }
+        if op == Operator::Yank {
+            self.emit_yank_highlight(vec![(range.start, range.end)]);
         }
         if op.modifies_text() && changed {
             if let Some(pre) = pre {
@@ -5067,6 +5233,7 @@ impl VimState {
         if changed {
             self.push_undo();
             self.text.replace_range(bs..be, &mapped_text);
+            self.bump_text_version();
             self.modified = true;
             self.cursor = self
                 .cursor
@@ -5100,6 +5267,7 @@ impl VimState {
         let be = byte_of_char(&self.text, end);
         let replacement: String = std::iter::repeat_n(c, count).collect();
         self.text.replace_range(bs..be, &replacement);
+        self.bump_text_version();
         self.modified = true;
         // Cursor lands on the last replaced char.
         self.cursor = end - 1;
@@ -5223,6 +5391,7 @@ impl VimState {
         }
         self.push_undo();
         self.text = lines.join("\n");
+        self.bump_text_version();
         let new_cursor_line = map_line(cursor_lc.0);
         if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
             // Insert cursors may sit one past the last char.
@@ -5299,6 +5468,7 @@ impl VimState {
         out.extend_from_slice(&joined);
         out.extend_from_slice(&chars[delete_end..]);
         self.text = out.iter().collect();
+        self.bump_text_version();
         self.modified = true;
         self.cursor = start + joined_cursor;
         self.clamp_cursor();
@@ -5320,6 +5490,7 @@ impl VimState {
         self.push_undo();
         let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, count);
         self.text = text;
+        self.bump_text_version();
         self.cursor = cursor;
         self.modified = true;
         // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
@@ -5347,12 +5518,14 @@ impl VimState {
         // Delete selection (char/line/block), then put at its start.
         let out = apply_visual_operator(&self.text, &sel, Operator::Delete, self.shiftwidth);
         self.text = out.text;
+        self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = self.registers.get(register) {
             let after = matches!(content.kind, crate::register::RegisterKind::Charwise)
                 && matches!(sel.kind, VisualKind::Char);
             let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, 1);
             self.text = text;
+            self.bump_text_version();
             self.cursor = cursor;
         }
         self.registers
@@ -5367,6 +5540,7 @@ impl VimState {
         if let Some((text, cursor)) = self.undo_stack.pop_back() {
             self.redo_stack.push_back((self.text.clone(), self.cursor));
             self.text = text;
+            self.bump_text_version();
             self.cursor = cursor;
             self.modified = true;
             self.sync_goal();
@@ -5378,6 +5552,7 @@ impl VimState {
         if let Some((text, cursor)) = self.redo_stack.pop_back() {
             self.undo_stack.push_back((self.text.clone(), self.cursor));
             self.text = text;
+            self.bump_text_version();
             self.cursor = cursor;
             self.modified = true;
             self.sync_goal();
@@ -5725,6 +5900,7 @@ impl VimState {
         let out = apply_visual_operator(&self.text, &sel, op, self.shiftwidth);
         let changed = out.changed || out.text != self.text;
         self.text = out.text;
+        self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = out.content.clone() {
             let action = match op {
@@ -5738,6 +5914,10 @@ impl VimState {
             if matches!(op, Operator::Delete | Operator::Change | Operator::Yank) {
                 self.registers.store(register, content, action, large);
             }
+        }
+        if op == Operator::Yank {
+            let ranges: Vec<(usize, usize)> = sel.ranges.iter().map(|r| (r.start, r.end)).collect();
+            self.emit_yank_highlight(ranges);
         }
         if changed && op.modifies_text() {
             self.modified = true;
@@ -5866,6 +6046,7 @@ impl VimState {
                     out.insert(le + 1 + i, *ch);
                 }
                 self.text = out.iter().collect();
+                self.bump_text_version();
                 self.cursor = le + 1 + indent.len();
                 (self.cursor, ())
             }
@@ -5882,6 +6063,7 @@ impl VimState {
                 }
                 out.insert(ls + indent.len(), '\n');
                 self.text = out.iter().collect();
+                self.bump_text_version();
                 self.cursor = ls + indent.len();
                 (self.cursor, ())
             }
@@ -6446,6 +6628,39 @@ mod tests {
             s.registers().get(RegisterName::Numbered(1)).unwrap().text,
             "one"
         );
+    }
+
+    #[test]
+    fn typed_count_before_colon_becomes_range() {
+        // The cmdline is prefilled with `.,.+count-1` (#420, probed
+        // in Vim); a count of 1 prefills nothing (cursor line only).
+        let mut s = st("aa\nbb\nbb\nbb");
+        s.feed("2:");
+        assert_eq!(s.pending_ex.as_deref(), Some(".,.+1"));
+        s.feed("<Esc>");
+        s.feed("1:");
+        assert_eq!(s.pending_ex.as_deref(), Some(""));
+        s.feed("<Esc>");
+        // `:s` rewrites the cursor line and the next one only
+        // (line 1 is `aa`, so only line 2's `bb` changes).
+        s.feed("2:s/bb/XX/<CR>");
+        assert_eq!(s.text(), "aa\nXX\nbb\nbb");
+        // (The same prefill drives `:d`/`:normal`/`:g` ranges once
+        // those commands land — #437, still open.)
+        // Bare `2:<CR>` goes to the next line (range's last line).
+        let mut s = st("aa\nbb\ncc");
+        s.feed("2:<CR>");
+        assert_eq!(line_of_char(s.text(), s.cursor()), 1);
+        // The count does not leak into the next key after the ex
+        // command (or after Esc from the cmdline): `j` moves once.
+        let mut s = st("aa\nbb\ncc\ndd");
+        s.feed("2:s/aa/AA/<CR>");
+        let before = line_of_char(s.text(), s.cursor());
+        s.feed("j");
+        assert_eq!(line_of_char(s.text(), s.cursor()), before + 1);
+        let mut s = st("aa\nbb\ncc\ndd");
+        s.feed("2:<Esc>j");
+        assert_eq!(line_of_char(s.text(), s.cursor()), 1);
     }
 
     #[test]
@@ -7252,6 +7467,28 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, VimEffect::Message(m) if m == "E20: Mark not set")));
+    }
+
+    #[test]
+    fn pattern_address_in_ex_command() {
+        // `:/three/` goes to the next line matching `three` below
+        // the cursor line, first non-blank column (#421).
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":/three/<CR>");
+        assert_eq!(s.cursor(), 8);
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        // A range substitutes on the found line only; the same text
+        // on the cursor line is not part of the range.
+        let mut s = st("two\ntwo\ntwo");
+        s.feed(":/two/s/two/TWO/<CR>");
+        assert_eq!(s.text(), "two\nTWO\ntwo");
+        // No match at all surfaces E486 and changes nothing.
+        let mut s = st("aa\nbb");
+        let fx = s.feed(":/zzz/<CR>");
+        assert_eq!(s.text(), "aa\nbb");
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, VimEffect::Message(m) if m == "E486: Pattern not found: zzz")));
     }
 
     #[test]

@@ -5,6 +5,9 @@
 //! list): one `handle` edit is one undo-tree transaction, and one
 //! `frame` call lays out only the visible rows.
 
+/// Dirty tracking + external-change classification (issue #450).
+pub mod dirty;
+
 pub mod movement;
 
 /// Branching undo tree with transaction grouping and selection restore.
@@ -19,6 +22,7 @@ pub mod frame;
 /// The editor view: `Editor::handle(command)` and `Editor::frame(viewport)`.
 pub mod view;
 
+pub use dirty::{ExternalChange, SavedFingerprint};
 pub use edit::{
     backspace, delete_forward, insert_newline, insert_newline_with_hook, insert_text, paste,
     replace_range, Edit, EditError, EditOutcome, NewlineContext, Transaction,

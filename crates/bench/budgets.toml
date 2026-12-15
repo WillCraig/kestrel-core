@@ -244,6 +244,10 @@ name = "buffer/load_100k_lines"
 max_ns_per_iter = 50_000_000 # measured ~4.41 ms
 
 [[bench]]
+name = "buffer/to_bytes_utf16_1mb"
+max_ns_per_iter = 6_000_000 # measured ~1.17 ms after buffered encode (issue #454; was ~1.81 ms with one write_all per char on the same VM)
+
+[[bench]]
 name = "search/fuzzy_10k_paths"
 max_ns_per_iter = 10_000_000 # measured ~1.11 ms originally; ~1.33ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~1.70ms)
 
@@ -675,6 +679,15 @@ name = "vim/feed_ds"
 max_ns_per_iter = 50000
 frame_path = true
 
+# Issue #466: 16 repeated incsearch preview polls with the same
+# pattern reuse the compiled-regex cache (no Regex::new per poll).
+# Measured 2026-12-15 (criterion --quick, cloud VM): ~10.7µs.
+
+[[bench]]
+name = "vim/search_preview_repeated"
+max_ns_per_iter = 50000
+frame_path = true
+
 [[bench]]
 name = "remote/stream_output_1mib"
 max_ns_per_iter = 6000000
@@ -752,10 +765,12 @@ frame_path = true
 # Highlighted editing at 5 MB (#407; criterion --quick, cloud VM,
 # 160k-line Java fixture): install + first frame pays the one full
 # parse (~528 ms measured; ~1.6 s extrapolated pre-fix), a
-# highlighted keystroke pays one incremental reparse + viewport-only
-# highlight (~144 ms measured; ~1.25 s extrapolated pre-fix).
-# Budgets are regression gates at ~4x measured; getting the reparse
-# off the frame thread entirely is #411.
+# highlighted keystroke paid one incremental reparse + viewport-only
+# highlight synchronously (~144 ms measured; ~1.25 s extrapolated
+# pre-fix). Since #411 the reparse runs on a background job behind
+# the frame poll: the highlighted insert + frame above measures
+# ~1.9 ms (frame-path cost only; the reparse lands a few frames
+# later). Budgets are regression gates at ~4x measured.
 [[bench]]
 name = "e2e/capi_highlight_first_frame_5mb/install_and_frame"
 max_ns_per_iter = 2_500_000_000
@@ -763,7 +778,7 @@ frame_path = true
 
 [[bench]]
 name = "e2e/capi_highlighted_insert_frame_5mb"
-max_ns_per_iter = 600_000_000
+max_ns_per_iter = 8_000_000 # measured ~1.9ms after #411 (was ~144ms synchronous in #407, ~820ms whole-document pre-#407); ~4x headroom
 frame_path = true
 
 # Vim search at 100k lines (~3.8 MB sample_text) and through the C API
@@ -791,4 +806,18 @@ max_ns_per_iter = 8_000_000 # measured ~1.3ms (cursor char located by nth scan)
 [[bench]]
 name = "e2e/capi_vim_search_5mb"
 max_ns_per_iter = 20_000_000 # measured ~4.5ms alternating gg / /compute_<last><CR> + frame
+frame_path = true
+
+# Issue #410: motion-only Vim feeds (alternating G/gg) + frame on a
+# ~5MB fixture must not copy the document. Measured 1.23ms after
+# the fix (feed was 2.27ms, feed_at 6.78ms, before); the remainder
+# is motion computation + frame. Thread bar <4ms.
+[[bench]]
+name = "e2e/capi_vim_motion_5mb"
+max_ns_per_iter = 4_000_000
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_vim_motion_at_5mb"
+max_ns_per_iter = 4_000_000
 frame_path = true

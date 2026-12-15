@@ -70,7 +70,11 @@
 //! `clipboard=unnamedplus` to the shell pasteboard (#350).
 //! Cursor/visual selections are readable through the ordinary
 //! selection exports. While Vim is enabled, undo goes through Vim
-//! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
+//! (`u`) — including [`KestrelCommand::Undo`] / `Redo` via
+//! `kestrel_editor_handle_command`, which route to the bridge as
+//! `u` / `<C-r>` so the Vim undo/redo stacks are never discarded by
+//! an editor-tree undo + reseed (issue #467); see
+//! `kestrel-vim::bridge` for the reconciliation rules.
 //!
 //! # Files (bytes, issue #342)
 //!
@@ -86,6 +90,29 @@
 //! truncates at the first interior NUL and cannot represent a BOM
 //! apart from the text.
 //!
+//! # Dirty tracking + external changes (issue #450)
+//!
+//! [`kestrel_editor_is_dirty`] reports whether the buffer differs
+//! from the saved state (edits dirty it; saving, undo-to-saved and
+//! reseed clean it), [`kestrel_editor_mark_saved`] records the saved
+//! state after the shell writes [`kestrel_editor_save_bytes`] output
+//! itself, and [`kestrel_editor_check_external`] classifies the
+//! on-disk bytes against both (null `disk_bytes` = file deleted) so
+//! the shell can reload safely, save plainly, or prompt on conflict.
+//! Comparison is over serialized bytes — encoding/BOM agnostic.
+//!
+//! # Atomic save + load info (issue #452)
+//!
+//! [`kestrel_editor_save_to_path`] writes `Buffer::to_bytes` through
+//! `LocalFs::write_atomic` (temp + fsync + rename, permissions
+//! preserved) and marks the editor saved, so a crash cannot tear the
+//! user's file the way a shell-side non-atomic write could; failures
+//! report [`KestrelStatus::IoError`] and leave the dirty state alone.
+//! [`kestrel_editor_load_info`] exports the load metadata as JSON
+//! (encoding, BOM, replacement count, low-confidence flag, line
+//! endings, source size, large-file flag) so the shell can warn
+//! before a save bakes in lossy decoding.
+//!
 //! # Syntax highlighting (issue #329)
 //!
 //! [`kestrel_editor_set_language`] installs tree-sitter highlighting
@@ -94,15 +121,41 @@
 //! core keeps an incremental parse session: the first
 //! [`kestrel_frame`] after install parses once and colours that
 //! frame's viewport (plus a margin), further edits reparse
-//! incrementally on the next frame, and scrolls re-highlight the
-//! new viewport from the cached tree (issue #407) — colours track
-//! typing without the shell driving a background highlighter, and
-//! no keystroke pays a whole-document highlight.
+//! incrementally on a background job (issue #411) — frames never
+//! wait for the reparse and meanwhile serve the last installed
+//! spans with the edited region invalidated — and scrolls
+//! re-highlight the new viewport from the cached tree (issue
+//! #407), so no keystroke pays a whole-document highlight or any
+//! reparse at all.
 //! [`kestrel_editor_set_highlights`] is the manual counterpart: the
 //! shell installs precomputed byte-range spans with packed
 //! `0xRRGGBBAA` colours (empty/reversed/stale spans are dropped in
 //! core), which replaces language highlighting until the next
-//! [`kestrel_editor_set_language`] call.
+//! [`kestrel_editor_set_language`] call. That export also clears to
+//! plain text (issue #469) for an explicit no-language designator
+//! (`""`, `"none"`, `"text"`, …) or a path/dotted file designator
+//! with no grammar such as `"inputs/day15.txt"`, so the shell can
+//! call it unconditionally on open-file; bare unknown names still
+//! report `InvalidArgument` with prior highlights untouched.
+//!
+//! # Find and replace in-file (issue #468)
+//!
+//! [`kestrel_editor_find_next`] / [`kestrel_editor_find_prev`] search
+//! from the primary selection and move it onto the match, reporting
+//! the match as a UTF-16 range; [`kestrel_editor_find_count`] counts
+//! matches without moving anything; [`kestrel_editor_replace_next`]
+//! and [`kestrel_editor_replace_all`] replace through the editor's
+//! own transaction recording, so a replace is one undo step (undo
+//! restores the pre-replace text and selections) and queues a
+//! buffer-changed event exactly when the text changed.
+//! [`KestrelFindOptions`] carries the case / whole-word / regex
+//! flags (nonzero is true); with regex on, replacement text expands
+//! captures (`$1`, `${name}`, `$$`). An empty pattern or a regex
+//! that does not compile reports
+//! [`KestrelStatus::InvalidPattern`] and changes nothing. These
+//! exports work whether or not Vim mode is enabled; with Vim on,
+//! the next feed reconciles the bridge from the editor (see the
+//! Vim section above), so the shell may drive either search.
 //!
 //! # Example
 //!
@@ -138,16 +191,18 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kestrel_buffer::{Buffer, Point};
+use kestrel_buffer::{Buffer, Encoding, LineEnding, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{
-    Editor, EditorCommand, HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
+    Editor, EditorCommand, ExternalChange, FindError, FindOptions,
+    HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
 };
+use kestrel_project::fs::{block_on, Fs, LocalFs};
 use kestrel_remote_proto::{Response, Stream};
 use kestrel_syntax::indent::IndentOptions;
 use kestrel_syntax::{
     ByteEdit, CancellationToken, CommitOutcome, IncrementalSession, Language, LanguageRegistry,
-    Parser,
+    Parser, ReparseJob, ReparseResult,
 };
 use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
@@ -171,6 +226,24 @@ pub const MAX_PENDING_EVENTS: usize = 1024;
 /// calls on another handle.
 pub struct KestrelEditor {
     inner: EditorState,
+}
+
+/// A background reparse job in flight off the frame thread
+/// (issue #411): the worker thread owns its job's tree/source
+/// clones, and dropping this struct (editor close, reseed,
+/// language/manual switch) cancels the token so a still-running
+/// parse aborts at its next progress poll instead of leaking.
+struct SyntaxInflight {
+    // `Option` so the poll path can take the handle out for
+    // joining without moving out of a `Drop` type.
+    handle: Option<std::thread::JoinHandle<Option<ReparseResult>>>,
+    token: CancellationToken,
+}
+
+impl Drop for SyntaxInflight {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
 }
 
 struct EditorState {
@@ -205,6 +278,22 @@ struct EditorState {
     /// Logical lines the currently installed spans cover (the last
     /// refreshed viewport ± margin, issue #407).
     syntax_covered_lines: Range<usize>,
+    /// Background reparse currently running off the frame thread,
+    /// and the latest issued job waiting behind it (coalescing:
+    /// a newer issue replaces the stash, issue #411).
+    syntax_inflight: Option<SyntaxInflight>,
+    syntax_stashed: Option<ReparseJob>,
+    /// Source/version of the newest edit issued into the session
+    /// (the diff base for the next `apply_edit`); `None` mirrors
+    /// the committed `syntax_source`/`syntax_version`.
+    syntax_head_source: Option<Arc<[u8]>>,
+    syntax_head_version: Option<u64>,
+    /// Buffer version whose coordinates the session highlight
+    /// cache currently holds (set when spans are served straight
+    /// after an `apply_edit` invalidated/shifted the cache,
+    /// cleared by any commit); serving cache spans is only sound
+    /// while it matches the buffer version.
+    syntax_cache_version: Option<u64>,
     /// Buffer text changed since `syntax_language` highlights were
     /// computed (or they never were); the next frame refreshes them.
     highlights_dirty: bool,
@@ -366,6 +455,65 @@ impl KestrelCommand {
     }
 }
 
+/// How the file on disk relates to the editor's saved state and live
+/// buffer (issue #450), written by [`kestrel_editor_check_external`].
+/// Discriminants are stable ABI (append-only, like [`KestrelStatus`]).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KestrelExternalChange {
+    /// Disk bytes and buffer agree with the saved state (or both
+    /// changed independently to identical content): nothing to do.
+    Unchanged = 0,
+    /// Only the disk changed since the save: reloading is safe.
+    ExternalOnly = 1,
+    /// Only the buffer changed since the save: a plain save suffices.
+    LocalOnly = 2,
+    /// Both sides changed to different contents: prompt the user.
+    Conflict = 3,
+    /// The file no longer exists on disk.
+    Deleted = 4,
+}
+
+impl KestrelExternalChange {
+    /// All variants, in discriminant order.
+    pub const ALL: [Self; 5] = [
+        Self::Unchanged,
+        Self::ExternalOnly,
+        Self::LocalOnly,
+        Self::Conflict,
+        Self::Deleted,
+    ];
+
+    /// The stable integer code crossing the C boundary.
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Maps an integer code back to a change kind, or `None` for
+    /// unknown codes (e.g. from a newer shell than the core).
+    pub fn from_i32(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Unchanged,
+            1 => Self::ExternalOnly,
+            2 => Self::LocalOnly,
+            3 => Self::Conflict,
+            4 => Self::Deleted,
+            _ => return None,
+        })
+    }
+
+    /// The core classification this ABI code mirrors.
+    fn from_core(change: ExternalChange) -> Self {
+        match change {
+            ExternalChange::Unchanged => Self::Unchanged,
+            ExternalChange::ExternalOnly => Self::ExternalOnly,
+            ExternalChange::LocalOnly => Self::LocalOnly,
+            ExternalChange::Conflict => Self::Conflict,
+            ExternalChange::Deleted => Self::Deleted,
+        }
+    }
+}
+
 /// Kinds of [`KestrelEvent`]. Discriminants are stable ABI (append-only).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -478,6 +626,28 @@ pub struct KestrelHighlightSpan {
     pub end_byte: usize,
     /// Fill colour packed `0xRRGGBBAA`.
     pub rgba: u32,
+}
+
+/// Options for the in-file find/replace exports (issue #468),
+/// mirroring `kestrel_editor::FindOptions`. Every flag is an `i32`
+/// where nonzero means true and zero means false (the C `bool`
+/// convention would also work; `i32` matches the other flag
+/// parameters in this ABI, e.g. `kestrel_editor_set_vim_enabled`).
+/// Zero-initialising the struct therefore gives case-insensitive,
+/// substring, literal search — set `case_sensitive` explicitly for
+/// the usual exact-case Cmd-F default.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KestrelFindOptions {
+    /// Match letter case exactly when nonzero.
+    pub case_sensitive: i32,
+    /// Only accept matches whose neighbouring chars are not word
+    /// chars (alphanumeric or `_`), or that touch a buffer edge.
+    pub whole_word: i32,
+    /// Treat the pattern as a regular expression when nonzero, as a
+    /// literal string when zero. For regexes, replacement text
+    /// expands captures (`$1`, `${name}`, `$$`).
+    pub regex: i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -864,6 +1034,29 @@ fn supported_highlight_language(input: &str) -> Option<Language> {
     Some(language)
 }
 
+/// Whether `input` explicitly designates no language (issue #469):
+/// empty/whitespace-only, or a plain-text token (`none`, `text`,
+/// `plain-text` and its `plaintext`/`plain_text` spellings, `txt`),
+/// case-insensitive after trimming surrounding whitespace.
+fn is_no_language_designator(input: &str) -> bool {
+    let trimmed = input.trim();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "text" | "plain-text" | "plaintext" | "plain_text" | "txt"
+        )
+}
+
+/// Whether `input` purports to name a file rather than a language:
+/// it contains a path separator or a dot (`inputs/day15.txt`,
+/// `data.json`, `.txt`). Such designators with no grammar clear to
+/// plain text (issue #469), while bare unknown names (`bogus`,
+/// `json`) stay [`KestrelStatus::InvalidArgument`].
+fn is_path_or_dotted_designator(input: &str) -> bool {
+    let trimmed = input.trim();
+    trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('.')
+}
+
 /// Logical lines highlighted beyond each side of the viewport so
 /// short scrolls do not re-highlight on every frame (issue #407).
 const HIGHLIGHT_MARGIN_LINES: usize = 100;
@@ -872,6 +1065,13 @@ const HIGHLIGHT_MARGIN_LINES: usize = 100;
 /// the next refresh with a language installed recreates it and does
 /// a clean initial parse, so no edit ever chains onto a stale tree.
 fn drop_syntax_session(state: &mut EditorState) {
+    // Dropping the in-flight job cancels its token (see
+    // `SyntaxInflight`), so its worker aborts and exits.
+    state.syntax_inflight = None;
+    state.syntax_stashed = None;
+    state.syntax_head_source = None;
+    state.syntax_head_version = None;
+    state.syntax_cache_version = None;
     state.syntax_session = None;
     state.syntax_parser = None;
     state.syntax_source = None;
@@ -879,26 +1079,130 @@ fn drop_syntax_session(state: &mut EditorState) {
     state.syntax_covered_lines = 0..0;
 }
 
+/// Outcome of polling the background reparse at the top of a frame
+/// (issue #411).
+enum SyntaxPoll {
+    /// No job was running (or none finished yet).
+    Idle,
+    /// A finished job committed; the session is synced to its
+    /// target version (more edits may already be issued ahead).
+    Committed,
+    /// The job failed or committed stale: the session was dropped
+    /// and the next frame does a clean initial parse. Previous
+    /// spans stay installed meanwhile.
+    Failed,
+}
+
+/// Dispatches one reparse job on a fresh worker thread (its own
+/// parser/highlighter, via [`ReparseJob::spawn`]). Returns `false`
+/// when no definition exists for the installed language.
+fn dispatch_syntax_job(state: &mut EditorState, job: ReparseJob) -> bool {
+    let Some(language) = state.syntax_language else {
+        return false;
+    };
+    let Some(definition) = LanguageRegistry::builtin().get(language).copied() else {
+        return false;
+    };
+    let token = CancellationToken::new();
+    let handle = job.spawn(definition, token.clone());
+    state.syntax_inflight = Some(SyntaxInflight {
+        handle: Some(handle),
+        token,
+    });
+    true
+}
+
+/// Polls the in-flight background job without blocking (issue
+/// #411): a finished result is committed (stale results drop the
+/// session, exactly like a synchronous failure), and a stashed
+/// coalesced job is dispatched once the worker slot frees.
+fn poll_syntax_job(state: &mut EditorState) -> SyntaxPoll {
+    let mut committed = false;
+    let finished = state
+        .syntax_inflight
+        .as_ref()
+        .is_some_and(|job| job.handle.as_ref().is_some_and(|h| h.is_finished()));
+    if finished {
+        let mut inflight = state.syntax_inflight.take().expect("checked above");
+        let result = inflight
+            .handle
+            .take()
+            .expect("handle taken once")
+            .join()
+            .ok()
+            .flatten();
+        drop(inflight);
+        let Some(result) = result else {
+            drop_syntax_session(state);
+            return SyntaxPoll::Failed;
+        };
+        let target_version = result.target_version();
+        let source: Arc<[u8]> = Arc::from(result.source());
+        let Some(session) = state.syntax_session.as_mut() else {
+            drop_syntax_session(state);
+            return SyntaxPoll::Failed;
+        };
+        if session.commit(result) != CommitOutcome::Applied {
+            drop_syntax_session(state);
+            return SyntaxPoll::Failed;
+        }
+        state.syntax_source = Some(source);
+        state.syntax_version = Some(target_version);
+        // The commit rewrote the cache in committed-source
+        // coordinates; while newer edits are already issued the
+        // cache must not be served against the buffer, and the
+        // synced path must re-highlight this frame.
+        state.syntax_cache_version = None;
+        state.syntax_covered_lines = 0..0;
+        committed = true;
+    }
+    if state.syntax_inflight.is_none() && state.syntax_stashed.is_some() {
+        let job = state.syntax_stashed.take().expect("checked above");
+        if !dispatch_syntax_job(state, job) {
+            drop_syntax_session(state);
+            return SyntaxPoll::Failed;
+        }
+    }
+    if committed {
+        state.highlights_dirty = state.syntax_version != Some(state.editor.buffer().version())
+            || state.syntax_stashed.is_some();
+        SyntaxPoll::Committed
+    } else {
+        SyntaxPoll::Idle
+    }
+}
+
 /// Refreshes installed syntax highlights for `viewport_lines` when
 /// the buffer changed since the last sync or the viewport scrolled
-/// outside the highlighted coverage (issues #329/#407).
+/// outside the highlighted coverage (issues #329/#407/#411).
 ///
 /// The session tree is kept current incrementally: the first refresh
 /// after install (or after a reseed dropped the session) parses the
-/// whole document once; later edits byte-diff the previously synced
-/// source against the buffer and run one incremental reparse job.
-/// Only the viewport ± [`HIGHLIGHT_MARGIN_LINES`] is highlighted and
-/// installed, so a keystroke in a highlighted 100k-line file costs
-/// the incremental reparse, not a whole-document parse + highlight
-/// (~820 ms → ~35 ms at 3.3 MB on a cloud VM; moving even the
-/// reparse off the frame thread is #411). A parse failure keeps the
-/// previous spans and the dirty flag, so the next frame retries;
-/// with no language installed this is a no-op and manual highlights
-/// ([`kestrel_editor_set_highlights`]) survive edits untouched.
+/// whole document once, synchronously, so that frame is coloured;
+/// later edits byte-diff the newest issued source against the
+/// buffer, chain the edit into the session, and reparse on a
+/// background job — the frame polls for the result at the top of
+/// the next calls and meanwhile serves the spans installed when
+/// the edit was issued (cache invalidated/shifted around the
+/// edit), so a keystroke never waits for the ~35 ms incremental
+/// reparse at 3.3 MB, let alone the whole-document parse +
+/// highlight it replaced (~820 ms). Rapid typing coalesces into
+/// one stashed cumulative job behind the in-flight one. Only the
+/// viewport ± [`HIGHLIGHT_MARGIN_LINES`] is highlighted and
+/// installed. A failed/stale job drops the session, keeps the
+/// previous spans and the dirty flag, and the next frame retries
+/// with a clean initial parse; with no language installed this is
+/// a no-op and manual highlights survive edits untouched.
 fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usize>) {
     let Some(language) = state.syntax_language else {
         return;
     };
+    // Commit a finished background reparse before deciding
+    // anything else (issue #411); a failure already dropped the
+    // session, so the next frame retries the initial parse.
+    if matches!(poll_syntax_job(state), SyntaxPoll::Failed) {
+        return;
+    }
     if state.syntax_session.is_none() {
         let registry = LanguageRegistry::builtin();
         let Some(definition) = registry.get(language).copied() else {
@@ -927,10 +1231,16 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
     if !state.highlights_dirty && viewport_covered {
         return;
     }
-    if state.syntax_version != Some(version) {
+    if state.syntax_version == Some(version) {
+        // Committed tree is current (initially synced, scrolled
+        // only, or committed by the poll above): highlight below
+        // from the committed tree.
+    } else if state.syntax_source.is_none() {
+        // First refresh after install/reseed: one synchronous full
+        // parse so this frame is coloured (issue #407). Edits
+        // against a committed tree take the background path below.
         let text = state.editor.buffer().text();
         let source: Arc<[u8]> = Arc::from(text.as_bytes());
-        let old_source = state.syntax_source.clone();
         let synced = {
             let session = state
                 .syntax_session
@@ -940,34 +1250,118 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
                 .syntax_parser
                 .as_mut()
                 .expect("parser recreated with the session");
-            match old_source
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok())
-            {
-                None => session
-                    .parse_initial(parser, Arc::clone(&source), version)
-                    .is_ok(),
-                Some(old_text) => {
-                    let edit = byte_edit_between(old_text, &text);
-                    let job = session.apply_edit(edit, Arc::clone(&source), version, None);
-                    let token = CancellationToken::new();
-                    match job.run(parser, session.highlighter(), &token) {
-                        Some(result) => session.commit(result) == CommitOutcome::Applied,
-                        None => false,
-                    }
-                }
-            }
+            session
+                .parse_initial(parser, Arc::clone(&source), version)
+                .is_ok()
         };
         if !synced {
-            // The session head advanced past its committed source;
-            // drop it so the next refresh does a clean initial parse
-            // instead of chaining a mismatched edit. Previous spans
-            // and the dirty flag stay, so the next frame retries.
             drop_syntax_session(state);
             return;
         }
-        state.syntax_source = Some(source);
+        state.syntax_source = Some(Arc::clone(&source));
         state.syntax_version = Some(version);
+        state.syntax_head_source = Some(source);
+        state.syntax_head_version = Some(version);
+    } else {
+        // The committed tree lags the buffer versions behind it:
+        // issue the edit into the session and reparse in the
+        // background (#411), serving the just-invalidated cache
+        // spans meanwhile. Net-zero edits (buffer text identical
+        // to the committed source, nothing in flight) skip the
+        // reparse entirely and fall through to the highlight.
+        let text = state.editor.buffer().text();
+        let source: Arc<[u8]> = Arc::from(text.as_bytes());
+        let byte_range = {
+            let buffer = state.editor.buffer();
+            let start_char = buffer.line_start_char(covered_start);
+            let end_char = if covered_end >= line_count {
+                buffer.len_chars()
+            } else {
+                buffer.line_start_char(covered_end)
+            };
+            buffer.char_to_byte(start_char)..buffer.char_to_byte(end_char)
+        };
+        let has_pending = state.syntax_inflight.is_some() || state.syntax_stashed.is_some();
+        if has_pending && state.syntax_head_version == Some(version) {
+            // This exact buffer state was already issued: keep the
+            // spans installed when it was issued. The cache may
+            // only be re-served (for a scrolled viewport) while no
+            // commit has rewritten it into committed coordinates.
+            let viewport_outside = !(state.syntax_covered_lines.start <= vp_start
+                && vp_end <= state.syntax_covered_lines.end);
+            if viewport_outside && state.syntax_cache_version == Some(version) {
+                let spans = state
+                    .syntax_session
+                    .as_ref()
+                    .expect("session present")
+                    .cache()
+                    .spans_in(byte_range);
+                state
+                    .editor
+                    .set_syntax_highlights(&spans, &Theme::kestrel_night());
+                state.syntax_covered_lines = covered_start..covered_end;
+            }
+            return;
+        }
+        let committed_matches = state
+            .syntax_source
+            .as_ref()
+            .is_some_and(|committed| committed[..] == source[..]);
+        if !has_pending && committed_matches {
+            state.syntax_version = Some(version);
+            state.syntax_head_source = Some(Arc::clone(&source));
+            state.syntax_head_version = Some(version);
+            state.syntax_cache_version = None;
+        } else {
+            let head_source = state
+                .syntax_head_source
+                .clone()
+                .or_else(|| state.syntax_source.clone())
+                .expect("committed source checked above");
+            let Some(old_text) = std::str::from_utf8(&head_source).ok() else {
+                drop_syntax_session(state);
+                return;
+            };
+            let edit = byte_edit_between(old_text, &text);
+            let job = {
+                let session = state
+                    .syntax_session
+                    .as_mut()
+                    .expect("session recreated above");
+                session.apply_edit(edit, Arc::clone(&source), version, Some(byte_range.clone()))
+            };
+            state.syntax_head_source = Some(Arc::clone(&source));
+            state.syntax_head_version = Some(version);
+            if state.syntax_inflight.is_none() {
+                let dispatched = dispatch_syntax_job(state, job);
+                if !dispatched {
+                    drop_syntax_session(state);
+                    return;
+                }
+            } else {
+                // One job at a time: the cumulative chained job
+                // replaces any earlier stash.
+                state.syntax_stashed = Some(job);
+            }
+            // `apply_edit` invalidated the cache around the edit
+            // and shifted later spans into new coordinates, so
+            // these spans are sound against the current buffer —
+            // the edited token itself stays plain until the
+            // background reparse lands and commits.
+            let spans = state
+                .syntax_session
+                .as_ref()
+                .expect("session present")
+                .cache()
+                .spans_in(byte_range);
+            state
+                .editor
+                .set_syntax_highlights(&spans, &Theme::kestrel_night());
+            state.syntax_covered_lines = covered_start..covered_end;
+            state.syntax_cache_version = Some(version);
+            state.highlights_dirty = true;
+            return;
+        }
     }
     // Highlight only the covered range from the committed tree.
     let spans = {
@@ -994,6 +1388,7 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
         .set_syntax_highlights(&spans, &Theme::kestrel_night());
     state.editor.set_indent_language(Some(language));
     state.syntax_covered_lines = covered_start..covered_end;
+    state.syntax_cache_version = None;
     state.highlights_dirty = false;
 }
 
@@ -1069,6 +1464,19 @@ fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     k
 }
 
+/// Clears any installed language to plain text (issue #469): the
+/// syntax session (and any background reparse) is dropped, installed
+/// highlights — language or manual — are removed, and language-aware
+/// newline indent is disabled, mirroring
+/// [`kestrel_editor_set_indent_language`] with `-1`.
+fn clear_syntax_language(state: &mut EditorState) {
+    state.syntax_language = None;
+    drop_syntax_session(state);
+    state.highlights_dirty = false;
+    state.editor.clear_highlights();
+    state.editor.set_indent_language(None);
+}
+
 fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -1082,6 +1490,15 @@ fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> Kestrel
         return KestrelStatus::InvalidUtf8;
     };
     let Some(resolved) = supported_highlight_language(valid) else {
+        // Issue #469: an explicit no-language designator (`""`,
+        // `"none"`, `"text"`, …) or a path/dotted file designator
+        // with no grammar (`inputs/day15.txt`) clears to plain text,
+        // so the shell can call this unconditionally on open-file.
+        // Bare unknown names stay errors and leave state untouched.
+        if is_no_language_designator(valid) || is_path_or_dotted_designator(valid) {
+            clear_syntax_language(state);
+            return KestrelStatus::Ok;
+        }
         return KestrelStatus::InvalidArgument;
     };
     let registry = LanguageRegistry::builtin();
@@ -1104,6 +1521,12 @@ fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> Kestrel
     state.syntax_source = None;
     state.syntax_version = None;
     state.syntax_covered_lines = 0..0;
+    // Replacing the in-flight job drops (and cancels) the old one.
+    state.syntax_inflight = None;
+    state.syntax_stashed = None;
+    state.syntax_head_source = None;
+    state.syntax_head_version = None;
+    state.syntax_cache_version = None;
     state.highlights_dirty = true;
     state.editor.set_indent_language(Some(resolved));
     KestrelStatus::Ok
@@ -1152,6 +1575,240 @@ fn set_highlights_impl(
     KestrelStatus::Ok
 }
 
+/// Converts the C options struct to the engine's: nonzero flags.
+fn find_options_from(options: KestrelFindOptions) -> FindOptions {
+    FindOptions {
+        case_sensitive: options.case_sensitive != 0,
+        whole_word: options.whole_word != 0,
+        regex: options.regex != 0,
+    }
+}
+
+/// Maps a find-engine rejection to its C status: a bad pattern is
+/// [`KestrelStatus::InvalidPattern`] (the shell's "invalid regex"
+/// UI case); the edit layer's only failure is an out-of-bounds
+/// selection, unreachable for engine-scanned matches.
+fn find_status(error: FindError) -> KestrelStatus {
+    match error {
+        FindError::EmptyQuery | FindError::InvalidRegex(_) => KestrelStatus::InvalidPattern,
+        FindError::Edit(_) => KestrelStatus::OutOfRange,
+    }
+}
+
+/// Reads a required NUL-terminated UTF-8 find argument (pattern or
+/// replacement) into owned text.
+///
+/// # Safety
+/// `text` must be a valid NUL-terminated string or null.
+unsafe fn required_find_text(text: *const c_char) -> Result<String, KestrelStatus> {
+    // SAFETY: caller guarantees `text` is NUL-terminated or null.
+    let bytes = unsafe { c_str_bytes(text) }?;
+    Ok(utf8_text(bytes)?.to_owned())
+}
+
+/// Shared body of find-next / find-prev (issue #468): steps the
+/// selection to the match in `previous`'s direction and reports it
+/// as UTF-16 offsets. All non-null outs are zeroed first, so every
+/// error (and the no-match case) leaves `found == 0` and a zeroed
+/// range; a null out-pointer is [`KestrelStatus::InvalidArgument`].
+#[allow(clippy::too_many_arguments)]
+fn find_step_impl(
+    ed: *mut KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    wrap: i32,
+    previous: bool,
+    found_out: *mut i32,
+    start_utf16_out: *mut usize,
+    end_utf16_out: *mut usize,
+) -> KestrelStatus {
+    if !found_out.is_null() {
+        // SAFETY: caller guarantees each non-null out is writable.
+        unsafe { *found_out = 0 };
+    }
+    if !start_utf16_out.is_null() {
+        // SAFETY: caller guarantees each non-null out is writable.
+        unsafe { *start_utf16_out = 0 };
+    }
+    if !end_utf16_out.is_null() {
+        // SAFETY: caller guarantees each non-null out is writable.
+        unsafe { *end_utf16_out = 0 };
+    }
+    if found_out.is_null() || start_utf16_out.is_null() || end_utf16_out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `pattern` is NUL-terminated or null.
+    let pattern = match unsafe { required_find_text(pattern) } {
+        Ok(pattern) => pattern,
+        Err(status) => return status,
+    };
+    let options = find_options_from(options);
+    let found = if previous {
+        state.editor.find_prev_match(&pattern, &options, wrap != 0)
+    } else {
+        state.editor.find_next_match(&pattern, &options, wrap != 0)
+    };
+    match found {
+        Ok(Some(found)) => {
+            // An explicit find command ends any IME composition,
+            // like every other explicit command (text stays).
+            state.marked = None;
+            let buffer = state.editor.buffer();
+            // SAFETY: checked non-null above and writable.
+            unsafe {
+                *found_out = 1;
+                *start_utf16_out = buffer.char_to_utf16(found.start());
+                *end_utf16_out = buffer.char_to_utf16(found.end());
+            }
+            KestrelStatus::Ok
+        }
+        Ok(None) => {
+            state.marked = None;
+            KestrelStatus::Ok
+        }
+        Err(error) => find_status(error),
+    }
+}
+
+fn find_count_impl(
+    ed: *const KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    count_out: *mut usize,
+) -> KestrelStatus {
+    if !count_out.is_null() {
+        // SAFETY: caller guarantees `count_out` is writable if non-null.
+        unsafe { *count_out = 0 };
+    }
+    if count_out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `pattern` is NUL-terminated or null.
+    let pattern = match unsafe { required_find_text(pattern) } {
+        Ok(pattern) => pattern,
+        Err(status) => return status,
+    };
+    let options = find_options_from(options);
+    match state.editor.find_match_count(&pattern, &options) {
+        Ok(count) => {
+            // SAFETY: checked non-null above and writable.
+            unsafe { *count_out = count };
+            KestrelStatus::Ok
+        }
+        Err(error) => find_status(error),
+    }
+}
+
+/// Bookkeeping shared by the two replace exports after a successful
+/// engine call: ends any IME composition (its range belongs to the
+/// pre-replace text), queues the buffer-changed event and marks
+/// highlights dirty exactly when the buffer version moved (the
+/// engine counts a zero-length match replaced with empty text as a
+/// replacement but changes no text — no event, no undo step; see
+/// `Editor::replace_next_match`), and writes the replacement count.
+fn finish_find_replace(
+    state: &mut EditorState,
+    version_before: u64,
+    replacements: usize,
+    replaced_out: *mut usize,
+) -> KestrelStatus {
+    state.marked = None;
+    if state.editor.buffer().version() != version_before {
+        state.highlights_dirty = true;
+        state.push_buffer_changed();
+    }
+    // SAFETY: checked non-null by the caller before any work.
+    unsafe { *replaced_out = replacements };
+    KestrelStatus::Ok
+}
+
+fn replace_next_impl(
+    ed: *mut KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    replacement: *const c_char,
+    wrap: i32,
+    replaced_out: *mut usize,
+) -> KestrelStatus {
+    if !replaced_out.is_null() {
+        // SAFETY: caller guarantees `replaced_out` is writable if non-null.
+        unsafe { *replaced_out = 0 };
+    }
+    if replaced_out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees both strings are NUL-terminated or null.
+    let pattern = match unsafe { required_find_text(pattern) } {
+        Ok(pattern) => pattern,
+        Err(status) => return status,
+    };
+    // SAFETY: caller guarantees `replacement` is NUL-terminated or null.
+    let replacement = match unsafe { required_find_text(replacement) } {
+        Ok(replacement) => replacement,
+        Err(status) => return status,
+    };
+    let options = find_options_from(options);
+    let version_before = state.editor.buffer().version();
+    match state
+        .editor
+        .replace_next_match(&pattern, &options, &replacement, wrap != 0)
+    {
+        Ok(replacements) => finish_find_replace(state, version_before, replacements, replaced_out),
+        Err(error) => find_status(error),
+    }
+}
+
+fn replace_all_impl(
+    ed: *mut KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    replacement: *const c_char,
+    replaced_out: *mut usize,
+) -> KestrelStatus {
+    if !replaced_out.is_null() {
+        // SAFETY: caller guarantees `replaced_out` is writable if non-null.
+        unsafe { *replaced_out = 0 };
+    }
+    if replaced_out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees both strings are NUL-terminated or null.
+    let pattern = match unsafe { required_find_text(pattern) } {
+        Ok(pattern) => pattern,
+        Err(status) => return status,
+    };
+    // SAFETY: caller guarantees `replacement` is NUL-terminated or null.
+    let replacement = match unsafe { required_find_text(replacement) } {
+        Ok(replacement) => replacement,
+        Err(status) => return status,
+    };
+    let options = find_options_from(options);
+    let version_before = state.editor.buffer().version();
+    match state
+        .editor
+        .replace_all_matches(&pattern, &options, &replacement)
+    {
+        Ok(replacements) => finish_find_replace(state, version_before, replacements, replaced_out),
+        Err(error) => find_status(error),
+    }
+}
+
 fn open_impl(text: *const c_char) -> *mut KestrelEditor {
     let editor = if text.is_null() {
         // A null initial text opens a new, empty document.
@@ -1182,6 +1839,11 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             syntax_source: None,
             syntax_version: None,
             syntax_covered_lines: 0..0,
+            syntax_inflight: None,
+            syntax_stashed: None,
+            syntax_head_source: None,
+            syntax_head_version: None,
+            syntax_cache_version: None,
             highlights_dirty: false,
         },
     }))
@@ -1269,6 +1931,23 @@ fn handle_command_impl(
         // Movement/edit commands ignore the text argument entirely.
         String::new()
     };
+    // While Vim is enabled, undo/redo belong to the Vim engine
+    // (issue #467): bridge-applied transactions also land in the
+    // editor undo tree, so an editor-tree Undo would restore the
+    // text but the next Vim feed would reseed the bridge snapshot
+    // and silently discard Vim's undo/redo stacks. Route through
+    // the bridge like `kestrel_editor_vim_feed` instead.
+    if state.vim.is_some() {
+        let notation = match command {
+            KestrelCommand::Undo => Some("u"),
+            KestrelCommand::Redo => Some("<C-r>"),
+            _ => None,
+        };
+        if let Some(notation) = notation {
+            let _ = vim_feed_state(state, notation);
+            return KestrelStatus::Ok;
+        }
+    }
     apply_command(state, command.to_editor_command(owned_text))
 }
 
@@ -1521,6 +2200,154 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     KestrelStatus::Ok
 }
 
+fn is_dirty_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one i32.
+    unsafe { *out = 0 };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { *out = i32::from(state.editor.is_dirty()) };
+    KestrelStatus::Ok
+}
+
+fn mark_saved_impl(ed: *mut KestrelEditor) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    state.editor.mark_saved();
+    KestrelStatus::Ok
+}
+
+fn check_external_impl(
+    ed: *const KestrelEditor,
+    disk_bytes: *const u8,
+    len: usize,
+    out: *mut KestrelExternalChange,
+) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one enum value.
+    unsafe { *out = KestrelExternalChange::Unchanged };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // A null `disk_bytes` signals "the file is gone" (Deleted) — this
+    // is how an empty-but-present file (valid pointer, len 0) stays
+    // distinguishable from a missing one (issue #450). Any other
+    // pointer must be readable for `len` bytes per the contract.
+    let disk: Option<&[u8]> = if disk_bytes.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees `len` readable bytes at `disk_bytes`.
+        Some(unsafe { std::slice::from_raw_parts(disk_bytes, len) })
+    };
+    let change = KestrelExternalChange::from_core(state.editor.check_external_change(disk));
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { *out = change };
+    KestrelStatus::Ok
+}
+
+fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `path` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(path) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let text = valid.to_owned();
+    if text.is_empty() {
+        return KestrelStatus::InvalidArgument;
+    }
+    let path = Path::new(&text);
+    let Some(file_name) = path.file_name() else {
+        // "/", "..", or a trailing-slash directory path: no file to write.
+        return KestrelStatus::InvalidArgument;
+    };
+    // Root the atomic writer at the parent directory (#452): a bare
+    // filename's parent is "" (the process cwd); otherwise the parent
+    // as given (absolute, or relative to the process cwd).
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let root = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(fs) = LocalFs::new(root) else {
+        // Missing parent, parent is a file, or not canonicalizable:
+        // nothing was written and the editor stays dirty.
+        return KestrelStatus::IoError;
+    };
+    let bytes = state.editor.buffer().to_bytes();
+    if block_on(fs.write_atomic(Path::new(file_name), &bytes)).is_err() {
+        return KestrelStatus::IoError;
+    }
+    state.editor.mark_saved();
+    KestrelStatus::Ok
+}
+
+/// Stable JSON spelling of a detected [`Encoding`] for
+/// [`kestrel_editor_load_info`].
+fn encoding_name(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::Utf8 => "utf8",
+        Encoding::Utf16Le => "utf16le",
+        Encoding::Utf16Be => "utf16be",
+    }
+}
+
+/// Stable JSON spelling of the live [`LineEnding`] classification.
+fn line_ending_name(ending: LineEnding) -> &'static str {
+    match ending {
+        LineEnding::Lf => "lf",
+        LineEnding::Crlf => "crlf",
+        LineEnding::Cr => "cr",
+        LineEnding::Mixed => "mixed",
+        LineEnding::None => "none",
+    }
+}
+
+fn load_info_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let meta = state.editor.buffer().load_metadata();
+    // Issue #452: surface what loading decoded so the shell can warn
+    // that saving will bake in U+FFFD replacements, or that a BOM-less
+    // UTF-16 heuristic guess was low-confidence. `line_ending`
+    // describes the *current* text (load metadata tracks edits);
+    // everything else is a load-time fact about the source bytes.
+    let value = serde_json::json!({
+        "encoding": encoding_name(meta.encoding),
+        "had_bom": meta.had_bom,
+        "replacement_count": meta.replacement_count,
+        "encoding_low_confidence": meta.encoding_low_confidence,
+        "line_ending": line_ending_name(meta.line_ending()),
+        "source_bytes": meta.source_bytes,
+        "is_large_file": meta.is_large_file,
+    });
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { json_out(out, &value) }
+}
+
 fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -1559,6 +2386,17 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     if state.vim.is_none() {
         return KestrelStatus::InvalidArgument;
     }
+    vim_feed_state(state, &notation)
+}
+
+/// Runs one notation feed through the attached bridge: ends any IME
+/// composition (the composed text stays), retains the effects for
+/// `kestrel_editor_vim_effects`, and queues `BufferChanged` iff the
+/// editor buffer version moved. Shared by `kestrel_editor_vim_feed`
+/// and the Undo/Redo command routing (issue #467). Caller guarantees
+/// a bridge is attached. Returns `Unconsumed` when the feed's last
+/// key was not consumed by the engine (#352).
+fn vim_feed_state(state: &mut EditorState, notation: &str) -> KestrelStatus {
     // A Vim feed is an explicit command: it ends any IME composition
     // the same way apply_command does (the composed text stays).
     state.marked = None;
@@ -1575,9 +2413,9 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     // (`finder.show`, `editor.saveAll`, …), stub messages and ex
     // file effects the shell must act on.
     let (effects, unconsumed) = {
-        // Checked above; this cannot be None.
+        // Caller checked a bridge is attached; this cannot be None.
         let bridge = state.vim.as_mut().unwrap();
-        let effects = bridge.feed(&mut state.editor, &notation);
+        let effects = bridge.feed(&mut state.editor, notation);
         let unconsumed = bridge.last_unconsumed_key();
         (effects, unconsumed)
     };
@@ -1838,14 +2676,16 @@ fn vim_feed_at_impl(ed: *mut KestrelEditor, notation: *const c_char, at_ms: u64)
     // A Vim feed is an explicit command: it ends any IME composition
     // the same way apply_command does (the composed text stays).
     state.marked = None;
-    let before = state.editor.buffer().text();
+    // Change detection via the editor buffer version, exactly as in
+    // `vim_feed_impl` (#326/#410): no whole-document snapshots.
+    let version_before = state.editor.buffer().version();
     // Disjoint field borrows: the bridge and the editor it drives.
     // Retained for kestrel_editor_vim_effects (#306), like vim_feed.
     let effects = bridge.feed_at(&mut state.editor, &notation, at_ms);
     // Unconsumed-key signal (#352), as in `vim_feed_impl`.
     let unconsumed = bridge.last_unconsumed_key();
     state.vim_effects = effects;
-    if state.editor.buffer().text() != before {
+    if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
     }
@@ -1863,12 +2703,14 @@ fn vim_poll_at_impl(ed: *mut KestrelEditor, at_ms: u64) -> KestrelStatus {
     let Some(bridge) = state.vim.as_mut() else {
         return KestrelStatus::InvalidArgument;
     };
-    let before = state.editor.buffer().text();
+    // Change detection via the editor buffer version, exactly as in
+    // `vim_feed_impl` (#326/#410): no whole-document snapshots.
+    let version_before = state.editor.buffer().version();
     // Disjoint field borrows: the bridge and the editor it drives.
     // Expiry effects append to any undrained feed effects (#306).
     let effects = bridge.poll_at(&mut state.editor, at_ms);
     state.vim_effects.extend(effects);
-    if state.editor.buffer().text() != before {
+    if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
     }
@@ -1989,6 +2831,8 @@ pub unsafe extern "C" fn kestrel_editor_close(ed: *mut KestrelEditor) -> Kestrel
 /// and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
 /// event is queued iff the command changed the text. Any explicit
 /// command ends an IME composition (the composed text stays).
+/// While Vim is enabled, Undo/Redo route through the Vim bridge
+/// (`u` / `<C-r>`, issue #467) instead of the editor undo tree.
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported); `text` must be a
@@ -2331,6 +3175,115 @@ pub unsafe extern "C" fn kestrel_editor_replace_bytes(
     guard_status(|| replace_bytes_impl(ed, data, len))
 }
 
+/// Writes whether the buffer content differs from the saved state
+/// (1 dirty, 0 clean) to `out` (issue #450): edits — typed, pasted,
+/// undone/redone, or applied through the Vim bridge — dirty the
+/// editor; [`kestrel_editor_mark_saved`], a successful
+/// `kestrel_editor_save_to_path`, and undoing back to the exact saved
+/// content clean it again. `*out` is zeroed first, so on error it
+/// holds 0. Reports [`KestrelStatus::InvalidArgument`] for a null
+/// `out`, [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out`
+/// writable for one `i32` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_is_dirty(
+    ed: *const KestrelEditor,
+    out: *mut i32,
+) -> KestrelStatus {
+    guard_status(|| is_dirty_impl(ed, out))
+}
+
+/// Records the current buffer content as the saved state
+/// (issue #450): call after durably writing [`kestrel_editor_save_bytes`]
+/// output yourself. (Save-to-path does this for you.) Afterwards
+/// [`kestrel_editor_is_dirty`] reports clean until the content
+/// diverges again.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_mark_saved(ed: *mut KestrelEditor) -> KestrelStatus {
+    guard_status(|| mark_saved_impl(ed))
+}
+
+/// Classifies the file on disk against the saved state and the live
+/// buffer (issue #450), writing the verdict to `out`: pass the
+/// file's current on-disk bytes (any encoding — comparison is over
+/// serialized bytes), or a **null** `disk_bytes` when the file is
+/// missing/deleted ([`KestrelExternalChange::Deleted`]). An
+/// empty-but-present file passes a valid pointer with `len == 0`.
+/// `*out` resets to `Unchanged` first, so on error it holds 0.
+/// Reports [`KestrelStatus::InvalidArgument`] for a null `out`,
+/// [`KestrelStatus::NullHandle`] for a null editor. On error the
+/// editor is untouched; classification never mutates either side.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), `disk_bytes`
+/// must point at `len` readable bytes when non-null, and `out`
+/// writable for one [`KestrelExternalChange`] (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_check_external(
+    ed: *const KestrelEditor,
+    disk_bytes: *const u8,
+    len: usize,
+    out: *mut KestrelExternalChange,
+) -> KestrelStatus {
+    guard_status(|| check_external_impl(ed, disk_bytes, len, out))
+}
+
+/// Atomically saves the editor to `path` (issue #452): serializes via
+/// `Buffer::to_bytes` (original encoding/BOM/line endings), writes it
+/// through `LocalFs::write_atomic` rooted at the path's parent
+/// (sibling temp file + fsync + rename; existing permissions
+/// preserved; a symlink at `path` is replaced itself, never written
+/// through), then marks the editor saved
+/// ([`kestrel_editor_is_dirty`] reads clean). Relative paths resolve
+/// against the process's current directory. A failed save changes
+/// nothing: no file is left torn and the dirty state is unchanged.
+///
+/// Reports [`KestrelStatus::IoError`] when the parent directory does
+/// not exist, the target is a directory, or the write fails;
+/// [`KestrelStatus::InvalidArgument`] for an empty path or one with
+/// no file name (`"/"`, `".."`, trailing slash);
+/// [`KestrelStatus::NullString`] / [`KestrelStatus::InvalidUtf8`] for a
+/// null / non-UTF-8 `path`; [`KestrelStatus::NullHandle`] for a null
+/// editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `path` a
+/// valid NUL-terminated UTF-8 string (or null, likewise reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_save_to_path(
+    ed: *mut KestrelEditor,
+    path: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| save_to_path_impl(ed, path))
+}
+
+/// Writes the buffer's load metadata as a JSON object to `out`
+/// (issue #452; caller frees with [`kestrel_string_free`], errors
+/// zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"`),
+/// `had_bom`, `replacement_count` (U+FFFD substitutions made while
+/// loading — warn before saving bakes them in),
+/// `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
+/// evidence), `line_ending` of the *current* text (`"lf"` / `"crlf"`
+/// / `"cr"` / `"mixed"` / `"none"`), `source_bytes`, and
+/// `is_large_file`. Reports [`KestrelStatus::InvalidArgument`] for a
+/// null `out`, [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `KestrelString` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_load_info(
+    ed: *const KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| load_info_impl(ed, out))
+}
+
 /// Total UTF-16 code units in the document (`UITextInput` document
 /// length), or 0 for a null handle / on panic.
 ///
@@ -2478,8 +3431,18 @@ pub unsafe extern "C" fn kestrel_editor_set_indent_options(
 /// extension with or without the leading dot (`"java"`, `".rs"`), or
 /// a display name (`"Java"`, `"C++"`, `"TypeScript"`). Every language
 /// in the builtin registry is supported (Java, Rust, Swift, C, C++,
-/// Python, TypeScript, TSX); designators with no grammar — unknown
-/// names, `"blood"`, `"json"`, `"markdown"` — report
+/// Python, TypeScript, TSX).
+///
+/// Clearing to plain text (issue #469): an explicit no-language
+/// designator — `""` (empty or whitespace-only), `"none"`, `"text"`,
+/// `"plain-text"` (also `"plaintext"` / `"plain_text"` / `"txt"`),
+/// case-insensitive — or a path/dotted file designator with no
+/// grammar (`"inputs/day15.txt"`, `"data.json"`, `".txt"`) clears
+/// any installed language and highlights (manual spans included)
+/// and disables language-aware indent, reporting
+/// [`KestrelStatus::Ok`], so the shell can call this unconditionally
+/// on open-file. Bare designators with no grammar — unknown names,
+/// `"blood"`, `"json"`, `"markdown"` — report
 /// [`KestrelStatus::InvalidArgument`] and leave any previously
 /// installed highlights untouched. Null `language` reports
 /// [`KestrelStatus::NullString`], non-UTF-8 bytes
@@ -2535,6 +3498,173 @@ pub unsafe extern "C" fn kestrel_editor_set_highlights(
     count: usize,
 ) -> KestrelStatus {
     guard_status(|| set_highlights_impl(ed, spans, count))
+}
+
+/// Finds the next match of `pattern` at or after the primary
+/// selection's head and moves the selection onto it (issue #468).
+///
+/// On return `found_out` is 1 and `start_utf16_out` /
+/// `end_utf16_out` hold the match's UTF-16 range; when there is no
+/// match (and `wrap` is zero) `found_out` is 0, the outs are zero,
+/// the selection is unchanged, and the status is still
+/// [`KestrelStatus::Ok`] — "no match" is a result, not an error.
+/// With `wrap` nonzero the search continues from the top of the
+/// buffer. Searching from the selection head means repeating the
+/// call steps through successive matches. All outs are zeroed
+/// first, so every error leaves them 0. An empty `pattern`, or a
+/// `pattern` that does not compile with `options.regex` set,
+/// reports [`KestrelStatus::InvalidPattern`] and changes nothing.
+/// Ends any IME composition, like an explicit command.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), `pattern` a
+/// valid NUL-terminated string (or null, reported), and each out
+/// writable for one `i32` / `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_find_next(
+    ed: *mut KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    wrap: i32,
+    found_out: *mut i32,
+    start_utf16_out: *mut usize,
+    end_utf16_out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        find_step_impl(
+            ed,
+            pattern,
+            options,
+            wrap,
+            false,
+            found_out,
+            start_utf16_out,
+            end_utf16_out,
+        )
+    })
+}
+
+/// Finds the previous match of `pattern` — the last match starting
+/// before the primary selection's start — and moves the selection
+/// onto it (issue #468). The mirror of
+/// [`kestrel_editor_find_next`]: same outs (match UTF-16 range,
+/// `found_out` 1/0), same wrap and error rules; with `wrap` nonzero
+/// the search continues from the end of the buffer.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), `pattern` a
+/// valid NUL-terminated string (or null, reported), and each out
+/// writable for one `i32` / `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_find_prev(
+    ed: *mut KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    wrap: i32,
+    found_out: *mut i32,
+    start_utf16_out: *mut usize,
+    end_utf16_out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        find_step_impl(
+            ed,
+            pattern,
+            options,
+            wrap,
+            true,
+            found_out,
+            start_utf16_out,
+            end_utf16_out,
+        )
+    })
+}
+
+/// Writes the number of matches of `pattern` in the editor under
+/// `options` to `count_out` (issue #468): 0 is a valid count, not an
+/// error. The selection and buffer are untouched and no event is
+/// queued — this is the Cmd-F "3 of 12" counter's data source,
+/// together with the current match index the shell derives from
+/// [`kestrel_editor_find_next`] / [`kestrel_editor_find_prev`].
+/// `count_out` is zeroed first, so every error leaves it 0. An
+/// empty `pattern`, or a `pattern` that does not compile with
+/// `options.regex` set, reports [`KestrelStatus::InvalidPattern`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), `pattern` a
+/// valid NUL-terminated string (or null, reported), and `count_out`
+/// writable for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_find_count(
+    ed: *const KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    count_out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| find_count_impl(ed, pattern, options, count_out))
+}
+
+/// Replaces the next occurrence of `pattern` at or after the primary
+/// selection's start with `replacement` (issue #468), wrapping to the
+/// first occurrence when `wrap` is nonzero, and writes 1 (replaced)
+/// or 0 (no match) to `replaced_out`. The replacement is one undo
+/// step in the editor's undo tree — undo restores the text and the
+/// selections from before the call — searching from the start
+/// means a selection left on a match by
+/// [`kestrel_editor_find_next`] is itself replaced — the cursor
+/// lands just past the inserted text (read it back with
+/// [`kestrel_editor_selection_utf16`]), and a buffer-changed event
+/// is queued exactly when the text changed. For regex patterns the
+/// replacement expands captures (`$1`, `${name}`, `$$`); for
+/// literal patterns it is inserted verbatim (an empty replacement
+/// deletes the match). `replaced_out` is zeroed first, so every
+/// error leaves it 0. An empty `pattern`, or a `pattern` that does
+/// not compile with `options.regex` set, reports
+/// [`KestrelStatus::InvalidPattern`] and changes nothing. Ends any
+/// IME composition on success, like an explicit command.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), `pattern` and
+/// `replacement` valid NUL-terminated strings (or null, reported),
+/// and `replaced_out` writable for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_replace_next(
+    ed: *mut KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    replacement: *const c_char,
+    wrap: i32,
+    replaced_out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| replace_next_impl(ed, pattern, options, replacement, wrap, replaced_out))
+}
+
+/// Replaces every occurrence of `pattern` with `replacement`
+/// (issue #468) and writes how many matches were replaced to
+/// `replaced_out` (0 when there were none — still
+/// [`KestrelStatus::Ok`], with buffer and selections untouched and
+/// no undo step recorded). The whole replace-all is one undo step
+/// in the editor's undo tree — a single undo restores the original
+/// text and the pre-replace selections — and queues a
+/// buffer-changed event exactly when the text changed. One
+/// collapsed cursor is left just past each inserted text (the
+/// multi-cursor edit path's usual aftermath; the shell can collapse
+/// it with [`kestrel_editor_set_selection_utf16`] if it wants a
+/// single caret). Expansion, error, and composition rules match
+/// [`kestrel_editor_replace_next`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), `pattern` and
+/// `replacement` valid NUL-terminated strings (or null, reported),
+/// and `replaced_out` writable for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_replace_all(
+    ed: *mut KestrelEditor,
+    pattern: *const c_char,
+    options: KestrelFindOptions,
+    replacement: *const c_char,
+    replaced_out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| replace_all_impl(ed, pattern, options, replacement, replaced_out))
 }
 
 /// Loads an `.ideavimrc` text into the editor's Vim engine (options,
@@ -2611,7 +3741,9 @@ pub unsafe extern "C" fn kestrel_editor_vim_effects(
 /// input, visual selections, pending mapping, show-mode/cmd,
 /// sneak/wrap/clock fields, which-key delay, and the additive
 /// `options` object with number/relativenumber/wrap/scrolloff/
-/// sidescrolloff/timeout/timeoutlen/which_key). Reports
+/// sidescrolloff/timeout/timeout_effective/timeoutlen/which_key;
+/// `timeout_effective` is the InsertEnter-derived value, #461).
+/// Reports
 /// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
 /// or `out` is null (#349).
 ///
@@ -3239,6 +4371,401 @@ mod tests {
     }
 
     #[test]
+    fn dirty_tracking_lifecycle_and_errors() {
+        // Issue #450: fresh editor clean, edit dirty, mark_saved
+        // clean, undo-to-saved clean, reseed clean.
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut dirty: i32 = 99;
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "freshly opened editor is clean");
+
+            fn paste(ed: *mut KestrelEditor, text: &std::ffi::CStr) {
+                assert_eq!(
+                    unsafe {
+                        kestrel_editor_handle_command(
+                            ed,
+                            KestrelCommand::Paste.as_i32(),
+                            text.as_ptr(),
+                        )
+                    },
+                    KestrelStatus::Ok
+                );
+            }
+            paste(ed, c"!");
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "edit dirties the editor");
+
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "mark_saved cleans");
+
+            paste(ed, c"?");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "undo back to the saved content is clean");
+
+            // Reseed (external edit applied) is clean too.
+            paste(ed, c"z");
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, b"disk".as_ptr(), 4),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "reseed cleans");
+
+            // Error paths: null out, null handle (out zeroed).
+            assert_eq!(
+                kestrel_editor_is_dirty(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            dirty = 99;
+            assert_eq!(
+                kestrel_editor_is_dirty(std::ptr::null(), &mut dirty),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(dirty, 0);
+            assert_eq!(
+                kestrel_editor_mark_saved(std::ptr::null_mut()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn check_external_classifies_all_cases_and_errors() {
+        // Issue #450: Unchanged / ExternalOnly / LocalOnly /
+        // Conflict / Deleted through the C ABI.
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelExternalChange::Conflict;
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc".as_ptr(), 3, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::Unchanged);
+
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc!".as_ptr(), 4, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::ExternalOnly);
+
+            // Null disk pointer = file deleted.
+            assert_eq!(
+                kestrel_editor_check_external(ed, std::ptr::null(), 0, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::Deleted);
+
+            // Local edit: disk untouched is LocalOnly; disk also
+            // moved (differently) is Conflict.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc".as_ptr(), 3, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::LocalOnly);
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc?".as_ptr(), 4, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::Conflict);
+
+            // Errors: null out, null handle (out reset to Unchanged).
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc".as_ptr(), 3, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            out = KestrelExternalChange::Deleted;
+            assert_eq!(
+                kestrel_editor_check_external(std::ptr::null(), b"abc".as_ptr(), 3, &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(out, KestrelExternalChange::Unchanged);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // An empty-but-present file (valid pointer, len 0) is not
+        // Deleted: it matches an empty saved editor exactly.
+        let ed = unsafe { kestrel_editor_open_bytes(std::ptr::null(), 0) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelExternalChange::ExternalOnly;
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"".as_ptr(), 0, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::Unchanged);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // ABI round-trip sanity for the append-only codes.
+        for change in KestrelExternalChange::ALL {
+            assert_eq!(
+                KestrelExternalChange::from_i32(change.as_i32()),
+                Some(change)
+            );
+        }
+        assert_eq!(KestrelExternalChange::from_i32(999), None);
+    }
+
+    fn save_test_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-capi-save-test-{}-{label}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn save_to_path_is_atomic_byte_exact_and_marks_clean() {
+        // Issue #452: UTF-16LE+BOM CRLF round-trips byte-exact, an
+        // existing file keeps its mode, no temp litter, editor clean.
+        let dir = save_test_dir("roundtrip");
+        let target = dir.join("main.kt");
+        std::fs::write(&target, b"stale contents, longer than the save").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let source = utf16_fixture("a\r\nb\r\n", false);
+        let ed = unsafe { kestrel_editor_open_bytes(source.as_ptr(), source.len()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let mut dirty: i32 = 0;
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1);
+            let expected = ffi_save_bytes(ed);
+            assert_eq!(expected, utf16_fixture("!a\r\nb\r\n", false));
+
+            let cpath = CString::new(target.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                expected,
+                "saved bytes are byte-exact (no stale trailing bytes)"
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "successful save-to-path marks clean");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o750, "existing permissions preserved");
+            }
+            let litter: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains("kestrel-tmp"))
+                .collect();
+            assert!(litter.is_empty(), "no temp-file litter: {litter:?}");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_path_errors_leave_dirty_state_unchanged() {
+        // Issue #452: missing parent / directory target → IoError,
+        // dirty unchanged; argument errors map to their statuses.
+        let dir = save_test_dir("errors");
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let mut dirty: i32 = 0;
+
+            let missing = dir.join("nope").join("f.txt");
+            let cpath = CString::new(missing.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::IoError
+            );
+            assert!(!missing.exists());
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "failed save leaves the editor dirty");
+
+            let subdir = dir.join("subdir");
+            std::fs::create_dir_all(&subdir).unwrap();
+            let cpath = CString::new(subdir.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::IoError,
+                "target is a directory"
+            );
+
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, c"".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, c"/".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            let bad_utf8 = CString::new(vec![0xFFu8]).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, bad_utf8.as_ptr()),
+                KestrelStatus::InvalidUtf8
+            );
+            let good = CString::new(dir.join("ok.txt").to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(std::ptr::null_mut(), good.as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "no error path above marked the editor saved");
+
+            // A good save-as still works afterwards and cleans.
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, good.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                std::fs::read(dir.join("ok.txt")).unwrap(),
+                ffi_save_bytes(ed)
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_info_reports_encoding_bom_replacements_and_size() {
+        // Issue #452: JSON load metadata for BOM / invalid /
+        // low-confidence / large sources, plus error paths.
+        fn load_info_value(ed: *mut KestrelEditor) -> serde_json::Value {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe { kestrel_editor_load_info(ed, &mut out) },
+                KestrelStatus::Ok
+            );
+            let bytes = if out.len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }.to_vec()
+            };
+            assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        unsafe {
+            // UTF-8 BOM + CRLF.
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice(b"a\r\nb\r\n");
+            let ed = kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len());
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value.as_object().unwrap().len(), 7);
+            assert_eq!(value["encoding"], "utf8");
+            assert_eq!(value["had_bom"], true);
+            assert_eq!(value["replacement_count"], 0);
+            assert_eq!(value["encoding_low_confidence"], false);
+            assert_eq!(value["line_ending"], "crlf");
+            assert_eq!(value["source_bytes"], bytes.len() as u64);
+            assert_eq!(value["is_large_file"], false);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Invalid bytes are replaced and counted.
+            let ed = kestrel_editor_open_bytes(b"\xff\xffabc\n".as_ptr(), 7);
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["encoding"], "utf8");
+            assert_eq!(value["replacement_count"], 2);
+            assert_eq!(value["line_ending"], "lf");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // BOM-less short UTF-16 heuristic: low confidence.
+            let heuristic_bytes = [b'a', 0, b'b', 0];
+            let ed = kestrel_editor_open_bytes(heuristic_bytes.as_ptr(), 4);
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["encoding"], "utf16le");
+            assert_eq!(value["had_bom"], false);
+            assert_eq!(value["encoding_low_confidence"], true);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // UTF-16BE with BOM.
+            let bytes = utf16_fixture("x\n", true);
+            let ed = kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len());
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["encoding"], "utf16be");
+            assert_eq!(value["had_bom"], true);
+            assert_eq!(value["encoding_low_confidence"], false);
+            assert_eq!(value["line_ending"], "lf");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Line ending reflects live edits (LF file, CRLF typed in).
+            let ed = kestrel_editor_open_bytes(b"a\n".as_ptr(), 2);
+            assert!(!ed.is_null());
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"b\r\n".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let value = load_info_value(ed);
+            assert_eq!(value["line_ending"], "mixed");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Large file classification (> 8 MiB default threshold).
+            let big = vec![b'a'; (8 * 1024 * 1024) + 1];
+            let ed = kestrel_editor_open_bytes(big.as_ptr(), big.len());
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["is_large_file"], true);
+            assert_eq!(value["source_bytes"], big.len() as u64);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Error paths zero the out-param.
+            let sentinel = KestrelString {
+                ptr: b"stale!".as_ptr().cast(),
+                len: 99,
+            };
+            let mut out = sentinel;
+            assert_eq!(
+                kestrel_editor_load_info(std::ptr::null(), &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+            assert_eq!(
+                kestrel_editor_load_info(std::ptr::null(), std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+        }
+    }
+
+    #[test]
     fn handle_command_moves_edits_and_reports_errors() {
         let ed = unsafe { kestrel_editor_open(c"one two".as_ptr()) };
         unsafe {
@@ -3395,6 +4922,472 @@ mod tests {
                 KestrelStatus::InvalidArgument
             );
             assert_eq!(head, 0, "non-null out is zeroed on error");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn find_next_prev_report_utf16_ranges_and_move_selection() {
+        // "a👍b ab ab": the 👍 is one char but two UTF-16 units, so
+        // the first "ab" is chars 4..6 / UTF-16 units 5..7.
+        let sensitive = KestrelFindOptions {
+            case_sensitive: 1,
+            whole_word: 0,
+            regex: 0,
+        };
+        let ed = unsafe { kestrel_editor_open(c"a\u{1F44D}b ab ab".as_ptr()) };
+        unsafe {
+            let (mut found, mut start, mut end) = (0i32, 0usize, 0usize);
+            fn step(
+                ed: *mut KestrelEditor,
+                previous: bool,
+                wrap: i32,
+                sensitive: KestrelFindOptions,
+                found: &mut i32,
+                start: &mut usize,
+                end: &mut usize,
+            ) -> KestrelStatus {
+                if previous {
+                    unsafe {
+                        kestrel_editor_find_prev(
+                            ed,
+                            c"ab".as_ptr(),
+                            sensitive,
+                            wrap,
+                            found,
+                            start,
+                            end,
+                        )
+                    }
+                } else {
+                    unsafe {
+                        kestrel_editor_find_next(
+                            ed,
+                            c"ab".as_ptr(),
+                            sensitive,
+                            wrap,
+                            found,
+                            start,
+                            end,
+                        )
+                    }
+                }
+            }
+            let selection = |ed: *mut KestrelEditor| {
+                let (mut anchor, mut head) = (0usize, 0usize);
+                assert_eq!(
+                    kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                    KestrelStatus::Ok
+                );
+                (anchor, head)
+            };
+
+            assert_eq!(
+                step(ed, false, 0, sensitive, &mut found, &mut start, &mut end),
+                KestrelStatus::Ok
+            );
+            assert_eq!((found, start, end), (1, 5, 7));
+            assert_eq!(selection(ed), (5, 7));
+
+            // Repeating advances past the covering selection.
+            assert_eq!(
+                step(ed, false, 0, sensitive, &mut found, &mut start, &mut end),
+                KestrelStatus::Ok
+            );
+            assert_eq!((found, start, end), (1, 8, 10));
+            assert_eq!(selection(ed), (8, 10));
+
+            // No wrap past the last match: found 0, zeroed range,
+            // selection untouched, still Ok.
+            assert_eq!(
+                step(ed, false, 0, sensitive, &mut found, &mut start, &mut end),
+                KestrelStatus::Ok
+            );
+            assert_eq!((found, start, end), (0, 0, 0));
+            assert_eq!(selection(ed), (8, 10));
+
+            // Wrap continues from the top.
+            assert_eq!(
+                step(ed, false, 1, sensitive, &mut found, &mut start, &mut end),
+                KestrelStatus::Ok
+            );
+            assert_eq!((found, start, end), (1, 5, 7));
+
+            // Prev from a covering selection steps back (no match
+            // before the first without wrap), then wraps to the last.
+            assert_eq!(
+                step(ed, true, 0, sensitive, &mut found, &mut start, &mut end),
+                KestrelStatus::Ok
+            );
+            assert_eq!((found, start, end), (0, 0, 0));
+            assert_eq!(selection(ed), (5, 7));
+            assert_eq!(
+                step(ed, true, 1, sensitive, &mut found, &mut start, &mut end),
+                KestrelStatus::Ok
+            );
+            assert_eq!((found, start, end), (1, 8, 10));
+            assert_eq!(
+                step(ed, true, 0, sensitive, &mut found, &mut start, &mut end),
+                KestrelStatus::Ok
+            );
+            assert_eq!((found, start, end), (1, 5, 7));
+
+            // Find never touches the text or queues events.
+            assert_eq!(ffi_editor_text(ed), "a\u{1F44D}b ab ab");
+            assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn find_count_honours_flags_and_moves_nothing() {
+        let ed = unsafe { kestrel_editor_open(c"Cat cat scatter CAT".as_ptr()) };
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 3, 3),
+                KestrelStatus::Ok
+            );
+            let count = |pattern: &CString, options: KestrelFindOptions| {
+                let mut count = usize::MAX;
+                assert_eq!(
+                    kestrel_editor_find_count(ed, pattern.as_ptr(), options, &mut count),
+                    KestrelStatus::Ok
+                );
+                count
+            };
+            let sensitive = KestrelFindOptions {
+                case_sensitive: 1,
+                whole_word: 0,
+                regex: 0,
+            };
+            let insensitive = KestrelFindOptions {
+                case_sensitive: 0,
+                whole_word: 0,
+                regex: 0,
+            };
+            let whole = KestrelFindOptions {
+                whole_word: 1,
+                ..insensitive
+            };
+            let regex = KestrelFindOptions {
+                regex: 1,
+                ..insensitive
+            };
+            let cat = CString::new("cat").unwrap();
+            assert_eq!(count(&cat, sensitive), 2);
+            assert_eq!(count(&cat, insensitive), 4);
+            assert_eq!(count(&cat, whole), 3);
+            assert_eq!(count(&CString::new("c.t").unwrap(), regex), 4);
+            assert_eq!(count(&CString::new("dog").unwrap(), insensitive), 0);
+            // Counting moved nothing and queued nothing.
+            let (mut anchor, mut head) = (0usize, 0usize);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (3, 3));
+            assert_eq!(kestrel_editor_pending_events(ed), 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn find_replace_next_and_all_are_single_undo_steps() {
+        let sensitive = KestrelFindOptions {
+            case_sensitive: 1,
+            whole_word: 0,
+            regex: 0,
+        };
+        let ed = unsafe { kestrel_editor_open(c"hello world hello".as_ptr()) };
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 6, 6),
+                KestrelStatus::Ok
+            );
+            let (mut replaced, mut anchor, mut head) = (0usize, 0usize, 0usize);
+
+            // Replace-next from cursor 6 takes the second "hello".
+            assert_eq!(
+                kestrel_editor_replace_next(
+                    ed,
+                    c"hello".as_ptr(),
+                    sensitive,
+                    c"hi".as_ptr(),
+                    0,
+                    &mut replaced,
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(replaced, 1);
+            assert_eq!(ffi_editor_text(ed), "hello world hi");
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (14, 14));
+            let event = ffi_next_event(ed).expect("buffer-changed event");
+            assert_eq!(event.0, KestrelEventKind::BufferChanged);
+            assert!(ffi_next_event(ed).is_none());
+
+            // One undo restores the text and the pre-replace cursor;
+            // redo reapplies both.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hello world hello");
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (6, 6));
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Redo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hello world hi");
+
+            // Back to the original for replace-all: one undo step
+            // for both replacements, restoring the cursor at 6.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+            assert_eq!(
+                kestrel_editor_replace_all(
+                    ed,
+                    c"hello".as_ptr(),
+                    sensitive,
+                    c"hi".as_ptr(),
+                    &mut replaced,
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(replaced, 2);
+            assert_eq!(ffi_editor_text(ed), "hi world hi");
+            while ffi_next_event(ed).is_some() {}
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hello world hello");
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (6, 6));
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // Replace-all with no matches: Ok, count 0, no event, and
+        // nothing for undo to do.
+        let ed = unsafe { kestrel_editor_open(c"abc".as_ptr()) };
+        unsafe {
+            let mut replaced = usize::MAX;
+            assert_eq!(
+                kestrel_editor_replace_all(
+                    ed,
+                    c"zzz".as_ptr(),
+                    sensitive,
+                    c"x".as_ptr(),
+                    &mut replaced,
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(replaced, 0);
+            assert_eq!(ffi_editor_text(ed), "abc");
+            assert_eq!(kestrel_editor_pending_events(ed), 0);
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "abc");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn find_replace_regex_expansion_and_case_flags_through_capi() {
+        let regex = KestrelFindOptions {
+            case_sensitive: 1,
+            whole_word: 0,
+            regex: 1,
+        };
+        let ed = unsafe { kestrel_editor_open(c"k1 = v22; k3 = v4;".as_ptr()) };
+        unsafe {
+            let mut replaced = 0usize;
+            assert_eq!(
+                kestrel_editor_replace_all(
+                    ed,
+                    c"([a-z])([0-9]+)".as_ptr(),
+                    regex,
+                    c"$2$1".as_ptr(),
+                    &mut replaced,
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(replaced, 4);
+            assert_eq!(ffi_editor_text(ed), "1k = 22v; 3k = 4v;");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // Case-insensitive literal replace takes the first casing.
+        let insensitive = KestrelFindOptions {
+            case_sensitive: 0,
+            whole_word: 0,
+            regex: 0,
+        };
+        let ed = unsafe { kestrel_editor_open(c"Hello HELLO hello".as_ptr()) };
+        unsafe {
+            let mut replaced = 0usize;
+            assert_eq!(
+                kestrel_editor_replace_next(
+                    ed,
+                    c"hello".as_ptr(),
+                    insensitive,
+                    c"hi".as_ptr(),
+                    0,
+                    &mut replaced,
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(replaced, 1);
+            assert_eq!(ffi_editor_text(ed), "hi HELLO hello");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn find_errors_zero_outs_and_leave_editor_untouched() {
+        let sensitive = KestrelFindOptions {
+            case_sensitive: 1,
+            whole_word: 0,
+            regex: 0,
+        };
+        let regex = KestrelFindOptions {
+            regex: 1,
+            ..sensitive
+        };
+        let ed = unsafe { kestrel_editor_open(c"seed text".as_ptr()) };
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 2, 4),
+                KestrelStatus::Ok
+            );
+            // Sentinel outs: every error must zero them.
+            let (mut found, mut start, mut end) = (99i32, 99usize, 99usize);
+            let zeroed = |found: i32, start: usize, end: usize| {
+                assert_eq!((found, start, end), (0, 0, 0));
+            };
+            assert_eq!(
+                kestrel_editor_find_next(
+                    std::ptr::null_mut(),
+                    c"seed".as_ptr(),
+                    sensitive,
+                    0,
+                    &mut found,
+                    &mut start,
+                    &mut end,
+                ),
+                KestrelStatus::NullHandle
+            );
+            zeroed(found, start, end);
+            assert_eq!(
+                kestrel_editor_find_next(
+                    ed,
+                    std::ptr::null(),
+                    sensitive,
+                    0,
+                    &mut found,
+                    &mut start,
+                    &mut end,
+                ),
+                KestrelStatus::NullString
+            );
+            zeroed(found, start, end);
+            let invalid: [u8; 2] = [0xFF, 0x00];
+            assert_eq!(
+                kestrel_editor_find_next(
+                    ed,
+                    invalid.as_ptr().cast(),
+                    sensitive,
+                    0,
+                    &mut found,
+                    &mut start,
+                    &mut end,
+                ),
+                KestrelStatus::InvalidUtf8
+            );
+            zeroed(found, start, end);
+            // Empty pattern and uncompilable regex are InvalidPattern.
+            for options in [sensitive, regex] {
+                let pattern = if options.regex != 0 {
+                    c"(".as_ptr()
+                } else {
+                    c"".as_ptr()
+                };
+                assert_eq!(
+                    kestrel_editor_find_next(
+                        ed, pattern, options, 0, &mut found, &mut start, &mut end,
+                    ),
+                    KestrelStatus::InvalidPattern
+                );
+                zeroed(found, start, end);
+            }
+            assert_eq!(
+                kestrel_editor_find_next(
+                    ed,
+                    c"seed".as_ptr(),
+                    sensitive,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut start,
+                    &mut end,
+                ),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!((start, end), (0, 0));
+
+            let mut count = 99usize;
+            assert_eq!(
+                kestrel_editor_find_count(ed, c"seed".as_ptr(), sensitive, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_find_count(ed, c"".as_ptr(), sensitive, &mut count),
+                KestrelStatus::InvalidPattern
+            );
+            assert_eq!(count, 0);
+
+            let mut replaced = 99usize;
+            assert_eq!(
+                kestrel_editor_replace_next(
+                    ed,
+                    c"seed".as_ptr(),
+                    sensitive,
+                    std::ptr::null(),
+                    0,
+                    &mut replaced,
+                ),
+                KestrelStatus::NullString
+            );
+            assert_eq!(replaced, 0);
+            assert_eq!(
+                kestrel_editor_replace_all(ed, c"(".as_ptr(), regex, c"x".as_ptr(), &mut replaced,),
+                KestrelStatus::InvalidPattern
+            );
+            assert_eq!(replaced, 0);
+
+            // Nothing moved, changed, or queued.
+            assert_eq!(ffi_editor_text(ed), "seed text");
+            let (mut anchor, mut head) = (0usize, 0usize);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (2, 4));
+            assert_eq!(kestrel_editor_pending_events(ed), 0);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
@@ -3903,6 +5896,69 @@ BUILD FAILED in 2s\n";
         }
     }
 
+    /// Issue #467: while Vim is enabled, the Undo/Redo *commands*
+    /// route through the bridge (`u` / `<C-r>`), so Vim's redo stack
+    /// survives a command undo. (Pre-fix: editor-tree undo restored
+    /// the text, the next feed reseeded the bridge, and `<C-r>` was
+    /// lost.) With Vim disabled the commands keep editor-tree
+    /// semantics (covered by `handle_command_moves_edits...`).
+    #[test]
+    fn undo_redo_commands_route_through_vim_bridge() {
+        let ed = unsafe { kestrel_editor_open(c"one two three\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "two three\n");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "three\n");
+
+            // Command Undo goes through Vim: text restored AND the
+            // redo stack intact.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "two three\n");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-r>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                ffi_editor_text(ed),
+                "three\n",
+                "Vim redo survives command undo"
+            );
+
+            // Command Redo likewise routes through the bridge.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Redo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "three\n");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "one two three\n");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
     #[test]
     fn vim_feed_buffer_changed_tracks_editor_text_not_vim_snapshot() {
         // Regression (#268): after an external edit diverges the
@@ -4032,15 +6088,25 @@ BUILD FAILED in 2s\n";
             );
             let before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
             assert!(before >= 5, "`class` coloured: {before}");
-            // Cursor sits at 0: typing a new keyword colours it too.
+            // Cursor sits at 0: typing a new keyword colours it too,
+            // once the background reparse commits (issue #411: the
+            // frame right after the edit serves the invalidated
+            // cache instead of blocking on the reparse). Poll
+            // frames the way the shell's display loop does.
             assert_eq!(
                 kestrel_editor_insert_text(ed, c"public ".as_ptr()),
                 KestrelStatus::Ok
             );
-            let after = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            let mut after = 0;
+            for _ in 0..1_000 {
+                after = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+                if after >= before + 6 {
+                    break;
+                }
+            }
             assert!(
                 after >= before + 6,
-                "inserted `public` coloured: {before} -> {after}"
+                "inserted `public` coloured after background reparse: {before} -> {after}"
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
@@ -4085,6 +6151,109 @@ BUILD FAILED in 2s\n";
     }
 
     #[test]
+    fn highlighted_rapid_edits_recolour_after_background_reparses() {
+        // Issue #411: several edits issued while a background
+        // reparse is in flight coalesce (one cumulative stashed
+        // job) and the final text ends up correctly coloured —
+        // never synchronously on the first frame after typing.
+        let ed = unsafe { kestrel_editor_open(c"class A {}".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"Java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame(ed);
+            // Type a burst, framing between keystrokes like the
+            // shell does; each frame returns immediately with the
+            // previous spans (edited region invalidated) while the
+            // reparses run behind it.
+            for text in [c"public ".as_ptr(), c"final ".as_ptr()] {
+                assert_eq!(kestrel_editor_insert_text(ed, text), KestrelStatus::Ok);
+                let _ = ffi_frame(ed);
+            }
+            // Settled text is "public final class A {}": all three
+            // keywords (6 + 5 + 5 glyphs) coloured.
+            let mut pink = 0;
+            for _ in 0..1_000 {
+                pink = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+                if pink >= 16 {
+                    break;
+                }
+            }
+            assert!(pink >= 16, "background reparses settle coloured: {pink}");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn close_with_background_reparse_in_flight_returns_ok() {
+        // Issue #411: closing an editor whose reparse job is still
+        // running must not hang or panic; the job's token is
+        // cancelled and its thread exits on its own.
+        let mut source = String::from("package aoc.day;\n");
+        for i in 0..2_000 {
+            source.push_str(&format!("public final class Day{i} {{ }}\n"));
+        }
+        for _ in 0..8 {
+            let ed =
+                unsafe { kestrel_editor_open(CString::new(source.as_str()).unwrap().as_ptr()) };
+            assert!(!ed.is_null());
+            unsafe {
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c"java".as_ptr()),
+                    KestrelStatus::Ok
+                );
+                let _ = ffi_frame(ed);
+                assert_eq!(
+                    kestrel_editor_insert_text(ed, c"x".as_ptr()),
+                    KestrelStatus::Ok
+                );
+                // One frame issues the background job; close at once,
+                // very likely while it is still running.
+                let _ = ffi_frame(ed);
+                assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+            }
+        }
+    }
+
+    #[test]
+    fn reseed_during_background_reparse_rehighlights_new_text() {
+        // Issue #411/#407: a reseed while a job is in flight drops
+        // the session (cancelling the job); the next frames parse
+        // and colour the reseeded text.
+        let ed = unsafe { kestrel_editor_open(c"class A {}".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"Java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame(ed);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"public ".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame(ed);
+            let reseeded = b"final class B {}";
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, reseeded.as_ptr(), reseeded.len()),
+                KestrelStatus::Ok
+            );
+            let mut pink = 0;
+            for _ in 0..1_000 {
+                pink = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+                // `final` (5) + `class` (5) coloured.
+                if pink >= 10 {
+                    break;
+                }
+            }
+            assert!(pink >= 10, "reseeded text coloured: {pink}");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
     fn set_language_accepts_names_extensions_paths_and_rejects_unsupported() {
         let ed = unsafe { kestrel_editor_open(CString::new(JAVA_SOURCE).unwrap().as_ptr()) };
         assert!(!ed.is_null());
@@ -4122,7 +6291,9 @@ BUILD FAILED in 2s\n";
             );
             let pink_before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
             assert!(pink_before > 0, "java installed: {pink_before}");
-            for lang in ["json", "markdown", "md", "blood", "javascript", "bogus", ""] {
+            // Bare no-grammar names stay rejected (`""` now clears —
+            // see the #469 test below); prior highlights untouched.
+            for lang in ["json", "markdown", "md", "blood", "javascript", "bogus"] {
                 let c_lang = CString::new(lang).unwrap();
                 assert_eq!(
                     kestrel_editor_set_language(ed, c_lang.as_ptr()),
@@ -4154,6 +6325,145 @@ BUILD FAILED in 2s\n";
                 pink_before
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn set_language_no_language_designators_and_paths_clear_to_plain_text() {
+        // Issue #469: explicit no-language tokens and path/dotted
+        // designators with no grammar clear any installed language
+        // (and language-aware indent) and report Ok, so the shell can
+        // call set_language unconditionally on open-file.
+        let ed = unsafe { kestrel_editor_open(CString::new(JAVA_SOURCE).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            for lang in [
+                "",
+                "   ",
+                "none",
+                "NONE",
+                "text",
+                "Text",
+                "plain-text",
+                "plaintext",
+                "plain_text",
+                "txt",
+                "  none  ",
+            ] {
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c"java".as_ptr()),
+                    KestrelStatus::Ok,
+                    "reinstall java before {lang:?}"
+                );
+                assert!(
+                    glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()) > 0,
+                    "java installed before {lang:?}"
+                );
+                let c_lang = CString::new(lang).unwrap();
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c_lang.as_ptr()),
+                    KestrelStatus::Ok,
+                    "{lang:?} clears"
+                );
+                assert_eq!(
+                    glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()),
+                    0,
+                    "{lang:?} removes highlights"
+                );
+                assert!(
+                    (*ed).inner.syntax_language.is_none(),
+                    "{lang:?} clears syntax_language"
+                );
+                assert_eq!(
+                    (*ed).inner.editor.indent_language(),
+                    None,
+                    "{lang:?} clears indent language"
+                );
+            }
+            for lang in [
+                "inputs/day15.txt",
+                "src/data.json",
+                "notes.md",
+                "/tmp/Day15.txt",
+                "inputs\\day15.txt",
+                ".txt",
+                "day15.txt",
+                "x.blood",
+            ] {
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c"java".as_ptr()),
+                    KestrelStatus::Ok,
+                    "reinstall java before {lang:?}"
+                );
+                assert!(glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()) > 0);
+                let c_lang = CString::new(lang).unwrap();
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c_lang.as_ptr()),
+                    KestrelStatus::Ok,
+                    "{lang:?} (path with no grammar) clears"
+                );
+                assert_eq!(
+                    glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()),
+                    0,
+                    "{lang:?} removes highlights"
+                );
+            }
+            // Bare unknown / no-grammar names stay InvalidArgument
+            // and leave the installed language untouched.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let pink_before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(pink_before > 0, "java installed: {pink_before}");
+            for lang in ["bogus", "json", "markdown", "md", "blood", "javascript"] {
+                let c_lang = CString::new(lang).unwrap();
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c_lang.as_ptr()),
+                    KestrelStatus::InvalidArgument,
+                    "{lang:?}"
+                );
+            }
+            assert_eq!(
+                glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()),
+                pink_before
+            );
+            // Clearing is idempotent, including with nothing installed.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"none".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"none".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()), 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        // Manual spans are cleared too: "no language" means plain text.
+        let ed2 = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed2.is_null());
+        unsafe {
+            let spans = [KestrelHighlightSpan {
+                start_byte: 0,
+                end_byte: 5,
+                rgba: 0x1122_3344,
+            }];
+            assert_eq!(
+                kestrel_editor_set_highlights(ed2, spans.as_ptr(), spans.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed2), 0x1122_3344), 5);
+            assert_eq!(
+                kestrel_editor_set_language(ed2, c"text".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed2), 0x1122_3344), 0);
+            assert_eq!(kestrel_editor_close(ed2), KestrelStatus::Ok);
         }
     }
 
@@ -4359,6 +6669,46 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
             assert_eq!(ffi_editor_text(ed), "x = 1");
             assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_feed_at_motion_queues_no_buffer_changed() {
+        // #410: feed_at/poll_at detect changes by buffer-version
+        // delta (like vim_feed, #326), not whole-document
+        // snapshots. A motion-only feed_at must queue no
+        // BufferChanged; a text-changing feed_at must queue one;
+        // poll_at with nothing expiring queues none.
+        let ed = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            while ffi_next_event(ed).is_some() {}
+
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c"G".as_ptr(), 0),
+                KestrelStatus::Ok
+            );
+            assert!(
+                ffi_next_event(ed).is_none(),
+                "motion-only feed_at queues no BufferChanged"
+            );
+
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c"dw".as_ptr(), 50),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "world");
+            let ev = ffi_next_event(ed).expect("dw via feed_at queues BufferChanged");
+            assert_eq!(ev.0, KestrelEventKind::BufferChanged);
+            assert!(ffi_next_event(ed).is_none());
+
+            assert_eq!(kestrel_editor_vim_poll_at(ed, 100), KestrelStatus::Ok);
+            assert!(
+                ffi_next_event(ed).is_none(),
+                "idle poll_at queues no BufferChanged"
+            );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

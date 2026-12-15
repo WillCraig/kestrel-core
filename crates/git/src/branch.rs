@@ -29,7 +29,7 @@ use std::sync::atomic::AtomicBool;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit};
 use gix::refs::{FullName, Target};
 
-use crate::repo::{bytes_to_path, AheadBehind, GitError, Repository};
+use crate::repo::{bytes_to_path, write_atomic, AheadBehind, GitError, Repository};
 use crate::status::{CancelToken, FileWorktreeStatus, StatusOptions, UntrackedFiles};
 
 /// Upstream tracking details for a local branch (internal helper).
@@ -651,7 +651,7 @@ impl WorktreeSnapshot {
                 if let Some(parent) = abs.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if std::fs::write(abs, bytes).is_ok() {
+                if write_atomic(abs, bytes).is_ok() {
                     set_file_mode(abs, *mode);
                 }
             }

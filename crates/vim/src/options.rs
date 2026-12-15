@@ -62,17 +62,25 @@ pub struct VimOptions {
     /// gates dispatch, off by default (#351). Off: `iq`/`aq` do not
     /// exist and `ib`/`ab` are the classic paren-only objects.
     pub mini_ai: bool,
-    /// `argtextobj` — argument text object (`ia`/`aa`). Recorded
-    /// only: `ia`/`aa` are core engine text objects since #182 and
-    /// stay available regardless of this option.
+    /// `argtextobj` — argument text object (`ia`/`aa`); gates
+    /// dispatch, off by default (#462). Off: `ia`/`aa` do not
+    /// exist, like the other bundled IdeaVim plugins.
     pub argtextobj: bool,
     /// `NERDTree` — accepted; the file explorer is Kestrel's own.
     pub nerdtree: bool,
     /// `sneak` — two-character jump (`s{aa}`/`S{aa}`); engine in
     /// `VimState::set_sneak` (#209), synced from this option.
     pub sneak: bool,
+    /// `easymotion` — easymotion plugin surface (issue #460): the
+    /// `<Plug>(easymotion-…)` entry points resolve through the
+    /// sneak/find machinery. Accepted and stored; does not rebind
+    /// `s`/`S` (that stays `set sneak`'s job).
+    pub easymotion: bool,
     /// `which-key` — enable the pending-key hint popup model.
     pub which_key: bool,
+    /// `highlightedyank` — flash the yanked text (#459): yanks emit
+    /// a `YankHighlight` effect for the shell to paint briefly.
+    pub highlightedyank: bool,
     /// `shiftwidth` — indent step for `>`/`<`.
     pub shiftwidth: usize,
     /// Whether `shiftwidth` was set explicitly (`set shiftwidth=…`
@@ -111,7 +119,9 @@ impl Default for VimOptions {
             argtextobj: false,
             nerdtree: false,
             sneak: false,
+            easymotion: false,
             which_key: false,
+            highlightedyank: false,
             shiftwidth: 8,
             shiftwidth_explicit: false,
             tabstop: 8,
@@ -143,7 +153,9 @@ fn bool_option(options: &VimOptions, name: &str) -> Option<bool> {
         "argtextobj" => options.argtextobj,
         "nerdtree" => options.nerdtree,
         "sneak" => options.sneak,
+        "easymotion" => options.easymotion,
         "which-key" => options.which_key,
+        "highlightedyank" => options.highlightedyank,
         _ => return None,
     })
 }
@@ -274,7 +286,7 @@ impl VimOptions {
     /// when off; `unnamedplus`/`ideaput` appear only inside the
     /// `clipboard=` line, as in Vim.
     pub fn list_lines(&self) -> Vec<String> {
-        const BOOLS: [&str; 19] = [
+        const BOOLS: [&str; 20] = [
             "number",
             "relativenumber",
             "wrap",
@@ -294,6 +306,7 @@ impl VimOptions {
             "nerdtree",
             "sneak",
             "which-key",
+            "highlightedyank",
         ];
         const VALUES: [&str; 7] = [
             "scrolloff",
@@ -434,7 +447,9 @@ impl VimOptions {
             "argtextobj" => self.argtextobj = on,
             "nerdtree" => self.nerdtree = on,
             "sneak" => self.sneak = on,
+            "easymotion" => self.easymotion = on,
             "which-key" => self.which_key = on,
+            "highlightedyank" => self.highlightedyank = on,
             other => return Err(format!("E518: Unknown option: {other}")),
         }
         Ok(())
@@ -503,6 +518,24 @@ mod tests {
     }
 
     #[test]
+    fn highlightedyank_toggle_forms() {
+        let mut o = VimOptions::default();
+        assert!(!o.highlightedyank);
+        o.apply_token("highlightedyank").unwrap();
+        assert!(o.highlightedyank);
+        assert_eq!(
+            o.query_token("highlightedyank?").unwrap(),
+            "highlightedyank"
+        );
+        o.apply_token("highlightedyank!").unwrap();
+        assert!(!o.highlightedyank);
+        o.apply_token("highlightedyank!").unwrap();
+        assert!(o.highlightedyank);
+        o.apply_token("nohighlightedyank").unwrap();
+        assert!(!o.highlightedyank);
+    }
+
+    #[test]
     fn unknown_and_bad_values_error() {
         let mut o = VimOptions::default();
         assert!(o.apply_token("frobnicate").unwrap_err().contains("E518"));
@@ -547,7 +580,8 @@ mod tests {
         o.apply_token("scrolloff=3").unwrap();
         let all = o.describe_all();
         let lines: Vec<&str> = all.lines().collect();
-        assert_eq!(lines.len(), 26, "one line per known option: {lines:?}");
+        assert_eq!(lines.len(), 27, "one line per known option: {lines:?}");
+        assert!(lines.contains(&"nohighlightedyank"));
         assert!(lines.contains(&"number"));
         assert!(lines.contains(&"wrap"));
         assert!(lines.contains(&"scrolloff=3"));

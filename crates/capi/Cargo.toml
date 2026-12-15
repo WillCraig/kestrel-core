@@ -12,6 +12,12 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
+# Atomic save-to-path (#452): LocalFs::write_atomic (temp + fsync +
+# rename, permissions preserved) does the durable write so editor
+# saves get the same guarantee as every other Fs save. kestrel-project
+# is already in the workspace tree (via kestrel-search/kestrel-remote);
+# direct so capi does not reach through it. No new packages.
+kestrel-project = { path = "../project" }
 # Editor surface (issue #57): Editor, commands, Viewport and the frame
 # encoder, pulled in transitively by kestrel-editor.
 kestrel-editor = { path = "../editor" }
@@ -40,6 +46,8 @@ kestrel-settings = { path = "../settings" }
 # highlights in core via the builtin registry; Theme resolves scopes to
 # the Kestrel Night palette Editor::set_syntax_highlights paints with.
 kestrel-theme = { path = "../theme" }
+# Crash-recovery surface (issue #451): RecoveryStore over LocalFs.
+# (kestrel-project declared once, above.)
 # JSON payloads for panel-shaped results (status, branches, log, diff):
 # serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
 serde_json = { workspace = true }
