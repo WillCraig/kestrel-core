@@ -2079,7 +2079,8 @@ impl VimState {
             }
             Key::Char(c) => self.insert_char(c, key),
             Key::Tab => self.insert_char('\t', key),
-            Key::Ctrl(_) | Key::Alt(_) => {
+            Key::Alt(c) => self.do_move_line_key(c),
+            Key::Ctrl(_) => {
                 // Shell keys (completion etc.) are not core-inserted.
             }
         }
@@ -2381,6 +2382,7 @@ impl VimState {
             Key::Ctrl('f') => self.do_page_full(true),
             Key::Ctrl('b') => self.do_page_full(false),
             Key::Char(c) => self.dispatch_normal_char(c),
+            Key::Alt(c) => self.do_move_line_key(c),
             _ => {}
         }
     }
@@ -2942,6 +2944,7 @@ impl VimState {
                     self.mode = select_mode_of(v.kind);
                 }
             }
+            Key::Alt(c) => self.do_move_line_key(c),
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
             }
@@ -3106,7 +3109,8 @@ impl VimState {
             Key::Enter => self.select_type(Some('\n'), key),
             Key::Tab => self.select_type(Some('\t'), key),
             Key::Backspace => self.select_type(None, key),
-            Key::Ctrl(_) | Key::Alt(_) => {}
+            Key::Alt(c) => self.do_move_line_key(c),
+            Key::Ctrl(_) => {}
         }
     }
 
@@ -3974,6 +3978,138 @@ impl VimState {
             insert: String::new(),
             enter_insert: false,
         });
+    }
+
+    /// `<A-j>`/`<A-k>` move-line (#210): Normal moves the current
+    /// line, Visual/Select the selected lines, Insert the current
+    /// line while staying in Insert. A count moves that many lines
+    /// (clamped at the buffer edges, where the move is a no-op with
+    /// no undo entry). Only the plain Normal form dot-repeats.
+    fn do_move_line_key(&mut self, c: char) {
+        let down = match c {
+            'j' => true,
+            'k' => false,
+            _ => return,
+        };
+        let count = self.count.take().unwrap_or(1);
+        let plain_normal = self.mode == crate::Mode::Normal && self.visual.is_none();
+        let prefix = self.take_register_prefix();
+        if self.move_lines(down, count) && plain_normal {
+            self.last_change = Some(DotChange {
+                prefix,
+                count: Some(count),
+                body: if down { "<A-j>".into() } else { "<A-k>".into() },
+                insert: String::new(),
+                enter_insert: false,
+            });
+        }
+    }
+
+    fn move_lines(&mut self, down: bool, count: usize) -> bool {
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
+        if ranges.len() <= 1 {
+            return false;
+        }
+        let (first, last) = match (self.visual, self.mode) {
+            (
+                Some(v),
+                crate::Mode::Visual
+                | crate::Mode::VisualLine
+                | crate::Mode::VisualBlock
+                | crate::Mode::Select
+                | crate::Mode::SelectLine
+                | crate::Mode::SelectBlock,
+            ) => {
+                let sel = v.selection(&self.text, self.cursor);
+                let first = sel
+                    .ranges
+                    .iter()
+                    .map(|r| line_of(&chars, r.start))
+                    .min()
+                    .unwrap_or(0);
+                let last = if v.kind == VisualKind::Line && !sel.ranges.is_empty() {
+                    line_of(&chars, sel.ranges[0].end.saturating_sub(1))
+                } else {
+                    sel.ranges
+                        .iter()
+                        .map(|r| line_of(&chars, r.start))
+                        .max()
+                        .unwrap_or(first)
+                };
+                (first, last.max(first))
+            }
+            _ => {
+                let li = line_of(&chars, self.cursor).min(ranges.len() - 1);
+                (li, li)
+            }
+        };
+        let shift = if down {
+            count.min(ranges.len() - 1 - last)
+        } else {
+            count.min(first)
+        };
+        if shift == 0 {
+            return false;
+        }
+        let anchor_lc = self
+            .visual
+            .as_ref()
+            .map(|v| line_col_of(&self.text, v.anchor));
+        // Insert cursors may sit one past the last char; keep that
+        // column instead of normal-clamping it away.
+        let cursor_lc = if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
+            (
+                line_of(&chars, self.cursor),
+                self.cursor - line_start(&chars, self.cursor),
+            )
+        } else {
+            line_col_of(&self.text, self.cursor)
+        };
+        let in_block = |li: usize| (first..=last).contains(&li);
+        let map_line = |li: usize| {
+            if !in_block(li) {
+                li
+            } else if down {
+                li + shift
+            } else {
+                li - shift
+            }
+        };
+        // Line contents joined by '\n' on rebuild: reordering them
+        // reproduces the buffer byte-for-byte (a trailing newline is
+        // the final empty range, which joins back into place). The
+        // terminator must not travel with a moved line.
+        let mut lines: Vec<String> = ranges
+            .iter()
+            .map(|&(s, e)| chars[s..e].iter().collect())
+            .collect();
+        let block: Vec<String> = lines.drain(first..=last).collect();
+        let insert_at = if down { first + shift } else { first - shift };
+        for (i, line) in block.into_iter().enumerate() {
+            lines.insert(insert_at + i, line);
+        }
+        self.push_undo();
+        self.text = lines.join("\n");
+        let new_cursor_line = map_line(cursor_lc.0);
+        if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
+            // Insert cursors may sit one past the last char.
+            let new_chars = to_chars(&self.text);
+            let new_ranges = line_ranges(&new_chars);
+            if new_cursor_line < new_ranges.len() {
+                let (ls, le) = new_ranges[new_cursor_line];
+                self.cursor = (ls + cursor_lc.1).min(le);
+            }
+        } else {
+            self.cursor = offset_of_line_col(&self.text, (new_cursor_line, cursor_lc.1));
+        }
+        if let (Some(v), Some((al, ac))) = (&mut self.visual, anchor_lc) {
+            v.anchor = offset_of_line_col(&self.text, (map_line(al), ac));
+        }
+        self.modified = true;
+        self.sync_goal();
+        self.clamp_cursor();
+        true
     }
 
     fn do_join(&mut self, no_space: bool) {
