@@ -56,6 +56,7 @@ frame_path = true
 
 # Offset conversions (WillCraig/kestrel-core#58). One iteration is
 # INDEX_CONVERSIONS (1M) conversions — see Throughput in benches/core.rs.
+
 [[bench]]
 name = "index/char_to_point_1m"
 max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
@@ -82,6 +83,7 @@ max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
 frame_path = true
 
 # Buffer anchors (WillCraig/kestrel-core#59).
+
 [[bench]]
 name = "buffer/anchor_resolve_10k_after_1k_edits"
 max_ns_per_iter = 100000000
@@ -94,6 +96,7 @@ frame_path = false
 
 # Text shaping/layout (WillCraig/kestrel-core#61; originally max_ms
 # 2.0 / 0.25 / 2.0 / 0.05 — same values in the ns spelling).
+
 [[bench]]
 name = "text/layout_viewport_60_cold"
 max_ns_per_iter = 2000000
@@ -116,6 +119,7 @@ frame_path = true
 
 # Display-column mapping (WillCraig/kestrel-core#60; no entries were
 # added there, values ~16x local measurements of 31 µs / 30.8 ms).
+
 [[bench]]
 name = "text/column_mapping_mixed_line"
 max_ms = 0.5
@@ -128,6 +132,7 @@ frame_path = true
 
 # Soft wrap (WillCraig/kestrel-core#66). Incremental edit is per-keystroke
 # work (frame path); the full rewrap is whole-buffer background work.
+
 [[bench]]
 name = "text/rewrap_100k_lines"
 max_ns_per_iter = 1000000000
@@ -139,6 +144,7 @@ max_ns_per_iter = 100000000
 frame_path = true
 
 # Caret movement (WillCraig/kestrel-core#67, merged; values verbatim).
+
 [[bench]]
 name = "movement/next_grapheme_line_sweep"
 max_ns_per_iter = 20_000 # measured 2.51 us for a full 51-grapheme line sweep (~49 ns/step)
@@ -173,6 +179,7 @@ frame_path = true
 # entries; values ~20-40x local measurements, 2026-12-15: type_char
 # 1.09ms, typing record 530ns, standalone record 7.6us, burst 418ns,
 # jump-to-root 6.2us, pruning record 161us).
+
 [[bench]]
 name = "editor/type_char_1000_cursors_100k_lines"
 max_ns_per_iter = 20_000_000
@@ -206,6 +213,7 @@ frame_path = true
 # Render display-list encode/decode (WillCraig/kestrel-core#63, merged).
 # Encode budget is verbatim from #63 (its acceptance criterion); decode
 # had no entry there — budget is ~37x the local measurement of 13.3 us.
+
 [[bench]]
 name = "render/encode_60_line_viewport"
 # Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
@@ -219,6 +227,7 @@ frame_path = true
 
 # Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
 # Whole-file loads are not frame-path work.
+
 [[bench]]
 name = "buffer/load_streaming_10mb"
 max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
@@ -231,6 +240,7 @@ frame_path = false
 
 # Remote protocol framing (WillCraig/kestrel-core#62, merged; values
 # verbatim). Off the frame path.
+
 [[bench]]
 name = "remote-proto/encode_exec"
 max_ns_per_iter = 5000
@@ -255,3 +265,7 @@ frame_path = false
 name = "remote-proto/encode_error"
 max_ns_per_iter = 2000
 frame_path = false
+
+# -- Added on main by parallel PRs ----------------------------------------
+
+
