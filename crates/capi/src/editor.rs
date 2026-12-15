@@ -71,10 +71,12 @@
 //! Cursor/visual selections are readable through the ordinary
 //! selection exports. While Vim is enabled, undo goes through Vim
 //! (`u`) — including [`KestrelCommand::Undo`] / `Redo` via
-//! `kestrel_editor_handle_command`, which route to the bridge as
-//! `u` / `<C-r>` so the Vim undo/redo stacks are never discarded by
-//! an editor-tree undo + reseed (issue #467); see
-//! `kestrel-vim::bridge` for the reconciliation rules.
+//! `kestrel_editor_handle_command` in Normal mode, which route to
+//! the bridge as `u` / `<C-r>` so the Vim undo/redo stacks are never
+//! discarded by an editor-tree undo + reseed (issue #467); in
+//! Insert/Replace/Visual/Select modes those commands use the editor
+//! undo tree instead (issue #501). See `kestrel-vim::bridge` for
+//! the reconciliation rules.
 //!
 //! # Files (bytes, issue #342)
 //!
@@ -185,6 +187,7 @@ use kestrel_tasks::RunSummary;
 use kestrel_theme::Theme;
 use kestrel_vim::bridge::VimBridge;
 use kestrel_vim::state::VimEffect;
+use kestrel_vim::Mode;
 
 use crate::{
     guard, guard_status, json_out, owned_string, string_free_impl, text_checked, KestrelStatus,
@@ -1611,8 +1614,16 @@ fn handle_command_impl(
     // editor undo tree, so an editor-tree Undo would restore the
     // text but the next Vim feed would reseed the bridge snapshot
     // and silently discard Vim's undo/redo stacks. Route through
-    // the bridge like `kestrel_editor_vim_feed` instead.
-    if state.vim.is_some() {
+    // the bridge like `kestrel_editor_vim_feed` instead — but only
+    // in Normal mode: the notation is literal (`u` types a character
+    // in Insert/Replace/Select modes and lowercases in Visual
+    // modes; issue #501). In other modes the editor undo tree below
+    // applies, matching pre-#467 behavior.
+    if state
+        .vim
+        .as_ref()
+        .is_some_and(|bridge| bridge.mode() == Mode::Normal)
+    {
         let notation = match command {
             KestrelCommand::Undo => Some("u"),
             KestrelCommand::Redo => Some("<C-r>"),
@@ -2506,8 +2517,10 @@ pub unsafe extern "C" fn kestrel_editor_close(ed: *mut KestrelEditor) -> Kestrel
 /// and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
 /// event is queued iff the command changed the text. Any explicit
 /// command ends an IME composition (the composed text stays).
-/// While Vim is enabled, Undo/Redo route through the Vim bridge
-/// (`u` / `<C-r>`, issue #467) instead of the editor undo tree.
+/// While Vim is enabled and in Normal mode, Undo/Redo route through
+/// the Vim bridge (`u` / `<C-r>`, issue #467) instead of the editor
+/// undo tree; in Insert/Replace/Visual/Select modes the editor undo
+/// tree applies (issue #501).
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported); `text` must be a
@@ -4987,6 +5000,66 @@ BUILD FAILED in 2s\n";
                 KestrelStatus::Ok
             );
             assert_eq!(ffi_editor_text(ed), "one two three\n");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    /// Issue #501: the Undo/Redo command routing (#467) feeds literal
+    /// `u` / `<C-r>` notation, which is only correct in Normal mode.
+    /// In Insert mode `u` would be typed as a character; in Visual
+    /// mode it is the lowercase operator. Outside Normal mode the
+    /// commands must fall through to the editor undo tree.
+    #[test]
+    fn undo_command_in_insert_and_visual_modes_does_not_feed_bridge() {
+        // Insert mode: type a char through the bridge, then Cmd-Z
+        // (Undo command) must undo the typing, not insert `u`.
+        let ed = unsafe { kestrel_editor_open(c"bc".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            // Enter insert at offset 0 and type `x` through the bridge.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"ix".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "xbc");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                ffi_editor_text(ed),
+                "bc",
+                "insert-mode Undo command undoes typing instead of inserting 'u'"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // Visual mode: select `D`, then Undo must not lowercase the
+        // selection via a fed `u`.
+        let ed = unsafe { kestrel_editor_open(c"ABC DEF".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "DEF");
+            // Visual-select the first char, then Undo command.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"v".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                ffi_editor_text(ed),
+                "ABC DEF",
+                "visual-mode Undo command undoes the delete instead of lowercasing"
+            );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
