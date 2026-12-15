@@ -1159,3 +1159,108 @@ fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
     s.feed(".");
     assert_eq!(s.text(), "{X} {X} {c}");
 }
+
+#[test]
+fn jump_list_ctrl_o_ctrl_i_and_search_landings() {
+    // Issue #520: <C-o>/<C-i> moved nothing (no list was recorded).
+    let text: Vec<String> = (0..30).map(|i| format!("line{i} xx")).collect();
+    let text = text.join("\n");
+    let last_line_start = text.rfind('\n').unwrap() + 1;
+
+    let mut s = shipped(&text);
+    s.feed("G");
+    assert_eq!(s.cursor(), last_line_start);
+    assert_eq!(s.jump_positions(), &[0], "G records its origin");
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 0, "<C-o> jumps back");
+    s.feed("<C-i>");
+    assert_eq!(s.cursor(), last_line_start, "<C-i> jumps forward");
+    s.feed("<C-o>");
+    s.feed("\t");
+    assert_eq!(s.cursor(), last_line_start, "Tab is <C-i> in Normal");
+
+    // Counts walk multiple entries.
+    let mut s = shipped(&text);
+    s.feed("10jG");
+    s.feed("gg");
+    assert_eq!(s.cursor(), 0);
+    s.feed("2<C-o>");
+    assert_eq!(
+        s.cursor(),
+        text.find("line10").unwrap(),
+        "two jumps back: gg origin (last line), then G origin (line 10)"
+    );
+    s.feed("2<C-i>");
+    assert_eq!(s.cursor(), 0);
+
+    // A new jump mid-history truncates the forward entries.
+    let mut s = shipped(&text);
+    s.feed("G");
+    s.feed("<C-o>");
+    s.feed("5jG");
+    s.feed("<C-i>");
+    assert_eq!(
+        s.cursor(),
+        last_line_start,
+        "forward history was truncated by the new jump"
+    );
+
+    // Search landings record their origin; n records again.
+    let mut s = shipped("alpha beta gamma beta delta");
+    s.feed("/beta<CR>");
+    assert_eq!(s.cursor(), 6);
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 0, "back to the search origin");
+    s.feed("<C-i>");
+    assert_eq!(s.cursor(), 6);
+    s.feed("n");
+    assert_eq!(s.cursor(), 17);
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 6, "n recorded its own origin");
+
+    // Empty list: no-op, no panic.
+    let mut s = shipped("abc");
+    s.feed("<C-o><C-i>");
+    assert_eq!(s.cursor(), 0);
+}
+
+#[test]
+fn change_list_g_semicolon_g_comma() {
+    // Issue #520: g;/g, moved nothing (no list was recorded).
+    let mut s = shipped("aaa bbb\nccc ddd\neee fff");
+    s.feed("dw");
+    assert_eq!(s.text(), "bbb\nccc ddd\neee fff");
+    assert_eq!(s.change_positions(), &[0], "dw recorded at its start");
+    s.feed("j");
+    s.feed("g;");
+    assert_eq!(s.cursor(), 0, "g; returns to the last change");
+    s.feed("g,");
+    assert_eq!(s.cursor(), 4, "g, returns forward (start of line 2) ");
+
+    // Insert sessions record once, at the session start.
+    s.feed("G");
+    s.feed("i");
+    let line3_start = s.text().rfind('\n').unwrap() + 1;
+    s.feed("XYZ<Esc>");
+    s.feed("gg");
+    s.feed("g;");
+    assert_eq!(s.cursor(), line3_start, "insert session recorded at its start");
+    s.feed("g,");
+    assert_eq!(s.cursor(), 0, "forward returns to the pre-gg present position");
+
+    // Two edits: g; steps back through both, counts included.
+    let mut s = shipped("one two\nthree four");
+    s.feed("dw");
+    s.feed("j");
+    s.feed("dw");
+    s.feed("gg");
+    s.feed("2g;");
+    assert_eq!(s.cursor(), 0, "two changes back lands on the first edit");
+    s.feed("g;");
+    assert_eq!(s.cursor(), 0, "already at the oldest change: no-op");
+
+    // Empty list: no-op.
+    let mut s = shipped("abc");
+    s.feed("g;g,");
+    assert_eq!(s.cursor(), 0);
+}
