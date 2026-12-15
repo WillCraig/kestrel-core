@@ -297,6 +297,14 @@ loads live in `crates/bench`.
 - Property tests (proptest) for rope, selections and undo invariants.
 - cargo-fuzz targets for the rope, LSP framing and remote framing.
 - Criterion benches for anything on the frame path; CI runs a bench smoke (`cargo test --benches`).
+- Vim conformance corpus (`tests/vim-corpus`, issue #97): 592 data-driven
+  key-sequence → buffer/cursor/mode cases pinning Will's IdeaVim/LazyVim config
+  (motions, operators, text objects, registers, dot-repeat, visual, search incl.
+  smartcase and the LazyVim `n`/`N` rule, `jj`, surround/commentary/mini-ai/
+  argtextobj, `<`/`>` reselect). Live replay covers mode transitions
+  (`kestrel-vim::transition`) and basic motions (`kestrel-editor::movement`);
+  everything else is `#[ignore]`d per owning issue (#22/#51/#52/#21/#98) and
+  lights up as the engine lands. See `tests/vim-corpus/README.md`.
 
 ## Diff gutter engine (`kestrel-git::diff`)
 

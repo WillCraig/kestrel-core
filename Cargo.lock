@@ -1336,6 +1336,17 @@ name = "kestrel-vim"
 version = "0.1.0"
 
 [[package]]
+name = "kestrel-vim-corpus"
+version = "0.1.0"
+dependencies = [
+ "kestrel-buffer",
+ "kestrel-editor",
+ "kestrel-vim",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
