@@ -3,7 +3,7 @@
 //! The fake server implements just enough of a host to exercise the client
 //! end-to-end: public-key auth (accept/reject), `uname -sm`, `$HOME`,
 //! `kestrel-remote --version`, binary upload via `cat >`, and the framed
-//! `--stdio` daemon protocol (Ping → Pong).
+//! `--stdio` daemon protocol (Hello → Pong).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -162,12 +162,13 @@ impl server::Handler for FakeHandler {
                 buf.extend_from_slice(data);
                 loop {
                     match decode::<Request>(buf) {
-                        Ok(Some((Request::Ping { id }, used))) => {
+                        Ok(Some((Request::Hello { id, .. }, used))) => {
                             buf.drain(..used);
                             let pong = Response::Pong {
                                 id,
                                 protocol: self.state.protocol,
                                 version: self.state.daemon_version.clone(),
+                                capabilities: Default::default(),
                             };
                             let _ = session.data(channel, encode(&pong));
                         }
@@ -473,7 +474,7 @@ async fn detect_host_propagates_unsupported_platform() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn ensure_daemon_uploads_missing_binary_then_pings() {
+async fn ensure_daemon_uploads_missing_binary_then_handshakes() {
     let (addr, state, host_pub) = start_fake_server(test_state()).await;
     let conn = SshConnection::connect(&config_for(
         addr,
@@ -508,7 +509,7 @@ async fn ensure_daemon_uploads_missing_binary_then_pings() {
     );
 
     // The returned channel speaks the framed protocol.
-    let (protocol, version) = daemon.channel.ping(42).await.unwrap();
+    let (protocol, version, _caps) = daemon.channel.hello(42, Default::default()).await.unwrap();
     assert_eq!(protocol, PROTOCOL_VERSION);
     assert_eq!(version, "0.2.0");
     daemon.channel.close().await;

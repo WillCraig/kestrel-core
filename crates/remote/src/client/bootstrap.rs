@@ -8,7 +8,7 @@
 //!        ├─ uname -sm                     → HostInfo
 //!        ├─ $HOME --version check         → needs_upgrade?
 //!        ├─ upload matching binary        (only if missing/outdated)
-//!        └─ exec "<bin> --stdio" + Ping   → DaemonChannel + Pong check
+//!        └─ exec "<bin> --stdio" + Hello  → DaemonChannel + Pong check
 //! ```
 
 use kestrel_remote_proto::PROTOCOL_VERSION;
@@ -96,8 +96,8 @@ async fn installed_version(conn: &SshConnection, path: &str) -> Option<String> {
 }
 
 /// Ensures the right `kestrel-remote` is installed on the host and starts
-/// it, returning the framed channel after a successful `Ping`/`Pong`
-/// protocol check.
+/// it, returning the framed channel after a successful `Hello`/`Pong`
+/// protocol handshake.
 ///
 /// `binaries` are the candidate daemon builds shipped with the app; the
 /// one matching the detected host is uploaded when the installed version
@@ -130,7 +130,9 @@ pub async fn ensure_daemon(
         .await
         .map_err(Error::Russh)?;
     let mut channel = DaemonChannel::new(session);
-    let (protocol, daemon_version) = channel.ping(1).await?;
+    let (protocol, daemon_version, _capabilities) = channel
+        .hello(1, kestrel_remote_proto::Capabilities::default())
+        .await?;
     if protocol != PROTOCOL_VERSION {
         return Err(Error::ProtocolMismatch {
             expected: PROTOCOL_VERSION,

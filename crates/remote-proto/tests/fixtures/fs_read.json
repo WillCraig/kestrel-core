@@ -1,0 +1,7 @@
+{
+  "type": "fs_read",
+  "id": 31,
+  "path": "/work/app/src/main.rs",
+  "offset": 4096,
+  "max_bytes": 8192
+}

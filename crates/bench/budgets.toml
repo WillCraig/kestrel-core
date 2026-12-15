@@ -136,3 +136,23 @@ max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see m
 name = "render/encode_60_line_viewport"
 # Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
 max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_exec"
+max_ns = 5_000
+
+[[bench]]
+name = "remote-proto/decode_exec"
+max_ns = 20_000
+
+[[bench]]
+name = "remote-proto/decode_hello"
+max_ns = 20_000
+
+[[bench]]
+name = "remote-proto/decode_stream_100_frames"
+max_ns = 500_000
+
+[[bench]]
+name = "remote-proto/encode_error"
+max_ns = 2_000

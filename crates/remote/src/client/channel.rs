@@ -12,7 +12,7 @@
 
 use std::io::Cursor;
 
-use kestrel_remote_proto::{decode, encode, Request, Response};
+use kestrel_remote_proto::{decode, encode, Capabilities, Request, Response, PROTOCOL_VERSION};
 use russh::ChannelMsg;
 use serde::de::DeserializeOwned;
 
@@ -176,21 +176,37 @@ impl DaemonChannel {
         }
     }
 
-    /// Sends `Ping { id }` and returns `(protocol, version)` from the
-    /// daemon's `Pong`.
+    /// Performs the protocol handshake: sends `Hello { id }` with this
+    /// client's protocol major and `capabilities`, and returns
+    /// `(negotiated_protocol, daemon_version, negotiated_capabilities)`
+    /// from the daemon's `Pong`.
     ///
     /// # Errors
     ///
-    /// [`Error::RemoteError`] if the daemon answers with `Response::Error`,
+    /// [`Error::RemoteError`] if the daemon answers with `Response::Error`
+    /// (e.g. an unsupported protocol major),
     /// [`Error::RemoteCommand`] on any other unexpected response.
-    pub async fn ping(&mut self, id: u64) -> Result<(u32, String)> {
-        match self.call(&Request::Ping { id }).await? {
+    pub async fn hello(
+        &mut self,
+        id: u64,
+        capabilities: Capabilities,
+    ) -> Result<(u32, String, Capabilities)> {
+        let req = Request::Hello {
+            id,
+            protocol: PROTOCOL_VERSION,
+            version: crate::VERSION.to_string(),
+            capabilities,
+        };
+        match self.call(&req).await? {
             Response::Pong {
-                protocol, version, ..
-            } => Ok((protocol, version)),
+                protocol,
+                version,
+                capabilities,
+                ..
+            } => Ok((protocol, version, capabilities)),
             Response::Error { message, .. } => Err(Error::RemoteError(message)),
             other => Err(Error::RemoteCommand {
-                command: "kestrel-remote --stdio (ping)".to_string(),
+                command: "kestrel-remote --stdio (hello)".to_string(),
                 status: None,
                 stderr: format!("unexpected response: {other:?}"),
             }),
@@ -214,6 +230,7 @@ mod tests {
             id,
             protocol: 0,
             version: "0.1.0".to_string(),
+            capabilities: Capabilities::default(),
         }
     }
 

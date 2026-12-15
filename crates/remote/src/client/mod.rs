@@ -34,7 +34,10 @@
 //!     bytes: b"<daemon binary bytes>",
 //! }];
 //! let mut daemon = ensure_daemon(&conn, &binaries, &BootstrapConfig::default()).await?;
-//! let (protocol, version) = daemon.channel.ping(1).await?;
+//! let (protocol, version, _caps) = daemon
+//!     .channel
+//!     .hello(1, Default::default())
+//!     .await?;
 //! conn.disconnect().await;
 //! # Ok(()) }
 //! ```

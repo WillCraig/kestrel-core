@@ -13,13 +13,14 @@ use kestrel_remote::client::{
     shell_quote, AcceptNewHost, BackoffPolicy, FrameStream, HostInfo, HostKeyVerifier, Identity,
     KnownHostsVerifier,
 };
-use kestrel_remote_proto::{encode, Response};
+use kestrel_remote_proto::{encode, Capabilities, Response};
 
 fn pong_frame(version: &str) -> Vec<u8> {
     encode(&Response::Pong {
         id: 7,
         protocol: 0,
         version: version.to_string(),
+        capabilities: Capabilities::default(),
     })
 }
 
