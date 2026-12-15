@@ -57,10 +57,11 @@ pub use completion::{
 pub use client::{
     any_document_selector, default_client_capabilities, initialize_params,
     negotiate_position_encoding, rpc_method_not_found, workspace_configuration_response,
-    ClientState, LspClient, LspError, LspHandler, NegotiatedCapabilities, Notification,
-    NullHandler, RequestKey, ServerRequest, DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
-    DEFAULT_SHUTDOWN_TIMEOUT, ERROR_INVALID_PARAMS, ERROR_METHOD_NOT_FOUND,
-    ERROR_REQUEST_CANCELLED, MAX_PENDING_REQUESTS,
+    BufferProvider, ClientState, LspClient, LspError, LspHandler, NegotiatedCapabilities,
+    Notification, NullHandler, RequestKey, ServerRequest, SessionHandler,
+    DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT,
+    ERROR_INVALID_PARAMS, ERROR_METHOD_NOT_FOUND, ERROR_REQUEST_CANCELLED, MAX_PENDING_REQUESTS,
+    MAX_SESSION_NOTIFICATIONS,
 };
 pub use diagnostics::{
     ApplyOutcome, DiagnosticsError, DiagnosticsStore, ResolvedDiagnostic, Severity, SeverityCounts,

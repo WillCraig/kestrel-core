@@ -118,6 +118,12 @@ pub mod snippet {
     //!   (starting with the `$`), and nesting is capped at
     //!   [`MAX_DEPTH`] so hostile input cannot overflow the stack.
     //!   This module is fuzzed by `fuzz/fuzz_targets/snippet_parse.rs`.
+    //! * Total work is linear in the input length: a failed descent
+    //!   restores the cursor and re-parses, which nested unclosed
+    //!   placeholders would otherwise do multiplicatively (issue
+    //!   #241). Every cursor step is charged against a budget
+    //!   proportional to the input length; past it, `$` constructs
+    //!   degrade to literal text instead of descending again.
     //!
     //! ```
     //! use kestrel_lsp::completion::snippet::expand_snippet;
@@ -133,6 +139,14 @@ pub mod snippet {
     /// Maximum placeholder/variable nesting the parser will descend
     /// into. Deeper constructs are treated as literal text.
     pub const MAX_DEPTH: usize = 64;
+
+    /// Parser work budget per input character, plus a fixed slack so
+    /// short snippets parse exactly as written. A well-formed parse
+    /// charges O(1) steps per character; the budget only binds on
+    /// inputs whose failed descents would otherwise re-parse the
+    /// tail per nesting level.
+    const WORK_PER_CHAR: usize = 8;
+    const WORK_SLACK: usize = 1024;
 
     /// One node of a parsed snippet.
     #[derive(Debug, Clone, PartialEq)]
@@ -176,9 +190,16 @@ pub mod snippet {
         /// Parses `input`. Total: any input yields a snippet (invalid
         /// constructs become literal text); see the module docs.
         pub fn parse(input: &str) -> Snippet {
+            let chars: Vec<char> = input.chars().collect();
+            let budget = chars
+                .len()
+                .saturating_mul(WORK_PER_CHAR)
+                .saturating_add(WORK_SLACK);
             let mut parser = Parser {
-                chars: input.chars().collect(),
+                chars,
                 pos: 0,
+                steps: 0,
+                budget,
             };
             let (nodes, _) = parser.parse_nodes(0, false);
             Snippet { nodes }
@@ -248,9 +269,20 @@ pub mod snippet {
     struct Parser {
         chars: Vec<char>,
         pos: usize,
+        /// Cursor steps charged so far against `budget`.
+        steps: usize,
+        budget: usize,
     }
 
     impl Parser {
+        fn charge(&mut self) {
+            self.steps = self.steps.saturating_add(1);
+        }
+
+        fn exhausted(&self) -> bool {
+            self.steps > self.budget
+        }
+
         fn peek(&self) -> Option<char> {
             self.chars.get(self.pos).copied()
         }
@@ -260,6 +292,7 @@ pub mod snippet {
         }
 
         fn bump(&mut self) -> Option<char> {
+            self.charge();
             let c = self.peek();
             if c.is_some() {
                 self.pos += 1;
@@ -274,6 +307,7 @@ pub mod snippet {
             let mut nodes = Vec::new();
             let mut text = String::new();
             while let Some(c) = self.peek() {
+                self.charge();
                 if stop_at_close && c == '}' {
                     self.bump();
                     flush_text(&mut nodes, &mut text);
@@ -315,6 +349,14 @@ pub mod snippet {
         /// consumes just the `$` and continues) — the parser never
         /// fails outright.
         fn parse_dollar(&mut self, depth: usize) -> Option<SnippetNode> {
+            // Past the budget the `$` is literal text and no new
+            // descent (or re-descent after a restore) starts, which
+            // bounds the unwind of any in-flight descents to a scan
+            // per open frame: O(MAX_DEPTH * input).
+            if self.exhausted() {
+                return None;
+            }
+            self.charge();
             let after = self.peek_at(1)?;
             if after.is_ascii_digit() {
                 // Bare tabstop `$12`. Consume the `$` and the digits.
@@ -1352,6 +1394,91 @@ mod tests {
         let e = expand_snippet("${1:${2:${3:deep}}}");
         assert_eq!(e.text, "deep");
         assert_eq!(tabstops(&e)[..3], [(1, 0, 4), (2, 0, 4), (3, 0, 4)]);
+    }
+
+    #[test]
+    fn snippet_nested_unclosed_placeholders_terminate_quickly() {
+        // Issue #241: deeply nested unclosed placeholders made
+        // `parse_dollar` restore-and-reparse multiplicatively, so a
+        // few hundred bytes of server-controlled text hung the
+        // parser. Parsing must stay linear-time; past the work
+        // budget the constructs degrade to literal text.
+        let mut input = String::new();
+        for _ in 0..200 {
+            input.push_str("${1:");
+        }
+        let start = std::time::Instant::now();
+        let e = expand_snippet(&input);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "nested unclosed placeholders took {:?}",
+            start.elapsed()
+        );
+        // Every construct is unclosed, so the expansion is the input
+        // verbatim (plus nothing parsed as a tabstop).
+        assert_eq!(e.text, input);
+        assert_eq!(tabstops(&e), vec![(0, input.len(), input.len())]);
+
+        // Variable defaults take the same descent path.
+        let mut input = String::new();
+        for _ in 0..200 {
+            input.push_str("${FOO:");
+        }
+        let start = std::time::Instant::now();
+        let e = expand_snippet(&input);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "nested unclosed variable defaults took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(e.text, input);
+
+        // Unclosed nesting in front of a long literal tail: the
+        // tail must not be rescanned per nesting level either.
+        let mut input = String::new();
+        for _ in 0..100 {
+            input.push_str("${1:");
+        }
+        input.push_str(&"x".repeat(10_000));
+        let start = std::time::Instant::now();
+        let e = expand_snippet(&input);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "nested unclosed placeholders with a long tail took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(e.text, input);
+
+        // Unterminated choices and transforms scan to EOF on every
+        // retry; they take the same budget path.
+        for fragment in ["${1|", "${1/.*/x/"] {
+            let mut input = String::new();
+            for _ in 0..200 {
+                input.push_str(fragment);
+            }
+            let start = std::time::Instant::now();
+            let e = expand_snippet(&input);
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "repeated {fragment:?} took {:?}",
+                start.elapsed()
+            );
+            assert_eq!(e.text, input);
+        }
+
+        // Scale: thousands of unclosed opens stay linear.
+        let mut input = String::new();
+        for _ in 0..5_000 {
+            input.push_str("${1:");
+        }
+        let start = std::time::Instant::now();
+        let e = expand_snippet(&input);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "5,000 nested unclosed placeholders took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(e.text, input);
     }
 
     #[test]

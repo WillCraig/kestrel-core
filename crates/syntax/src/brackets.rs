@@ -953,8 +953,10 @@ impl<'a> Scanner<'a> {
     }
 
     /// C/C++/Blood/TypeScript quoted strings with optional literal
-    /// prefixes (`u8"…"`, `L'…'`, …). `chars` enables `'…'`
-    /// literals (false for TypeScript, where `'` is only a string).
+    /// prefixes (`u8"…"`, `L'…'`, …). With `chars`, `'…'` is a char
+    /// literal (Rust/C++ heuristic); without it (TypeScript/TSX),
+    /// `'…'` is a full string scanned by `quoted_end`, so brackets
+    /// inside it never pollute the depth stack.
     fn c_style_string_end(&self, chars: bool) -> Option<usize> {
         let mut i = self.pos;
         // Prefix: [u8|u|U|L] before a quote (C/C++ only; harmless
@@ -970,6 +972,7 @@ impl<'a> Scanner<'a> {
         match self.source.get(i) {
             Some(&b'"') => Some(self.quoted_end(i, b'"', false)),
             Some(&b'\'') if chars => self.char_literal_end(i),
+            Some(&b'\'') => Some(self.quoted_end(i, b'\'', false)),
             _ => None,
         }
     }
@@ -1290,6 +1293,41 @@ x = (1)
             idx.depth_before(source.find("say").unwrap()),
             2,
             "inside class + method, text-block braces ignored"
+        );
+    }
+
+    #[test]
+    fn ts_single_quoted_strings_skip_brackets() {
+        // Regression: TS `'…'` strings were stepped over byte-wise,
+        // so brackets inside them polluted depth (`depth_before`
+        // after the string was 3, not 0).
+        let source = "const s = '}(((';\nconst t = (1);\nfunction f() { return 'x'; }";
+        for language in [Language::TypeScript, Language::Tsx] {
+            let idx = index(source, language);
+            assert_invariants(source.as_bytes(), language, &idx);
+            assert_eq!(
+                idx.depth_before(source.find("const t").unwrap()),
+                0,
+                "{language:?}: string brackets must not leak depth"
+            );
+            let paren = source.find("(1)").unwrap();
+            assert_eq!(idx.matching(paren), Some(paren + 2), "{language:?}");
+            assert_eq!(idx.pairs().len(), 3, "{language:?}: {:?}", idx.pairs());
+        }
+    }
+
+    #[test]
+    fn java_text_block_escaped_quote_and_brackets() {
+        // `\"` inside a text block must not end it early, and the
+        // brackets after it stay inside the string.
+        let source = r##"class A { String s = """x\"}((y"""; void m() {} }"##;
+        let idx = index(source, Language::Java);
+        assert_invariants(source.as_bytes(), Language::Java, &idx);
+        assert_eq!(idx.pairs().len(), 3, "{:?}", idx.pairs());
+        assert_eq!(
+            idx.depth_before(source.find("void m").unwrap()),
+            1,
+            "inside class only; text-block braces ignored"
         );
     }
 

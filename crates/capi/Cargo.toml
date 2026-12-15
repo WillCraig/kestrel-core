@@ -29,6 +29,9 @@ kestrel-remote-proto = { path = "../remote-proto" }
 # registry (#202). The daemon itself (kestrel-remote) is dev-only, for
 # shuttle tests that run builder frames through a real DaemonFs.
 kestrel-lsp = { path = "../lsp" }
+# Settings-aware launch plans (issue #259 follow-up): the shell passes
+# its settings document JSON to kestrel_lsp_launch_plan_with_settings.
+kestrel-settings = { path = "../settings" }
 # JSON payloads for panel-shaped results (status, branches, log, diff):
 # serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
 serde_json = { workspace = true }

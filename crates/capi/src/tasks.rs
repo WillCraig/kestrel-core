@@ -458,6 +458,11 @@ pub unsafe extern "C" fn kestrel_task_runner_start_task(
         }
         // SAFETY: caller guarantees `frame_out` writable.
         unsafe { zero_out(frame_out) };
+        if !id_out.is_null() {
+            // SAFETY: `id_out` writable per contract (mirrors
+            // rerun/cancel: zeroed before any failable validation).
+            unsafe { *id_out = 0 };
+        }
         // SAFETY: null handle reported by state_mut.
         let Ok(state) = (unsafe { state_mut(runner) }) else {
             return KestrelStatus::NullHandle;
@@ -1580,6 +1585,60 @@ mod tests {
         );
         assert_eq!(read_json(&out)["running"], false, "no failed start may run");
         free(&out);
+        assert_eq!(
+            unsafe { kestrel_task_runner_close(runner) },
+            KestrelStatus::Ok
+        );
+    }
+
+    #[test]
+    fn start_task_errors_zero_id_out() {
+        // Regression (#267): start_task must zero id_out on error,
+        // like rerun_last/cancel already do.
+        let runner = new_runner();
+        for spec_text in ["not json", r#"{"label":"X","command":""}"#] {
+            let mut frame = KestrelString::EMPTY;
+            let mut id = 4242u64;
+            assert_eq!(
+                unsafe {
+                    kestrel_task_runner_start_task(
+                        runner,
+                        c(spec_text).as_ptr(),
+                        c("/w").as_ptr(),
+                        std::ptr::null(),
+                        -1,
+                        300,
+                        &mut frame,
+                        &mut id,
+                    )
+                },
+                KestrelStatus::InvalidArgument,
+                "spec={spec_text}"
+            );
+            assert_eq!(id, 0, "spec={spec_text}");
+            assert_eq!(frame.len, 0);
+            free(&frame);
+        }
+        // Null handle: id_out still zeroed.
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 4242u64;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_start_task(
+                    std::ptr::null_mut(),
+                    c(r#"{"label":"X","command":"echo"}"#).as_ptr(),
+                    c("/w").as_ptr(),
+                    std::ptr::null(),
+                    -1,
+                    300,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::NullHandle
+        );
+        assert_eq!(id, 0);
+        free(&frame);
         assert_eq!(
             unsafe { kestrel_task_runner_close(runner) },
             KestrelStatus::Ok
