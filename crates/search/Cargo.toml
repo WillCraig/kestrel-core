@@ -9,10 +9,10 @@ publish = false
 
 [dependencies]
 
-# Permissive (MIT/Apache-2.0); test-only, for property tests over the
-# matcher's invariants. No runtime dependencies.
+# Property tests for the matcher's invariants (MIT / Apache-2.0, tests
+# only; shared workspace dependency). No runtime dependencies.
 [dev-dependencies]
-proptest = { version = ">=1.9, <1.10" }
+proptest = { workspace = true }
 
 [lints]
 workspace = true

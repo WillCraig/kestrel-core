@@ -1,25 +1,66 @@
-# Benchmark budgets for GitHub-hosted runners (see ARCHITECTURE.md,
-# "Benchmark gate in CI"). Each entry names a criterion benchmark exactly
-# as registered in benches/*.rs and caps its median iteration time.
-# Until the regression gate lands, CI runs a bench smoke; these numbers
-# are the budgets that gate will enforce, so keep them honest.
+# Absolute per-benchmark budgets for the CI bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
+# the backlog; until it lands in CI, this file is the declarative record
+# of the cap each bench must stay under on GitHub-hosted runners. PRs
+# that add a hot-path bench add an entry here and quote measured numbers
+# in the PR.
+#
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
+#
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Tighten as
+# runner numbers accumulate; overriding a budget needs a written
+# justification in the PR and Will's approval (ARCHITECTURE.md).
 
-# Fuzzy file finder: parallel top-k over 100k path candidates per
-# keystroke must stay under 16 ms (ARCHITECTURE.md performance budgets).
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_after_1k_edits"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_no_edits"
+max_ns_per_iter = 5000000
+
+# Fuzzy search entries: ARCHITECTURE.md budgets a fuzzy file-finder
+# keystroke over 100k paths at <16 ms; measured on the PR (4-core cloud
+# VM, criterion): fuzzy_top_k_100k_k10 ("mrs") 3.7ms,
+# fuzzy_top_k_100k_k100 ("modfile") 7.0ms, fuzzy_10k_paths 1.6ms,
+# fuzzy_match_src/main.rs ~163ns.
+
 [[bench]]
 name = "search/fuzzy_top_k_100k_k10"
-max_ms = 16.0
+max_ns_per_iter = 16_000_000
 
 [[bench]]
 name = "search/fuzzy_top_k_100k_k100"
-max_ms = 16.0
+max_ns_per_iter = 16_000_000
 
-# Legacy score-only scan over 10k paths.
 [[bench]]
 name = "search/fuzzy_10k_paths"
-max_ms = 16.0
+max_ns_per_iter = 16_000_000
 
-# Single-match scoring + indices for one highlighted result.
 [[bench]]
 name = "search/fuzzy_match_src/main.rs"
-max_ms = 0.1
+max_ns_per_iter = 100_000
