@@ -1,4 +1,21 @@
-//! Syntax: language registry, tree-sitter highlighting, folding and indentation.
+//! Syntax: language registry, tree-sitter parsing and highlighting.
+//!
+//! [`parser`] owns incremental parsing and the [`LanguageRegistry`] other
+//! grammars plug into (one module per language under [`languages`]);
+//! [`highlight`] compiles highlight queries and produces viewport-limited
+//! [`HighlightSpan`]s tagged with the stable [`Scope`] enum that
+//! `kestrel-theme` styles. Rust is wired up end to end today (issue #10);
+//! the remaining launch languages register the same way as their grammars
+//! land. Folding and indentation build on the same parse trees later.
+
+pub mod highlight;
+pub mod languages;
+pub mod parser;
+
+pub use highlight::{HighlightSpan, Highlighter, Scope};
+pub use parser::{
+    LanguageDefinition, LanguageRegistry, Parser, SyntaxError, SyntaxTree, TreeSitterLanguageFn,
+};
 
 use std::path::Path;
 
@@ -21,6 +38,9 @@ pub enum Language {
 pub enum GrammarStatus {
     /// Grammar crate chosen, integration pending.
     Planned,
+    /// Grammar integrated: parsing and highlighting work end to end and
+    /// the language is in [`LanguageRegistry::builtin`].
+    Ready,
     /// No upstream grammar exists yet.
     AwaitingUpstream,
 }
@@ -72,6 +92,7 @@ impl Language {
 
     pub fn grammar_status(self) -> GrammarStatus {
         match self {
+            Language::Rust => GrammarStatus::Ready,
             Language::Blood => GrammarStatus::AwaitingUpstream,
             _ => GrammarStatus::Planned,
         }
@@ -98,5 +119,24 @@ mod tests {
         }
         assert_eq!(Language::from_path(Path::new("README")), None);
         assert_eq!(Language::ALL.len(), 7);
+    }
+
+    #[test]
+    fn rust_is_ready_others_pending() {
+        assert_eq!(Language::Rust.grammar_status(), GrammarStatus::Ready);
+        assert_eq!(
+            Language::Blood.grammar_status(),
+            GrammarStatus::AwaitingUpstream
+        );
+        for language in Language::ALL {
+            if language != Language::Rust && language != Language::Blood {
+                assert_eq!(language.grammar_status(), GrammarStatus::Planned);
+            }
+        }
+        // The builtin registry agrees with the statuses.
+        let registry = LanguageRegistry::builtin();
+        for definition in registry.definitions() {
+            assert_eq!(definition.language().grammar_status(), GrammarStatus::Ready);
+        }
     }
 }

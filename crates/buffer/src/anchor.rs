@@ -18,6 +18,8 @@
 //! clone sharing its history) can resolve them exactly; resolving against an
 //! unrelated buffer clamps into range instead of panicking.
 
+use std::cmp::Ordering;
+
 use crate::Buffer;
 
 /// Which side of an insertion at the anchor's exact position the anchor
@@ -184,18 +186,14 @@ impl Edit {
     /// clamps the final result into range regardless.
     pub(crate) fn transform(&self, offset: usize, bias: Bias) -> usize {
         match *self {
-            Edit::Insert { at, len } => {
-                if at < offset {
-                    offset.saturating_add(len)
-                } else if at > offset {
-                    offset
-                } else {
-                    match bias {
-                        Bias::Left => offset,
-                        Bias::Right => offset.saturating_add(len),
-                    }
-                }
-            }
+            Edit::Insert { at, len } => match at.cmp(&offset) {
+                Ordering::Less => offset.saturating_add(len),
+                Ordering::Greater => offset,
+                Ordering::Equal => match bias {
+                    Bias::Left => offset,
+                    Bias::Right => offset.saturating_add(len),
+                },
+            },
             Edit::Delete { start, end } => {
                 if offset < start {
                     offset

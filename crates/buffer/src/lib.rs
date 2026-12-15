@@ -3,12 +3,24 @@
 //! Backed by ropey today. ARCHITECTURE.md describes the plan to evaluate a
 //! custom SumTree rope with anchors and snapshots.
 //!
+//! Files are loaded through the streaming loader in [`load`]
+//! ([`Buffer::load`]), which detects encoding and line endings and
+//! classifies large files for feature degradation.
+//!
 //! Every edit is recorded in an edit log (see the [`anchor`] module) so that
 //! [`Anchor`] positions captured earlier keep resolving to the right place
 //! after any sequence of insertions and deletions.
 //! [`mod@index`] provides the offset conversions every other crate builds
 //! on: char <-> byte <-> UTF-16 <-> [`Point`], all O(log n) and clamping
 //! instead of panicking.
+
+pub mod load;
+
+pub use load::{
+    detect_encoding, detect_line_endings, Encoding, FeaturePolicy, HighlightScope, LargeFileMode,
+    LineEnding, LineEndingCounts, LoadError, LoadMetadata, LoadOptions, LoadProgress,
+    DEFAULT_CHUNK_SIZE, DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
+};
 
 pub mod anchor;
 
@@ -25,6 +37,7 @@ pub use index::Point;
 pub struct Buffer {
     rope: Rope,
     version: u64,
+    meta: LoadMetadata,
     log: EditLog,
 }
 
@@ -39,6 +52,7 @@ impl Buffer {
         Self {
             rope: Rope::from_str(text),
             version: 0,
+            meta: LoadMetadata::for_str(text),
             log: EditLog::new(),
         }
     }
@@ -87,6 +101,38 @@ impl Buffer {
         self.rope.remove(range);
         self.log.record(edit);
         self.version += 1;
+    }
+
+    /// Replaces the chars in "range" with "text".
+    ///
+    /// Implemented as a delete followed by an insert so every mutation goes
+    /// through the edit log that [`Anchor`]s replay: [`Buffer::version`]
+    /// advances once per non-empty half (twice for a true replacement, not
+    /// at all for a no-op replace of an empty range with empty text).
+    /// Panics if "range" is out of bounds, mirroring [`Buffer::insert`].
+    pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        let start = range.start;
+        if !range.is_empty() {
+            self.delete(range);
+        }
+        if !text.is_empty() {
+            self.insert(start, text);
+        }
+    }
+
+    /// Returns the chars in "range" as a String, without copying the whole
+    /// buffer. Panics if "range" is out of bounds.
+    pub fn slice(&self, range: Range<usize>) -> String {
+        self.rope.slice(range).to_string()
+    }
+
+    /// Index of the line containing char "char_idx".
+    ///
+    /// `char_idx == len_chars()` is valid and yields the last line (the
+    /// empty trailing line when the text ends with a newline). Panics if
+    /// "char_idx" is past the end.
+    pub fn line_of_char(&self, char_idx: usize) -> usize {
+        self.rope.char_to_line(char_idx)
     }
 
     /// Creates an [`Anchor`] at char offset `offset` in the current version
@@ -162,5 +208,42 @@ mod tests {
         assert_eq!(b.text(), "kestrel\nworld");
         assert_eq!(b.version(), 2);
         assert!(!b.is_empty());
+    }
+
+    #[test]
+    fn anchors_stay_consistent_across_replace() {
+        let mut b = Buffer::from_text("hello world");
+        let before = b.anchor_at(2, Bias::Left);
+        let after = b.anchor_at(9, Bias::Right);
+        b.replace(4..7, "XY");
+        assert_eq!(
+            b.edit_log_len() as u64,
+            b.version() - b.edit_log_base_version()
+        );
+        assert_eq!(before.resolve(&b), 2);
+        assert_eq!(after.resolve(&b), 8);
+    }
+
+    #[test]
+    fn slice_replace_and_line_indexing() {
+        let mut b = Buffer::from_text("héllo\nwörld\n");
+        assert_eq!(b.slice(1..3), "él");
+        assert_eq!(b.slice(0..0), "");
+        b.replace(4..5, "o!");
+        assert_eq!(b.text(), "héllo!\nwörld\n");
+        assert_eq!(
+            b.version(),
+            2,
+            "replace = delete + insert, one log entry each"
+        );
+        b.replace(6..6, "");
+        assert_eq!(b.version(), 2, "no-op replace must not bump version");
+        assert_eq!(b.line_of_char(0), 0);
+        assert_eq!(b.line_of_char(6), 0);
+        assert_eq!(b.line_of_char(7), 1);
+        assert_eq!(b.line_of_char(b.len_chars()), 2);
+        assert_eq!(b.line_start_char(0), 0);
+        assert_eq!(b.line_start_char(1), 7);
+        assert_eq!(b.line_start_char(2), b.len_chars());
     }
 }
