@@ -107,3 +107,32 @@ max_ns_per_iter = 1000000000
 [[bench]]
 name = "text/incremental_edit_100k_lines"
 max_ns_per_iter = 100000000
+
+[[bench]]
+name = "movement/next_grapheme_line_sweep"
+max_ns_per_iter = 20_000 # measured 2.51 µs for a full 51-grapheme line sweep (~49 ns/step)
+
+[[bench]]
+name = "movement/prev_grapheme_line_sweep"
+max_ns_per_iter = 20_000 # measured 2.56 µs
+
+[[bench]]
+name = "movement/next_word_start_subword_line"
+max_ns_per_iter = 30_000 # measured 3.75 µs for a full subword sweep of one line
+
+[[bench]]
+name = "movement/smart_line_start_line"
+max_ns_per_iter = 2_000 # measured 127 ns for one smart-home call
+
+[[bench]]
+name = "movement/move_down_10k_lines_mid"
+max_ns_per_iter = 1_500_000 # measured 157 µs; dominated by &str char<->byte conversion to the cursor
+
+[[bench]]
+name = "movement/prev_grapheme_100k_doc_end"
+max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see movement.rs module docs)
+
+[[bench]]
+name = "render/encode_60_line_viewport"
+# Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
+max_ns_per_iter = 500000

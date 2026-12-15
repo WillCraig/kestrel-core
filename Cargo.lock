@@ -1009,6 +1009,7 @@ dependencies = [
  "kestrel-editor",
  "kestrel-remote",
  "kestrel-remote-proto",
+ "kestrel-render",
  "kestrel-search",
  "kestrel-text",
 ]
@@ -1038,6 +1039,7 @@ version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
  "proptest",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -1077,6 +1079,9 @@ dependencies = [
 [[package]]
 name = "kestrel-render"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "kestrel-search"

@@ -3,6 +3,9 @@ use kestrel_bench::{mixed_width_lines, sample_text};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_render::encode::{
+    decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
+};
 use kestrel_search::fuzzy_score;
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
@@ -433,6 +436,68 @@ fn undo_benches(c: &mut Criterion) {
     });
 }
 
+fn viewport_frame() -> EncodedFrame {
+    let mut frame = EncodedFrame {
+        damage: vec![DamageRect {
+            x: 0.0,
+            y: 320.0,
+            w: 834.0,
+            h: 18.0,
+        }],
+        primitives: Vec::with_capacity(121),
+    };
+    for line in 0..60 {
+        let y = line as f32 * 18.0;
+        frame.primitives.push(EncodedPrimitive::Rect {
+            x: 0.0,
+            y,
+            w: 834.0,
+            h: 18.0,
+            rgba: if line % 2 == 0 {
+                0x282a36ff
+            } else {
+                0x2d2f3fff
+            },
+        });
+        let text = format!("    let value_{line} = compute(input, 42);");
+        let glyphs: Vec<EncodedGlyph> = text
+            .chars()
+            .take(48)
+            .enumerate()
+            .map(|(i, ch)| EncodedGlyph {
+                // Synthetic ids: the bench measures encoding, not shaping.
+                glyph_id: ch as u32,
+                dx: i as f32 * 7.5,
+                dy: 0.0,
+            })
+            .collect();
+        frame.primitives.push(EncodedPrimitive::GlyphRun {
+            x: 8.0,
+            y: y + 14.0,
+            rgba: 0xf8f8f2ff,
+            glyphs,
+        });
+    }
+    frame.primitives.push(EncodedPrimitive::Caret {
+        x: 120.0,
+        y: 0.0,
+        h: 15.0,
+        rgba: 0xf8f8f2ff,
+    });
+    frame
+}
+
+fn render_benches(c: &mut Criterion) {
+    let frame = viewport_frame();
+    let blob = encode(&frame).expect("viewport frame encodes");
+    c.bench_function("render/encode_60_line_viewport", |b| {
+        b.iter(|| encode(black_box(&frame)))
+    });
+    c.bench_function("render/decode_60_line_viewport", |b| {
+        b.iter(|| decode(black_box(&blob)))
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -442,6 +507,7 @@ criterion_group!(
     text_benches,
     layout_benches,
     editor_benches,
-    undo_benches
+    undo_benches,
+    render_benches
 );
 criterion_main!(benches);
