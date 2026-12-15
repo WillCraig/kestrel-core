@@ -68,6 +68,15 @@
 //! [`kestrel_lsp_launch_plan_with_settings`] is the settings-aware
 //! sibling: it additionally honors `languages.<language>.lsp`
 //! (enabled flag, configured command/args) from a settings document.
+//! Before spawning, the shell probes the daemon host for the
+//! server executable (issue #300): [`kestrel_lsp_probe_request`]
+//! returns the candidates and the probe invocation to run over
+//! the capability-gated `Exec` channel, and
+//! [`kestrel_lsp_launch_plan_with_probe`] turns the collected
+//! probe stdout into a launch plan — JSON `null` when the probe
+//! confirmed no candidate (the server is not installed on the
+//! host), instead of blindly spawning the registry default and
+//! failing opaquely.
 //! Hosting an
 //! `LspClient` over the pipe (tokio) is deliberately not done here:
 //! the shell feeds `lsp_data` event bytes to its client of choice
@@ -1322,16 +1331,21 @@ fn launch_plan_value(plan: &LaunchPlan) -> Value {
     })
 }
 
-/// Shared launch-plan computation behind [`kestrel_lsp_launch_plan`]
-/// and [`kestrel_lsp_launch_plan_with_settings`]: registry lookup by
-/// path, `root` override or the file's parent directory, and —
-/// when `settings` is given — the per-language effective settings
-/// (enabled flag, configured command/args). JSON `null` when no
-/// server serves the path or the plan builds to nothing (disabled).
+/// Shared launch-plan computation behind [`kestrel_lsp_launch_plan`],
+/// [`kestrel_lsp_launch_plan_with_settings`] and
+/// [`kestrel_lsp_launch_plan_with_probe`]: registry lookup by
+/// path, `root` override or the file's parent directory, the
+/// per-language effective settings when `settings` is given
+/// (enabled flag, configured command/args), and — when
+/// `probe_output` is given — the availability constraint parsed
+/// from a host probe round-trip (issue #300). JSON `null` when no
+/// server serves the path, the plan builds to nothing (disabled),
+/// or a probe ran and confirmed no candidate on the host.
 fn launch_plan_json_value(
     path: &str,
     root: Option<&str>,
     settings: Option<&kestrel_settings::Settings>,
+    probe_output: Option<&str>,
 ) -> Value {
     let path_ref = Path::new(path);
     let registry = ServerRegistry::builtin();
@@ -1346,16 +1360,67 @@ fn launch_plan_json_value(
             .unwrap_or_default(),
     };
     let root_ref = Path::new(&root_path);
-    let plan = match settings {
-        Some(settings) => {
-            let effective = settings.for_language(definition.language.name());
-            definition.build_launch(Some(&effective), Some(root_ref))
+    let effective = settings.map(|s| s.for_language(definition.language.name()));
+    let plan = match probe_output {
+        Some(output) => {
+            let available = definition.available_from_probe_output(output);
+            let available_refs: Vec<&str> = available.iter().map(String::as_str).collect();
+            definition.build_launch_with_availability(
+                effective.as_ref(),
+                Some(root_ref),
+                &available_refs,
+            )
         }
-        None => definition.build_launch(None, Some(root_ref)),
+        None => definition.build_launch(effective.as_ref(), Some(root_ref)),
     };
     match plan {
         Some(plan) => launch_plan_value(&plan),
         None => Value::Null,
+    }
+}
+
+/// Probe-request computation behind [`kestrel_lsp_probe_request`]:
+/// the registry definition for `path` (honoring per-language
+/// settings when given) as `{server_id, language, candidates,
+/// configured_command, probe_program, probe_args}`, or JSON
+/// `null` when no launch is possible (no server for the path,
+/// Blood, or settings-disabled).
+fn probe_request_json_value(path: &str, settings: Option<&kestrel_settings::Settings>) -> Value {
+    let registry = ServerRegistry::builtin();
+    let Some(definition) = registry.for_path(Path::new(path)) else {
+        return Value::Null;
+    };
+    let effective = settings.map(|s| s.for_language(definition.language.name()));
+    match definition.probe_request(effective.as_ref()) {
+        Some(request) => json!({
+            "server_id": request.server_id,
+            "language": request.language.name(),
+            "candidates": request.candidates,
+            "configured_command": request.configured_command,
+            "probe_program": request.program,
+            "probe_args": request.args,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// Parses the shared nullable settings-document argument: null or
+/// empty/whitespace means defaults (`Ok(None)`); malformed JSON is
+/// [`KestrelStatus::InvalidArgument`].
+fn parse_settings_arg(
+    settings_json: *const c_char,
+) -> Result<Option<kestrel_settings::Settings>, KestrelStatus> {
+    // SAFETY: caller guarantees `settings_json` NUL-terminated or null.
+    let text = match unsafe { optional_string(settings_json) } {
+        Ok(text) => text,
+        Err(_) => return Err(KestrelStatus::InvalidUtf8),
+    };
+    match text.as_deref() {
+        None => Ok(None),
+        Some(text) if text.trim().is_empty() => Ok(None),
+        Some(text) => kestrel_settings::parse(text)
+            .map(Some)
+            .map_err(|_| KestrelStatus::InvalidArgument),
     }
 }
 
@@ -1366,6 +1431,7 @@ fn write_launch_plan(
     path: *const c_char,
     root: *const c_char,
     settings: Option<&kestrel_settings::Settings>,
+    probe_output: Option<&str>,
     out: *mut KestrelString,
 ) -> KestrelStatus {
     // SAFETY: caller guarantees `path` NUL-terminated or null.
@@ -1381,7 +1447,7 @@ fn write_launch_plan(
         Ok(root) => root,
         Err(_) => return KestrelStatus::InvalidUtf8,
     };
-    let value = launch_plan_json_value(&path, root_text.as_deref(), settings);
+    let value = launch_plan_json_value(&path, root_text.as_deref(), settings, probe_output);
     // SAFETY: `out` checked non-null and zeroed by the caller.
     unsafe { json_out(out, &value) }
 }
@@ -1411,7 +1477,7 @@ pub unsafe extern "C" fn kestrel_lsp_launch_plan(
         }
         // SAFETY: caller guarantees `out` writable.
         unsafe { zero_out(out) };
-        write_launch_plan(path, root, None, out)
+        write_launch_plan(path, root, None, None, out)
     })
 }
 
@@ -1443,19 +1509,115 @@ pub unsafe extern "C" fn kestrel_lsp_launch_plan_with_settings(
         // SAFETY: caller guarantees `out` writable.
         unsafe { zero_out(out) };
         // SAFETY: caller guarantees `settings_json` NUL-terminated or null.
-        let settings_text = match unsafe { optional_string(settings_json) } {
+        let settings = match parse_settings_arg(settings_json) {
+            Ok(settings) => settings,
+            Err(status) => return status,
+        };
+        write_launch_plan(path, root, settings.as_ref(), None, out)
+    })
+}
+
+/// Writes what to probe on the daemon host before spawning the
+/// language server for the file at `path` (issue #300): either
+/// JSON `null` (no server serves the path, Blood, or settings
+/// disable the language — nothing to launch) or
+/// `{server_id, language, candidates, configured_command,
+/// probe_program, probe_args}`. `candidates` lists the registry
+/// executables in preference order. When
+/// `languages.<language>.lsp.command` is configured,
+/// `configured_command` carries it (trimmed) and
+/// `probe_program`/`probe_args` are `null`/empty: the configured
+/// command launches verbatim, so the shell skips the probe
+/// round-trip. Otherwise `probe_program`/`probe_args` are the
+/// invocation to run on the host (over the remote protocol's
+/// capability-gated `Exec`); feed its collected stdout back as
+/// `probe_output` to [`kestrel_lsp_launch_plan_with_probe`] before
+/// spawning. `settings_json` follows
+/// [`kestrel_lsp_launch_plan_with_settings`] (null/empty means
+/// defaults; malformed reports [`KestrelStatus::InvalidArgument`]
+/// with `out` zeroed).
+///
+/// # Safety
+/// `path`/`settings_json` must be valid NUL-terminated UTF-8 or
+/// null (`settings_json` only); `out` must be writable (or null,
+/// reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_lsp_probe_request(
+    path: *const c_char,
+    settings_json: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: caller guarantees `path`/`settings_json` NUL-terminated or null.
+        let settings = match parse_settings_arg(settings_json) {
+            Ok(settings) => settings,
+            Err(status) => return status,
+        };
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let value = probe_request_json_value(&path, settings.as_ref());
+        // SAFETY: `out` checked non-null and zeroed above.
+        unsafe { json_out(out, &value) }
+    })
+}
+
+/// Probe-aware sibling of [`kestrel_lsp_launch_plan_with_settings`]:
+/// same JSON shape and `null` semantics, additionally constrained
+/// by `probe_output` — the stdout collected from running the
+/// [`kestrel_lsp_probe_request`] probe invocation on the daemon
+/// host (issue #300). `probe_output` null means no probe was
+/// performed and the result is identical to
+/// [`kestrel_lsp_launch_plan_with_settings`] (blind registry
+/// default). A non-null `probe_output` — including the empty
+/// string a probe that found nothing produces — restricts the
+/// command to the candidates the probe confirmed on the host: the
+/// first available candidate wins, and when none is available the
+/// plan is JSON `null` (do not spawn; the shell distinguishes
+/// "not installed on the host" from "no server" because
+/// `kestrel_lsp_probe_request` returned non-null for the same
+/// path/settings). A settings-configured command still always
+/// wins over the probe. Malformed settings JSON reports
+/// [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+///
+/// # Safety
+/// `path`/`root`/`settings_json`/`probe_output` must be valid
+/// NUL-terminated UTF-8 or null (`root`/`settings_json`/
+/// `probe_output` only); `out` must be writable (or null,
+/// reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_lsp_launch_plan_with_probe(
+    path: *const c_char,
+    root: *const c_char,
+    settings_json: *const c_char,
+    probe_output: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: caller guarantees `settings_json`/`probe_output` NUL-terminated or null.
+        let settings = match parse_settings_arg(settings_json) {
+            Ok(settings) => settings,
+            Err(status) => return status,
+        };
+        let probe_text = match unsafe { optional_string(probe_output) } {
             Ok(text) => text,
             Err(_) => return KestrelStatus::InvalidUtf8,
         };
-        let settings = match settings_text.as_deref() {
-            None => None,
-            Some(text) if text.trim().is_empty() => None,
-            Some(text) => match kestrel_settings::parse(text) {
-                Ok(settings) => Some(settings),
-                Err(_) => return KestrelStatus::InvalidArgument,
-            },
-        };
-        write_launch_plan(path, root, settings.as_ref(), out)
+        write_launch_plan(path, root, settings.as_ref(), probe_text.as_deref(), out)
     })
 }
 
@@ -2517,6 +2679,243 @@ mod tests {
                     c(java).as_ptr(),
                     std::ptr::null(),
                     c("{oops").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+    }
+
+    #[test]
+    fn lsp_probe_request_reports_candidates_and_probe_invocation() {
+        let java = "/ws/src/main/java/aoc/day01/Day01.java";
+
+        // Java defaults: one candidate, probe runs `sh -c … jdtls`.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_lsp_probe_request(c(java).as_ptr(), std::ptr::null(), &mut out) },
+            KestrelStatus::Ok
+        );
+        let request = read_json(&out);
+        free(&out);
+        assert_eq!(request["server_id"], "jdtls");
+        assert_eq!(request["language"], "Java");
+        assert_eq!(request["candidates"], json!(["jdtls"]));
+        assert_eq!(request["configured_command"], Value::Null);
+        assert_eq!(request["probe_program"], "sh");
+        let probe_args = request["probe_args"].as_array().unwrap();
+        assert_eq!(probe_args[0], "-c");
+        assert_eq!(probe_args[2], "sh");
+        assert_eq!(probe_args[3], "jdtls");
+
+        // Python lists both candidates, preferred first.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_probe_request(c("/app/app/mod.py").as_ptr(), std::ptr::null(), &mut out)
+            },
+            KestrelStatus::Ok
+        );
+        let request = read_json(&out);
+        free(&out);
+        assert_eq!(
+            request["candidates"],
+            json!(["basedpyright-langserver", "pyright-langserver"])
+        );
+
+        // Configured command: reported, probe suppressed.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_probe_request(
+                    c(java).as_ptr(),
+                    c(r#"{"languages":{"java":{"lsp":{"command":"/opt/jdtls/bin/jdtls"}}}}"#)
+                        .as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let request = read_json(&out);
+        free(&out);
+        assert_eq!(request["configured_command"], "/opt/jdtls/bin/jdtls");
+        assert_eq!(request["probe_program"], Value::Null);
+        assert_eq!(request["probe_args"], json!([]));
+        assert_eq!(request["candidates"], json!(["jdtls"]));
+
+        // Disabled language, Blood, and unknown extension: JSON null.
+        for (path, settings) in [
+            (
+                java,
+                Some(r#"{"languages":{"java":{"lsp":{"enabled":false}}}}"#),
+            ),
+            ("/ws/main.blood", None),
+            ("/ws/data.zzz", None),
+        ] {
+            let mut out = KestrelString::EMPTY;
+            let settings_text = settings.map(c);
+            let settings_ptr = settings_text
+                .as_ref()
+                .map_or(std::ptr::null(), |text| text.as_ptr());
+            assert_eq!(
+                unsafe { kestrel_lsp_probe_request(c(path).as_ptr(), settings_ptr, &mut out) },
+                KestrelStatus::Ok,
+                "{path}"
+            );
+            assert_eq!(read_json(&out), Value::Null, "{path}");
+            free(&out);
+        }
+
+        // Malformed settings → InvalidArgument, out zeroed; null
+        // path → NullString.
+        let mut out = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        assert_eq!(
+            unsafe { kestrel_lsp_probe_request(c(java).as_ptr(), c("{oops").as_ptr(), &mut out) },
+            KestrelStatus::InvalidArgument
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_lsp_probe_request(std::ptr::null(), std::ptr::null(), &mut out) },
+            KestrelStatus::NullString
+        );
+        free(&out);
+    }
+
+    #[test]
+    fn lsp_launch_plan_with_probe_constrains_to_available_candidates() {
+        let java = "/ws/src/main/java/aoc/day01/Day01.java";
+        let python = "/app/app/mod.py";
+
+        // Null probe_output == no probe: byte-identical to the
+        // settings-aware export (legacy blind default).
+        let mut blind = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_settings(
+                    c(java).as_ptr(),
+                    c("/ws").as_ptr(),
+                    std::ptr::null(),
+                    &mut blind,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let blind_text = read(&blind);
+        free(&blind);
+        let mut unprobed = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_probe(
+                    c(java).as_ptr(),
+                    c("/ws").as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut unprobed,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        assert_eq!(read(&unprobed), blind_text);
+        free(&unprobed);
+
+        // Probe confirmed jdtls on the host: same plan as blind.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_probe(
+                    c(java).as_ptr(),
+                    c("/ws").as_ptr(),
+                    std::ptr::null(),
+                    c("available:jdtls\n").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        assert_eq!(read(&out), blind_text);
+        free(&out);
+
+        // Probe ran, found nothing (empty stdout): JSON null — the
+        // shell must not spawn. Same for output naming only
+        // unrelated tools.
+        for probe_output in ["", "available:unrelated-tool\n"] {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe {
+                    kestrel_lsp_launch_plan_with_probe(
+                        c(java).as_ptr(),
+                        c("/ws").as_ptr(),
+                        std::ptr::null(),
+                        c(probe_output).as_ptr(),
+                        &mut out,
+                    )
+                },
+                KestrelStatus::Ok,
+                "probe_output={probe_output:?}"
+            );
+            assert_eq!(
+                read_json(&out),
+                Value::Null,
+                "probe_output={probe_output:?}"
+            );
+            free(&out);
+        }
+
+        // Python: only the fallback probed available -> fallback.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_probe(
+                    c(python).as_ptr(),
+                    c("/app").as_ptr(),
+                    std::ptr::null(),
+                    c("available:pyright-langserver\n").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let plan = read_json(&out);
+        free(&out);
+        assert_eq!(plan["command"], "pyright-langserver");
+        assert_eq!(plan["args"], json!(["--stdio"]));
+
+        // Configured command beats an empty probe (verbatim launch).
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_probe(
+                    c(java).as_ptr(),
+                    c("/ws").as_ptr(),
+                    c(r#"{"languages":{"java":{"lsp":{"command":"/opt/jdtls/bin/jdtls"}}}}"#)
+                        .as_ptr(),
+                    c("").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let plan = read_json(&out);
+        free(&out);
+        assert_eq!(plan["command"], "/opt/jdtls/bin/jdtls");
+
+        // Malformed settings → InvalidArgument, out zeroed.
+        let mut out = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_probe(
+                    c(java).as_ptr(),
+                    std::ptr::null(),
+                    c("{oops").as_ptr(),
+                    c("available:jdtls\n").as_ptr(),
                     &mut out,
                 )
             },

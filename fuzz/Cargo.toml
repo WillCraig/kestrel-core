@@ -297,6 +297,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "junit_xml"
+path = "fuzz_targets/junit_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "find_query"
 path = "fuzz_targets/find_query.rs"
 test = false
