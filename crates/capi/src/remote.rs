@@ -64,7 +64,11 @@
 //! JSON null for unknown extensions. Root detection needs a
 //! filesystem probe on the daemon host, which this process cannot
 //! do for remote paths — pass the workspace `root` explicitly, or
-//! null to use the file's parent directory. Hosting an
+//! null to use the file's parent directory.
+//! [`kestrel_lsp_launch_plan_with_settings`] is the settings-aware
+//! sibling: it additionally honors `languages.<language>.lsp`
+//! (enabled flag, configured command/args) from a settings document.
+//! Hosting an
 //! `LspClient` over the pipe (tokio) is deliberately not done here:
 //! the shell feeds `lsp_data` event bytes to its client of choice
 //! and sends client output back via [`kestrel_remote_lsp_data`].
@@ -1310,6 +1314,70 @@ fn launch_plan_value(plan: &LaunchPlan) -> Value {
     })
 }
 
+/// Shared launch-plan computation behind [`kestrel_lsp_launch_plan`]
+/// and [`kestrel_lsp_launch_plan_with_settings`]: registry lookup by
+/// path, `root` override or the file's parent directory, and —
+/// when `settings` is given — the per-language effective settings
+/// (enabled flag, configured command/args). JSON `null` when no
+/// server serves the path or the plan builds to nothing (disabled).
+fn launch_plan_json_value(
+    path: &str,
+    root: Option<&str>,
+    settings: Option<&kestrel_settings::Settings>,
+) -> Value {
+    let path_ref = Path::new(path);
+    let registry = ServerRegistry::builtin();
+    let Some(definition) = registry.for_path(path_ref) else {
+        return Value::Null;
+    };
+    let root_path = match root {
+        Some(root) => root.to_string(),
+        None => path_ref
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    let root_ref = Path::new(&root_path);
+    let plan = match settings {
+        Some(settings) => {
+            let effective = settings.for_language(definition.language.name());
+            definition.build_launch(Some(&effective), Some(root_ref))
+        }
+        None => definition.build_launch(None, Some(root_ref)),
+    };
+    match plan {
+        Some(plan) => launch_plan_value(&plan),
+        None => Value::Null,
+    }
+}
+
+/// Validates the shared `path`/`root` string arguments and writes
+/// the launch-plan JSON computed by [`launch_plan_json_value`].
+/// `settings` is already parsed by the caller when present.
+fn write_launch_plan(
+    path: *const c_char,
+    root: *const c_char,
+    settings: Option<&kestrel_settings::Settings>,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    // SAFETY: caller guarantees `path` NUL-terminated or null.
+    let Ok(path) = (unsafe { required_string(path) }) else {
+        return if path.is_null() {
+            KestrelStatus::NullString
+        } else {
+            KestrelStatus::InvalidUtf8
+        };
+    };
+    // SAFETY: caller guarantees `root` NUL-terminated or null.
+    let root_text = match unsafe { optional_string(root) } {
+        Ok(root) => root,
+        Err(_) => return KestrelStatus::InvalidUtf8,
+    };
+    let value = launch_plan_json_value(&path, root_text.as_deref(), settings);
+    // SAFETY: `out` checked non-null and zeroed by the caller.
+    unsafe { json_out(out, &value) }
+}
+
 /// Writes the builtin registry's launch plan for the daemon-side
 /// file at `path` as JSON to `out`: `{server_id, language, command,
 /// args, root_path|null, initialization_options, configuration,
@@ -1335,39 +1403,51 @@ pub unsafe extern "C" fn kestrel_lsp_launch_plan(
         }
         // SAFETY: caller guarantees `out` writable.
         unsafe { zero_out(out) };
-        // SAFETY: caller guarantees `path` NUL-terminated or null.
-        let Ok(path) = (unsafe { required_string(path) }) else {
-            return if path.is_null() {
-                KestrelStatus::NullString
-            } else {
-                KestrelStatus::InvalidUtf8
-            };
-        };
-        // SAFETY: caller guarantees `root` NUL-terminated or null.
-        let root_text = match unsafe { optional_string(root) } {
-            Ok(root) => root,
+        write_launch_plan(path, root, None, out)
+    })
+}
+
+/// Settings-aware sibling of [`kestrel_lsp_launch_plan`]: same JSON
+/// shape and `null` semantics, but the per-language effective
+/// settings from the `settings_json` document are honored —
+/// `languages.<language>.lsp.enabled` false yields JSON `null`, and
+/// a configured `command`/`args` replaces the registry defaults
+/// (verbatim; no registry arg surgery). `settings_json` null or
+/// empty/whitespace means defaults, identical to
+/// [`kestrel_lsp_launch_plan`]. Malformed settings JSON reports
+/// [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+///
+/// # Safety
+/// `path`/`root`/`settings_json` must be valid NUL-terminated UTF-8
+/// or null (`root`/`settings_json` only); `out` must be writable
+/// (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_lsp_launch_plan_with_settings(
+    path: *const c_char,
+    root: *const c_char,
+    settings_json: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: caller guarantees `settings_json` NUL-terminated or null.
+        let settings_text = match unsafe { optional_string(settings_json) } {
+            Ok(text) => text,
             Err(_) => return KestrelStatus::InvalidUtf8,
         };
-        let path_ref = Path::new(&path);
-        let registry = ServerRegistry::builtin();
-        let value = match registry.for_path(path_ref) {
-            Some(definition) => {
-                let root_path = match &root_text {
-                    Some(root) => root.clone(),
-                    None => path_ref
-                        .parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                };
-                match definition.build_launch(None, Some(Path::new(&root_path))) {
-                    Some(plan) => launch_plan_value(&plan),
-                    None => Value::Null,
-                }
-            }
-            None => Value::Null,
+        let settings = match settings_text.as_deref() {
+            None => None,
+            Some(text) if text.trim().is_empty() => None,
+            Some(text) => match kestrel_settings::parse(text) {
+                Ok(settings) => Some(settings),
+                Err(_) => return KestrelStatus::InvalidArgument,
+            },
         };
-        // SAFETY: `out` checked non-null above.
-        unsafe { json_out(out, &value) }
+        write_launch_plan(path, root, settings.as_ref(), out)
     })
 }
 
@@ -2267,6 +2347,108 @@ mod tests {
         );
         assert_eq!(out.len, 0);
         free(&out);
+    }
+
+    #[test]
+    fn lsp_launch_plan_with_settings_honors_language_settings() {
+        let java = "/ws/sub/src/main/java/aoc/day01/Day01.java";
+
+        // Null settings == the settings-free export, byte for byte.
+        let mut plain = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_lsp_launch_plan(c(java).as_ptr(), c("/ws").as_ptr(), &mut plain) },
+            KestrelStatus::Ok
+        );
+        let plain_text = read(&plain);
+        free(&plain);
+        let mut styled = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_settings(
+                    c(java).as_ptr(),
+                    c("/ws").as_ptr(),
+                    std::ptr::null(),
+                    &mut styled,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        assert_eq!(read(&styled), plain_text);
+        free(&styled);
+        let plan: Value = serde_json::from_str(&plain_text).unwrap();
+        assert_eq!(plan["server_id"], "jdtls");
+        assert_eq!(plan["language"], "Java");
+        assert_eq!(plan["root_path"], "/ws");
+
+        // Whitespace-only settings also mean defaults.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_settings(
+                    c(java).as_ptr(),
+                    c("/ws").as_ptr(),
+                    c("  \n").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        assert_eq!(read_json(&out), plan);
+        free(&out);
+
+        // LSP disabled for Java → well-defined null plan.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_settings(
+                    c(java).as_ptr(),
+                    c("/ws").as_ptr(),
+                    c(r#"{"lsp":{"enabled":false}}"#).as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        assert_eq!(read_json(&out), Value::Null);
+        free(&out);
+
+        // Configured command/args replace the registry defaults.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_settings(
+                    c(java).as_ptr(),
+                    c("/ws").as_ptr(),
+                    c(r#"{"languages":{"java":{"lsp":{"command":"/opt/jdtls/bin/jdtls","args":["-data","/tmp/jdt-data"]}}}}"#)
+                        .as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let custom = read_json(&out);
+        free(&out);
+        assert_eq!(custom["command"], "/opt/jdtls/bin/jdtls");
+        assert_eq!(custom["args"], json!(["-data", "/tmp/jdt-data"]));
+        assert_eq!(custom["server_id"], "jdtls");
+
+        // Malformed settings JSON → InvalidArgument, out zeroed.
+        let mut out = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan_with_settings(
+                    c(java).as_ptr(),
+                    std::ptr::null(),
+                    c("{oops").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
     }
 
     // -----------------------------------------------------------------

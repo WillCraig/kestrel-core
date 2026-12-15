@@ -1419,6 +1419,27 @@ enum KestrelStatus kestrel_lsp_launch_plan(const char *path,
                                            struct KestrelString *out);
 
 /**
+ * Settings-aware sibling of [`kestrel_lsp_launch_plan`]: same JSON
+ * shape and `null` semantics, but the per-language effective
+ * settings from the `settings_json` document are honored —
+ * `languages.<language>.lsp.enabled` false yields JSON `null`, and
+ * a configured `command`/`args` replaces the registry defaults
+ * (verbatim; no registry arg surgery). `settings_json` null or
+ * empty/whitespace means defaults, identical to
+ * [`kestrel_lsp_launch_plan`]. Malformed settings JSON reports
+ * [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * # Safety
+ * `path`/`root`/`settings_json` must be valid NUL-terminated UTF-8
+ * or null (`root`/`settings_json` only); `out` must be writable
+ * (or null, reported).
+ */
+enum KestrelStatus kestrel_lsp_launch_plan_with_settings(const char *path,
+                                                         const char *root,
+                                                         const char *settings_json,
+                                                         struct KestrelString *out);
+
+/**
  * Creates a task runner (no run in flight, nothing run yet).
  *
  * # Safety
