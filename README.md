@@ -19,6 +19,18 @@ cargo test --workspace
 cargo run -p kestrel-remote -- --version
 ```
 
+## Remote runner (Mac/Linux host)
+
+Builds and terminals run on a host daemon restricted to your project roots:
+
+```sh
+cargo build --release -p kestrel-remote
+~/.kestrel/bin/kestrel-remote --stdio --root ~/work/advent-of-code
+```
+
+Install path, version pairing (`--version` vs the app's XCFramework), the exact SSH launch
+line, and `--root` semantics: see “Mac/Linux runner runbook” in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 Status: scaffold. Work is tracked in issues by wave.
 
 License: MIT.
