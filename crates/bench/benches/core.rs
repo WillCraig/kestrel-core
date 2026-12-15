@@ -1,6 +1,7 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use kestrel_bench::{mixed_width_lines, sample_text};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
+use kestrel_editor::{insert_text, Selection, SelectionSet};
 use kestrel_search::fuzzy_score;
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
@@ -278,6 +279,30 @@ fn layout_benches(c: &mut Criterion) {
     });
 }
 
+fn editor_benches(c: &mut Criterion) {
+    let text = sample_text(100_000);
+    // One cursor every 100 lines (1,000 cursors), just after the indent.
+    let mut selections = SelectionSet::default();
+    let mut line_start = 0usize;
+    for (line, piece) in text.split_inclusive('\n').enumerate() {
+        if line % 100 == 0 {
+            selections.add(Selection::cursor(line_start + 4));
+        }
+        line_start += piece.chars().count();
+    }
+    assert_eq!(selections.len(), 1_000);
+
+    c.bench_function("editor/type_char_1000_cursors_100k_lines", |b| {
+        b.iter_batched(
+            || Buffer::from_text(&text),
+            |mut buffer| {
+                black_box(insert_text(&mut buffer, &selections, black_box("x")).unwrap());
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -285,6 +310,7 @@ criterion_group!(
     search_benches,
     anchor_benches,
     text_benches,
-    layout_benches
+    layout_benches,
+    editor_benches
 );
 criterion_main!(benches);

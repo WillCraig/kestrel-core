@@ -21,3 +21,9 @@ name = "width"
 path = "fuzz_targets/width.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
