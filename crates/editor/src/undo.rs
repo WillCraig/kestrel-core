@@ -1552,7 +1552,6 @@ mod tests {
     // -- Property tests ----------------------------------------------------
 
     mod proptest_model {
-        use super::super::*;
         use super::*;
         use proptest::prelude::*;
 
