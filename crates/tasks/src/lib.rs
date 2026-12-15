@@ -1,55 +1,28 @@
-//! Tasks: run/build task definitions, variable substitution, local or remote execution.
+//! Tasks: run/build task definitions, variable substitution, local or
+//! remote execution.
+//!
+//! Projects define tasks in `.kestrel/tasks.json` (format, parsing, and
+//! `$FILE`/`$ROOT`/`$LINE` expansion live in [`spec`]); Kestrel also ships
+//! built-in defaults per project kind, detected from workspace marker
+//! files (see [`defaults`]). This crate owns the format and expansion
+//! only — actually running a task (locally or over `kestrel-remote`) is
+//! the executor's job.
 
+pub mod defaults;
+pub mod run_config;
 pub mod run_on_save;
 pub mod run_session;
+pub mod spec;
 
+pub use defaults::{default_tasks_for, detect_in_dir, detect_kinds, tasks_file_for, ProjectKind};
+pub use run_config::{
+    compiled_output_path, day_number, from_task_spec, input_candidates, project_plan,
+    resolve_input, run_plan, single_file_plan, InputMode, RunConfig, RunContext, RunPlan,
+    DEFAULT_TIMEOUT_MS,
+};
 pub use run_on_save::{RunOnSave, RunRequest, SaveAction, DEFAULT_DEBOUNCE_MS};
 pub use run_session::{format_elapsed, RunCapture, RunOutcome, DEFAULT_MAX_LINES};
-
-use std::collections::HashMap;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskSpec {
-    pub label: String,
-    pub command: String,
-    pub args: Vec<String>,
-}
-
-/// Replaces "$NAME" tokens (uppercase ASCII and _) with values from "vars".
-/// Unknown tokens are left as-is.
-pub fn substitute(template: &str, vars: &HashMap<&str, &str>) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(i) = rest.find('$') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        let n = after
-            .find(|c: char| !(c.is_ascii_uppercase() || c == '_'))
-            .unwrap_or(after.len());
-        match vars.get(&after[..n]) {
-            Some(v) if n > 0 => out.push_str(v),
-            _ => {
-                out.push('$');
-                out.push_str(&after[..n]);
-            }
-        }
-        rest = &after[n..];
-    }
-    out.push_str(rest);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn substitutes_known_vars() {
-        let vars = HashMap::from([("FILE", "src/main.rs"), ("ROOT", "/w")]);
-        assert_eq!(
-            substitute("rustc $FILE -o $ROOT/out", &vars),
-            "rustc src/main.rs -o /w/out"
-        );
-        assert_eq!(substitute("echo $NOPE $", &vars), "echo $NOPE $");
-    }
-}
+pub use spec::{
+    parse_tasks_file, substitute, ExpandedTask, ParseError, TaskContext, TaskGroup, TaskSpec,
+    TasksFile, MAX_TASKS_FILE_BYTES, TASKS_FILE_REL_PATH, TASKS_FILE_VERSION,
+};

@@ -18,6 +18,8 @@ fn sample_exec() -> Request {
             key: "CARGO_TERM_COLOR".into(),
             value: "never".into(),
         }],
+        stdin: None,
+        timeout_ms: None,
     }
 }
 

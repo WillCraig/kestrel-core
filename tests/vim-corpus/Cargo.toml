@@ -1,0 +1,20 @@
+[package]
+name = "kestrel-vim-corpus"
+description = "Data-driven Vim conformance corpus and replay harness for kestrel-vim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+kestrel-buffer = { path = "../../crates/buffer" }
+kestrel-vim = { path = "../../crates/vim" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+kestrel-editor = { path = "../../crates/editor" }
+
+[lints]
+workspace = true
