@@ -309,8 +309,28 @@ impl VimBridge {
         // The editor cursor has not moved since the last sync:
         // any divergence is Vim-side (a `vim_mut()` motion built
         // ahead of `sync_to_editor`), which owns the cursor
-        // until it applies (issue #600).
+        // until it applies (issue #600). The `from_vim` MAX
+        // sentinel (no baseline recorded yet, issue #789) takes
+        // the same branch: the wrapped VimState was built ahead
+        // of the bridge, so its cursor wins the first sync and
+        // the caller records the editor head as the baseline
+        // for genuine external moves from here on.
         if head == self.synced_editor_head {
+            return;
+        }
+        if self.synced_editor_head == usize::MAX {
+            // First sync after `from_vim` (issue #789): preserve
+            // the wrapped state's cursor, but re-clamp it once.
+            // A state built ahead of the bridge may carry a
+            // shell-placed cursor (`set_cursor_exact` /
+            // `replace_text`) that sits past the last content
+            // char, on a `'\n'`, or between a CRLF pair —
+            // preserved verbatim, the first feed would act on
+            // (or delete) the line ending (issue #639). The
+            // re-clamp is a no-op for an already-valid cursor,
+            // so goal-column state (`$`'s end-of-line goal)
+            // survives the first sync untouched.
+            reclamp_vim_cursor(&mut self.vim);
             return;
         }
         let in_sync = editor
@@ -428,6 +448,31 @@ fn set_vim_cursor(vim: &mut VimState, pos: usize) {
         vim.set_cursor_exact(pos);
     } else {
         vim.set_cursor(pos);
+    }
+}
+
+/// Re-clamps `vim`'s own cursor in place, but only when it is
+/// not already valid for its mode — a valid cursor (including
+/// its goal column) is left untouched. Normal/Visual use the
+/// CRLF-aware onto-a-character clamp (issue #639), so a cursor
+/// on a `'\n'` or past the last content char steps back onto
+/// that char, while the resting position of an empty CRLF line
+/// (offset of its `'\r'`) stays. Insert/Replace clamp to the
+/// buffer end and to their line's content end: there is no
+/// insert position between a `'\r'` and its `'\n'`, so such a
+/// cursor steps back before the `'\r'` instead of splitting
+/// the pair on the next typed char.
+fn reclamp_vim_cursor(vim: &mut VimState) {
+    let cursor = vim.cursor();
+    let clamped = if matches!(vim.mode(), Mode::Insert | Mode::Replace) {
+        let text = vim.text();
+        let pos = cursor.min(crate::text::char_len(text));
+        pos.min(crate::text::line_end_char_content(text, pos))
+    } else {
+        crate::text::clamp_normal_cursor_str(vim.text(), cursor)
+    };
+    if clamped != cursor {
+        set_vim_cursor(vim, clamped);
     }
 }
 
@@ -870,6 +915,91 @@ mod tests {
         assert_eq!(bridge.vim().cursor(), 4);
         bridge.feed(&mut editor, "dw");
         assert_eq!(editor.buffer().text(), "one three");
+    }
+
+    #[test]
+    fn from_vim_cursor_survives_first_feed_sync() {
+        // Regression (#789): a VimState built ahead of the bridge
+        // (cursor moved through it) owns the cursor until it
+        // applies, exactly like a vim_mut() divergence (#600). The
+        // from_vim MAX sentinels must not make the first sync adopt
+        // the editor's stale cursor over the Vim state's.
+        let mut editor = Editor::from_text("one two three");
+        let mut vim = VimState::new("one two three");
+        vim.feed("w");
+        assert_eq!(vim.cursor(), 4);
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "dw");
+        assert_eq!(editor.buffer().text(), "one three");
+        // And the recorded baseline now tracks genuine external
+        // moves: a touch tap still adopts on the next feed.
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(0));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        bridge.feed(&mut editor, "dw");
+        assert_eq!(editor.buffer().text(), "three");
+    }
+
+    #[test]
+    fn from_vim_first_sync_reclamps_preserved_cursor() {
+        // The preserved cursor is re-clamped on the first sync
+        // (#789/#639): a shell-placed exact cursor on the '\n'
+        // must step back onto the last content char, not delete
+        // the '\r' of the CRLF pair on the first feed.
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut vim = VimState::new("ab\r\ncd\r\n");
+        vim.set_cursor_exact(3);
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "x");
+        assert_eq!(editor.buffer().text(), "a\r\ncd\r\n");
+
+        // On the '\r' itself, '~' toggles the last content char.
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut vim = VimState::new("ab\r\ncd\r\n");
+        vim.set_cursor_exact(2);
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "~");
+        assert_eq!(editor.buffer().text(), "aB\r\ncd\r\n");
+
+        // Insert between '\r' and '\n' steps back before the
+        // pair instead of splitting it on the typed char.
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut vim = VimState::new("ab\r\ncd\r\n");
+        vim.feed("i");
+        vim.set_cursor_exact(3);
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "X");
+        assert_eq!(editor.buffer().text(), "abX\r\ncd\r\n");
+
+        // An out-of-range exact cursor clamps to the buffer end
+        // (the virtual empty line after the trailing CRLF).
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut vim = VimState::new("ab\r\ncd\r\n");
+        vim.set_cursor_exact(999);
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "x");
+        assert_eq!(editor.buffer().text(), "ab\r\ncd\r\n");
+    }
+
+    #[test]
+    fn from_vim_first_sync_preserves_valid_cursor_and_goal() {
+        // Valid preserved cursors are untouched by the re-clamp:
+        // an empty CRLF line rests at its '\r' offset, and `$`'s
+        // end-of-line goal still carries `j` to the next line's
+        // last char on the first bridged feed.
+        let mut editor = Editor::from_text("\r\nab\r\n");
+        let mut vim = VimState::new("\r\nab\r\n");
+        vim.set_cursor(0);
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "A!<Esc>");
+        assert_eq!(editor.buffer().text(), "!\r\nab\r\n");
+
+        let mut editor = Editor::from_text("ab\r\nabcd\r\n");
+        let mut vim = VimState::new("ab\r\nabcd\r\n");
+        vim.feed("$");
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "j");
+        assert_eq!(editor.selections().as_slice()[0].head, 7);
     }
 
     #[test]
