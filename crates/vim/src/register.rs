@@ -432,37 +432,37 @@ pub fn apply_put(
     if content.text.is_empty() && content.kind != RegisterKind::Linewise {
         return (text.to_string(), cursor);
     }
-    let mut chars = to_chars(text);
+    // Byte-spliced on the string (#339) instead of decoding the whole
+    // document to `Vec<char>` per put; all offsets stay char-based
+    // at the API boundary and convert via `byte_of_char`.
     let count = count.max(1);
-    let new_cursor = match content.kind {
+    match content.kind {
         RegisterKind::Charwise => {
             let repeated: String = content.text.repeat(count.min(1_000_000));
+            let len = char_len(text);
             let insert_at = if after {
-                if chars.is_empty() {
+                if len == 0 {
                     0
                 } else {
-                    cursor.min(chars.len().saturating_sub(1)) + 1
+                    cursor.min(len.saturating_sub(1)) + 1
                 }
             } else {
-                cursor.min(chars.len())
+                cursor.min(len)
             };
-            let insert_chars: Vec<char> = repeated.chars().collect();
-            let end = insert_at + insert_chars.len();
-            splice(&mut chars, insert_at..insert_at, &insert_chars);
-            if insert_chars.is_empty() {
-                cursor
-            } else {
-                end - 1
-            }
+            let insert_chars = char_len(&repeated);
+            let end = insert_at + insert_chars;
+            let at = byte_of_char(text, insert_at);
+            let mut out = text.to_string();
+            out.insert_str(at, &repeated);
+            let new_cursor = if insert_chars == 0 { cursor } else { end - 1 };
+            (out, new_cursor)
         }
         RegisterKind::Linewise => {
-            let lines = line_ranges(&chars);
-            let cur_line = line_of(&chars, cursor).min(lines.len() - 1);
-            let first_row: Vec<String> = content.rows().iter().map(|s| s.to_string()).collect();
-            let mut block: Vec<char> = Vec::new();
+            let (cur_ls, cur_le) = line_range_by_index_char(text, line_of_char(text, cursor));
+            let mut block = String::new();
             for _ in 0..count.min(100_000) {
-                for row in &first_row {
-                    block.extend(row.chars());
+                for row in content.rows() {
+                    block.push_str(row);
                     block.push('\n');
                 }
             }
@@ -470,83 +470,79 @@ pub fn apply_put(
                 // One empty line.
                 block.push('\n');
             }
+            let len = char_len(text);
             let insert_at = if after {
-                lines[cur_line].1
-                    + if chars.get(lines[cur_line].1) == Some(&'\n') {
+                cur_le
+                    + if char_at(text, cur_le) == Some('\n') {
                         1
                     } else {
                         0
                     }
             } else {
-                lines[cur_line].0
+                cur_ls
             };
             // When inserting after the final line that has no newline,
             // terminate it first.
-            let (insert_at, prefix) = if after
-                && insert_at == chars.len()
-                && !chars.is_empty()
-                && chars[chars.len() - 1] != '\n'
-            {
-                (insert_at, vec!['\n'])
-            } else {
-                (insert_at, Vec::new())
-            };
-            let eof_append = !prefix.is_empty();
-            let mut insertion = prefix;
-            insertion.extend(block.iter().copied());
-            if eof_append && insertion.last() == Some(&'\n') {
+            let eof_append = after
+                && insert_at == len
+                && !text.is_empty()
+                && char_at(text, len - 1) != Some('\n');
+            let mut insertion = String::new();
+            if eof_append {
+                insertion.push('\n');
+            }
+            insertion.push_str(&block);
+            if eof_append && insertion.ends_with('\n') {
                 // Pasting after the final line without a break: the
                 // block's trailing newline would leave a phantom
                 // empty line at EOF (Vim pastes whole lines).
                 insertion.pop();
             }
-            splice(&mut chars, insert_at..insert_at, &insertion);
+            let at = byte_of_char(text, insert_at);
+            let mut out = text.to_string();
+            out.insert_str(at, &insertion);
             // Cursor: first non-blank of the first inserted line.
-            let start = if after {
-                lines[cur_line].1 + 1
-            } else {
-                lines[cur_line].0
-            };
-            let start = start.min(chars.len());
-            let ranges = line_ranges(&chars);
-            let line_idx = line_of(&chars, start).min(ranges.len() - 1);
-            first_nonblank(&chars, ranges[line_idx])
+            let start = if after { cur_le + 1 } else { cur_ls };
+            let start = start.min(char_len(&out));
+            let line = line_range_by_index_char(&out, line_of_char(&out, start));
+            let new_cursor = first_nonblank_char(&out, line);
+            (out, new_cursor)
         }
-        RegisterKind::Blockwise { .. } => put_blockwise(&mut chars, cursor, content, count),
-    };
-    (chars.iter().collect(), new_cursor)
+        RegisterKind::Blockwise { .. } => put_blockwise_str(text, cursor, content, count),
+    }
 }
 
-fn put_blockwise(
-    chars: &mut Vec<char>,
+fn put_blockwise_str(
+    text: &str,
     cursor: usize,
     content: &RegisterContent,
     count: usize,
-) -> usize {
+) -> (String, usize) {
     use crate::text::*;
-    let rows: Vec<String> = content.rows().iter().map(|s| s.to_string()).collect();
-    let col = col_of(chars, cursor);
-    let start_line = line_of(chars, cursor);
-    for (i, row) in rows.iter().enumerate() {
-        let ranges = line_ranges(chars);
+    let col = col_of_char(text, cursor);
+    let start_line = line_of_char(text, cursor);
+    let mut out = text.to_string();
+    for (i, row) in content.rows().iter().enumerate() {
         let li = start_line + i;
-        if li >= ranges.len() {
+        // Lines are indexed from 0; `line_of_char(len)` is the last
+        // line's index, so anything past it stops the put (as the
+        // old `li >= ranges.len()` break did).
+        if li > line_of_char(&out, char_len(&out)) {
             break;
         }
-        let (ls, mut le) = ranges[li];
+        let (ls, mut le) = line_range_by_index_char(&out, li);
         // Pad a short line with spaces up to the block column.
         while le - ls < col {
-            chars.insert(le, ' ');
+            let at = byte_of_char(&out, le);
+            out.insert(at, ' ');
             le += 1;
         }
-        if le - ls == col && col > 0 && ls == le {
-            // Empty line: padding already handled by the loop above when
-            // col > line length; nothing more to do.
-        }
-        let repeated: Vec<char> = row.chars().collect::<Vec<_>>().repeat(count.min(100_000));
-        splice(chars, ls + col..ls + col, &repeated);
+        let repeated = row.repeat(count.min(100_000));
+        let at = byte_of_char(&out, ls + col);
+        out.insert_str(at, &repeated);
     }
-    clamp_normal_cursor(chars, cursor)
+    let new_cursor = clamp_normal_cursor_str(&out, cursor);
+    (out, new_cursor)
 }
 
 /// Replaces `range` in `chars` with `replacement`.
