@@ -535,9 +535,13 @@ advertised.
   save would bake in lossy decoding.
   Syntax highlighting crosses the same boundary (issue #329):
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
-  display name for any builtin-registry grammar (Java first; JSON/Markdown/
-  Blood have no grammar and report `InvalidArgument` with prior highlights
-  untouched); highlighting is lazy and incremental against Kestrel Night
+  display name for any builtin-registry grammar (Java first; bare
+  JSON/Markdown/Blood names have no grammar and report `InvalidArgument` with
+  prior highlights untouched). Clearing to plain text (issue #469) is explicit:
+  an empty/`"none"`/`"text"`/`"plain-text"` designator, or a path/dotted file
+  designator with no grammar (`inputs/day15.txt`), clears the installed
+  language/highlights and indent language and reports `Ok`, so the shell can
+  call it unconditionally on open-file; highlighting is lazy and incremental against Kestrel Night
   (issue #407): the first frame after install (or after a reseed) parses
   once and colours the viewport ± margin, edits byte-diff against the
   newest issued source for one incremental reparse, and scrolls
