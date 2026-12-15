@@ -759,7 +759,15 @@ impl IncrementalSession {
     /// Records `source` as the edit head so edits issued before the
     /// job commits still chain correctly. Commit its result like any
     /// other job.
+    ///
+    /// Opening a document resets the session's committed/head tree
+    /// state: edits must never chain onto a previous document's
+    /// tree (its `InputEdit` coordinates belong to the new source),
+    /// and a reopened document's version numbering starts fresh.
     pub fn initial_job(&mut self, source: Arc<[u8]>, version: u64) -> ReparseJob {
+        self.head_tree = None;
+        self.committed_version = None;
+        self.cache.clear();
         self.head_source = Some(Arc::clone(&source));
         self.head_version = Some(version);
         ReparseJob {
@@ -1051,6 +1059,29 @@ mod tests {
         assert_eq!(session.committed_version(), Some(2));
         assert_eq!(session.committed_source().unwrap(), &src2[..]);
         let fresh = parser.parse(&src2, None).unwrap();
+        assert_eq!(session.committed_tree().unwrap().to_sexp(), fresh.to_sexp());
+    }
+
+    #[test]
+    fn reused_session_initial_job_does_not_chain_onto_foreign_tree() {
+        // Regression: initial_job used to leave the previous
+        // document's head tree in place, so an edit issued before
+        // the initial job committed applied its InputEdit (computed
+        // against the new source) to the old document's clean tree
+        // and committed a tree that dropped declarations.
+        let (mut session, mut parser) = session_with("fn a() { let x = 1; }");
+        let doc_b = "fn bbbbb() { let yyyyy = \"hello\"; let z = 2; }";
+        let source_b: Arc<[u8]> = Arc::from(doc_b.as_bytes());
+        let _initial = session.initial_job(Arc::clone(&source_b), 0);
+        let at = doc_b.find("hello").unwrap();
+        let edit = ByteEdit::new(at..at + 5, b"world".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(doc_b.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&new_source), 1, None);
+        let token = CancellationToken::new();
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert_eq!(session.commit(result), CommitOutcome::Applied);
+        assert_eq!(session.committed_version(), Some(1));
+        let fresh = parser.parse(&new_source, None).unwrap();
         assert_eq!(session.committed_tree().unwrap().to_sexp(), fresh.to_sexp());
     }
 

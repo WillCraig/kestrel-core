@@ -23,10 +23,9 @@
 //! to the real editor (text replacement + cursor + visual
 //! selections), performing any returned effects (write the file,
 //! run registry commands, show messages). When the editor changes
-//! outside Vim (touch edits, another pane), the snapshot goes stale:
-//! recreate the handle over the new text (registers/macros/undo in
-//! the Vim state are lost) until the engine grows a text-sync entry
-//! point. Handles are not thread-safe; feed from one thread (the
+//! outside Vim (touch edits, another pane), the shell pushes the
+//! new text in with [`kestrel_vim_set_text`] (registers/macros are
+//! kept; visual selections and pending operators drop). Handles are not thread-safe; feed from one thread (the
 //! shell's input thread) like the editor handle.
 //!
 //! # Effects JSON
@@ -51,7 +50,8 @@
 //! "incsearch_preview": [start,end]|null, "ex_input": string|null,
 //! "visual_selections": [[start,end]], "pending_mapping": notation
 //! string, "show_mode": bool, "show_cmd": bool, "sneak_enabled":
-//! bool, "wrap_width": number, "now_ms": number}`. Modes are
+//! bool, "wrap_width": number, "now_ms": number,
+//! "which_key_delay_ms": number}`. Modes are
 //! `normal|insert|visual|visual_line|visual_block|select|
 //! select_line|select_block|replace`; operators are their key
 //! spellings (`d`, `c`, `y`, `>`, `<`, `=`, `g~`, `gu`, `gU`).
@@ -255,6 +255,7 @@ fn status_value(state: &VimState) -> serde_json::Value {
         "sneak_enabled": state.sneak_enabled(),
         "wrap_width": state.wrap_width(),
         "now_ms": state.now_ms(),
+        "which_key_delay_ms": state.which_key_delay_ms(),
     })
 }
 
@@ -564,6 +565,7 @@ pub unsafe extern "C" fn kestrel_vim_which_key_hints(
                 "description": e.description,
                 "hidden": e.hidden,
                 "is_group": e.is_group,
+                "next_key": e.keys.last().map(|k| k.notation()).unwrap_or_default(),
             }))
             .collect::<Vec<_>>());
         // SAFETY: `out` checked non-null and writable per contract.
@@ -656,6 +658,44 @@ pub unsafe extern "C" fn kestrel_vim_set_cursor(vim: *mut KestrelVim, pos: usize
             return KestrelStatus::NullHandle;
         };
         state.state.set_cursor(pos);
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
+/// Replaces the buffer text (keeps the mode and registers; drops
+/// visual selections and pending operators) and moves the cursor
+/// to char offset `cursor` exactly (no Normal-mode clamp, so a
+/// shell caret at end-of-line in Insert mode round-trips). This is
+/// the sync entry point for edits made outside Vim (IME-committed
+/// text, Pencil selections, undo): the shell calls it when its
+/// text diverges, instead of recreating the handle and losing
+/// registers/macros. `modified` becomes true iff the text changed.
+///
+/// # Safety
+/// `vim` must be a live handle (or null, reported); `text` must be
+/// a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_set_text(
+    vim: *mut KestrelVim,
+    text: *const c_char,
+    cursor: usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(vim) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `text` NUL-terminated or null.
+        let Ok(text) = (unsafe { required_string(text) }) else {
+            state.last_error = "text is null or not UTF-8".to_string();
+            return if text.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        state.state.replace_text(&text, cursor);
         state.last_error.clear();
         KestrelStatus::Ok
     })
