@@ -1,0 +1,1798 @@
+//! Vim motions as pure functions over a text slice and a char offset.
+//!
+//! A motion is computed from `(text, cursor, spec, ctx)` and returns the new
+//! cursor as a **Unicode scalar (char) offset**, matching the char-offset
+//! model of `kestrel-buffer` and `kestrel-editor`. Nothing here knows about
+//! ropes, editors, display columns or grapheme clusters: offsets are scalar
+//! values, so a combining mark is a position of its own (word *classification*
+//! still treats combining marks as word characters, as Vim does).
+//!
+//! Semantics follow Vim 9.1 (`motion.txt`) as probed against a real Vim
+//! binary; the table-driven tests in this module are those fixtures. Two
+//! deliberate deviations, both documented at the relevant motion:
+//!
+//! * `l`/`h` step one scalar, where Vim skips over combining marks.
+//! * `%` only matches `()`, `[]` and `{}`, not C comments or `#if` blocks
+//!   (those belong to the matchit plugin in Vim).
+//!
+//! `ctx` carries the two pieces of state motions need across invocations:
+//! the goal column for `j`/`k`, and the last `f`/`F`/`t`/`T` find for
+//! `;`/`,`. Failures leave the cursor and goal column untouched; a failed
+//! find-family motion clears the remembered find, exactly as Vim does.
+//!
+//! Complexity: O(cursor) to locate the char offset in the slice, plus
+//! O(distance travelled) per step. No allocation happens on any path.
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_vim::motion::{apply_motion, parse_motion, MotionContext};
+//!
+//! let text = "hello world";
+//! let mut ctx = MotionContext::default();
+//! let w = parse_motion("w").unwrap();
+//! assert_eq!(apply_motion(text, 0, w, &mut ctx), Some(6));
+//! let two_w = parse_motion("2w").unwrap();
+//! // No second word exists, so the second step clamps to the last char.
+//! assert_eq!(apply_motion(text, 0, two_w, &mut ctx), Some(10));
+//! ```
+
+use std::num::NonZeroUsize;
+
+/// A single Vim motion, without its count.
+///
+/// Counts travel separately in [`MotionSpec`], except that the line motions
+/// ([`Motion::FirstLine`], [`Motion::LastLine`], and [`Motion::Percent`]
+/// with a count) interpret the count as a target instead of a repetition,
+/// again matching Vim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    /// `h` — one character left.
+    Left,
+    /// `j` — one line down, keeping the goal column.
+    Down,
+    /// `k` — one line up, keeping the goal column.
+    Up,
+    /// `l` — one character right.
+    Right,
+    /// `w` — to the start of the next word.
+    WordForward,
+    /// `W` — to the start of the next WORD.
+    WordForwardBig,
+    /// `b` — to the start of the previous word.
+    WordBackward,
+    /// `B` — to the start of the previous WORD.
+    WordBackwardBig,
+    /// `e` — to the end of the next word.
+    WordEndForward,
+    /// `E` — to the end of the next WORD.
+    WordEndForwardBig,
+    /// `ge` — to the end of the previous word.
+    WordEndBackward,
+    /// `gE` — to the end of the previous WORD.
+    WordEndBackwardBig,
+    /// `0` — to the first character of the line.
+    LineStart,
+    /// `^` — to the first non-blank character of the line.
+    FirstNonBlank,
+    /// `$` — to the last character of the line (count lines down).
+    LineEnd,
+    /// `gg` — to a line (first line by default), first non-blank.
+    FirstLine,
+    /// `G` — to a line (last line by default), first non-blank.
+    LastLine,
+    /// `f{char}` — to the next occurrence of the char on this line.
+    FindChar(char),
+    /// `F{char}` — to the previous occurrence of the char on this line.
+    FindCharBackward(char),
+    /// `t{char}` — to just before the next occurrence of the char.
+    TillChar(char),
+    /// `T{char}` — to just after the previous occurrence of the char.
+    TillCharBackward(char),
+    /// `;` — repeat the last find in the same direction.
+    RepeatFind,
+    /// `,` — repeat the last find in the opposite direction.
+    RepeatFindReverse,
+    /// `%` — jump to the matching bracket; with a count, to that
+    /// percentage line of the file.
+    Percent,
+    /// `}` — to the next empty line (paragraph forward).
+    ParagraphForward,
+    /// `{` — to the previous empty line (paragraph backward).
+    ParagraphBackward,
+}
+
+/// A motion together with its optional count.
+///
+/// `None` means no count was typed. Most motions treat it as 1;
+/// [`Motion::FirstLine`], [`Motion::LastLine`] and counted
+/// [`Motion::Percent`] use it as a target instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotionSpec {
+    /// The motion itself.
+    pub motion: Motion,
+    /// The typed count, if any.
+    pub count: Option<NonZeroUsize>,
+}
+
+impl MotionSpec {
+    /// Creates a spec from a motion and an optional count.
+    pub fn new(motion: Motion, count: Option<NonZeroUsize>) -> Self {
+        Self { motion, count }
+    }
+
+    /// The repetition count: the typed count, or 1 when absent.
+    ///
+    /// For `gg`/`G`/counted `%` this is *not* how the count is consumed;
+    /// see [`Motion`].
+    pub fn repeat_count(&self) -> usize {
+        self.count.map_or(1, NonZeroUsize::get)
+    }
+
+    /// Applies this spec. See [`apply_motion`].
+    pub fn apply(&self, text: &str, cursor: usize, ctx: &mut MotionContext) -> Option<usize> {
+        apply_motion(text, cursor, *self, ctx)
+    }
+
+    /// How an operator must treat the range of this motion, following the
+    /// inclusive/exclusive/linewise tags in Vim's `motion.txt`.
+    ///
+    /// `;` and `,` inherit the classification of the find they repeat
+    /// (with the direction flipped for `,`); with no remembered find they
+    /// report [`MotionEffect::Exclusive`] and always fail.
+    pub fn effect(&self, ctx: &MotionContext) -> MotionEffect {
+        match self.motion {
+            Motion::Left
+            | Motion::Right
+            | Motion::WordForward
+            | Motion::WordForwardBig
+            | Motion::WordBackward
+            | Motion::WordBackwardBig
+            | Motion::LineStart
+            | Motion::FirstNonBlank
+            | Motion::ParagraphForward
+            | Motion::ParagraphBackward => MotionEffect::Exclusive,
+            Motion::Down | Motion::Up | Motion::FirstLine | Motion::LastLine => {
+                MotionEffect::Linewise
+            }
+            Motion::WordEndForward
+            | Motion::WordEndForwardBig
+            | Motion::WordEndBackward
+            | Motion::WordEndBackwardBig
+            | Motion::LineEnd
+            | Motion::FindChar(_)
+            | Motion::TillChar(_) => MotionEffect::Inclusive,
+            Motion::FindCharBackward(_) | Motion::TillCharBackward(_) => MotionEffect::Exclusive,
+            Motion::Percent => {
+                if self.count.is_some() {
+                    MotionEffect::Linewise
+                } else {
+                    MotionEffect::Inclusive
+                }
+            }
+            Motion::RepeatFind => repeat_find_effect(ctx.last_find, false),
+            Motion::RepeatFindReverse => repeat_find_effect(ctx.last_find, true),
+        }
+    }
+}
+
+/// Whether an operator includes the character at the motion target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionEffect {
+    /// The target character is included in the operated range
+    /// (e.g. `e`, `$`, `f`, `%` without a count).
+    Inclusive,
+    /// The target character is not included (e.g. `w`, `b`, `h`, `F`).
+    Exclusive,
+    /// The motion is linewise; whole lines are operated on
+    /// (e.g. `j`, `k`, `gg`, `G`, counted `%`).
+    Linewise,
+}
+
+/// The column `j`/`k` tries to keep, in chars from the line start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalColumn {
+    /// A concrete char column.
+    Column(usize),
+    /// Stick to the last character of each line (set by `$`).
+    EndOfLine,
+}
+
+impl Default for GoalColumn {
+    fn default() -> Self {
+        GoalColumn::Column(0)
+    }
+}
+
+/// Whether a remembered find lands on the found char (`f`/`F`) or beside
+/// it (`t`/`T`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindKind {
+    /// `f`/`F`: land on the found character.
+    Find,
+    /// `t`/`T`: land next to the found character.
+    Till,
+}
+
+/// The last successful — or attempted — `f`/`F`/`t`/`T` find.
+///
+/// `backward` records the direction the find was originally performed in;
+/// `;` repeats it as-is and `,` flips it, without overwriting this record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastFind {
+    /// The character that was searched for.
+    pub ch: char,
+    /// Whether it was an `f`-family or `t`-family find.
+    pub kind: FindKind,
+    /// Whether the find searched backward (`F`/`T`).
+    pub backward: bool,
+}
+
+/// Cross-invocation motion state: goal column and last find.
+///
+/// Initialise [`MotionContext::goal_column`] from the cursor column when a
+/// buffer is opened mid-line (see [`MotionContext::new`]); the default
+/// context assumes column 0, which is wrong for a first `j`/`k` from
+/// elsewhere in the line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MotionContext {
+    /// Column `j`/`k` preserves.
+    pub goal_column: GoalColumn,
+    /// The latest find for `;`/`,`, or `None` after a failed find.
+    pub last_find: Option<LastFind>,
+}
+
+impl MotionContext {
+    /// Creates a context whose goal column is `goal_column`, with no
+    /// remembered find.
+    pub fn new(goal_column: GoalColumn) -> Self {
+        Self {
+            goal_column,
+            last_find: None,
+        }
+    }
+}
+
+fn repeat_find_effect(last: Option<LastFind>, reverse: bool) -> MotionEffect {
+    let Some(find) = last else {
+        return MotionEffect::Exclusive;
+    };
+    let backward = find.backward ^ reverse;
+    match (find.kind, backward) {
+        // f is inclusive, F is exclusive, t is inclusive, T is exclusive.
+        (FindKind::Find, false) | (FindKind::Till, false) => MotionEffect::Inclusive,
+        (FindKind::Find, true) | (FindKind::Till, true) => MotionEffect::Exclusive,
+    }
+}
+
+/// Parses one complete motion key sequence: an optional count (`[1-9][0-9]*`)
+/// followed by a motion body (`w`, `gg`, `f.`, `3;`, ...).
+///
+/// Returns `None` for empty, unknown or trailing-garbage input (`""`, `"x"`,
+/// `"f"`, `"g"`, `"3"`, `"ggx"`), and for motions outside this module's
+/// scope (`gj`, `|`, `(`, `[[`, ...). A leading `0` is the
+/// [`Motion::LineStart`] motion, never a count, so `"0"` parses as
+/// `LineStart` with no count and `"10l"` as 10×`l`. Counts saturate at
+/// `usize::MAX` instead of overflowing.
+///
+/// # Example
+///
+/// ```
+/// use kestrel_vim::motion::{parse_motion, Motion};
+/// use std::num::NonZeroUsize;
+///
+/// let spec = parse_motion("12gg").unwrap();
+/// assert_eq!(spec.motion, Motion::FirstLine);
+/// assert_eq!(spec.count, NonZeroUsize::new(12));
+/// assert_eq!(parse_motion("f").is_none(), true);
+/// ```
+pub fn parse_motion(keys: &str) -> Option<MotionSpec> {
+    let (count, rest) = parse_count(keys)?;
+    let motion = parse_body(rest)?;
+    Some(MotionSpec::new(motion, count))
+}
+
+fn parse_count(keys: &str) -> Option<(Option<NonZeroUsize>, &str)> {
+    let bytes = keys.as_bytes();
+    match bytes.first() {
+        Some(b'1'..=b'9') => {
+            let mut value: usize = 0;
+            let mut end = 0;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                let digit = (bytes[end] - b'0') as usize;
+                value = value
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(digit))
+                    .unwrap_or(usize::MAX);
+                end += 1;
+            }
+            Some((NonZeroUsize::new(value.max(1)), &keys[end..]))
+        }
+        _ => Some((None, keys)),
+    }
+}
+
+fn parse_body(rest: &str) -> Option<Motion> {
+    match rest {
+        "h" => Some(Motion::Left),
+        "j" => Some(Motion::Down),
+        "k" => Some(Motion::Up),
+        "l" => Some(Motion::Right),
+        "w" => Some(Motion::WordForward),
+        "W" => Some(Motion::WordForwardBig),
+        "b" => Some(Motion::WordBackward),
+        "B" => Some(Motion::WordBackwardBig),
+        "e" => Some(Motion::WordEndForward),
+        "E" => Some(Motion::WordEndForwardBig),
+        "ge" => Some(Motion::WordEndBackward),
+        "gE" => Some(Motion::WordEndBackwardBig),
+        "0" => Some(Motion::LineStart),
+        "^" => Some(Motion::FirstNonBlank),
+        "$" => Some(Motion::LineEnd),
+        "gg" => Some(Motion::FirstLine),
+        "G" => Some(Motion::LastLine),
+        ";" => Some(Motion::RepeatFind),
+        "," => Some(Motion::RepeatFindReverse),
+        "%" => Some(Motion::Percent),
+        "}" => Some(Motion::ParagraphForward),
+        "{" => Some(Motion::ParagraphBackward),
+        _ => parse_find_body(rest),
+    }
+}
+
+fn parse_find_body(rest: &str) -> Option<Motion> {
+    let mut chars = rest.chars();
+    let head = chars.next()?;
+    let target = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    match head {
+        'f' => Some(Motion::FindChar(target)),
+        'F' => Some(Motion::FindCharBackward(target)),
+        't' => Some(Motion::TillChar(target)),
+        'T' => Some(Motion::TillCharBackward(target)),
+        _ => None,
+    }
+}
+
+/// Applies `spec` to `cursor` (a char offset into `text`) and returns the
+/// new cursor offset, or `None` when the motion fails.
+///
+/// Failure rules, matching Vim:
+///
+/// * `h`/`l`/`j`/`k` clamp at line/file boundaries and fail only when they
+///   cannot move at all.
+/// * Word motions (`w`, `b`, `e`, `ge`, ...) clamp to the buffer boundary:
+///   a counted motion succeeds if any step moved, even when it runs out of
+///   words — `3w` on a two-word buffer lands on the last character.
+/// * Find-family motions (`f`, `F`, `t`, `T`, `;`, `,`) are atomic: if the
+///   (counted) target is not found the cursor does not move, the goal
+///   column is unchanged, and the remembered find is cleared. Direct
+///   `f`/`F`/`t`/`T` searches on success replace the remembered find.
+/// * `}`/`{` are atomic per count, with the buffer ends as one extra
+///   virtual step (see the paragraph code): `5}` on a paragraph with no
+///   following empty line fails without moving, while `}` alone jumps to
+///   the last character.
+/// * `0`, `^`, `$`, `gg`, `G` and counted `%` always succeed (except
+///   `2$`… on the last line and `%` with count > 100, which fail), even
+///   when the cursor is already at the target.
+///
+/// A failed motion never changes `ctx.goal_column`. On success the goal
+/// becomes the landing column, except for `j`/`k`, which preserve it, and
+/// `$`, which sets [`GoalColumn::EndOfLine`].
+///
+/// `cursor` past the end of `text` is clamped to the last position instead
+/// of panicking; the only position past the last character is the start of
+/// a trailing empty line (`text` ending in `'\n'`), mirroring Vim's extra
+/// empty line.
+///
+/// # Example
+///
+/// ```
+/// use kestrel_vim::motion::{apply_motion, parse_motion, MotionContext};
+///
+/// let mut ctx = MotionContext::default();
+/// let text = "one two\nthree";
+/// let w = parse_motion("w").unwrap();
+/// assert_eq!(apply_motion(text, 0, w, &mut ctx), Some(4));
+/// let dollar = parse_motion("$").unwrap();
+/// assert_eq!(apply_motion(text, 4, dollar, &mut ctx), Some(6));
+/// assert_eq!(apply_motion(text, 0, parse_motion("h").unwrap(), &mut ctx), None);
+/// ```
+pub fn apply_motion(
+    text: &str,
+    cursor: usize,
+    spec: MotionSpec,
+    ctx: &mut MotionContext,
+) -> Option<usize> {
+    let engine = Engine::new(text, cursor);
+    let target = engine.dispatch(spec, ctx);
+    match target {
+        Some(byte) => {
+            update_context_on_success(spec, ctx, &engine, byte);
+            Some(engine.byte_to_char(byte))
+        }
+        None => {
+            update_context_on_failure(spec, ctx);
+            None
+        }
+    }
+}
+
+fn update_context_on_success(
+    spec: MotionSpec,
+    ctx: &mut MotionContext,
+    engine: &Engine<'_>,
+    byte: usize,
+) {
+    match spec.motion {
+        Motion::FindChar(ch) => {
+            ctx.last_find = Some(LastFind {
+                ch,
+                kind: FindKind::Find,
+                backward: false,
+            });
+        }
+        Motion::FindCharBackward(ch) => {
+            ctx.last_find = Some(LastFind {
+                ch,
+                kind: FindKind::Find,
+                backward: true,
+            });
+        }
+        Motion::TillChar(ch) => {
+            ctx.last_find = Some(LastFind {
+                ch,
+                kind: FindKind::Till,
+                backward: false,
+            });
+        }
+        Motion::TillCharBackward(ch) => {
+            ctx.last_find = Some(LastFind {
+                ch,
+                kind: FindKind::Till,
+                backward: true,
+            });
+        }
+        Motion::RepeatFind | Motion::RepeatFindReverse => {
+            // The remembered find keeps its original direction; `;` and
+            // `,` recompute from it on every invocation.
+        }
+        _ => {}
+    }
+    match spec.motion {
+        Motion::Down | Motion::Up => {
+            // Preserve the goal column, clamped landing notwithstanding.
+        }
+        Motion::LineEnd => {
+            ctx.goal_column = GoalColumn::EndOfLine;
+        }
+        _ => {
+            ctx.goal_column = GoalColumn::Column(engine.col_of_byte(byte));
+        }
+    }
+}
+
+fn update_context_on_failure(spec: MotionSpec, ctx: &mut MotionContext) {
+    match spec.motion {
+        Motion::FindChar(_)
+        | Motion::FindCharBackward(_)
+        | Motion::TillChar(_)
+        | Motion::TillCharBackward(_)
+        | Motion::RepeatFind
+        | Motion::RepeatFindReverse => {
+            ctx.last_find = None;
+        }
+        _ => {}
+    }
+}
+
+/// Character classes for the small-word definition ('word' in Vim):
+/// keyword characters, other non-blank characters, and blanks.
+/// Separators are space, tab and newline only — notably not other Unicode
+/// whitespace, which Vim classifies as punctuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Blank,
+    Keyword,
+    Punct,
+}
+
+fn class_of(ch: char) -> CharClass {
+    match ch {
+        ' ' | '\t' | '\n' => CharClass::Blank,
+        _ if is_word_char(ch) => CharClass::Keyword,
+        _ => CharClass::Punct,
+    }
+}
+
+/// Keyword characters: alphanumerics, underscore, and combining marks
+/// (so an immaterially decomposed `é` stays one word, as in Vim). The mark
+/// ranges are the principal Unicode combining blocks; this is an
+/// approximation — `std` exposes no general-category API.
+fn is_word_char(ch: char) -> bool {
+    if ch.is_alphanumeric() || ch == '_' {
+        return true;
+    }
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// Byte-oriented motion engine over one text slice. All positions are byte
+/// offsets on char boundaries; conversion to char offsets happens once, at
+/// the API boundary.
+struct Engine<'a> {
+    text: &'a str,
+    cursor: usize,
+}
+
+impl<'a> Engine<'a> {
+    fn new(text: &'a str, cursor_char: usize) -> Self {
+        let cursor = text
+            .char_indices()
+            .nth(cursor_char)
+            .map_or(text.len(), |(byte, _)| byte);
+        Self { text, cursor }
+    }
+
+    fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    fn byte_to_char(&self, byte: usize) -> usize {
+        self.text[..byte].chars().count()
+    }
+
+    fn char_at(&self, byte: usize) -> Option<char> {
+        self.text.get(byte..)?.chars().next()
+    }
+
+    /// The start byte of the char ending at `byte`, with that char.
+    fn prev_char(&self, byte: usize) -> Option<(usize, char)> {
+        let ch = self.text[..byte].chars().next_back()?;
+        Some((byte - ch.len_utf8(), ch))
+    }
+
+    fn line_start_of(&self, byte: usize) -> usize {
+        self.text[..byte].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end_of(&self, byte: usize) -> usize {
+        self.text[byte..]
+            .find('\n')
+            .map_or(self.len(), |i| byte + i)
+    }
+
+    fn col_of_byte(&self, byte: usize) -> usize {
+        let start = self.line_start_of(byte);
+        self.text[start..byte].chars().count()
+    }
+
+    fn last_line_start(&self) -> usize {
+        self.text.rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn total_lines(&self) -> usize {
+        self.text.bytes().filter(|&b| b == b'\n').count() + 1
+    }
+
+    /// Start byte of the line `count` lines below `line_start`, clamped to
+    /// the last line.
+    fn move_down(&self, line_start: usize, count: usize) -> usize {
+        let mut pos = line_start;
+        for _ in 0..count {
+            match self.text[pos..].find('\n') {
+                // Stop *on* the last line, never past it: landing on the
+                // line after a trailing newline is a different line only
+                // when that newline is not the final byte.
+                Some(i) if pos + i < self.last_line_start() => pos += i + 1,
+                _ => break,
+            }
+        }
+        pos
+    }
+
+    /// Start byte of the line `count` lines above `line_start`, clamped to
+    /// line 0.
+    fn move_up(&self, line_start: usize, count: usize) -> usize {
+        let mut pos = line_start;
+        for _ in 0..count {
+            if pos == 0 {
+                break;
+            }
+            pos = self.line_start_of(pos - 1);
+        }
+        pos
+    }
+
+    fn is_empty_line_start(&self, byte: usize) -> bool {
+        byte == self.line_start_of(byte) && matches!(self.char_at(byte), None | Some('\n'))
+    }
+
+    /// Last cursorable byte position: the last character, or the start of
+    /// a trailing empty line when the text ends with a newline.
+    fn last_pos(&self) -> usize {
+        if self.text.is_empty() || self.text.ends_with('\n') {
+            self.len()
+        } else {
+            self.prev_char(self.len()).map_or(0, |(start, _)| start)
+        }
+    }
+
+    fn first_nonblank_of_line(&self, line_start: usize) -> usize {
+        let end = self.line_end_of(line_start);
+        for (offset, ch) in self.text[line_start..end].char_indices() {
+            if ch != ' ' && ch != '\t' {
+                return line_start + offset;
+            }
+        }
+        // Empty or all-blank line: Vim falls back to the last character.
+        if end == line_start {
+            line_start
+        } else {
+            self.prev_char(end).map_or(line_start, |(start, _)| start)
+        }
+    }
+
+    fn last_char_of_line(&self, line_start: usize) -> usize {
+        let end = self.line_end_of(line_start);
+        if end == line_start {
+            line_start
+        } else {
+            self.prev_char(end).map_or(line_start, |(start, _)| start)
+        }
+    }
+
+    fn byte_at_col(&self, line_start: usize, col: usize) -> usize {
+        let end = self.line_end_of(line_start);
+        match self.text[line_start..end].char_indices().nth(col) {
+            Some((offset, _)) => line_start + offset,
+            None => {
+                if end == line_start {
+                    line_start
+                } else {
+                    self.prev_char(end).map_or(line_start, |(start, _)| start)
+                }
+            }
+        }
+    }
+
+    // -- word motions -----------------------------------------------------
+
+    fn is_word_start(&self, byte: usize, big: bool) -> bool {
+        let Some(ch) = self.char_at(byte) else {
+            return false;
+        };
+        let class = class_of(ch);
+        if class == CharClass::Blank {
+            return false;
+        }
+        let Some((_, prev)) = self.prev_char(byte) else {
+            return true;
+        };
+        match class_of(prev) {
+            CharClass::Blank => true,
+            prev_class => !big && prev_class != class,
+        }
+    }
+
+    fn is_word_end(&self, byte: usize, big: bool) -> bool {
+        let Some(ch) = self.char_at(byte) else {
+            return false;
+        };
+        let class = class_of(ch);
+        if class == CharClass::Blank {
+            return false;
+        }
+        let next_byte = byte + ch.len_utf8();
+        let Some(next) = self.char_at(next_byte) else {
+            return true;
+        };
+        match class_of(next) {
+            CharClass::Blank => true,
+            next_class => !big && next_class != class,
+        }
+    }
+
+    fn next_word_start(&self, from: usize, big: bool) -> Option<usize> {
+        let first = self.char_at(from)?;
+        let mut pos = from + first.len_utf8();
+        loop {
+            if pos > self.len() {
+                return None;
+            }
+            if pos <= self.len() && self.is_empty_line_start(pos) && pos > from {
+                return Some(pos);
+            }
+            if pos == self.len() {
+                return None;
+            }
+            if self.is_word_start(pos, big) {
+                return Some(pos);
+            }
+            let ch = self.char_at(pos)?;
+            pos += ch.len_utf8();
+        }
+    }
+
+    fn prev_word_start(&self, from: usize, big: bool) -> Option<usize> {
+        let mut pos = self.prev_char(from)?.0;
+        loop {
+            if self.is_empty_line_start(pos) || self.is_word_start(pos, big) {
+                return Some(pos);
+            }
+            if pos == 0 {
+                return None;
+            }
+            pos = self.prev_char(pos)?.0;
+        }
+    }
+
+    fn next_word_end(&self, from: usize, big: bool) -> Option<usize> {
+        let first = self.char_at(from)?;
+        let mut pos = from + first.len_utf8();
+        while pos < self.len() {
+            if self.is_word_end(pos, big) {
+                return Some(pos);
+            }
+            let ch = self.char_at(pos)?;
+            pos += ch.len_utf8();
+        }
+        None
+    }
+
+    fn prev_word_end(&self, from: usize, big: bool) -> Option<usize> {
+        let mut pos = self.prev_char(from)?.0;
+        loop {
+            if self.is_empty_line_start(pos) || self.is_word_end(pos, big) {
+                return Some(pos);
+            }
+            if pos == 0 {
+                return None;
+            }
+            pos = self.prev_char(pos)?.0;
+        }
+    }
+
+    fn word_forward_step(&self, from: usize, big: bool) -> Option<usize> {
+        self.next_word_start(from, big)
+            .or_else(|| (from < self.last_pos()).then_some(self.last_pos()))
+    }
+
+    fn word_end_forward_step(&self, from: usize, big: bool) -> Option<usize> {
+        self.next_word_end(from, big)
+            .or_else(|| (from < self.last_pos()).then_some(self.last_pos()))
+    }
+
+    fn word_backward_step(&self, from: usize, big: bool) -> Option<usize> {
+        self.prev_word_start(from, big)
+            .or_else(|| (from > 0).then_some(0))
+    }
+
+    fn word_end_backward_step(&self, from: usize, big: bool) -> Option<usize> {
+        self.prev_word_end(from, big)
+            .or_else(|| (from > 0).then_some(0))
+    }
+
+    /// Runs `step` up to `count` times. Word motions clamp: the result is
+    /// the last position reached, provided at least one step moved.
+    fn counted_word_motion(
+        &self,
+        count: usize,
+        mut step: impl FnMut(usize) -> Option<usize>,
+    ) -> Option<usize> {
+        let mut pos = self.cursor;
+        let mut moved = false;
+        for _ in 0..count {
+            match step(pos) {
+                Some(next) if next != pos => {
+                    pos = next;
+                    moved = true;
+                }
+                _ => break,
+            }
+        }
+        moved.then_some(pos)
+    }
+
+    // -- find motions -----------------------------------------------------
+
+    fn line_range(&self, byte: usize) -> (usize, usize) {
+        (self.line_start_of(byte), self.line_end_of(byte))
+    }
+
+    /// First occurrence of `ch` strictly after `from`, on the same line.
+    fn find_after(&self, from: usize, ch: char) -> Option<usize> {
+        let (_, end) = self.line_range(from);
+        let first = self.char_at(from)?; // from is a char boundary < len here
+        let mut pos = from + first.len_utf8();
+        while pos < end {
+            let c = self.char_at(pos)?;
+            if c == ch {
+                return Some(pos);
+            }
+            pos += c.len_utf8();
+        }
+        None
+    }
+
+    /// First occurrence of `ch` strictly before `from`, on the same line.
+    fn find_before(&self, from: usize, ch: char) -> Option<usize> {
+        let (start, _) = self.line_range(from);
+        let mut pos = self.prev_char(from)?.0;
+        loop {
+            if pos < start {
+                return None;
+            }
+            if self.char_at(pos)? == ch {
+                return Some(pos);
+            }
+            if pos == start {
+                return None;
+            }
+            pos = self.prev_char(pos)?.0;
+        }
+    }
+
+    fn find_once(&self, from: usize, ch: char, backward: bool) -> Option<usize> {
+        if backward {
+            self.find_before(from, ch)
+        } else {
+            self.find_after(from, ch)
+        }
+    }
+
+    /// Direct `f`/`F`/`t`/`T` with a count. Iterations continue searching
+    /// from the *found* character, which is what makes `2to` land before
+    /// the second `o` instead of getting stuck before the first.
+    fn direct_find(&self, ch: char, backward: bool, till: bool, count: usize) -> Option<usize> {
+        let mut pos = self.cursor;
+        for _ in 0..count {
+            pos = self.find_once(pos, ch, backward)?;
+        }
+        let found = pos;
+        if !till {
+            return Some(found);
+        }
+        if backward {
+            let c = self.char_at(found)?;
+            Some(found + c.len_utf8())
+        } else {
+            self.prev_char(found).map(|(start, _)| start)
+        }
+    }
+
+    /// `;`/`,` repetition. A count of 1 (typed or default — Vim cannot tell
+    /// them apart) repeats once, skipping the character `t`/`T` is sitting
+    /// next to (the `cpoptions`-&nbsp;`;` behaviour). A count ≥ 2 jumps to
+    /// the N-th occurrence strictly in the search direction, counting that
+    /// adjacent character, and fails atomically when there are fewer.
+    fn repeat_find(&self, last: LastFind, reverse: bool, count: usize) -> Option<usize> {
+        let backward = last.backward ^ reverse;
+        let till = last.kind == FindKind::Till;
+        if count == 1 {
+            let from = if till {
+                self.skip_adjacent(self.cursor, backward)?
+            } else {
+                self.cursor
+            };
+            let found = self.find_once(from, last.ch, backward)?;
+            return Some(self.till_adjust(found, backward, till));
+        }
+        // N-th occurrence strictly after/before the cursor.
+        let mut pos = self.cursor;
+        let mut found = 0usize;
+        for _ in 0..count {
+            found = self.find_once(pos, last.ch, backward)?;
+            pos = found;
+        }
+        Some(self.till_adjust(found, backward, till))
+    }
+
+    /// For a repeated `t`/`T`, the search origin one extra char over, so
+    /// the strict search excludes the character the previous find landed
+    /// beside: forward searches strictly after the next char's start,
+    /// backward searches strictly before the previous char's start.
+    fn skip_adjacent(&self, from: usize, backward: bool) -> Option<usize> {
+        if backward {
+            let (start, _) = self.prev_char(from)?;
+            (start >= self.line_start_of(from)).then_some(start)
+        } else {
+            let ch = self.char_at(from)?;
+            let next = from + ch.len_utf8();
+            (next <= self.line_end_of(from)).then_some(next)
+        }
+    }
+
+    fn till_adjust(&self, found: usize, backward: bool, till: bool) -> usize {
+        if !till {
+            return found;
+        }
+        if backward {
+            match self.char_at(found) {
+                Some(ch) => found + ch.len_utf8(),
+                None => found,
+            }
+        } else {
+            self.prev_char(found).map_or(found, |(start, _)| start)
+        }
+    }
+
+    // -- paragraph motions --------------------------------------------------
+
+    fn next_line_start(&self, line_start: usize) -> Option<usize> {
+        let end = self.line_end_of(line_start);
+        (end < self.len()).then_some(end + 1)
+    }
+
+    fn prev_line_start(&self, line_start: usize) -> usize {
+        // line_start > 0: the byte before it is the previous line's '\n'.
+        self.line_start_of(line_start - 1)
+    }
+
+    /// One `}` step: cross the rest of the current paragraph (and the
+    /// blank run first, when starting on a blank line) and land on the
+    /// first empty line of the next blank run, or on the last position
+    /// when there is none.
+    fn paragraph_step_forward(&self, from: usize) -> Option<usize> {
+        let start_line = self.line_start_of(from);
+        let mut pos = start_line;
+        while self.is_empty_line_start(pos) {
+            match self.next_line_start(pos) {
+                Some(next) => pos = next,
+                None => break,
+            }
+        }
+        loop {
+            if pos > self.len() {
+                break;
+            }
+            if self.is_empty_line_start(pos) {
+                if pos == start_line {
+                    break;
+                }
+                return Some(pos);
+            }
+            match self.next_line_start(pos) {
+                Some(next) => pos = next,
+                None => break,
+            }
+        }
+        (from < self.last_pos()).then_some(self.last_pos())
+    }
+
+    /// One `{` step: mirror image of [`Engine::paragraph_step_forward`],
+    /// landing on the last empty line of the preceding blank run.
+    fn paragraph_step_backward(&self, from: usize) -> Option<usize> {
+        let mut pos = self.line_start_of(from);
+        if self.is_empty_line_start(pos) {
+            while pos > 0 && self.is_empty_line_start(pos) {
+                pos = self.prev_line_start(pos);
+            }
+        }
+        while pos > 0 {
+            let above = self.prev_line_start(pos);
+            if self.is_empty_line_start(above) {
+                return Some(above);
+            }
+            pos = above;
+        }
+        (from > 0).then_some(0)
+    }
+
+    fn counted_paragraph(&self, count: usize, forward: bool) -> Option<usize> {
+        let mut pos = self.cursor;
+        for _ in 0..count {
+            pos = if forward {
+                self.paragraph_step_forward(pos)?
+            } else {
+                self.paragraph_step_backward(pos)?
+            };
+        }
+        Some(pos)
+    }
+
+    // -- percent ------------------------------------------------------------
+
+    fn bracket_pair(ch: char) -> Option<(char, char, bool)> {
+        match ch {
+            '(' => Some(('(', ')', true)),
+            ')' => Some(('(', ')', false)),
+            '[' => Some(('[', ']', true)),
+            ']' => Some(('[', ']', false)),
+            '{' => Some(('{', '}', true)),
+            '}' => Some(('{', '}', false)),
+            _ => None,
+        }
+    }
+
+    fn percent_bracket(&self) -> Option<usize> {
+        let (_line_start, line_end) = self.line_range(self.cursor);
+        // The bracket under the cursor, else the first bracket at or after
+        // it on this line (Vim's wording: "after or under").
+        let mut pos = self.cursor;
+        let initial = loop {
+            if pos >= line_end {
+                return None;
+            }
+            let ch = self.char_at(pos)?;
+            if Self::bracket_pair(ch).is_some() {
+                break (ch, pos);
+            }
+            pos += ch.len_utf8();
+        };
+        let (ch, start) = initial;
+        let (open, close, is_open) = Self::bracket_pair(ch)?;
+        if is_open {
+            let mut depth = 0usize;
+            let mut p = start;
+            while p < self.len() {
+                let c = self.char_at(p)?;
+                if c == open {
+                    depth += 1;
+                } else if c == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(p);
+                    }
+                }
+                p += c.len_utf8();
+            }
+            None
+        } else {
+            let mut depth = 0usize;
+            let mut p = start;
+            loop {
+                let c = self.char_at(p)?;
+                if c == close {
+                    depth += 1;
+                } else if c == open {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(p);
+                    }
+                }
+                if p == 0 {
+                    return None;
+                }
+                p = self.prev_char(p)?.0;
+            }
+        }
+    }
+
+    fn percent_line(&self, count: usize) -> Option<usize> {
+        if count > 100 {
+            return None;
+        }
+        let lines = self.total_lines();
+        // Vim's formula: (count * number-of-lines + 99) / 100, clamped.
+        let line_number = (count as u128 * lines as u128).div_ceil(100) as usize;
+        let line_number = line_number.clamp(1, lines);
+        let start = self.move_down(0, line_number - 1);
+        Some(self.first_nonblank_of_line(start))
+    }
+
+    // -- dispatch -----------------------------------------------------------
+
+    fn dispatch(&self, spec: MotionSpec, ctx: &MotionContext) -> Option<usize> {
+        let count = spec.repeat_count();
+        let cursor = self.cursor;
+        let line_start = self.line_start_of(cursor);
+        match spec.motion {
+            Motion::Left => {
+                if cursor == line_start {
+                    return None;
+                }
+                let mut pos = cursor;
+                for _ in 0..count {
+                    if pos == line_start {
+                        break;
+                    }
+                    pos = self.prev_char(pos)?.0;
+                }
+                Some(pos)
+            }
+            Motion::Right => {
+                let end = self.line_end_of(cursor);
+                if cursor >= end {
+                    return None;
+                }
+                let mut pos = cursor;
+                for _ in 0..count {
+                    // The cursor sits *on* a character; moving right is
+                    // only possible when a character follows it.
+                    let ch = self.char_at(pos)?;
+                    let next = pos + ch.len_utf8();
+                    if next >= end {
+                        break;
+                    }
+                    pos = next;
+                }
+                if pos == cursor {
+                    None
+                } else {
+                    Some(pos)
+                }
+            }
+            Motion::Down | Motion::Up => {
+                let forward = spec.motion == Motion::Down;
+                let target_start = if forward {
+                    self.move_down(line_start, count)
+                } else {
+                    self.move_up(line_start, count)
+                };
+                if target_start == line_start {
+                    return None;
+                }
+                let col = match ctx.goal_column {
+                    GoalColumn::Column(c) => {
+                        let end = self.line_end_of(target_start);
+                        let line_len = self.text[target_start..end].chars().count();
+                        if line_len == 0 {
+                            0
+                        } else {
+                            c.min(line_len - 1)
+                        }
+                    }
+                    GoalColumn::EndOfLine => {
+                        let end = self.line_end_of(target_start);
+                        if end == target_start {
+                            0
+                        } else {
+                            self.text[target_start..end].chars().count() - 1
+                        }
+                    }
+                };
+                Some(self.byte_at_col(target_start, col))
+            }
+            Motion::WordForward => {
+                self.counted_word_motion(count, |p| self.word_forward_step(p, false))
+            }
+            Motion::WordForwardBig => {
+                self.counted_word_motion(count, |p| self.word_forward_step(p, true))
+            }
+            Motion::WordBackward => {
+                self.counted_word_motion(count, |p| self.word_backward_step(p, false))
+            }
+            Motion::WordBackwardBig => {
+                self.counted_word_motion(count, |p| self.word_backward_step(p, true))
+            }
+            Motion::WordEndForward => {
+                self.counted_word_motion(count, |p| self.word_end_forward_step(p, false))
+            }
+            Motion::WordEndForwardBig => {
+                self.counted_word_motion(count, |p| self.word_end_forward_step(p, true))
+            }
+            Motion::WordEndBackward => {
+                self.counted_word_motion(count, |p| self.word_end_backward_step(p, false))
+            }
+            Motion::WordEndBackwardBig => {
+                self.counted_word_motion(count, |p| self.word_end_backward_step(p, true))
+            }
+            Motion::LineStart => Some(line_start),
+            Motion::FirstNonBlank => Some(self.first_nonblank_of_line(line_start)),
+            Motion::LineEnd => {
+                if count >= 2 && self.line_end_of(cursor) == self.len() {
+                    // Vim: a count ≥ 2 on the last line is an error.
+                    return None;
+                }
+                let target_start = self.move_down(line_start, count - 1);
+                Some(self.last_char_of_line(target_start))
+            }
+            Motion::FirstLine => {
+                let target = match spec.count {
+                    Some(n) => {
+                        let lines = self.total_lines();
+                        self.move_down(0, n.get().min(lines) - 1)
+                    }
+                    None => 0,
+                };
+                Some(self.first_nonblank_of_line(target))
+            }
+            Motion::LastLine => {
+                let target = match spec.count {
+                    Some(n) => {
+                        let lines = self.total_lines();
+                        self.move_down(0, n.get().min(lines) - 1)
+                    }
+                    None => self.last_line_start(),
+                };
+                Some(self.first_nonblank_of_line(target))
+            }
+            Motion::FindChar(ch) => self.direct_find(ch, false, false, count),
+            Motion::FindCharBackward(ch) => self.direct_find(ch, true, false, count),
+            Motion::TillChar(ch) => self.direct_find(ch, false, true, count),
+            Motion::TillCharBackward(ch) => self.direct_find(ch, true, true, count),
+            Motion::RepeatFind => {
+                let last = ctx.last_find?;
+                self.repeat_find(last, false, count)
+            }
+            Motion::RepeatFindReverse => {
+                let last = ctx.last_find?;
+                self.repeat_find(last, true, count)
+            }
+            Motion::Percent => match spec.count {
+                Some(n) => self.percent_line(n.get()),
+                None => self.percent_bracket(),
+            },
+            Motion::ParagraphForward => self.counted_paragraph(count, true),
+            Motion::ParagraphBackward => self.counted_paragraph(count, false),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_keys(text: &str, cursor: usize, keys: &str) -> Option<usize> {
+        let mut ctx = MotionContext::default();
+        let spec = parse_motion(keys).unwrap_or_else(|| panic!("test keys {keys:?} should parse"));
+        apply_motion(text, cursor, spec, &mut ctx)
+    }
+
+    fn apply_seq(text: &str, mut cursor: usize, keys_seq: &[&str]) -> Vec<Option<usize>> {
+        let mut ctx = MotionContext::default();
+        keys_seq
+            .iter()
+            .map(|keys| {
+                let spec = parse_motion(keys).unwrap();
+                let result = apply_motion(text, cursor, spec, &mut ctx);
+                if let Some(next) = result {
+                    cursor = next;
+                }
+                result
+            })
+            .collect()
+    }
+
+    struct Case {
+        name: &'static str,
+        text: &'static str,
+        cursor: usize,
+        keys: &'static str,
+        expected: Option<usize>,
+    }
+
+    // Expectations are char offsets cross-checked against Vim 9.1 with
+    // `vim -Nu NONE -es` (byte columns converted to char offsets).
+    const CASES: &[Case] = &[
+        // h j k l
+        Case { name: "h at line start fails", text: "abc", cursor: 0, keys: "h", expected: None },
+        Case { name: "h", text: "abc", cursor: 2, keys: "h", expected: Some(1) },
+        Case { name: "3h clamps", text: "abc", cursor: 2, keys: "3h", expected: Some(0) },
+        Case { name: "l at eol fails", text: "abc", cursor: 2, keys: "l", expected: None },
+        Case { name: "3l clamps to last char", text: "abcdefghij", cursor: 4, keys: "3l", expected: Some(7) },
+        Case { name: "l on empty line fails", text: "\nx", cursor: 0, keys: "l", expected: None },
+        Case { name: "h on empty line fails", text: "x\n\ny", cursor: 2, keys: "h", expected: None },
+        Case { name: "j at last line fails", text: "ab\ncd", cursor: 3, keys: "j", expected: None },
+        Case { name: "k at first line fails", text: "ab\ncd", cursor: 0, keys: "k", expected: None },
+        Case { name: "99j clamps to last line", text: "abc\nde\nfghi", cursor: 0, keys: "99j", expected: Some(7) },
+        Case { name: "99k clamps to first line", text: "abc\nde\nfghi", cursor: 7, keys: "99k", expected: Some(0) },
+        // small words
+        Case { name: "w basic", text: "hello world foo", cursor: 0, keys: "w", expected: Some(6) },
+        Case { name: "2w", text: "hello world foo", cursor: 0, keys: "2w", expected: Some(12) },
+        Case { name: "w from word end", text: "hello world foo", cursor: 4, keys: "w", expected: Some(6) },
+        Case { name: "w mid-word", text: "hello world foo", cursor: 2, keys: "w", expected: Some(6) },
+        Case { name: "w from last word clamps to last char", text: "hello world", cursor: 6, keys: "w", expected: Some(10) },
+        Case { name: "3w clamps", text: "hello world", cursor: 0, keys: "3w", expected: Some(10) },
+        Case { name: "w at last char fails", text: "hello world", cursor: 10, keys: "w", expected: None },
+        Case { name: "e basic", text: "hello world foo", cursor: 0, keys: "e", expected: Some(4) },
+        Case { name: "e from word end", text: "hello world foo", cursor: 4, keys: "e", expected: Some(10) },
+        Case { name: "e at last char fails", text: "hello world", cursor: 10, keys: "e", expected: None },
+        Case { name: "b basic", text: "hello world foo", cursor: 6, keys: "b", expected: Some(0) },
+        Case { name: "b mid-word", text: "hello world foo", cursor: 8, keys: "b", expected: Some(6) },
+        Case { name: "b at buffer start fails", text: "hello world", cursor: 0, keys: "b", expected: None },
+        Case { name: "3b clamps", text: "foo bar baz", cursor: 10, keys: "3b", expected: Some(0) },
+        Case { name: "ge from word start", text: "hello world foo", cursor: 6, keys: "ge", expected: Some(4) },
+        Case { name: "ge mid-word", text: "hello world foo", cursor: 8, keys: "ge", expected: Some(4) },
+        Case { name: "2ge", text: "foo bar baz", cursor: 10, keys: "2ge", expected: Some(2) },
+        // punctuation classes (small word)
+        Case { name: "w onto punctuation", text: "foo.bar baz", cursor: 0, keys: "w", expected: Some(3) },
+        Case { name: "w punctuation to word", text: "foo.bar baz", cursor: 3, keys: "w", expected: Some(4) },
+        Case { name: "e to word end before punctuation", text: "foo.bar baz", cursor: 0, keys: "e", expected: Some(2) },
+        Case { name: "W skips punctuation", text: "foo.bar baz", cursor: 0, keys: "W", expected: Some(8) },
+        Case { name: "E to WORD end", text: "foo.bar baz", cursor: 0, keys: "E", expected: Some(6) },
+        Case { name: "B to WORD start", text: "foo.bar baz", cursor: 8, keys: "B", expected: Some(0) },
+        Case { name: "b to small word start", text: "foo.bar baz", cursor: 8, keys: "b", expected: Some(4) },
+        Case { name: "gE to WORD end back", text: "foo.bar baz", cursor: 8, keys: "gE", expected: Some(6) },
+        Case { name: "ge to word end back", text: "foo.bar baz", cursor: 8, keys: "ge", expected: Some(6) },
+        Case { name: "w punct run", text: "a  ++  b", cursor: 0, keys: "w", expected: Some(3) },
+        Case { name: "w punct run to word", text: "a  ++  b", cursor: 3, keys: "w", expected: Some(7) },
+        Case { name: "e punct run", text: "a  ++  b", cursor: 0, keys: "e", expected: Some(4) },
+        Case { name: "e inside punct run", text: "a  ++  b", cursor: 3, keys: "e", expected: Some(4) },
+        Case { name: "underscore is word char", text: "foo_bar baz", cursor: 0, keys: "w", expected: Some(8) },
+        Case { name: "w digits then punct", text: "x = 42 + y", cursor: 0, keys: "w", expected: Some(2) },
+        Case { name: "w number to punct", text: "x = 42 + y", cursor: 4, keys: "w", expected: Some(7) },
+        Case { name: "w punct to word", text: "x = 42 + y", cursor: 7, keys: "w", expected: Some(9) },
+        Case { name: "w tab separator", text: "a\tb\tc", cursor: 0, keys: "w", expected: Some(2) },
+        // crossing lines, empty lines as words
+        Case { name: "w crosses line", text: "hello\nworld", cursor: 0, keys: "w", expected: Some(6) },
+        Case { name: "w stops on empty line", text: "hello\n\nworld", cursor: 0, keys: "w", expected: Some(6) },
+        Case { name: "2w crosses empty line", text: "hello\n\nworld", cursor: 0, keys: "2w", expected: Some(7) },
+        Case { name: "e skips empty line", text: "ab\n\ncd", cursor: 1, keys: "e", expected: Some(5) },
+        Case { name: "w on empty line", text: "\nabc", cursor: 0, keys: "w", expected: Some(1) },
+        Case { name: "e on empty line", text: "\nabc", cursor: 0, keys: "e", expected: Some(3) },
+        Case { name: "b onto empty line", text: "ab\n\ncd", cursor: 4, keys: "b", expected: Some(3) },
+        Case { name: "ge onto empty line", text: "ab\n\ncd", cursor: 4, keys: "ge", expected: Some(3) },
+        Case { name: "w after trailing spaces", text: "hello   \nworld", cursor: 0, keys: "w", expected: Some(9) },
+        Case { name: "w from leading spaces", text: "   foo bar", cursor: 0, keys: "w", expected: Some(3) },
+        Case { name: "w onto trailing empty line", text: "ab\n", cursor: 0, keys: "w", expected: Some(3) },
+        Case { name: "b from trailing empty line", text: "ab\n", cursor: 3, keys: "b", expected: Some(0) },
+        Case { name: "ge from trailing empty line", text: "ab\n", cursor: 3, keys: "ge", expected: Some(1) },
+        Case { name: "e from trailing empty line fails", text: "ab\n", cursor: 3, keys: "e", expected: None },
+        Case { name: "e on spaces-only line", text: "ab\n   \ncd", cursor: 4, keys: "e", expected: Some(8) },
+        Case { name: "w on spaces-only line", text: "ab\n   \ncd", cursor: 4, keys: "w", expected: Some(7) },
+        Case { name: "b on spaces-only line", text: "ab\n   \ncd", cursor: 4, keys: "b", expected: Some(0) },
+        Case { name: "e crosses lines", text: "hello\nworld", cursor: 4, keys: "e", expected: Some(10) },
+        Case { name: "b crosses lines", text: "hello\nworld", cursor: 6, keys: "b", expected: Some(0) },
+        Case { name: "ge crosses lines", text: "hello\nworld", cursor: 6, keys: "ge", expected: Some(4) },
+        // 0 ^ $
+        Case { name: "$ basic", text: "    hello world   \n        foo\n\n  bar baz  ", cursor: 0, keys: "$", expected: Some(17) },
+        Case { name: "2$ down inclusive", text: "    hello world   \n        foo\n\n  bar baz  ", cursor: 0, keys: "2$", expected: Some(29) },
+        Case { name: "3$ onto empty line", text: "    hello world   \n        foo\n\n  bar baz  ", cursor: 0, keys: "3$", expected: Some(31) },
+        Case { name: "$ on empty line", text: "abc\n\ndef", cursor: 4, keys: "$", expected: Some(4) },
+        Case { name: "2$ on last line fails", text: "abc\ndef", cursor: 5, keys: "2$", expected: None },
+        Case { name: "99$ clamps to last line end", text: "abc\nde", cursor: 0, keys: "99$", expected: Some(5) },
+        Case { name: "^ basic", text: "    hello world", cursor: 9, keys: "^", expected: Some(4) },
+        Case { name: "^ ignores count", text: "    hello world", cursor: 9, keys: "2^", expected: Some(4) },
+        Case { name: "^ all-blank line to last char", text: "   \nx", cursor: 1, keys: "^", expected: Some(2) },
+        Case { name: "^ empty line", text: "abc\n\ndef", cursor: 4, keys: "^", expected: Some(4) },
+        Case { name: "0 basic", text: "    hello", cursor: 6, keys: "0", expected: Some(0) },
+        // gg / G
+        Case { name: "gg to first non-blank", text: "  abc\ndef", cursor: 4, keys: "gg", expected: Some(2) },
+        Case { name: "3gg", text: "abc\ndef\n  ghi", cursor: 0, keys: "3gg", expected: Some(10) },
+        Case { name: "99gg clamps", text: "abc\ndef", cursor: 0, keys: "99gg", expected: Some(4) },
+        Case { name: "G to last line first non-blank", text: "abc\n  def", cursor: 0, keys: "G", expected: Some(6) },
+        Case { name: "1G is first line", text: "abc\ndef\nghi", cursor: 5, keys: "1G", expected: Some(0) },
+        Case { name: "2G", text: "abc\n  def\nghi", cursor: 11, keys: "2G", expected: Some(6) },
+        Case { name: "99G clamps", text: "abc\ndef", cursor: 0, keys: "99G", expected: Some(4) },
+        // f F t T (direct, fresh ctx)
+        Case { name: "fo", text: "hello world hello", cursor: 0, keys: "fo", expected: Some(4) },
+        Case { name: "2fo", text: "hello world hello", cursor: 0, keys: "2fo", expected: Some(7) },
+        Case { name: "fz missing fails", text: "hello world hello", cursor: 0, keys: "fz", expected: None },
+        Case { name: "Fl", text: "hello world hello", cursor: 16, keys: "Fl", expected: Some(15) },
+        Case { name: "to", text: "hello world hello", cursor: 0, keys: "to", expected: Some(3) },
+        Case { name: "to from on-char", text: "hello world hello", cursor: 4, keys: "to", expected: Some(6) },
+        Case { name: "Tl", text: "hello world hello", cursor: 12, keys: "Tl", expected: Some(10) },
+        Case { name: "Tl no-move success", text: "hello world hello", cursor: 16, keys: "Tl", expected: Some(16) },
+        Case { name: "th skips own char", text: "hello world hello", cursor: 0, keys: "th", expected: Some(11) },
+        Case { name: "tl no-move success", text: "hello world hello", cursor: 2, keys: "tl", expected: Some(2) },
+        Case { name: "fl finds next", text: "hello world hello", cursor: 2, keys: "fl", expected: Some(3) },
+        Case { name: "fl from on-char", text: "hello world hello", cursor: 3, keys: "fl", expected: Some(9) },
+        Case { name: "2to counted till", text: "hello world hello", cursor: 0, keys: "2to", expected: Some(6) },
+        Case { name: "3to counted till", text: "hello world hello", cursor: 0, keys: "3to", expected: Some(15) },
+        Case { name: "4to fails atomically", text: "hello world hello", cursor: 0, keys: "4to", expected: None },
+        Case { name: "4fo fails atomically", text: "hello world hello", cursor: 0, keys: "4fo", expected: None },
+        Case { name: "3fo", text: "hello world hello", cursor: 0, keys: "3fo", expected: Some(16) },
+        Case { name: "2Tl counted till back", text: "hello world hello", cursor: 16, keys: "2Tl", expected: Some(15) },
+        Case { name: "3Tl counted till back", text: "hello world hello", cursor: 16, keys: "3Tl", expected: Some(10) },
+        Case { name: "f does not cross lines", text: "abc\ndef", cursor: 0, keys: "fd", expected: None },
+        Case { name: "F newline at line start fails", text: "ab\ncd", cursor: 3, keys: "F\n", expected: None },
+        Case { name: "f newline never found in line", text: "ab\ncd", cursor: 0, keys: "f\n", expected: None },
+        Case { name: "f space", text: "hello world", cursor: 0, keys: "f ", expected: Some(5) },
+        Case { name: "; with no remembered find fails", text: "hello", cursor: 0, keys: ";", expected: None },
+        Case { name: ", with no remembered find fails", text: "hello", cursor: 0, keys: ",", expected: None },
+        // %
+        Case { name: "% open to close", text: "fn(a, b(c, d), e)", cursor: 2, keys: "%", expected: Some(16) },
+        Case { name: "% close to open", text: "fn(a, b(c, d), e)", cursor: 16, keys: "%", expected: Some(2) },
+        Case { name: "% inner from inside", text: "fn(a, b(c, d), e)", cursor: 8, keys: "%", expected: Some(7) },
+        Case { name: "% forward search", text: "hello (world)", cursor: 0, keys: "%", expected: Some(12) },
+        Case { name: "% forward finds closer", text: "hello (world)", cursor: 7, keys: "%", expected: Some(6) },
+        Case { name: "% after close fails", text: "(a) b", cursor: 3, keys: "%", expected: None },
+        Case { name: "% later pair", text: "(a) (b)", cursor: 3, keys: "%", expected: Some(6) },
+        Case { name: "% unmatched open fails", text: "(a b", cursor: 0, keys: "%", expected: None },
+        Case { name: "% unmatched close fails", text: "a b)", cursor: 3, keys: "%", expected: None },
+        Case { name: "% nested", text: "((x))", cursor: 0, keys: "%", expected: Some(4) },
+        Case { name: "% from inside nested", text: "((x))", cursor: 2, keys: "%", expected: Some(1) },
+        Case { name: "% mixed types paren", text: "([)]", cursor: 0, keys: "%", expected: Some(2) },
+        Case { name: "% mixed types bracket", text: "([)]", cursor: 1, keys: "%", expected: Some(3) },
+        Case { name: "% square", text: "x = [1, 2]", cursor: 4, keys: "%", expected: Some(9) },
+        Case { name: "% multiline curly", text: "{\n  x\n}", cursor: 0, keys: "%", expected: Some(6) },
+        Case { name: "% multiline back", text: "{\n  x\n}", cursor: 6, keys: "%", expected: Some(0) },
+        Case { name: "% match on later line", text: "(a\nb)", cursor: 0, keys: "%", expected: Some(4) },
+        Case { name: "% no bracket on line fails", text: "abc\n(x)", cursor: 0, keys: "%", expected: None },
+        Case { name: "50% line formula", text: "line1xxxxx\nline2xxxxx\nline3xxxxx\nline4xxxxx\nline5xxxxx\nline6xxxxx\nline7xxxxx\nline8xxxxx\nline9xxxxx\nline10xxxx", cursor: 2, keys: "50%", expected: Some(44) },
+        Case { name: "99% last line", text: "line1xxxxx\nline2xxxxx\nline3xxxxx\nline4xxxxx\nline5xxxxx\nline6xxxxx\nline7xxxxx\nline8xxxxx\nline9xxxxx\nline10xxxx", cursor: 2, keys: "99%", expected: Some(99) },
+        Case { name: "101% fails", text: "a\nb\nc", cursor: 0, keys: "101%", expected: None },
+        Case { name: "50% first non-blank", text: "x\n  abcdefghij\nx\nx", cursor: 0, keys: "50%", expected: Some(4) },
+        // paragraphs
+        Case { name: "} to empty line", text: "one\ntwo\n\nthree\nfour\n\n\nfive", cursor: 0, keys: "}", expected: Some(8) },
+        Case { name: "2} to second empty line", text: "one\ntwo\n\nthree\nfour\n\n\nfive", cursor: 0, keys: "2}", expected: Some(20) },
+        Case { name: "} from empty line", text: "one\ntwo\n\nthree\nfour\n\n\nfive", cursor: 8, keys: "}", expected: Some(20) },
+        Case { name: "} from paragraph", text: "one\ntwo\n\nthree\nfour\n\n\nfive", cursor: 9, keys: "}", expected: Some(20) },
+        Case { name: "} at end falls to last char", text: "one\ntwo\n\nthree\nfour\n\n\nfive", cursor: 22, keys: "}", expected: Some(25) },
+        Case { name: "} at last char fails", text: "one\ntwo\n\nthree\nfour\n\n\nfive", cursor: 25, keys: "}", expected: None },
+        Case { name: "{ to empty line", text: "one\ntwo\n\nthree\nfour\n\n\nfive", cursor: 9, keys: "{", expected: Some(8) },
+        Case { name: "2{ back", text: "one\ntwo\n\nthree\nfour\n\n\nfive", cursor: 22, keys: "2{", expected: Some(8) },
+        Case { name: "{ at start fails", text: "one\ntwo", cursor: 0, keys: "{", expected: None },
+        Case { name: "} no blank falls to last char", text: "one\ntwo\nthree", cursor: 1, keys: "}", expected: Some(12) },
+        Case { name: "2} beyond virtual end fails", text: "one\ntwo\nthree", cursor: 1, keys: "2}", expected: None },
+        Case { name: "2} one blank then virtual end", text: "one\n\nthree", cursor: 0, keys: "2}", expected: Some(9) },
+        Case { name: "3} beyond virtual end fails", text: "one\n\nthree", cursor: 0, keys: "3}", expected: None },
+        Case { name: "{ no blank falls to first char", text: "one\ntwo\nthree", cursor: 12, keys: "{", expected: Some(0) },
+        Case { name: "2{ beyond virtual start fails", text: "one\ntwo\nthree", cursor: 12, keys: "2{", expected: None },
+        Case { name: "spaces-only line is not a paragraph break", text: "one\n   \ntwo", cursor: 0, keys: "}", expected: Some(10) },
+        Case { name: "tab-only line is not a paragraph break", text: "one\n\t\ntwo", cursor: 0, keys: "}", expected: Some(8) },
+        // unicode (char offsets, not bytes)
+        Case { name: "w unicode keyword", text: "héllo world", cursor: 0, keys: "w", expected: Some(6) },
+        Case { name: "e unicode keyword", text: "héllo world", cursor: 0, keys: "e", expected: Some(4) },
+        Case { name: "l steps one scalar", text: "héllo", cursor: 0, keys: "l", expected: Some(1) },
+        Case { name: "2l steps two scalars", text: "héllo", cursor: 0, keys: "2l", expected: Some(2) },
+        Case { name: "w CJK keyword", text: "你好 world", cursor: 0, keys: "w", expected: Some(3) },
+        Case { name: "e CJK keyword", text: "你好 world", cursor: 0, keys: "e", expected: Some(1) },
+        Case { name: "f unicode char", text: "héllo", cursor: 0, keys: "fé", expected: Some(1) },
+        Case { name: "b unicode", text: "héllo world", cursor: 6, keys: "b", expected: Some(0) },
+        Case { name: "w emoji is punctuation run", text: "a😀b c", cursor: 0, keys: "w", expected: Some(1) },
+        Case { name: "2w emoji run then word", text: "a😀b c", cursor: 0, keys: "2w", expected: Some(2) },
+        Case { name: "e emoji run end", text: "a😀b c", cursor: 0, keys: "e", expected: Some(1) },
+        Case { name: "w combining mark stays in word", text: "e\u{301}x y", cursor: 0, keys: "w", expected: Some(4) },
+        Case { name: "e combining mark word end", text: "e\u{301}x y", cursor: 0, keys: "e", expected: Some(2) },
+        // empty buffer
+        Case { name: "empty buffer w fails", text: "", cursor: 0, keys: "w", expected: None },
+        Case { name: "empty buffer $ succeeds at 0", text: "", cursor: 0, keys: "$", expected: Some(0) },
+        Case { name: "empty buffer gg succeeds at 0", text: "", cursor: 0, keys: "gg", expected: Some(0) },
+        Case { name: "empty buffer % fails", text: "", cursor: 0, keys: "%", expected: None },
+    ];
+
+    #[test]
+    fn table_driven_motions_match_vim() {
+        for case in CASES {
+            assert_eq!(
+                apply_keys(case.text, case.cursor, case.keys),
+                case.expected,
+                "{}: text={:?} cursor={} keys={:?}",
+                case.name,
+                case.text,
+                case.cursor,
+                case.keys
+            );
+        }
+    }
+
+    #[test]
+    fn goal_column_sticks_through_short_and_empty_lines() {
+        // j onto a short line, then j again: the original column returns.
+        let text = "abcdefghij\nxy\nabcdefghij";
+        let mut ctx = MotionContext::new(GoalColumn::Column(8));
+        let j = parse_motion("j").unwrap();
+        let first = apply_motion(text, 8, j, &mut ctx).unwrap();
+        assert_eq!(first, 12);
+        assert_eq!(ctx.goal_column, GoalColumn::Column(8));
+        let second = apply_motion(text, first, j, &mut ctx).unwrap();
+        assert_eq!(second, 22);
+
+        // Same across an empty line.
+        let text = "abcdef\n\nabcdef";
+        let mut ctx = MotionContext::new(GoalColumn::Column(3));
+        let first = apply_motion(text, 3, j, &mut ctx).unwrap();
+        assert_eq!(first, 7);
+        assert_eq!(apply_motion(text, first, j, &mut ctx), Some(11));
+    }
+
+    #[test]
+    fn dollar_sets_end_of_line_goal() {
+        let text = "abcdefghij\nxy\nabcdefghij";
+        let results = apply_seq(text, 0, &["$", "j", "j"]);
+        assert_eq!(results, vec![Some(9), Some(12), Some(23)]);
+    }
+
+    #[test]
+    fn caret_and_zero_reset_goal_column() {
+        let text = "  abcdef\nx\n  abcdef";
+        assert_eq!(
+            apply_seq(text, 5, &["^", "j", "j"]),
+            vec![Some(2), Some(9), Some(13)]
+        );
+        assert_eq!(
+            apply_seq(text, 5, &["0", "j", "j"]),
+            vec![Some(0), Some(9), Some(11)]
+        );
+    }
+
+    #[test]
+    fn gg_and_g_reset_goal_to_first_nonblank() {
+        let text = "  abcdefgh\nabcdefgh\n  abcdefgh";
+        // Cursor at line 3, col 7 (char 27): gg then j keeps col 2.
+        assert_eq!(apply_seq(text, 27, &["gg", "j"]), vec![Some(2), Some(13)]);
+        // G then k likewise.
+        assert_eq!(apply_seq(text, 7, &["G", "k"]), vec![Some(22), Some(13)]);
+    }
+
+    #[test]
+    fn failed_vertical_motion_keeps_goal() {
+        let text = "ab\ncd";
+        let mut ctx = MotionContext::new(GoalColumn::Column(1));
+        assert_eq!(
+            apply_motion(text, 0, parse_motion("k").unwrap(), &mut ctx),
+            None
+        );
+        assert_eq!(ctx.goal_column, GoalColumn::Column(1));
+    }
+
+    #[test]
+    fn repeat_find_semicolons_and_commas() {
+        let text = "hello world hello";
+        // f repeats strictly forward.
+        assert_eq!(
+            apply_seq(text, 0, &["fo", ";", ";"]),
+            vec![Some(4), Some(7), Some(16)]
+        );
+        // , goes back, ; resumes the original direction (stored direction
+        // is not overwritten by ,).
+        assert_eq!(
+            apply_seq(text, 0, &["fo", ";", ",", ";"]),
+            vec![Some(4), Some(7), Some(4), Some(7)]
+        );
+        // t repeats skip the character t landed beside.
+        assert_eq!(
+            apply_seq(text, 0, &["to", ";", ";"]),
+            vec![Some(3), Some(6), Some(15)]
+        );
+        // Backwards T: each ; adjusts past the found char.
+        assert_eq!(
+            apply_seq(text, 16, &["Tl", ";", ";", ";", ";"]),
+            vec![Some(16), Some(15), Some(10), Some(4), Some(3)]
+        );
+        // Manual cursor movement changes the search origin (to0; etc.).
+        assert_eq!(
+            apply_seq(text, 0, &["to", "0", ";"]),
+            vec![Some(3), Some(0), Some(3)]
+        );
+    }
+
+    #[test]
+    fn counted_repeat_find_nth_occurrence() {
+        let text = "hello world hello";
+        // fo2; — second occurrence of o from the landing spot.
+        assert_eq!(apply_seq(text, 0, &["fo", "2;"]), vec![Some(4), Some(16)]);
+        // fo3; — only two occurrences remain: atomic failure, and the
+        // failed ; clears the remembered find.
+        assert_eq!(
+            apply_seq(text, 0, &["fo", "3;", ","]),
+            vec![Some(4), None, None]
+        );
+        // to2; — the adjacent o counts as the first of the two.
+        assert_eq!(apply_seq(text, 0, &["to", "2;"]), vec![Some(3), Some(6)]);
+        assert_eq!(apply_seq(text, 0, &["to", "3;"]), vec![Some(3), Some(15)]);
+        // to1; behaves like ; (Vim cannot distinguish them).
+        assert_eq!(apply_seq(text, 0, &["to", "1;"]), vec![Some(3), Some(6)]);
+        // Backward counted repeat.
+        assert_eq!(apply_seq(text, 16, &["Fl", "2;"]), vec![Some(15), Some(9)]);
+    }
+
+    #[test]
+    fn failed_find_clears_remembered_find() {
+        let text = "hello world hello";
+        // fo registers; a failing fz clears it, so ; can no longer repeat o.
+        assert_eq!(
+            apply_seq(text, 0, &["fo", "fz", ";"]),
+            vec![Some(4), None, None]
+        );
+        // A failing ; clears it too: fo;;; fails on the third ;, and the
+        // following , has nothing to repeat.
+        assert_eq!(
+            apply_seq(text, 0, &["fo", ";", ";", ";", ","]),
+            vec![Some(4), Some(7), Some(16), None, None]
+        );
+        // Failed direct f with a target behind: , must not revive it.
+        assert_eq!(apply_seq("zao", 2, &["fz", ","]), vec![None, None]);
+    }
+
+    #[test]
+    fn cursor_past_end_is_clamped_not_panicked() {
+        assert_eq!(apply_keys("abc", 999, "0"), Some(0));
+        assert_eq!(apply_keys("ab\ncd", 999, "k"), Some(0));
+        assert_eq!(apply_keys("", 5, "w"), None);
+    }
+
+    #[test]
+    fn parser_table() {
+        type Expected = Option<(Motion, Option<usize>)>;
+        let cases: &[(&str, Expected)] = &[
+            ("h", Some((Motion::Left, None))),
+            ("10l", Some((Motion::Right, Some(10)))),
+            ("0", Some((Motion::LineStart, None))),
+            ("1G", Some((Motion::LastLine, Some(1)))),
+            ("G", Some((Motion::LastLine, None))),
+            ("gg", Some((Motion::FirstLine, None))),
+            ("3gg", Some((Motion::FirstLine, Some(3)))),
+            ("10gg", Some((Motion::FirstLine, Some(10)))),
+            ("ge", Some((Motion::WordEndBackward, None))),
+            ("2gE", Some((Motion::WordEndBackwardBig, Some(2)))),
+            ("f.", Some((Motion::FindChar('.'), None))),
+            ("2F ", Some((Motion::FindCharBackward(' '), Some(2)))),
+            ("té", Some((Motion::TillChar('é'), None))),
+            ("Tg", Some((Motion::TillCharBackward('g'), None))),
+            (";", Some((Motion::RepeatFind, None))),
+            ("3,", Some((Motion::RepeatFindReverse, Some(3)))),
+            ("%", Some((Motion::Percent, None))),
+            ("50%", Some((Motion::Percent, Some(50)))),
+            ("{", Some((Motion::ParagraphBackward, None))),
+            ("$", Some((Motion::LineEnd, None))),
+            ("2^", Some((Motion::FirstNonBlank, Some(2)))),
+            ("", None),
+            ("3", None),
+            ("x", None),
+            ("f", None),
+            ("g", None),
+            ("ggx", None),
+            ("0G", None),
+            ("gj", None),
+            ("w ", None),
+            ("ffx", None),
+        ];
+        for (keys, expected) in cases {
+            let parsed = parse_motion(keys).map(|s| (s.motion, s.count.map(NonZeroUsize::get)));
+            assert_eq!(parsed, *expected, "keys={keys:?}");
+        }
+        // Saturating count: no overflow panic on absurd input.
+        let spec = parse_motion("999999999999999999999999999w").unwrap();
+        assert_eq!(spec.count, NonZeroUsize::new(usize::MAX));
+    }
+
+    #[test]
+    fn effect_table() {
+        let no_ctx = MotionContext::default();
+        let spec = |keys: &str| parse_motion(keys).unwrap();
+        assert_eq!(spec("w").effect(&no_ctx), MotionEffect::Exclusive);
+        assert_eq!(spec("e").effect(&no_ctx), MotionEffect::Inclusive);
+        assert_eq!(spec("ge").effect(&no_ctx), MotionEffect::Inclusive);
+        assert_eq!(spec("b").effect(&no_ctx), MotionEffect::Exclusive);
+        assert_eq!(spec("$").effect(&no_ctx), MotionEffect::Inclusive);
+        assert_eq!(spec("0").effect(&no_ctx), MotionEffect::Exclusive);
+        assert_eq!(spec("j").effect(&no_ctx), MotionEffect::Linewise);
+        assert_eq!(spec("gg").effect(&no_ctx), MotionEffect::Linewise);
+        assert_eq!(spec("G").effect(&no_ctx), MotionEffect::Linewise);
+        assert_eq!(spec("}").effect(&no_ctx), MotionEffect::Exclusive);
+        assert_eq!(spec("fo").effect(&no_ctx), MotionEffect::Inclusive);
+        assert_eq!(spec("Fo").effect(&no_ctx), MotionEffect::Exclusive);
+        assert_eq!(spec("to").effect(&no_ctx), MotionEffect::Inclusive);
+        assert_eq!(spec("To").effect(&no_ctx), MotionEffect::Exclusive);
+        assert_eq!(spec("%").effect(&no_ctx), MotionEffect::Inclusive);
+        assert_eq!(spec("50%").effect(&no_ctx), MotionEffect::Linewise);
+        // ; and , follow the remembered find.
+        let mut ctx = MotionContext::default();
+        apply_motion("hello", 0, spec("fo"), &mut ctx).unwrap();
+        assert_eq!(spec(";").effect(&ctx), MotionEffect::Inclusive);
+        assert_eq!(spec(",").effect(&ctx), MotionEffect::Exclusive);
+        apply_motion("hello", 4, spec("Tl"), &mut ctx).unwrap();
+        assert_eq!(spec(";").effect(&ctx), MotionEffect::Exclusive);
+        assert_eq!(spec(",").effect(&ctx), MotionEffect::Inclusive);
+        // No remembered find defaults to exclusive (and will fail).
+        assert_eq!(spec(";").effect(&no_ctx), MotionEffect::Exclusive);
+    }
+
+    #[test]
+    fn spec_apply_matches_free_function() {
+        let mut ctx = MotionContext::default();
+        let spec = parse_motion("2w").unwrap();
+        assert_eq!(spec.apply("hello world foo", 0, &mut ctx), Some(12));
+    }
+
+    // -- property tests -----------------------------------------------------
+
+    use proptest::prelude::*;
+
+    fn text_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                Just('a'),
+                Just('b'),
+                Just(' '),
+                Just('\t'),
+                Just('\n'),
+                Just('.'),
+                Just('('),
+                Just(')'),
+                Just('_'),
+                Just('é'),
+                Just('你'),
+                Just('😀'),
+                Just('\u{301}'),
+            ],
+            0..48,
+        )
+        .prop_map(|v| v.into_iter().collect())
+    }
+
+    fn motion_strategy() -> impl Strategy<Value = Motion> {
+        prop_oneof![
+            Just(Motion::Left),
+            Just(Motion::Down),
+            Just(Motion::Up),
+            Just(Motion::Right),
+            Just(Motion::WordForward),
+            Just(Motion::WordForwardBig),
+            Just(Motion::WordBackward),
+            Just(Motion::WordBackwardBig),
+            Just(Motion::WordEndForward),
+            Just(Motion::WordEndForwardBig),
+            Just(Motion::WordEndBackward),
+            Just(Motion::WordEndBackwardBig),
+            Just(Motion::LineStart),
+            Just(Motion::FirstNonBlank),
+            Just(Motion::LineEnd),
+            Just(Motion::FirstLine),
+            Just(Motion::LastLine),
+            Just(Motion::RepeatFind),
+            Just(Motion::RepeatFindReverse),
+            Just(Motion::Percent),
+            Just(Motion::ParagraphForward),
+            Just(Motion::ParagraphBackward),
+            any::<char>().prop_map(Motion::FindChar),
+            any::<char>().prop_map(Motion::FindCharBackward),
+            any::<char>().prop_map(Motion::TillChar),
+            any::<char>().prop_map(Motion::TillCharBackward),
+        ]
+    }
+
+    fn line_of(text: &str, char_pos: usize) -> usize {
+        text.chars().take(char_pos).filter(|&c| c == '\n').count()
+    }
+
+    proptest! {
+        #[test]
+        fn apply_never_panics_and_stays_in_bounds(
+            text in text_strategy(),
+            raw_cursor in 0..64usize,
+            motion in motion_strategy(),
+            count in 0..6usize,
+            goal in 0..8usize,
+        ) {
+            let len_chars = text.chars().count();
+            let cursor = raw_cursor.min(len_chars);
+            let mut ctx = MotionContext::new(GoalColumn::Column(goal));
+            if count % 3 == 0 {
+                ctx.last_find = Some(LastFind {
+                    ch: 'a',
+                    kind: FindKind::Till,
+                    backward: count % 2 == 0,
+                });
+            }
+            let spec = MotionSpec::new(motion, NonZeroUsize::new(count));
+            if let Some(next) = apply_motion(&text, cursor, spec, &mut ctx) {
+                prop_assert!(next <= len_chars, "result {} out of bounds (len {})", next, len_chars);
+                match motion {
+                    Motion::Left | Motion::Right | Motion::LineStart
+                    | Motion::FirstNonBlank => {
+                        prop_assert_eq!(line_of(&text, next), line_of(&text, cursor));
+                    }
+                    Motion::LineEnd => {
+                        // $ lands on the cursor's line, or count-1 below it.
+                        let extra = NonZeroUsize::new(count).map_or(0, |n| n.get() - 1);
+                        prop_assert!(line_of(&text, next) >= line_of(&text, cursor));
+                        prop_assert!(line_of(&text, next) <= line_of(&text, cursor) + extra);
+                    }
+                    Motion::Down => {
+                        prop_assert!(line_of(&text, next) >= line_of(&text, cursor));
+                    }
+                    Motion::Up => {
+                        prop_assert!(line_of(&text, next) <= line_of(&text, cursor));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}

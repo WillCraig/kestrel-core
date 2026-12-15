@@ -111,6 +111,11 @@ impl<'de> Deserialize<'de> for Rgba {
 /// theme file cannot silently mean two different colors.
 pub fn parse_hex(s: &str) -> Option<Rgba> {
     let h = s.strip_prefix('#')?;
+    // Reject non-hex bytes up front: u8::from_str_radix accepts a leading
+    // '+' sign, which would otherwise let "#+f79c6" parse as a colour.
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let byte = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok();
     match h.len() {
         6 => Some(Rgba(byte(0)?, byte(2)?, byte(4)?, 255)),
@@ -168,6 +173,9 @@ mod tests {
             "#",
             "# ff79c6",
             "##ff79c6",
+            "#+f79c6", // from_str_radix accepts a leading '+': must not parse
+            "#f+79c6",
+            "#ff79c+",
         ] {
             assert_eq!(parse_hex(bad), None, "{bad:?}");
         }

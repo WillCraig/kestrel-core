@@ -282,6 +282,31 @@ max_ns_per_iter = 3_000_000_000
 name = "search/project_50k_files/streaming_parallel/50000"
 max_ns_per_iter = 3_000_000_000
 
+# File finder (issue #56): per-keystroke query over 100k paths must stay
+# under the ARCHITECTURE.md budget of 16 ms; measured ~5.12 ms (empty
+# query ~1.14 ms) on a cloud VM, criterion sample-size 30. The update
+# bench (add+rename+remove) measured ~1.1 us.
+
+[[bench]]
+name = "search/finder_query_100k"
+max_ns_per_iter = 16_000_000
+
+[[bench]]
+name = "search/finder_query_empty_100k"
+max_ns_per_iter = 10_000_000
+
+[[bench]]
+name = "search/finder_update_100k"
+max_ns_per_iter = 1_000_000
+
+[[bench]]
+name = "remote/pty_utf8_decode_1mib"
+max_ns_per_iter = 2_000_000 # measured 378µs per 1 MiB in 8 KiB chunks (#48)
+
+[[bench]]
+name = "remote/pty_output_batch_1mib"
+max_ns_per_iter = 2_000_000 # measured 398µs per 1 MiB in 8 KiB chunks (#48)
+
 [[bench]]
 name = "syntax/parse_10k_lines"
 max_ns_per_iter = 1000000000
@@ -305,3 +330,130 @@ max_ns_per_iter = 5_000_000 # measured ~0.41ms
 [[bench]]
 name = "git/rediff_window_100k_lines_1_edit"
 max_ns_per_iter = 1_000_000 # measured ~0.75us
+
+[[bench]]
+name = "vim/word_forward_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/word_forward_count10_100k_lines"
+max_ns_per_iter = 100000
+
+[[bench]]
+name = "vim/down_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/find_char_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/goto_last_line_100k_lines"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "vim/percent_count_100k_lines"
+max_ns_per_iter = 25000000
+
+[[bench]]
+name = "find/find_all_literal_compute_10mb"
+max_ns_per_iter = 80_000_000
+
+[[bench]]
+name = "find/find_all_case_insensitive_10mb"
+max_ns_per_iter = 220_000_000
+
+[[bench]]
+name = "find/find_all_regex_10mb"
+max_ns_per_iter = 160_000_000
+
+[[bench]]
+name = "find/find_all_literal_compute_100mb"
+max_ns_per_iter = 800_000_000
+
+[[bench]]
+name = "find/replace_all_literal_compute_10mb"
+max_ns_per_iter = 1_000_000_000
+
+[[bench]]
+name = "syntax/rust/parse_highlight_5k_lines"
+max_ns_per_iter = 300000000 # measured 73ms
+
+[[bench]]
+name = "syntax/swift/parse_highlight_5k_lines"
+max_ns_per_iter = 400000000 # measured 100ms
+
+[[bench]]
+name = "syntax/c/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 46ms
+
+[[bench]]
+name = "syntax/cpp/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 49ms
+
+[[bench]]
+name = "syntax/python/parse_highlight_5k_lines"
+max_ns_per_iter = 110000000 # measured 27ms
+
+[[bench]]
+name = "syntax/typescript/parse_highlight_5k_lines"
+max_ns_per_iter = 125000000 # measured 30ms
+
+[[bench]]
+name = "syntax/tsx/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 49ms
+
+[[bench]]
+name = "syntax/blood/fallback_highlight_5k_lines"
+max_ns_per_iter = 3000000 # measured 0.59ms (lexer, no tree-sitter parse)
+
+[[bench]]
+name = "editor/frame_keystroke_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_keystroke_wrapped_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_cold_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/undo_multi_cursor_100"
+max_ns_per_iter = 500_000
+
+[[bench]]
+name = "vim/operator_delete_word"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "vim/visual_block_delete"
+max_ns_per_iter = 100000
+
+[[bench]]
+name = "commands/dispatch_bound"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/dispatch_chord"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/parse_sequence"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "capi/insert_1char_100k_lines"
+# Measured ~153 ns; the Swift shell crosses this per keystroke.
+max_ns_per_iter = 2_000
+
+[[bench]]
+name = "capi/len_chars_100k_lines"
+# Measured ~3 ns.
+max_ns_per_iter = 100
+
+[[bench]]
+name = "capi/text_out_100k_lines"
+# Measured ~17.9 ms (allocates + copies + frees ~4 MB).
+max_ns_per_iter = 100_000_000
