@@ -316,6 +316,16 @@ a host running **`kestrel-remote`** (macOS or Linux).
   and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   restricts `Fs` to configured roots.
+- **PTY sessions (`crates/remote/src/pty.rs`):** `PtyOpen` allocates a real PTY (portable-pty, MIT)
+  and spawns the command — the user's shell when `command` is `None` — with the request's `cwd`/`env`
+  layered over the inherited environment (`TERM=xterm-256color` when unset). Output is decoded with an
+  incremental lossy UTF-8 decoder (split characters held across reads; concatenated frames always equal
+  one-shot `String::from_utf8_lossy`) and batched into frames of up to 16 KiB with a 2 ms coalescing
+  window. Every queue between the child and the wire is bounded, so a slow client backpressures the
+  child itself instead of growing daemon memory; input is a bounded per-session queue that fails fast
+  rather than blocking the control loop (v1 has no input-credit message). `PtyClose`/daemon shutdown
+  terminate the child (SIGHUP, then SIGKILL) and still end the stream with `Exit`; `Cancel` ends it
+  with `Error { code: cancelled }`. Signal-killed children report `128 + signo`.
 
 ### SSH client and daemon bootstrap (`kestrel-remote`, `client` module)
 

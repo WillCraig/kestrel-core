@@ -24,6 +24,7 @@ kestrel-lsp = { path = "../crates/lsp" }
 serde_json = "1"
 kestrel-git = { path = "../crates/git" }
 kestrel-vim = { path = "../crates/vim" }
+kestrel-commands = { path = "../crates/commands" }
 kestrel-capi = { path = "../crates/capi" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
@@ -101,6 +102,13 @@ name = "replace_preview"
 path = "fuzz_targets/replace_preview.rs"
 
 [[bin]]
+name = "pty_output"
+path = "fuzz_targets/pty_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "finder"
 path = "fuzz_targets/finder.rs"
 test = false
@@ -132,6 +140,16 @@ doc = false
 [[bin]]
 name = "motion"
 path = "fuzz_targets/motion.rs"
+
+[[bin]]
+name = "vim_visual"
+path = "fuzz_targets/vim_visual.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "keymap_json"
+path = "targets/keymap_json.rs"
 
 [[bin]]
 name = "capi_insert"

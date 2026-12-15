@@ -27,6 +27,7 @@ kestrel-syntax = { path = "../syntax" }
 kestrel-lsp = { path = "../lsp" }
 kestrel-git = { path = "../git" }
 kestrel-vim = { path = "../vim" }
+kestrel-commands = { path = "../commands" }
 kestrel-capi = { path = "../capi" }
 
 [[bench]]
@@ -49,6 +50,10 @@ harness = false
 
 [[bench]]
 name = "remote"
+harness = false
+
+[[bench]]
+name = "pty"
 harness = false
 
 

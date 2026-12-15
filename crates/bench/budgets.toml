@@ -300,6 +300,14 @@ name = "search/finder_update_100k"
 max_ns_per_iter = 1_000_000
 
 [[bench]]
+name = "remote/pty_utf8_decode_1mib"
+max_ns_per_iter = 2_000_000 # measured 378µs per 1 MiB in 8 KiB chunks (#48)
+
+[[bench]]
+name = "remote/pty_output_batch_1mib"
+max_ns_per_iter = 2_000_000 # measured 398µs per 1 MiB in 8 KiB chunks (#48)
+
+[[bench]]
 name = "syntax/parse_10k_lines"
 max_ns_per_iter = 1000000000
 
@@ -414,6 +422,26 @@ max_ns_per_iter = 2_000_000
 [[bench]]
 name = "editor/undo_multi_cursor_100"
 max_ns_per_iter = 500_000
+
+[[bench]]
+name = "vim/operator_delete_word"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "vim/visual_block_delete"
+max_ns_per_iter = 100000
+
+[[bench]]
+name = "commands/dispatch_bound"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/dispatch_chord"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/parse_sequence"
+max_ns_per_iter = 20000
 
 [[bench]]
 name = "capi/insert_1char_100k_lines"
