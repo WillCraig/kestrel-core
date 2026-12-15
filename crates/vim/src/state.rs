@@ -244,10 +244,26 @@ pub enum VimEffect {
         /// `!` discards changes.
         force: bool,
     },
+    /// `:bd[elete]` — delete a buffer (#532). The target is carried
+    /// verbatim for the shell, which owns the buffer list: `range`
+    /// is the leading buffer-number address (`:2bd`, `:%bd`), `name`
+    /// the buffer-name argument (`:bd foo.txt`); both `None` means
+    /// the current buffer. `force` is `!`. (Replaces the former
+    /// argument-discarding `buffer.close` command emission, which
+    /// closed the current buffer even for `:bd <file>`.)
+    BufferDelete {
+        /// Leading buffer-number address range, if typed.
+        range: Option<AddressRange>,
+        /// Verbatim buffer-name argument, if typed.
+        name: Option<String>,
+        /// `!` was given.
+        force: bool,
+    },
     /// A status-bar message (errors, counts).
     Message(String),
     /// A Kestrel command for the shell to run (tab/window switching,
-    /// `<Action>` translations, history/register listings, `:bd`, …).
+    /// `<Action>` translations, history/register listings, …).
+    /// (`:bd` is the typed [`VimEffect::BufferDelete`] since #532.)
     /// Command ids are the registry ids in
     /// [`crate::keymap_vim::ideavim_command_specs`].
     Command(String),
@@ -285,6 +301,11 @@ impl From<&ExEffect> for VimEffect {
             },
             ExEffect::Edit { path, force } => VimEffect::Edit {
                 path: path.clone(),
+                force: *force,
+            },
+            ExEffect::BufferDelete { range, name, force } => VimEffect::BufferDelete {
+                range: range.clone(),
+                name: name.clone(),
                 force: *force,
             },
             ExEffect::ClearHighlight => VimEffect::Message(String::new()),
@@ -1033,6 +1054,14 @@ impl VimState {
     /// The current mode.
     pub fn mode(&self) -> crate::Mode {
         self.mode
+    }
+
+    /// Restores a mode on a freshly reseeded state (issue #600):
+    /// the bridge carries Insert/Replace across an external-edit
+    /// reseed so in-flight typing continues in mode. Crate-only —
+    /// shells drive modes through keys, never this setter.
+    pub(crate) fn set_mode(&mut self, mode: crate::Mode) {
+        self.mode = mode;
     }
 
     /// Whether the buffer has unsaved changes (key-driven edits set
@@ -2390,8 +2419,11 @@ impl VimState {
         }
     }
 
-    /// Config-layer ex commands handled here (`:set`, `:bd`,
+    /// Config-layer ex commands handled here (`:set`,
     /// `:history`, `:registers`, `:jumps`, `:marks`, `:nmap`).
+    /// `:bd[elete]` is *not* handled here since #532: it parses in
+    /// `ex.rs` (leading buffer-number address + optional name/`!`)
+    /// and surfaces as [`VimEffect::BufferDelete`].
     /// Returns true when the command was fully handled.
     fn run_ex_config_command(&mut self, input: &str) -> bool {
         let trimmed = input.trim();
@@ -2452,11 +2484,6 @@ impl VimState {
                     }
                 }
                 self.sync_options();
-                true
-            }
-            "bd" | "bdelete" => {
-                self.effects
-                    .push(VimEffect::Command("buffer.close".to_string()));
                 true
             }
             "history" => {
@@ -2740,6 +2767,20 @@ impl VimState {
         invert: bool,
         inner: &str,
     ) {
+        // Vim resolves the range BEFORE the :g pattern replaces
+        // @/ (issue #599; twin of `execute_global` in ex.rs).
+        // No range on `:g`/`:v` means the whole buffer (unlike
+        // `:normal`, whose default is the cursor line).
+        let (first, last) = match range {
+            Some(_) => match self.resolve_ex_range(range) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.effects.push(VimEffect::Message(e));
+                    return;
+                }
+            },
+            None => (0, self.line_count_now() - 1),
+        };
         let pat = if pattern.is_empty() {
             self.search.pattern().to_string()
         } else {
@@ -2759,21 +2800,10 @@ impl VimState {
                 return;
             }
         };
-        // Vim: `:g` sets the search pattern (probed via getreg('/')).
+        // Vim: `:g` sets the search pattern (probed via getreg('/')),
+        // after the range has resolved (issue #599).
         let _ = self.search.set_pattern(&pat, SearchDirection::Forward);
         self.registers.set_search_text(pat.clone());
-        // No range on `:g`/`:v` means the whole buffer (unlike
-        // `:normal`, whose default is the cursor line).
-        let (first, last) = match range {
-            Some(_) => match self.resolve_ex_range(range) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    self.effects.push(VimEffect::Message(e));
-                    return;
-                }
-            },
-            None => (0, self.line_count_now() - 1),
-        };
         let mut matched: Vec<usize> = Vec::new();
         for li in first..=last {
             let (ls, le) = line_range_by_index_char(&self.text, li);
@@ -8666,6 +8696,19 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, VimEffect::Message(m) if m == "E486: Pattern not found: zzz")));
+    }
+
+    #[test]
+    fn global_resolves_range_before_setting_its_pattern_via_feed() {
+        // Regression (#599), VimState-layer twin: the range
+        // resolves against the preset @/ (bb -> line 2) before
+        // the :g pattern (cc) replaces it, so nothing matches
+        // and nothing is deleted.
+        let mut s = st("aa x\nbb x\ncc x\ndd x");
+        s.feed("/bb<CR>");
+        s.feed("gg");
+        s.feed("://g/cc/d<CR>");
+        assert_eq!(s.text(), "aa x\nbb x\ncc x\ndd x");
     }
 
     #[test]

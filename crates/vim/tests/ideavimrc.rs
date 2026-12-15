@@ -273,10 +273,85 @@ fn ctrl_window_and_tab_keys() {
     assert_eq!(commands(&s.feed("gT")), vec!["buffer.previousTab"]);
     assert_eq!(commands(&s.feed(" bb")), vec!["buffer.alternate"]);
     assert_eq!(commands(&s.feed(" `")), vec!["buffer.alternate"]);
-    assert_eq!(commands(&s.feed(" bd")), vec!["buffer.close"]);
-    assert_eq!(commands(&s.feed(" bD")), vec!["buffer.close"]);
-    assert_eq!(commands(&s.feed(":bd<CR>")), vec!["buffer.close"]);
-    assert_eq!(commands(&s.feed(":bdelete<CR>")), vec!["buffer.close"]);
+    // `<leader>bd`/`:bd` now emit the typed BufferDelete effect
+    // (#532); see `bd_with_count_name_and_force_surface_the_target`.
+}
+
+/// Collects the target carried by each `BufferDelete` effect, in
+/// order (#532): `(range, name, force)`.
+fn buffer_deletes(
+    effects: &[VimEffect],
+) -> Vec<(Option<kestrel_vim::ex::AddressRange>, Option<String>, bool)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            VimEffect::BufferDelete { range, name, force } => {
+                Some((range.clone(), name.clone(), *force))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn bd_with_count_name_and_force_surface_the_target() {
+    // #532 probes (shipped ideavimrc loaded): `:2bdelete` used to
+    // error E492 and `:bd foo.txt` used to close the *current*
+    // buffer while discarding `foo.txt`. Both now surface the
+    // typed target for the shell; plain `:bd` targets current.
+    let mut s = shipped("hello");
+    assert_eq!(
+        buffer_deletes(&s.feed(":bd<CR>")),
+        vec![(None, None, false)]
+    );
+    assert_eq!(
+        buffer_deletes(&s.feed(":bdelete<CR>")),
+        vec![(None, None, false)]
+    );
+    // The shipped `<leader>bd`/`<leader>bD` mappings expand to
+    // `:bdelete<CR>` and surface the same current-buffer target.
+    assert_eq!(buffer_deletes(&s.feed(" bd")), vec![(None, None, false)]);
+    assert_eq!(buffer_deletes(&s.feed(" bD")), vec![(None, None, false)]);
+
+    // Count: buffer number 2 from the leading address, no E492.
+    let deletes = buffer_deletes(&s.feed(":2bdelete<CR>"));
+    assert_eq!(
+        deletes.len(),
+        1,
+        "expected one BufferDelete, got {deletes:?}"
+    );
+    let (range, name, force) = &deletes[0];
+    assert_eq!(name, &None);
+    assert!(!force);
+    let range = range.as_ref().expect("count range");
+    assert_eq!(range.start, range.end);
+    assert!(matches!(
+        range.start.base,
+        kestrel_vim::ex::LineBase::Absolute(2)
+    ));
+
+    // Name: `:bd foo.txt` targets foo.txt, not the current buffer.
+    assert_eq!(
+        buffer_deletes(&s.feed(":bd foo.txt<CR>")),
+        vec![(None, Some("foo.txt".to_string()), false)]
+    );
+    // Force, with and without a name/count alongside.
+    assert_eq!(
+        buffer_deletes(&s.feed(":bd! foo.txt<CR>")),
+        vec![(None, Some("foo.txt".to_string()), true)]
+    );
+    let deletes = buffer_deletes(&s.feed(":2bd!<CR>"));
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].2, "force carried");
+    assert!(deletes[0].0.is_some(), "count carried alongside force");
+
+    // None of the above produced an error message (no E492).
+    assert!(
+        messages(&s.feed(":2bd<CR>"))
+            .iter()
+            .all(|m| !m.starts_with("E492")),
+        "no E492 for :2bd"
+    );
 }
 
 #[test]

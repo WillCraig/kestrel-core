@@ -138,7 +138,11 @@ remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
 symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
 byte-exact (line endings never normalised; existing permissions preserved;
 a read-only file refuses the save with `PermissionDenied` and is left
-untouched, issue #504).
+untouched, issue #504). Traversal through a dangling symlink component
+(`..` or any further component after it) fails with `FsErrorKind::NotFound`,
+matching the OS's ENOENT instead of lexically popping the link name onto a
+sibling file (issue #587); paths that merely end at a dangling symlink keep
+the #507/#567 behaviour.
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
 API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
@@ -1011,7 +1015,13 @@ one key-sequence replay engine on top:
   `ignorecase`/`smartcase`/`wrapscan`/`hlsearch`/`incsearch`,
   `n`/`N` following the last search direction (IdeaVim's LazyVim
   remap in #96 layers on top), `*`/`#`, and search history.
-- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
+- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:bd[elete][!] [name]`
+  (#532: the leading count/range addresses *buffer numbers*, not
+  lines, and the name argument is carried verbatim — both surface
+  as the typed `BufferDelete` effect for the shell, which owns the
+  buffer list and resolves E94/E516/E89; at the C API it encodes as
+  `command`/`buffer.close` with additive `buffer`/`range`/`name`/
+  `force` fields, plain `:bd` unchanged), `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
   addresses and ranges — numeric, mark (`'a`, `` `a ``, `'<,'>`, `''`,
   #417), and Vim-regex pattern (`/pat/`, `?pat?`, #421) — plus `:noh`.
