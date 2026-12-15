@@ -1,0 +1,59 @@
+" LazyVim-style IntelliJ IDEA keymap
+" Checked 2026-09-15 against IdeaVim 2.46.2 and LazyVim 16.0.1.
+" IntelliJ action IDs rechecked against IDEA 2026.3 EAP on 2026-09-21.
+" Copilot actions rechecked against GitHub Copilot 1.18.0 (261+ plugin build).
+" Reviewed 2026-09-21 for Escape, :bd, jj, and Which-Key (see REVIEW.md).
+" Primary reference: https://github.com/JetBrains/ideavim/tree/2.46.2
+" Installation, differences, and a shortcut guide are in README.md.
+"
+" IMPORTANT: <Action> and <Plug> mappings use recursive nmap/xmap/imap.
+" IdeaVim explicitly does not support <Action> with noremap.
+" Plain Vim key sequences use noremap to avoid accidental recursion.
+" Leader mappings apply in Normal mode unless explicitly added for Visual.
+
+let mapleader = " "
+let maplocalleader = "\\"
+
+" --- Editing defaults -------------------------------------------------------
+set number
+set relativenumber
+set scrolloff=4
+set sidescrolloff=8
+set nowrap
+set incsearch
+set hlsearch
+set ignorecase
+set smartcase
+set showmode
+set showcmd
+set timeout
+set timeoutlen=500
+set clipboard=unnamedplus,ideaput
+set ideajoin
+set idearefactormode=select
+
+" These extensions are bundled with IdeaVim; no Vim plugin manager is needed.
+set commentary
+set surround
+set mini-ai
+set argtextobj
+set NERDTree
+
+" --- Key ownership ----------------------------------------------------------
+" Resolve only the Ctrl shortcuts used below; keep IDE completion in Insert.
+sethandler <C-h> n:vim i:ide
+sethandler <C-j> n:vim i:ide
+sethandler <C-k> n:vim i:ide
+sethandler <C-l> n:vim i:ide
+sethandler <C-d> n-x:vim i:ide
+sethandler <C-u> n-x:vim i:ide
+sethandler <C-f> n-x:vim i:ide
+sethandler <C-b> n-x:vim i:ide
+sethandler <C-s> a:vim
+
+" --- Everyday editing -------------------------------------------------------
+nnoremap <Space> <Nop>
+xnoremap <Space> <Nop>
+" Clear Vim search matches, then let IntelliJ handle its own Escape cleanup.
+" Contextual popups/multiple carets can require a second Escape.
+nnoremap <Esc> :nohlsearch<CR><E

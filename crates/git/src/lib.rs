@@ -15,6 +15,7 @@ pub mod log;
 pub mod repo;
 pub mod stage;
 pub mod status;
+pub mod transport;
 
 pub use branch::BranchInfo;
 pub use commit::{
@@ -28,6 +29,11 @@ pub use stage::{apply_hunks_to, discard_hunk_text, stage_hunk_text, unstage_hunk
 pub use status::{
     CancelToken, FileIndexStatus, FileStatusEntry, FileWorktreeStatus, StatusOptions, StatusTask,
     UntrackedFiles,
+};
+pub use transport::{
+    Credential, CredentialProvider, CredentialRequest, FetchOutcome, FetchedRefUpdate,
+    ProgressEvent, ProgressSink, PullOutcome, PushOutcome, PushRefOutcome, RemoteOptions,
+    RemoteRef, SshAuthProvider, SshTarget,
 };
 
 /// Gutter marker for a diff hunk.

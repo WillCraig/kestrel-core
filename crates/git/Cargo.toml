@@ -17,16 +17,29 @@ publish = false
 # the first release whose tree carries patched gix-features (>= 0.41,
 # RUSTSEC-2025-0021) and gix-date (>= 0.12, RUSTSEC-2025-0140). Earlier
 # releases (0.68-0.76) resolve to vulnerable transitive versions.
-gix = { version = "0.77", default-features = false, features = ["parallel", "revision", "status", "worktree-mutation"] }
+gix = { version = "0.77", default-features = false, features = ["parallel", "revision", "status", "worktree-mutation", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls"] }
 # Only used to name `gix_dir::walk::EmissionMode`, which `gix` does not
 # re-export but whose dirwalk options need it (ignored-file emission).
 # Version must track gix's own gix-dir requirement (0.19 for gix 0.77).
 gix-dir = "0.19"
+# Custom russh-backed SSH transport for fetch/push (`transport.rs`):
+# gix's built-in SSH spawns an `ssh` binary, which cannot exist on iOS.
+# Version tracks kestrel-remote's russh (0.66), so one russh is built.
+gix-transport = { version = "0.52", default-features = false, features = ["blocking-client"] }
+russh = "0.66"
+# Async runtime for the russh client (current-thread, one per connection).
+tokio = { workspace = true }
+# Zlib writer for hand-built push packfiles (no-delta pack v2).
+# MIT/Apache-2.0; already in the tree transitively via gix-pack.
+flate2 = "1"
 
 imara-diff = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Integration tests spawn a real russh git server (git-upload-pack /
+# git-receive-pack subprocesses) for the SSH fetch/push path.
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread"] }
 
 [lints]
 workspace = true
