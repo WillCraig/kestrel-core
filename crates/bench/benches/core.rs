@@ -34,6 +34,9 @@ use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use kestrel_vim::operator::{apply_operator_motion, Operator};
+use kestrel_vim::search::{
+    word_at, SearchDirection, SearchOptions as VimSearchOptions, SearchState,
+};
 use kestrel_vim::state::VimState;
 use kestrel_vim::visual::{apply_visual_operator, VisualKind, VisualState};
 use lsp_types::CompletionItem;
@@ -987,6 +990,41 @@ fn vim_benches(c: &mut Criterion) {
     });
     c.bench_function("vim/percent_count_100k_lines", |b| {
         b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::Percent, 50), &mut ctx))
+    });
+    // Search on the 100k-line text (~3.8 MB, issue #408): the needle
+    // `value_99999` occurs once, on the last line, so forward and
+    // incsearch scans traverse the whole document; backward search
+    // from the end must also scan every match. Before #408 each call
+    // rebuilt a Vec<char> + byte-offset index over the whole text
+    // (~9-15 ms on this VM at 3.3 MB).
+    let text_chars = text.chars().count();
+    {
+        let mut fwd = SearchState::new(VimSearchOptions::default());
+        fwd.set_pattern("value_99999", SearchDirection::Forward)
+            .unwrap();
+        c.bench_function("vim/search_next_near_end_100k_lines", |b| {
+            b.iter(|| black_box(fwd.next(black_box(&text), 0, 1)))
+        });
+        let mut back = SearchState::new(VimSearchOptions::default());
+        back.set_pattern("value_99999", SearchDirection::Backward)
+            .unwrap();
+        c.bench_function("vim/search_prev_near_end_100k_lines", |b| {
+            b.iter(|| black_box(back.next(black_box(&text), text_chars, 1)))
+        });
+        let inc = SearchState::new(VimSearchOptions::default());
+        c.bench_function("vim/incsearch_near_end_100k_lines", |b| {
+            b.iter(|| {
+                black_box(inc.incsearch_match(
+                    black_box(&text),
+                    0,
+                    "value_99999",
+                    SearchDirection::Forward,
+                ))
+            })
+        });
+    }
+    c.bench_function("vim/word_at_100k_lines", |b| {
+        b.iter(|| black_box(word_at(black_box(&text), text_chars / 2)))
     });
     // Operator/visual layers (issue #52) on short, realistic lines.
     let small = "hello world\nfoo bar baz\nthe quick brown fox\njumps over\n".repeat(4);

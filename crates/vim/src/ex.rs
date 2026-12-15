@@ -9,9 +9,11 @@
 //! show them verbatim.
 //!
 //! Addresses: `%`, `:n`, `:$`, `:.`, relative `:+n`/`:-n` and chained
-//! offsets (`:2+3`), ranges `a,b`, and offsets on either end
-//! (`:.,$s`, `:1,2+1s`). Pattern addresses (`:/pat/`) are not supported
-//! in this layer.
+//! offsets (`:2+3`), ranges `a,b`, offsets on either end
+//! (`:.,$s`, `:1,2+1s`), and mark addresses (`'a`, `` `a ``,
+//! `'<,'>`, `''`) resolved against [`ExContext::marks`] (an unset
+//! mark reports `E20: Mark not set`). Pattern addresses (`:/pat/`)
+//! are not supported in this layer.
 //!
 //! `:s` details ([`SubFlags`]): `g` all matches per line (default: first
 //! per line), `i` ignore case / `I` case-sensitive (overriding
@@ -40,7 +42,7 @@
 //!
 //! let mut search = SearchState::default();
 //! let cmd = parse_ex(":%s/foo/qux/g").unwrap();
-//! let ctx = ExContext { filename: None, modified: false, last_substitute: None };
+//! let ctx = ExContext { filename: None, modified: false, last_substitute: None, marks: &[] };
 //! let out = execute_ex("foo bar foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
 //! assert_eq!(out.text, "qux bar qux");
 //! assert_eq!(out.substituted, 2);
@@ -71,18 +73,44 @@ pub enum LineBase {
     Dollar,
     /// `.` — the cursor line.
     Dot,
+    /// `'a` / `` `a `` — the line of mark `a` (the two spellings are
+    /// equivalent as ex addresses; `'<`/`'>` are the visual marks
+    /// and `''` the context mark).
+    Mark(char),
 }
 
 impl LineExpr {
     /// Resolves to a 0-based line index, clamped into the buffer.
-    pub fn resolve(&self, cursor_line: usize, line_count: usize) -> usize {
+    /// `mark_lines` maps mark names to 0-based line indices; a mark
+    /// absent from it resolves to the cursor line here — callers
+    /// that must report `E20: Mark not set` check
+    /// [`LineExpr::missing_mark`] first.
+    pub fn resolve(
+        &self,
+        cursor_line: usize,
+        line_count: usize,
+        mark_lines: &[(char, usize)],
+    ) -> usize {
         let last = line_count.saturating_sub(1);
         let base: i64 = match self.base {
             LineBase::Absolute(n) => (n.saturating_sub(1)) as i64,
             LineBase::Dollar => last as i64,
             LineBase::Dot => cursor_line.min(last) as i64,
+            LineBase::Mark(ch) => mark_lines
+                .iter()
+                .find(|(name, _)| *name == ch)
+                .map_or(cursor_line.min(last) as i64, |(_, line)| *line as i64),
         };
         base.saturating_add(self.offset).clamp(0, last as i64) as usize
+    }
+
+    /// The mark name if this expression is based on a mark absent
+    /// from `mark_lines`, else `None`.
+    pub fn missing_mark(&self, mark_lines: &[(char, usize)]) -> Option<char> {
+        match self.base {
+            LineBase::Mark(ch) if !mark_lines.iter().any(|(name, _)| *name == ch) => Some(ch),
+            _ => None,
+        }
     }
 }
 
@@ -97,11 +125,38 @@ pub struct AddressRange {
 
 impl AddressRange {
     /// Resolves to inclusive 0-based `(first, last)` line indices.
-    pub fn resolve(&self, cursor_line: usize, line_count: usize) -> (usize, usize) {
-        let a = self.start.resolve(cursor_line, line_count);
-        let b = self.end.resolve(cursor_line, line_count);
-        (a.min(b), a.max(b))
+    /// Errs with Vim's `E20: Mark not set` when either end names a
+    /// mark absent from `mark_lines`.
+    pub fn resolve(
+        &self,
+        cursor_line: usize,
+        line_count: usize,
+        mark_lines: &[(char, usize)],
+    ) -> Result<(usize, usize), String> {
+        if self.start.missing_mark(mark_lines).is_some()
+            || self.end.missing_mark(mark_lines).is_some()
+        {
+            return Err("E20: Mark not set".into());
+        }
+        let a = self.start.resolve(cursor_line, line_count, mark_lines);
+        let b = self.end.resolve(cursor_line, line_count, mark_lines);
+        Ok((a.min(b), a.max(b)))
     }
+}
+
+/// Resolves `range` against `text`/`cursor` (the marks-aware form
+/// of [`AddressRange::resolve`] used by executors that hold the
+/// buffer, including the VimState `:g`/`:normal` layer).
+pub(crate) fn resolve_range_lines(
+    range: &AddressRange,
+    text: &str,
+    cursor: usize,
+    mark_lines: &[(char, usize)],
+) -> Result<(usize, usize), String> {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let cursor_line = line_of(&chars, cursor.min(chars.len()));
+    range.resolve(cursor_line, ranges.len(), mark_lines)
 }
 
 /// `:s` flag set.
@@ -301,7 +356,15 @@ fn parse_address_range(s: &str) -> Result<(Option<AddressRange>, &str), String> 
     ))
 }
 
-/// Parses one `LineExpr` (`12`, `$`, `.`, `+2`, `2-1`, `$-1`…).
+/// Whether `c` names a mark in an address or motion (`a`–`z`,
+/// `A`–`Z`, `0`–`9`, plus `<`/`>` visual marks and the `'`/`` ` ``
+/// context-mark spellings).
+pub(crate) fn is_mark_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '<' | '>' | '\'' | '`')
+}
+
+/// Parses one `LineExpr` (`12`, `$`, `.`, `+2`, `2-1`, `$-1`, `'a`,
+/// `` `a ``, `'<`…).
 fn parse_line_expr(s: &str) -> Result<(Option<LineExpr>, &str), String> {
     let (base, mut rest) = match s.chars().next() {
         Some(c) if c.is_ascii_digit() => {
@@ -314,6 +377,15 @@ fn parse_line_expr(s: &str) -> Result<(Option<LineExpr>, &str), String> {
         Some('$') => (LineBase::Dollar, &s[1..]),
         Some('.') => (LineBase::Dot, &s[1..]),
         Some('+') | Some('-') => (LineBase::Dot, s),
+        Some('\'') | Some('`') => {
+            let mut it = s[1..].chars();
+            match it.next() {
+                Some(name) if is_mark_name(name) => {
+                    (LineBase::Mark(name), &s[1 + name.len_utf8()..])
+                }
+                _ => return Err("E16: Invalid address".into()),
+            }
+        }
         _ => return Ok((None, s)),
     };
     let mut offset: i64 = 0;
@@ -469,6 +541,9 @@ pub struct ExContext<'a> {
     pub modified: bool,
     /// The last `:s` command body (for bare `:s` repeat).
     pub last_substitute: Option<&'a str>,
+    /// Marks as `(name, 0-based line)` pairs for mark addresses
+    /// (`'a`, `'<,'>`, …); empty when the caller tracks none.
+    pub marks: &'a [(char, usize)],
 }
 
 /// The outcome of executing an ex command.
@@ -563,12 +638,19 @@ pub fn execute_ex(
             }
         }
         ExCommand::GotoLine(expr) => {
-            let ranges = line_ranges(&chars_all);
-            let cur_line = line_of(&chars_all, cursor);
-            let li = expr.resolve(cur_line, ranges.len());
-            ExOutcome {
-                cursor: first_nonblank(&chars_all, ranges[li]),
-                ..ExOutcome::unchanged(text, cursor)
+            if expr.missing_mark(ctx.marks).is_some() {
+                ExOutcome {
+                    message: Some("E20: Mark not set".into()),
+                    ..ExOutcome::unchanged(text, cursor)
+                }
+            } else {
+                let ranges = line_ranges(&chars_all);
+                let cur_line = line_of(&chars_all, cursor);
+                let li = expr.resolve(cur_line, ranges.len(), ctx.marks);
+                ExOutcome {
+                    cursor: first_nonblank(&chars_all, ranges[li]),
+                    ..ExOutcome::unchanged(text, cursor)
+                }
             }
         }
         ExCommand::NoHighlight => {
@@ -674,7 +756,15 @@ fn execute_substitute(
     let ranges = line_ranges(&chars);
     let cur_line = line_of(&chars, cursor);
     let (first, last) = match range {
-        Some(r) => r.resolve(cur_line, ranges.len()),
+        Some(r) => match resolve_range_lines(&r, text, cursor, ctx.marks) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return ExOutcome {
+                    message: Some(e),
+                    ..ExOutcome::unchanged(text, cursor)
+                };
+            }
+        },
         None => (cur_line, cur_line),
     };
     let mut substituted = 0usize;
@@ -917,6 +1007,7 @@ mod tests {
             filename: None,
             modified: false,
             last_substitute: None,
+            marks: &[],
         };
         execute_ex(text, 0, &mut search, &cmd, &ctx, &mut |_, _, _| true)
     }
@@ -1002,6 +1093,7 @@ mod tests {
             filename: None,
             modified: false,
             last_substitute: None,
+            marks: &[],
         };
         let out = execute_ex("foo foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         assert_eq!(out.text, "baz baz");
@@ -1015,6 +1107,7 @@ mod tests {
             filename: None,
             modified: false,
             last_substitute: None,
+            marks: &[],
         };
         let _ = execute_ex("foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         assert_eq!(search.pattern(), "foo");
@@ -1039,6 +1132,7 @@ mod tests {
             filename: None,
             modified: true,
             last_substitute: None,
+            marks: &[],
         };
         let out = execute_ex("x", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         assert!(out.effects.is_empty());
@@ -1062,6 +1156,7 @@ mod tests {
             filename: None,
             modified: false,
             last_substitute: None,
+            marks: &[],
         };
         let out = execute_ex("one", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         assert_eq!(out.effects, vec![ExEffect::ClearHighlight]);
@@ -1077,6 +1172,7 @@ mod tests {
             filename: None,
             modified: false,
             last_substitute: None,
+            marks: &[],
         };
         let mut answers = vec![true, false].into_iter();
         let out = execute_ex("foo foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| {
@@ -1096,6 +1192,18 @@ mod tests {
         assert!(parse_ex(":s/foo/bar/z").is_err());
     }
 
+    fn run_marks(text: &str, cmd_line: &str, marks: &[(char, usize)]) -> ExOutcome {
+        let cmd = parse_ex(cmd_line).unwrap();
+        let mut search = SearchState::default();
+        let ctx = ExContext {
+            filename: None,
+            modified: false,
+            last_substitute: None,
+            marks,
+        };
+        execute_ex(text, 0, &mut search, &cmd, &ctx, &mut |_, _, _| true)
+    }
+
     fn run_with_last(text: &str, cmd_line: &str, last: Option<&str>) -> ExOutcome {
         let cmd = parse_ex(cmd_line).unwrap();
         let mut search = SearchState::default();
@@ -1103,8 +1211,77 @@ mod tests {
             filename: None,
             modified: false,
             last_substitute: last,
+            marks: &[],
         };
         execute_ex(text, 0, &mut search, &cmd, &ctx, &mut |_, _, _| true)
+    }
+
+    #[test]
+    fn mark_addresses_parse() {
+        assert!(matches!(
+            parse_ex(":'a,'bs/x/y/").unwrap(),
+            ExCommand::Substitute {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Mark('a'),
+                        ..
+                    },
+                    end: LineExpr {
+                        base: LineBase::Mark('b'),
+                        ..
+                    },
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_ex(":'<,'>s/x/y/").unwrap(),
+            ExCommand::Substitute {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Mark('<'),
+                        ..
+                    },
+                    end: LineExpr {
+                        base: LineBase::Mark('>'),
+                        ..
+                    },
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_ex(":''").unwrap(),
+            ExCommand::GotoLine(LineExpr {
+                base: LineBase::Mark('\''),
+                ..
+            })
+        ));
+        assert!(parse_ex(":' s/x/y/").is_err());
+    }
+
+    #[test]
+    fn substitute_over_mark_and_visual_ranges() {
+        let text = "aa x\nbb x\ncc x";
+        let out = run_marks(text, ":'a,'bs/x/y/", &[('a', 1)]);
+        assert_eq!(out.message.as_deref(), Some("E20: Mark not set"));
+        assert_eq!(out.text, text);
+        let out = run_marks(text, ":'a,'bs/x/y/", &[('a', 1), ('b', 2)]);
+        assert_eq!(out.text, "aa x\nbb y\ncc y");
+        let out = run_marks(text, ":'<,'>s/x/y/g", &[('<', 0), ('>', 0)]);
+        assert_eq!(out.text, "aa y\nbb x\ncc x");
+        // Backtick spelling resolves the same line.
+        let out = run_marks(text, ":`a,$s/x/y/", &[('a', 2)]);
+        assert_eq!(out.text, "aa x\nbb x\ncc y");
+    }
+
+    #[test]
+    fn goto_mark_line_and_unset_mark_errors() {
+        let out = run_marks("one\n  two\nthree", ":'a", &[('a', 1)]);
+        assert_eq!(out.cursor, 6);
+        let out = run_marks("one\ntwo", ":'z", &[]);
+        assert_eq!(out.message.as_deref(), Some("E20: Mark not set"));
+        assert_eq!(out.cursor, 0);
     }
 
     #[test]
