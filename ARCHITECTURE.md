@@ -161,6 +161,20 @@ a host running **`kestrel-remote`** (macOS or Linux).
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   restricts `Fs` to configured roots.
 
+### SSH client and daemon bootstrap (`kestrel-remote`, `client` module)
+
+- **No `ssh` subprocess:** the client is pure-Rust russh, so it runs inside the iOS sandbox.
+  Public-key auth (Ed25519/RSA/ECDSA) with keys loaded from the Keychain by the shell.
+- **Host keys:** verified against `known_hosts` before auth. Unknown keys go to a callback
+  (the app's confirmation prompt; trust-on-first-use only if accepted, then learned).
+  A *changed* key is a hard error with the presented fingerprint, never auto-trusted.
+- **Bootstrap:** `uname -sm` picks the matching shipped daemon binary; `kestrel-remote --version`
+  on the host decides whether it is uploaded (streamed to a `.tmp` path, `chmod 755`, atomic
+  `mv` into `~/.kestrel/bin/kestrel-remote`) or reused. The daemon is then started with `--stdio`
+  and the `Ping`/`Pong` protocol version is checked before the framed channel is handed out.
+- **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
+  features multiplex over the one framed `DaemonChannel`.
+
 ## Language support matrix
 
 | Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |

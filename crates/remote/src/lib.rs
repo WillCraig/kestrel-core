@@ -1,5 +1,11 @@
 //! kestrel-remote: the daemon that runs on a Mac or Linux host and executes
 //! builds, runs code, hosts language servers and streams terminal output.
+//!
+//! This crate also contains the client side of that connection (`client`):
+//! an `russh`-based SSH transport used by the iPad app (and tests) to reach
+//! the daemon. The daemon binary itself is in `main.rs`.
+
+pub mod client;
 
 use kestrel_remote_proto::{Request, Response, PROTOCOL_VERSION};
 

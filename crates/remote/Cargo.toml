@@ -13,6 +13,22 @@ path = "src/main.rs"
 
 [dependencies]
 kestrel-remote-proto = { path = "../remote-proto" }
+# SSH transport for the client (src/client). Apache-2.0; named as a
+# preferred building block in LICENSING.md. Pure-Rust: no `ssh` binary,
+# so it works on iOS where spawning processes is forbidden.
+russh = "0.45"
+russh-keys = "0.45"
+# Async runtime russh is built on (MIT).
+tokio = { version = "1", features = ["net", "time", "io-util", "sync", "rt"] }
+# Required to implement russh's async Handler traits (MIT/Apache-2.0).
+async-trait = "0.1"
+# Generic frame decoding in client::FrameStream (already a workspace dep
+# via kestrel-remote-proto).
+serde = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+proptest = "1"
 
 [lints]
 workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "kestrel-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kestrel-remote = { path = "../crates/remote" }
+kestrel-remote-proto = { path = "../crates/remote-proto" }
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+
+[[bin]]
+name = "host_info"
+path = "fuzz_targets/host_info.rs"
+
+# Keep this crate out of the parent workspace (cargo-fuzz convention).
+[workspace]

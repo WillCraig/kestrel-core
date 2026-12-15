@@ -1,0 +1,30 @@
+# Absolute per-benchmark time budgets for GitHub-hosted runners (see
+# ARCHITECTURE.md, "Benchmark gate in CI").
+#
+# Each entry maps a criterion benchmark ID to its maximum allowed mean
+# time in milliseconds. Budgets are set generously above local (fast
+# workstation) medians to absorb shared-runner variance; the stricter
+# protection is the PR regression gate comparing against main. When a
+# budget is raised, justify it in the PR.
+#
+# Local medians recorded 2026-12-15 (linux x86_64, criterion, sample 20-30):
+#   buffer/insert_middle_100k_lines  ~0.00014 ms
+#   buffer/load_100k_lines           ~4.41 ms
+#   search/fuzzy_10k_paths           ~1.11 ms
+#   remote/frame_decode_response     ~0.00027 ms
+#   remote/frame_decode_chunked      ~0.00040 ms
+#   remote/parse_uname_sm            ~0.000028 ms
+#   remote/shell_quote_path          ~0.000062 ms
+#   remote/backoff_delay             ~0.000021 ms
+#   remote/known_hosts_lookup_1k     ~0.088 ms
+
+[budgets]
+"buffer/insert_middle_100k_lines" = 0.01
+"buffer/load_100k_lines" = 50.0
+"search/fuzzy_10k_paths" = 10.0
+"remote/frame_decode_response" = 0.01
+"remote/frame_decode_chunked" = 0.01
+"remote/parse_uname_sm" = 0.005
+"remote/shell_quote_path" = 0.005
+"remote/backoff_delay" = 0.005
+"remote/known_hosts_lookup_1k" = 2.0
