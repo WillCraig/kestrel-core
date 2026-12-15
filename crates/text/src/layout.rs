@@ -278,31 +278,38 @@ impl LaidOutLine {
     /// Builds a laid-out line from shaped parts. This is the constructor
     /// [`Shaper`] implementations use.
     ///
-    /// Invariants the caller must uphold (checked with `debug_assert!`):
-    /// every glyph's `cluster_index` is in bounds, cluster char/byte ranges
-    /// are non-empty, and run ranges are in bounds. The width is derived as
-    /// the maximum cluster end. Clusters should be in increasing-x order;
-    /// hit-testing binary-searches them.
+    /// Invariants the caller must uphold (checked; violations panic in
+    /// every profile): every glyph's `cluster_index` is in bounds,
+    /// cluster char/byte ranges are non-empty, and run ranges are in
+    /// bounds. The width is derived as the maximum cluster end.
+    /// Clusters should be in increasing-x order; hit-testing
+    /// binary-searches them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any invariant above is violated. These are real
+    /// `assert!`s, not `debug_assert!`s: a shaping bug must fail fast
+    /// in release too, not silently corrupt hit-testing.
     pub fn from_parts(
         text: Arc<str>,
         runs: Vec<GlyphRun>,
         glyphs: Vec<Glyph>,
         clusters: Vec<Cluster>,
     ) -> Self {
-        debug_assert!(
+        assert!(
             glyphs
                 .iter()
                 .all(|g| (g.cluster_index as usize) < clusters.len()),
             "glyph cluster_index out of bounds"
         );
-        debug_assert!(
+        assert!(
             clusters
                 .iter()
                 .all(|c| c.char_range.start < c.char_range.end
                     && c.byte_range.start < c.byte_range.end),
             "cluster ranges must be non-empty"
         );
-        debug_assert!(
+        assert!(
             runs.iter().all(|r| r.glyph_range.end <= glyphs.len()
                 && r.cluster_range.end <= clusters.len()),
             "run ranges out of bounds"
@@ -1388,7 +1395,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "glyph cluster_index out of bounds")]
     fn from_parts_rejects_out_of_bounds_glyph_cluster() {
         let glyphs = vec![Glyph {
             cluster_index: 9,
@@ -1397,6 +1404,31 @@ mod tests {
             advance: 6.0,
         }];
         let _ = LaidOutLine::from_parts(Arc::from("a"), Vec::new(), glyphs, Vec::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "cluster ranges must be non-empty")]
+    fn from_parts_rejects_empty_cluster_range() {
+        let clusters = vec![Cluster {
+            char_range: 0..0,
+            byte_range: 0..0,
+            x: 0.0,
+            advance: 6.0,
+        }];
+        let _ = LaidOutLine::from_parts(Arc::from("a"), Vec::new(), Vec::new(), clusters);
+    }
+
+    #[test]
+    #[should_panic(expected = "run ranges out of bounds")]
+    fn from_parts_rejects_out_of_bounds_run_range() {
+        let runs = vec![GlyphRun {
+            char_range: 0..1,
+            byte_range: 0..1,
+            glyph_range: 0..1,
+            cluster_range: 0..0,
+            direction: Direction::Ltr,
+        }];
+        let _ = LaidOutLine::from_parts(Arc::from("a"), runs, Vec::new(), Vec::new());
     }
 
     mod prop_tests {
