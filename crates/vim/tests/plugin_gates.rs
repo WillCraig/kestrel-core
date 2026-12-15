@@ -2,8 +2,8 @@
 //! gate their plugin gestures in `VimState` dispatch. With the
 //! option off (the no-config default, or after `set no<plugin>`)
 //! the gestures are inert; with it on they behave as before.
-//! `ia`/`aa` stay core-always (pinned since #182, see
-//! `ideavimrc.rs::argument_text_object_is_always_available`).
+//! Issue #462 completes the set: `set argtextobj` gates `ia`/`aa`
+//! the same way (superseding the #182 always-available pin).
 
 use kestrel_vim::state::VimState;
 
@@ -154,4 +154,57 @@ fn set_no_plugin_at_runtime_disables_gestures() {
     assert!(!s.options().mini_ai);
     s.feed("diq");
     assert_eq!(s.text(), "x = \"hello\" end", "diq off at runtime");
+}
+
+#[test]
+fn argtextobj_gate_off_by_default_and_on_with_set() {
+    // #462: the last ungated plugin family. Bare state: operator
+    // and visual forms of ia/aa are inert (the pending text object
+    // cancels without edits or a stuck operator).
+    let mut s = VimState::new("f(a, b, c)");
+    s.set_cursor(4);
+    s.feed("dia");
+    assert_eq!(s.text(), "f(a, b, c)", "dia inert by default");
+    s.feed("daa");
+    assert_eq!(s.text(), "f(a, b, c)", "daa inert by default");
+    s.feed("via");
+    assert_eq!(
+        s.visual_selections(),
+        vec![4..5],
+        "via inert by default: selection stays on the cursor char"
+    );
+    s.feed("<Esc>");
+
+    // `set argtextobj` enables ia/aa in operator and visual forms.
+    let mut s = with_plugins("f(a, b, c)", "set argtextobj\n");
+    s.set_cursor(4);
+    s.feed("dia");
+    assert_eq!(s.text(), "f(a, , c)");
+
+    let mut s = with_plugins("f(a, b, c) g", "set argtextobj\n");
+    s.set_cursor(4);
+    s.feed("via");
+    assert_eq!(s.visual_selections(), vec![5..6]);
+
+    // The gate composes with the other plugins: `ysia`/`gcia`
+    // resolve their text object through the same gate.
+    let mut s = with_plugins("f(a, b, c)", "set surround\n");
+    s.set_cursor(4);
+    s.feed("ysia\"");
+    assert_eq!(s.text(), "f(a, b, c)", "ysia inert without argtextobj");
+
+    // Runtime negation on the shipped config (which sets it on).
+    let mut s = VimState::new("f(a, b, c)");
+    s.load_shipped_ideavimrc();
+    s.set_cursor(4);
+    s.feed("dia");
+    assert_eq!(s.text(), "f(a, , c)", "on via shipped rc");
+    s.feed("u");
+    s.feed(":set noargtextobj<CR>");
+    assert!(!s.options().argtextobj);
+    s.feed("dia");
+    assert_eq!(s.text(), "f(a, b, c)", "dia off at runtime");
+    s.feed(":set argtextobj<CR>");
+    s.feed("dia");
+    assert_eq!(s.text(), "f(a, , c)", "dia back on");
 }

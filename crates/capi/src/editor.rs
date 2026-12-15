@@ -86,6 +86,17 @@
 //! truncates at the first interior NUL and cannot represent a BOM
 //! apart from the text.
 //!
+//! # Dirty tracking + external changes (issue #450)
+//!
+//! [`kestrel_editor_is_dirty`] reports whether the buffer differs
+//! from the saved state (edits dirty it; saving, undo-to-saved and
+//! reseed clean it), [`kestrel_editor_mark_saved`] records the saved
+//! state after the shell writes [`kestrel_editor_save_bytes`] output
+//! itself, and [`kestrel_editor_check_external`] classifies the
+//! on-disk bytes against both (null `disk_bytes` = file deleted) so
+//! the shell can reload safely, save plainly, or prompt on conflict.
+//! Comparison is over serialized bytes — encoding/BOM agnostic.
+//!
 //! # Syntax highlighting (issue #329)
 //!
 //! [`kestrel_editor_set_language`] installs tree-sitter highlighting
@@ -148,7 +159,8 @@ use std::sync::Arc;
 use kestrel_buffer::{Buffer, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{
-    Editor, EditorCommand, HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
+    Editor, EditorCommand, ExternalChange, HighlightSpan as EditorHighlightSpan, Selection,
+    SelectionSet, Viewport,
 };
 use kestrel_remote_proto::{Response, Stream};
 use kestrel_syntax::indent::IndentOptions;
@@ -403,6 +415,65 @@ impl KestrelCommand {
             Self::MoveLineEnd => EditorCommand::Move(Motion::LineEnd),
             Self::MoveDocumentStart => EditorCommand::Move(Motion::DocumentStart),
             Self::MoveDocumentEnd => EditorCommand::Move(Motion::DocumentEnd),
+        }
+    }
+}
+
+/// How the file on disk relates to the editor's saved state and live
+/// buffer (issue #450), written by [`kestrel_editor_check_external`].
+/// Discriminants are stable ABI (append-only, like [`KestrelStatus`]).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KestrelExternalChange {
+    /// Disk bytes and buffer agree with the saved state (or both
+    /// changed independently to identical content): nothing to do.
+    Unchanged = 0,
+    /// Only the disk changed since the save: reloading is safe.
+    ExternalOnly = 1,
+    /// Only the buffer changed since the save: a plain save suffices.
+    LocalOnly = 2,
+    /// Both sides changed to different contents: prompt the user.
+    Conflict = 3,
+    /// The file no longer exists on disk.
+    Deleted = 4,
+}
+
+impl KestrelExternalChange {
+    /// All variants, in discriminant order.
+    pub const ALL: [Self; 5] = [
+        Self::Unchanged,
+        Self::ExternalOnly,
+        Self::LocalOnly,
+        Self::Conflict,
+        Self::Deleted,
+    ];
+
+    /// The stable integer code crossing the C boundary.
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Maps an integer code back to a change kind, or `None` for
+    /// unknown codes (e.g. from a newer shell than the core).
+    pub fn from_i32(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Unchanged,
+            1 => Self::ExternalOnly,
+            2 => Self::LocalOnly,
+            3 => Self::Conflict,
+            4 => Self::Deleted,
+            _ => return None,
+        })
+    }
+
+    /// The core classification this ABI code mirrors.
+    fn from_core(change: ExternalChange) -> Self {
+        match change {
+            ExternalChange::Unchanged => Self::Unchanged,
+            ExternalChange::ExternalOnly => Self::ExternalOnly,
+            ExternalChange::LocalOnly => Self::LocalOnly,
+            ExternalChange::Conflict => Self::Conflict,
+            ExternalChange::Deleted => Self::Deleted,
         }
     }
 }
@@ -1820,6 +1891,61 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     KestrelStatus::Ok
 }
 
+fn is_dirty_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one i32.
+    unsafe { *out = 0 };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { *out = i32::from(state.editor.is_dirty()) };
+    KestrelStatus::Ok
+}
+
+fn mark_saved_impl(ed: *mut KestrelEditor) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    state.editor.mark_saved();
+    KestrelStatus::Ok
+}
+
+fn check_external_impl(
+    ed: *const KestrelEditor,
+    disk_bytes: *const u8,
+    len: usize,
+    out: *mut KestrelExternalChange,
+) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one enum value.
+    unsafe { *out = KestrelExternalChange::Unchanged };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // A null `disk_bytes` signals "the file is gone" (Deleted) — this
+    // is how an empty-but-present file (valid pointer, len 0) stays
+    // distinguishable from a missing one (issue #450). Any other
+    // pointer must be readable for `len` bytes per the contract.
+    let disk: Option<&[u8]> = if disk_bytes.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees `len` readable bytes at `disk_bytes`.
+        Some(unsafe { std::slice::from_raw_parts(disk_bytes, len) })
+    };
+    let change = KestrelExternalChange::from_core(state.editor.check_external_change(disk));
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { *out = change };
+    KestrelStatus::Ok
+}
+
 fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -2632,6 +2758,64 @@ pub unsafe extern "C" fn kestrel_editor_replace_bytes(
     len: usize,
 ) -> KestrelStatus {
     guard_status(|| replace_bytes_impl(ed, data, len))
+}
+
+/// Writes whether the buffer content differs from the saved state
+/// (1 dirty, 0 clean) to `out` (issue #450): edits — typed, pasted,
+/// undone/redone, or applied through the Vim bridge — dirty the
+/// editor; [`kestrel_editor_mark_saved`], a successful
+/// `kestrel_editor_save_to_path`, and undoing back to the exact saved
+/// content clean it again. `*out` is zeroed first, so on error it
+/// holds 0. Reports [`KestrelStatus::InvalidArgument`] for a null
+/// `out`, [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out`
+/// writable for one `i32` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_is_dirty(
+    ed: *const KestrelEditor,
+    out: *mut i32,
+) -> KestrelStatus {
+    guard_status(|| is_dirty_impl(ed, out))
+}
+
+/// Records the current buffer content as the saved state
+/// (issue #450): call after durably writing [`kestrel_editor_save_bytes`]
+/// output yourself. (Save-to-path does this for you.) Afterwards
+/// [`kestrel_editor_is_dirty`] reports clean until the content
+/// diverges again.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_mark_saved(ed: *mut KestrelEditor) -> KestrelStatus {
+    guard_status(|| mark_saved_impl(ed))
+}
+
+/// Classifies the file on disk against the saved state and the live
+/// buffer (issue #450), writing the verdict to `out`: pass the
+/// file's current on-disk bytes (any encoding — comparison is over
+/// serialized bytes), or a **null** `disk_bytes` when the file is
+/// missing/deleted ([`KestrelExternalChange::Deleted`]). An
+/// empty-but-present file passes a valid pointer with `len == 0`.
+/// `*out` resets to `Unchanged` first, so on error it holds 0.
+/// Reports [`KestrelStatus::InvalidArgument`] for a null `out`,
+/// [`KestrelStatus::NullHandle`] for a null editor. On error the
+/// editor is untouched; classification never mutates either side.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), `disk_bytes`
+/// must point at `len` readable bytes when non-null, and `out`
+/// writable for one [`KestrelExternalChange`] (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_check_external(
+    ed: *const KestrelEditor,
+    disk_bytes: *const u8,
+    len: usize,
+    out: *mut KestrelExternalChange,
+) -> KestrelStatus {
+    guard_status(|| check_external_impl(ed, disk_bytes, len, out))
 }
 
 /// Total UTF-16 code units in the document (`UITextInput` document
@@ -3549,6 +3733,155 @@ mod tests {
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
+    }
+
+    #[test]
+    fn dirty_tracking_lifecycle_and_errors() {
+        // Issue #450: fresh editor clean, edit dirty, mark_saved
+        // clean, undo-to-saved clean, reseed clean.
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut dirty: i32 = 99;
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "freshly opened editor is clean");
+
+            fn paste(ed: *mut KestrelEditor, text: &std::ffi::CStr) {
+                assert_eq!(
+                    unsafe {
+                        kestrel_editor_handle_command(
+                            ed,
+                            KestrelCommand::Paste.as_i32(),
+                            text.as_ptr(),
+                        )
+                    },
+                    KestrelStatus::Ok
+                );
+            }
+            paste(ed, c"!");
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "edit dirties the editor");
+
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "mark_saved cleans");
+
+            paste(ed, c"?");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "undo back to the saved content is clean");
+
+            // Reseed (external edit applied) is clean too.
+            paste(ed, c"z");
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, b"disk".as_ptr(), 4),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "reseed cleans");
+
+            // Error paths: null out, null handle (out zeroed).
+            assert_eq!(
+                kestrel_editor_is_dirty(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            dirty = 99;
+            assert_eq!(
+                kestrel_editor_is_dirty(std::ptr::null(), &mut dirty),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(dirty, 0);
+            assert_eq!(
+                kestrel_editor_mark_saved(std::ptr::null_mut()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn check_external_classifies_all_cases_and_errors() {
+        // Issue #450: Unchanged / ExternalOnly / LocalOnly /
+        // Conflict / Deleted through the C ABI.
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelExternalChange::Conflict;
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc".as_ptr(), 3, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::Unchanged);
+
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc!".as_ptr(), 4, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::ExternalOnly);
+
+            // Null disk pointer = file deleted.
+            assert_eq!(
+                kestrel_editor_check_external(ed, std::ptr::null(), 0, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::Deleted);
+
+            // Local edit: disk untouched is LocalOnly; disk also
+            // moved (differently) is Conflict.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc".as_ptr(), 3, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::LocalOnly);
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc?".as_ptr(), 4, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::Conflict);
+
+            // Errors: null out, null handle (out reset to Unchanged).
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"abc".as_ptr(), 3, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            out = KestrelExternalChange::Deleted;
+            assert_eq!(
+                kestrel_editor_check_external(std::ptr::null(), b"abc".as_ptr(), 3, &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(out, KestrelExternalChange::Unchanged);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // An empty-but-present file (valid pointer, len 0) is not
+        // Deleted: it matches an empty saved editor exactly.
+        let ed = unsafe { kestrel_editor_open_bytes(std::ptr::null(), 0) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelExternalChange::ExternalOnly;
+            assert_eq!(
+                kestrel_editor_check_external(ed, b"".as_ptr(), 0, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, KestrelExternalChange::Unchanged);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+
+        // ABI round-trip sanity for the append-only codes.
+        for change in KestrelExternalChange::ALL {
+            assert_eq!(
+                KestrelExternalChange::from_i32(change.as_i32()),
+                Some(change)
+            );
+        }
+        assert_eq!(KestrelExternalChange::from_i32(999), None);
     }
 
     #[test]

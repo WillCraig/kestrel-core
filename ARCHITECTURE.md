@@ -513,6 +513,17 @@ advertised.
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
   `kestrel_editor_replace_bytes` reseeds an open editor after an external edit (selections
   clamped, undo reset, `BufferChanged` iff the text changed).
+  Dirty tracking + external-change classification (issue #450, `kestrel-editor::dirty`):
+  an editor captures a saved fingerprint (streaming FNV-1a hash + byte length of
+  `Buffer::to_bytes`, plus the buffer version) at construction, `mark_saved()` and
+  reseed; `kestrel_editor_is_dirty` compares by version fast-path (O(1)) and hash
+  fallback (cached per version), so undo back to the exact saved content reads clean
+  and Vim-bridge edits count like typed ones. `kestrel_editor_check_external(ed,
+  disk_bytes, len, out)` classifies on-disk bytes against saved + live fingerprints —
+  `KestrelExternalChange` Unchanged / ExternalOnly (safe reload) / LocalOnly / Conflict
+  (shell prompts; core never merges) / Deleted (null `disk_bytes`) — encoding/BOM
+  agnostic. `kestrel_editor_mark_saved` records the saved state after the shell writes
+  `save_bytes` output itself.
   Syntax highlighting crosses the same boundary (issue #329):
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
   display name for any builtin-registry grammar (Java first; bare
@@ -941,7 +952,9 @@ one key-sequence replay engine on top:
   remap in #96 layers on top), `*`/`#`, and search history.
 - `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
-  addresses and ranges, `:noh`. File effects are returned for the
+  addresses and ranges — numeric, mark (`'a`, `` `a ``, `'<,'>`, `''`,
+  #417), and Vim-regex pattern (`/pat/`, `?pat?`, #421) — plus `:noh`.
+  File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer
   (bare `:set` lists current values and `:set opt?` queries one
   option, #353).
@@ -984,11 +997,13 @@ one key-sequence replay engine on top:
   gestures only (MIT-clean-room): commentary (`gcc`/`gc{motion}`/
   Visual `gc`), surround (`ys`/`yss`/`cs`/`ds`/`S`, `gsa`/`gsd`/`gsr`
   aliases, bracket padding, tags) and the `iq/aq`/`ib/ab` text
-  objects (core since #98) plus `ia/aa`. Since #351,
-  `set commentary`/`set surround`/`set mini-ai` gate their gestures
-  (off by default; `set no<plugin>` disables at runtime; with
-  mini-ai off `iq`/`aq` do not exist and `ib`/`ab` are the classic
-  paren-only objects). `ia`/`aa` stay core-always (#182).
+  objects (core since #98) plus `ia/aa`. Since #351 (completed for
+  argtextobj in #462),
+  `set commentary`/`set surround`/`set mini-ai`/`set argtextobj`
+  gate their gestures (off by default; `set no<plugin>` disables
+  at runtime; with mini-ai off `iq`/`aq` do not exist and `ib`/`ab`
+  are the classic paren-only objects; with argtextobj off
+  `ia`/`aa` do not exist).
   Known limits:
   `smap` is parsed but there is no Select mode yet; `set sneak`
   parses but has no engine; wrapped-display `gj`/`gk` uses naive
@@ -1005,7 +1020,8 @@ one key-sequence replay engine on top:
   `set mini-ai` is on, #351); argtextobj
   `ia`/`aa` (quote-aware argument splitting, `aa` takes the
   following separator, or the preceding blanks on the last
-  argument). All four replay live against `tests/vim-corpus`.
+  argument; gated on `set argtextobj`, #462). All four replay
+  live against `tests/vim-corpus`.
 - Editor bridge (#205, `kestrel-vim::bridge` + capi `kestrel_vim_*`):
   `VimBridge::feed(editor, notation)` runs the replay engine and
   applies the minimal common-prefix/suffix diff to the editor via

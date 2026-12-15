@@ -10,14 +10,16 @@ use kestrel_vim::bridge::VimBridge;
 use kestrel_vim::state::VimState;
 use kestrel_vim_corpus::load_corpus;
 
-/// Commentary/surround/mini-ai are gated on their `set` options
-/// since #351 (off by default); enable them on both sides so the
-/// plugin corpus cases exercise the real bridged paths.
+/// Commentary/surround/mini-ai/argtextobj are gated on their
+/// `set` options since #351 (#462 for argtextobj; off by default);
+/// enable them on both sides so the plugin corpus cases exercise
+/// the real bridged paths.
 fn enable_plugins(vim: &mut VimState) {
     let mut options = vim.options().clone();
     options.commentary = true;
     options.surround = true;
     options.mini_ai = true;
+    options.argtextobj = true;
     vim.set_options(options);
 }
 
