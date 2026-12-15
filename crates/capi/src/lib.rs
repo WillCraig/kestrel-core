@@ -47,6 +47,7 @@
 pub mod editor;
 pub mod git;
 pub mod lsp;
+pub mod recovery;
 pub mod remote;
 pub mod tasks;
 pub mod vim;
@@ -94,12 +95,23 @@ pub enum KestrelStatus {
     /// `BufferChanged` event queued); the shell may now handle that
     /// key itself. Appended here; discriminants 0–9 are unchanged.
     Unconsumed = 10,
+    /// A recovery entry's on-disk bytes failed validation (issue
+    /// #451): truncated, tampered, or an unsupported format version.
+    /// Appended in the crash-recovery FFI; discriminants 0–10 are
+    /// unchanged.
+    Corrupt = 11,
+    /// The underlying filesystem operation failed (issue #452,
+    /// `kestrel_editor_save_to_path`): missing parent directory,
+    /// read-only location, or the target is a directory. The editor
+    /// is left unmutated (in particular still dirty). Appended here;
+    /// discriminants 0–11 are unchanged.
+    IoError = 12,
 }
 
 impl KestrelStatus {
     /// All variants, in discriminant order. Useful for exhaustive mapping in
     /// the shell and for tests of ABI stability.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Ok,
         Self::NullHandle,
         Self::NullString,
@@ -111,6 +123,8 @@ impl KestrelStatus {
         Self::NotFound,
         Self::InvalidPath,
         Self::Unconsumed,
+        Self::Corrupt,
+        Self::IoError,
     ];
 
     /// Whether the call succeeded.
@@ -165,6 +179,8 @@ impl KestrelStatus {
             8 => Some(Self::NotFound),
             9 => Some(Self::InvalidPath),
             10 => Some(Self::Unconsumed),
+            11 => Some(Self::Corrupt),
+            12 => Some(Self::IoError),
             _ => None,
         }
     }
@@ -919,6 +935,8 @@ mod tests {
             (KestrelStatus::NotFound, 8),
             (KestrelStatus::InvalidPath, 9),
             (KestrelStatus::Unconsumed, 10),
+            (KestrelStatus::Corrupt, 11),
+            (KestrelStatus::IoError, 12),
         ];
         assert_eq!(KestrelStatus::ALL.len(), expected.len());
         for (status, code) in expected {
@@ -927,7 +945,7 @@ mod tests {
             assert_eq!(status.is_ok(), code == 0);
         }
         assert_eq!(KestrelStatus::from_i32(-1), None);
-        assert_eq!(KestrelStatus::from_i32(11), None);
+        assert_eq!(KestrelStatus::from_i32(13), None);
         assert_eq!(KestrelStatus::from_i32(i32::MAX), None);
     }
 

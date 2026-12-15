@@ -9,6 +9,7 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use kestrel_vim::easymotion::EasymotionKind;
+use kestrel_vim::search::{SearchDirection, SearchOptions, SearchState};
 use kestrel_vim::state::VimState;
 
 const SNIPPET: &str = "fn compute_value(input: &str) -> i32 {\n    let parsed = input.trim().parse().unwrap_or(0);\n    parsed * 2 + 1\n}\n";
@@ -153,6 +154,34 @@ fn vim_benches(c: &mut Criterion) {
             |mut vim| {
                 black_box(vim.begin_easymotion(EasymotionKind::TwoChar, black_box("co")));
                 black_box(vim.easymotion_labels())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    // Issue #466: repeated incsearch preview polls with the same
+    // pattern (the shell polls per frame while typing, and hlsearch
+    // polls `all_matches` likewise) reuse the compiled-regex cache
+    // instead of `Regex::new` per poll. Setup (untimed) warms the
+    // cache via `set_pattern`; one iteration is 16 polls.
+    c.bench_function("vim/search_preview_repeated", |b| {
+        b.iter_batched(
+            || {
+                let mut s = SearchState::new(SearchOptions {
+                    ignorecase: true,
+                    smartcase: true,
+                    wrapscan: true,
+                    hlsearch: true,
+                    incsearch: true,
+                });
+                s.set_pattern(black_box("parsed"), SearchDirection::Forward)
+                    .unwrap();
+                s
+            },
+            |s| {
+                for _ in 0..16 {
+                    black_box(s.incsearch_match(SNIPPET, 0, "parsed", SearchDirection::Forward));
+                }
             },
             BatchSize::SmallInput,
         )

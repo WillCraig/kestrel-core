@@ -128,6 +128,35 @@ typedef enum KestrelEventKind {
 } KestrelEventKind;
 
 /**
+ * How the file on disk relates to the editor's saved state and live
+ * buffer (issue #450), written by [`kestrel_editor_check_external`].
+ * Discriminants are stable ABI (append-only, like [`KestrelStatus`]).
+ */
+typedef enum KestrelExternalChange {
+  /**
+   * Disk bytes and buffer agree with the saved state (or both
+   * changed independently to identical content): nothing to do.
+   */
+  Unchanged = 0,
+  /**
+   * Only the disk changed since the save: reloading is safe.
+   */
+  ExternalOnly = 1,
+  /**
+   * Only the buffer changed since the save: a plain save suffices.
+   */
+  LocalOnly = 2,
+  /**
+   * Both sides changed to different contents: prompt the user.
+   */
+  Conflict = 3,
+  /**
+   * The file no longer exists on disk.
+   */
+  Deleted = 4,
+} KestrelExternalChange;
+
+/**
  * Transport a remote URL needs, as returned by
  * [`kestrel_git_transport_for_url`]. Discriminants are stable ABI.
  */
@@ -232,6 +261,21 @@ typedef enum KestrelStatus {
    * key itself. Appended here; discriminants 0–9 are unchanged.
    */
   Unconsumed = 10,
+  /**
+   * A recovery entry's on-disk bytes failed validation (issue
+   * #451): truncated, tampered, or an unsupported format version.
+   * Appended in the crash-recovery FFI; discriminants 0–10 are
+   * unchanged.
+   */
+  Corrupt = 11,
+  /**
+   * The underlying filesystem operation failed (issue #452,
+   * `kestrel_editor_save_to_path`): missing parent directory,
+   * read-only location, or the target is a directory. The editor
+   * is left unmutated (in particular still dirty). Appended here;
+   * discriminants 0–11 are unchanged.
+   */
+  IoError = 12,
 } KestrelStatus;
 
 /**
@@ -616,6 +660,8 @@ enum KestrelStatus kestrel_editor_close(struct KestrelEditor *ed);
  * and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
  * event is queued iff the command changed the text. Any explicit
  * command ends an IME composition (the composed text stays).
+ * While Vim is enabled, Undo/Redo route through the Vim bridge
+ * (`u` / `<C-r>`, issue #467) instead of the editor undo tree.
  *
  * # Safety
  * `ed` must be a live handle (or null, reported); `text` must be a
@@ -856,6 +902,100 @@ enum KestrelStatus kestrel_editor_replace_bytes(struct KestrelEditor *ed,
                                                 size_t len);
 
 /**
+ * Writes whether the buffer content differs from the saved state
+ * (1 dirty, 0 clean) to `out` (issue #450): edits — typed, pasted,
+ * undone/redone, or applied through the Vim bridge — dirty the
+ * editor; [`kestrel_editor_mark_saved`], a successful
+ * `kestrel_editor_save_to_path`, and undoing back to the exact saved
+ * content clean it again. `*out` is zeroed first, so on error it
+ * holds 0. Reports [`KestrelStatus::InvalidArgument`] for a null
+ * `out`, [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out`
+ * writable for one `i32` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_is_dirty(const struct KestrelEditor *ed, int32_t *out);
+
+/**
+ * Records the current buffer content as the saved state
+ * (issue #450): call after durably writing [`kestrel_editor_save_bytes`]
+ * output yourself. (Save-to-path does this for you.) Afterwards
+ * [`kestrel_editor_is_dirty`] reports clean until the content
+ * diverges again.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_mark_saved(struct KestrelEditor *ed);
+
+/**
+ * Classifies the file on disk against the saved state and the live
+ * buffer (issue #450), writing the verdict to `out`: pass the
+ * file's current on-disk bytes (any encoding — comparison is over
+ * serialized bytes), or a **null** `disk_bytes` when the file is
+ * missing/deleted ([`KestrelExternalChange::Deleted`]). An
+ * empty-but-present file passes a valid pointer with `len == 0`.
+ * `*out` resets to `Unchanged` first, so on error it holds 0.
+ * Reports [`KestrelStatus::InvalidArgument`] for a null `out`,
+ * [`KestrelStatus::NullHandle`] for a null editor. On error the
+ * editor is untouched; classification never mutates either side.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), `disk_bytes`
+ * must point at `len` readable bytes when non-null, and `out`
+ * writable for one [`KestrelExternalChange`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_check_external(const struct KestrelEditor *ed,
+                                                 const uint8_t *disk_bytes,
+                                                 size_t len,
+                                                 enum KestrelExternalChange *out);
+
+/**
+ * Atomically saves the editor to `path` (issue #452): serializes via
+ * `Buffer::to_bytes` (original encoding/BOM/line endings), writes it
+ * through `LocalFs::write_atomic` rooted at the path's parent
+ * (sibling temp file + fsync + rename; existing permissions
+ * preserved; a symlink at `path` is replaced itself, never written
+ * through), then marks the editor saved
+ * ([`kestrel_editor_is_dirty`] reads clean). Relative paths resolve
+ * against the process's current directory. A failed save changes
+ * nothing: no file is left torn and the dirty state is unchanged.
+ *
+ * Reports [`KestrelStatus::IoError`] when the parent directory does
+ * not exist, the target is a directory, or the write fails;
+ * [`KestrelStatus::InvalidArgument`] for an empty path or one with
+ * no file name (`"/"`, `".."`, trailing slash);
+ * [`KestrelStatus::NullString`] / [`KestrelStatus::InvalidUtf8`] for a
+ * null / non-UTF-8 `path`; [`KestrelStatus::NullHandle`] for a null
+ * editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `path` a
+ * valid NUL-terminated UTF-8 string (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_save_to_path(struct KestrelEditor *ed, const char *path);
+
+/**
+ * Writes the buffer's load metadata as a JSON object to `out`
+ * (issue #452; caller frees with [`kestrel_string_free`], errors
+ * zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"`),
+ * `had_bom`, `replacement_count` (U+FFFD substitutions made while
+ * loading — warn before saving bakes them in),
+ * `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
+ * evidence), `line_ending` of the *current* text (`"lf"` / `"crlf"`
+ * / `"cr"` / `"mixed"` / `"none"`), `source_bytes`, and
+ * `is_large_file`. Reports [`KestrelStatus::InvalidArgument`] for a
+ * null `out`, [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_load_info(const struct KestrelEditor *ed,
+                                            struct KestrelString *out);
+
+/**
  * Total UTF-16 code units in the document (`UITextInput` document
  * length), or 0 for a null handle / on panic.
  *
@@ -1091,7 +1231,9 @@ enum KestrelStatus kestrel_editor_vim_effects(struct KestrelEditor *ed, struct K
  * input, visual selections, pending mapping, show-mode/cmd,
  * sneak/wrap/clock fields, which-key delay, and the additive
  * `options` object with number/relativenumber/wrap/scrolloff/
- * sidescrolloff/timeout/timeoutlen/which_key). Reports
+ * sidescrolloff/timeout/timeout_effective/timeoutlen/which_key;
+ * `timeout_effective` is the InsertEnter-derived value, #461).
+ * Reports
  * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
  * or `out` is null (#349).
  *
@@ -1827,6 +1969,104 @@ enum KestrelStatus kestrel_lsp_did_save_params_json(const char *uri,
  */
 enum KestrelStatus kestrel_lsp_normalize_workspace_edit_json(const char *response_json,
                                                              struct KestrelString *out);
+
+/**
+ * Saves `len` payload bytes as the recovery entry for `key` under
+ * `dir` (issue #451), creating `dir` when missing.
+ *
+ * On success, when `out_id` is non-null it receives the entry id as a
+ * core-owned [`KestrelString`] (release with
+ * [`crate::kestrel_string_free`]); a null `out_id` means the caller
+ * does not want the id back right now (it can be re-read with
+ * [`kestrel_recovery_list`]). Re-saving the same `key` overwrites the
+ * same entry in place. `target_path` names the file the buffer
+ * belongs to (empty for untitled buffers) and is recorded verbatim.
+ *
+ * Returns [`KestrelStatus::NullString`] for a null `dir`/`key`/
+ * `target_path`, [`KestrelStatus::InvalidUtf8`] for non-UTF-8 strings,
+ * [`KestrelStatus::InvalidArgument`] for a null `data` with non-zero
+ * `len` or an empty `key`, [`KestrelStatus::InvalidPath`] when `dir`
+ * cannot be created or is not a directory, and
+ * [`KestrelStatus::InvalidArgument`] for other I/O failures. On any
+ * error `*out_id` (when non-null) is [`KestrelString::EMPTY`].
+ *
+ * # Safety
+ * `dir`/`key`/`target_path` must be valid NUL-terminated strings (or
+ * null, reported); `data` must point at `len` readable bytes (or be
+ * null with `len == 0`); `out_id` must be writable for one
+ * [`KestrelString`] or null.
+ */
+enum KestrelStatus kestrel_recovery_save(const char *dir,
+                                         const char *key,
+                                         const char *target_path,
+                                         const uint8_t *data,
+                                         size_t len,
+                                         struct KestrelString *out_id);
+
+/**
+ * Lists the recovery entries under `dir` (issue #451) as a JSON array
+ * in a core-owned [`KestrelString`] written to `out_json` (zeroed
+ * first; release with [`crate::kestrel_string_free`]). Each element
+ * is an object with `id`, `key`, `target_path`, `saved_at_ms`,
+ * `payload_len`, `payload_hash`, `saved_fingerprint` (string or
+ * null) and `differs_from_target` (bool); entries are oldest first.
+ * A missing `dir` is created and lists as empty. Corrupt entries are
+ * skipped (see `RecoveryStore::list` in core).
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] for a null `out_json`,
+ * [`KestrelStatus::NullString`] for a null `dir`,
+ * [`KestrelStatus::InvalidUtf8`] for a non-UTF-8 `dir`,
+ * [`KestrelStatus::InvalidPath`] when `dir` cannot be created or is
+ * not a directory, and [`KestrelStatus::Panic`] on panic.
+ *
+ * # Safety
+ * `dir` must be a valid NUL-terminated string (or null, reported),
+ * and `out_json` must be writable for one [`KestrelString`] (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_recovery_list(const char *dir, struct KestrelString *out_json);
+
+/**
+ * Restores the payload bytes for recovery entry `id` under `dir`
+ * (issue #451) as a core-owned [`KestrelString`] written to
+ * `out_bytes` (zeroed first; release with
+ * [`crate::kestrel_string_free`]). Feed the bytes to
+ * `kestrel_editor_open_bytes` to reopen the buffer.
+ *
+ * Returns [`KestrelStatus::NotFound`] when no such entry exists,
+ * [`KestrelStatus::Corrupt`] when the entry's bytes do not verify,
+ * [`KestrelStatus::InvalidArgument`] for a null `out_bytes` or a
+ * malformed `id`, [`KestrelStatus::NullString`] for a null
+ * `dir`/`id`, [`KestrelStatus::InvalidUtf8`] for non-UTF-8 strings,
+ * [`KestrelStatus::InvalidPath`] when `dir` cannot be created or is
+ * not a directory, and [`KestrelStatus::Panic`] on panic. On any
+ * error `*out_bytes` is [`KestrelString::EMPTY`].
+ *
+ * # Safety
+ * `dir`/`id` must be valid NUL-terminated strings (or null,
+ * reported), and `out_bytes` must be writable for one
+ * [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_recovery_restore(const char *dir,
+                                            const char *id,
+                                            struct KestrelString *out_bytes);
+
+/**
+ * Discards recovery entry `id` under `dir` (issue #451). Discarding
+ * a missing (but well-formed) id is [`KestrelStatus::Ok`]: cleanup
+ * races between save/restore/discard are expected.
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] for a malformed `id`,
+ * [`KestrelStatus::NullString`] for a null `dir`/`id`,
+ * [`KestrelStatus::InvalidUtf8`] for non-UTF-8 strings,
+ * [`KestrelStatus::InvalidPath`] when `dir` cannot be created or is
+ * not a directory, and [`KestrelStatus::Panic`] on panic.
+ *
+ * # Safety
+ * `dir`/`id` must be valid NUL-terminated strings (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_recovery_discard(const char *dir, const char *id);
 
 /**
  * Creates a remote-workspace handle (no requests pending).

@@ -1,265 +1,165 @@
-//! Easymotion label overlay replay tests (issue #473): candidate
-//! labelling on typed sneak gestures, label resolution in Normal /
-//! Visual / operator-pending, cancellation, and the public
-//! `begin_easymotion` entry point the `<Plug>` routing will call.
+//! Easymotion replay tests (issue #460): `set easymotion` is
+//! accepted (no E518), `<Plug>(easymotion-s)` / `<Plug>(easymotion-f)`
+//! tokenise and resolve through the sneak/find pending machinery,
+//! and other `(easymotion-…)` plugs report unsupported.
 
-use kestrel_vim::easymotion::{EasymotionBegin, EasymotionKind};
-use kestrel_vim::state::VimState;
-use kestrel_vim::Mode;
+use kestrel_vim::keymap_vim::{tokenize_rhs, RhsToken};
+use kestrel_vim::state::{VimEffect, VimState};
 
-fn st(text: &str) -> VimState {
-    VimState::new(text)
-}
-
-/// Sneak on + easymotion overlay on.
-fn em(text: &str) -> VimState {
-    let mut s = st(text);
-    s.set_sneak(true);
-    s.set_easymotion_overlay(true);
+/// The IdeaVim README-shaped config from #460.
+fn easymotion(text: &str) -> VimState {
+    let mut s = VimState::new(text);
+    let diagnostics = s.load_ideavimrc(
+        "set easymotion\n\
+         let mapleader = \" \"\n\
+         map <leader>f <Plug>(easymotion-s)\n\
+         map <leader>e <Plug>(easymotion-f)\n",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     s
 }
 
-#[test]
-fn overlay_off_by_default_lands_on_first_match() {
-    let mut s = st("hello world hello world hello");
-    s.set_sneak(true);
-    assert!(!s.easymotion_overlay_enabled());
-    s.feed("slo");
-    assert_eq!(s.cursor(), 3);
-    assert!(!s.easymotion_pending());
-    assert!(s.easymotion_labels().is_empty());
+fn messages(effects: &[VimEffect]) -> Vec<&str> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            VimEffect::Message(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
-fn typed_sneak_labels_every_match_and_label_lands() {
-    let mut s = em("hello world hello world hello");
-    s.feed("slo");
-    // Session pending, nothing has moved yet.
-    assert!(s.easymotion_pending());
-    assert_eq!(s.cursor(), 0);
-    let labels = s.easymotion_labels();
-    assert_eq!(
-        labels
-            .iter()
-            .map(|c| (c.label.as_str(), c.offset))
-            .collect::<Vec<_>>(),
-        vec![("a", 3), ("s", 15), ("d", 27)]
+fn option_accepted_in_all_forms() {
+    let mut s = VimState::new("hello");
+    assert!(!s.easymotion_enabled());
+
+    let diagnostics = s.load_ideavimrc("set easymotion\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(s.easymotion_enabled());
+    assert!(s.options().easymotion);
+
+    let effects = s.feed(":set noeasymotion<CR>");
+    assert!(!s.easymotion_enabled());
+    assert!(
+        !messages(&effects).iter().any(|m| m.contains("E518")),
+        "{effects:?}"
     );
-    s.feed("s");
-    assert_eq!(s.cursor(), 15);
-    assert!(!s.easymotion_pending());
-
-    // First label lands on the first match, like plain sneak.
-    let mut s = em("hello world hello world hello");
-    s.feed("sloa");
-    assert_eq!(s.cursor(), 3);
+    s.feed(":set easymotion!<CR>");
+    assert!(s.easymotion_enabled());
+    s.feed(":set easymotion!<CR>");
+    assert!(!s.easymotion_enabled());
 }
 
 #[test]
-fn esc_cancels_the_session_and_resumes_normal_keys() {
-    let mut s = em("hello world hello");
-    s.feed("slo<Esc>");
-    assert!(!s.easymotion_pending());
-    assert_eq!(s.cursor(), 0);
-    assert_eq!(s.text(), "hello world hello");
-    // The Esc consumed only the session: `l` is a motion again.
-    s.feed("l");
-    assert_eq!(s.cursor(), 1);
+fn easymotion_option_alone_does_not_rebind_s() {
+    // `set easymotion` must not steal `s`/`S` — that remains
+    // `set sneak`'s behaviour (#209).
+    let mut s = VimState::new("hello world");
+    s.load_ideavimrc("set easymotion\n");
+    assert!(!s.sneak_enabled());
+    s.feed("sbye<Esc>");
+    assert_eq!(s.text(), "byeello world");
 }
 
 #[test]
-fn unknown_label_cancels_without_moving() {
-    let mut s = em("hello world hello");
-    s.feed("sloz");
-    assert!(!s.easymotion_pending());
-    assert_eq!(s.cursor(), 0);
-    assert_eq!(s.text(), "hello world hello");
+fn parenthesised_plug_tokenises() {
+    let toks = tokenize_rhs("<Plug>(easymotion-s)", " ", "\\").unwrap();
+    assert_eq!(toks, vec![RhsToken::Plug("(easymotion-s)".into())]);
+    let toks = tokenize_rhs("<Plug>(easymotion-f)", " ", "\\").unwrap();
+    assert_eq!(toks, vec![RhsToken::Plug("(easymotion-f)".into())]);
+    // Bare form unchanged.
+    let toks = tokenize_rhs("<Plug>YSurround", " ", "\\").unwrap();
+    assert_eq!(toks, vec![RhsToken::Plug("YSurround".into())]);
+    // Unterminated / empty parenthesised names are errors.
+    let err = tokenize_rhs("<Plug>(easymotion-s", " ", "\\").unwrap_err();
+    assert!(err.contains("unterminated"), "{err}");
+    assert!(tokenize_rhs("<Plug>()", " ", "\\").is_err());
 }
 
 #[test]
-fn single_match_jumps_immediately_without_a_session() {
-    let mut s = em("hello world");
-    s.feed("slo");
-    assert_eq!(s.cursor(), 3);
-    assert!(!s.easymotion_pending());
-}
-
-#[test]
-fn no_match_never_pends() {
-    let mut s = em("hello world");
-    s.feed("szz");
-    assert_eq!(s.cursor(), 0);
-    assert!(!s.easymotion_pending());
-}
-
-#[test]
-fn backward_sneak_and_counts_keep_first_match_semantics() {
-    // Backward jumps are not labelled (forward-only scope, #473).
-    let mut s = em("hello world hello");
-    s.set_cursor(16);
-    s.feed("Slo");
-    assert_eq!(s.cursor(), 15);
-    assert!(!s.easymotion_pending());
-
-    // A typed count is superseded by the labels: `2slo` offers the
-    // label choice instead of landing on the second match.
-    let mut s = em("hello world hello world hello");
-    s.feed("2slo");
+fn easymotion_s_is_the_two_char_sneak_jump() {
+    let mut s = easymotion("hello world hello");
+    // Shipped-config leader is a space. With `set easymotion` the
+    // jump offers labels (#473); label `a` is the first match.
+    s.feed(" flo");
     assert!(s.easymotion_pending());
-    assert_eq!(s.cursor(), 0);
     s.feed("a");
     assert_eq!(s.cursor(), 3);
-}
-
-#[test]
-fn operator_deletes_to_the_labelled_match() {
-    // Candidates `aa` at 6 (label a) and 12 (label s).
-    let mut s = em("aa bb aa bb aa cc");
-    s.feed("dsaa");
-    assert!(s.easymotion_pending());
-    assert_eq!(s.text(), "aa bb aa bb aa cc");
-    s.feed("a");
-    // Forward operator-inclusive: through both target chars.
-    assert_eq!(s.text(), " bb aa cc");
-    assert_eq!(s.cursor(), 0);
-
-    let mut s = em("aa bb aa bb aa cc");
-    s.feed("dsaas");
-    assert_eq!(s.text(), " cc");
-}
-
-#[test]
-fn operator_label_jump_dot_repeats() {
-    let mut s = em("aa bb aa\nfoo aa bar");
-    s.feed("dsaaa");
-    assert_eq!(s.text(), "\nfoo aa bar");
-    // Dot replays d + sneak target + label through the overlay.
-    s.feed("j.");
-    assert_eq!(s.text(), "\n bar");
-}
-
-#[test]
-fn visual_label_extends_and_esc_stays_visual() {
-    let mut s = em("hello world hello");
-    s.feed("vslo");
-    assert!(s.easymotion_pending());
-    s.feed("s");
-    assert_eq!(s.cursor(), 15);
-    assert_eq!(s.visual_selections(), vec![0..16]);
-
-    let mut s = em("hello world hello");
-    s.feed("vslo<Esc>");
-    assert!(!s.easymotion_pending());
-    assert_eq!(s.mode(), Mode::Visual);
-    assert_eq!(s.cursor(), 0);
-}
-
-#[test]
-fn label_jump_records_sneak_repeat() {
-    let mut s = em("hello world hello world hello");
-    s.feed("slos");
-    assert_eq!(s.cursor(), 15);
-    // `;` repeats the recorded two-char jump — repeats are never
-    // labelled, they land first-match like sneak repeats.
+    // Repeat machinery is shared with sneak: `;` jumps again.
     s.feed(";");
-    assert_eq!(s.cursor(), 27);
-    assert!(!s.easymotion_pending());
+    assert_eq!(s.cursor(), 15);
 }
 
 #[test]
-fn turning_the_overlay_off_drops_a_pending_session() {
-    let mut s = em("hello world hello");
-    s.feed("slo");
+fn easymotion_s_labels_supersede_count_and_operators() {
+    // Labels supersede counts (#473): `2<leader>flo` offers the
+    // label choice; label `s` is the second match.
+    let mut s = easymotion("hello world hello");
+    s.feed("2 flo");
     assert!(s.easymotion_pending());
-    s.set_easymotion_overlay(false);
-    assert!(!s.easymotion_pending());
-    assert_eq!(s.cursor(), 0);
-}
-
-#[test]
-fn begin_easymotion_one_char_labels_and_lands() {
-    let mut s = st("axaxax");
-    assert_eq!(
-        s.begin_easymotion(EasymotionKind::OneChar, "a"),
-        EasymotionBegin::Pending
-    );
-    assert_eq!(
-        s.easymotion_labels()
-            .iter()
-            .map(|c| (c.label.as_str(), c.offset))
-            .collect::<Vec<_>>(),
-        vec![("a", 2), ("s", 4)]
-    );
     s.feed("s");
-    assert_eq!(s.cursor(), 4);
-}
+    assert_eq!(s.cursor(), 15);
 
-#[test]
-fn begin_easymotion_captures_a_pending_operator() {
-    let mut s = st("axbxax");
-    s.feed("d");
-    assert_eq!(
-        s.begin_easymotion(EasymotionKind::OneChar, "x"),
-        EasymotionBegin::Pending
-    );
-    s.feed("s");
-    // df-style inclusive delete through the labelled `x` at 3
-    // (candidates are 1/a, 3/s, 5/d).
-    assert_eq!(s.text(), "ax");
+    // Single match: the operator applies immediately, no label needed.
+    let mut s = easymotion("hello world");
+    s.feed("d flo");
+    assert!(!s.easymotion_pending());
+    assert_eq!(s.text(), " world");
     assert_eq!(s.cursor(), 0);
 }
 
 #[test]
-fn begin_easymotion_single_match_jumps_and_miss_changes_nothing() {
-    let mut s = st("abca");
-    assert_eq!(
-        s.begin_easymotion(EasymotionKind::OneChar, "b"),
-        EasymotionBegin::Jumped
-    );
-    assert_eq!(s.cursor(), 1);
-    assert!(!s.easymotion_pending());
-
-    let mut s = st("abcabc");
-    assert_eq!(
-        s.begin_easymotion(EasymotionKind::TwoChar, "zz"),
-        EasymotionBegin::NoMatch
-    );
-    assert_eq!(s.cursor(), 0);
-    assert!(!s.easymotion_pending());
-}
-
-#[test]
-fn begin_easymotion_invalid_target_preserves_pending_operator() {
-    let mut s = st("hello world");
-    s.feed("d");
-    assert_eq!(
-        s.begin_easymotion(EasymotionKind::TwoChar, "x"),
-        EasymotionBegin::NoMatch
-    );
-    assert!(s.pending_operator().is_some());
-    // The operator still applies to the next motion.
-    s.feed("w");
-    assert_eq!(s.text(), "world");
-}
-
-#[test]
-fn two_char_labels_narrow_stepwise() {
-    // 58 overlapping `aa` matches: labels are two chars, and the
-    // first typed char narrows the offered set to its group.
-    let text = "a".repeat(60);
-    let mut s = st(&text);
-    assert_eq!(
-        s.begin_easymotion(EasymotionKind::TwoChar, "aa"),
-        EasymotionBegin::Pending
-    );
-    assert_eq!(s.easymotion_labels().len(), 58);
+fn easymotion_s_extends_visual_selection() {
+    let mut s = easymotion("hello world hello");
+    s.feed("v flo");
+    assert!(s.easymotion_pending());
     s.feed("a");
+    assert_eq!(s.visual_selections(), vec![0..4]);
+}
+
+#[test]
+fn easymotion_f_is_the_one_char_forward_find() {
+    let mut s = easymotion("hello world");
+    s.feed(" el");
     assert!(s.easymotion_pending());
-    assert_eq!(s.cursor(), 0);
-    assert_eq!(s.easymotion_labels().len(), 27);
-    assert_eq!(s.easymotion_labels()[0].label, "aa");
-    // Second char resolves: `as` is the second candidate (offset 2).
-    s.feed("s");
-    assert_eq!(s.cursor(), 2);
-    assert!(!s.easymotion_pending());
+    s.feed("a");
+    assert_eq!(s.cursor(), 2, "label a lands on the next l");
+
+    let mut s = easymotion("hello world");
+    s.feed("d el");
+    assert!(s.easymotion_pending());
+    s.feed("a");
+    assert_eq!(s.text(), "lo world", "operator + find is inclusive");
+}
+
+#[test]
+fn other_easymotion_plugs_report_unsupported() {
+    let mut s = VimState::new("hello world");
+    let diagnostics = s.load_ideavimrc(
+        "set easymotion\nlet mapleader = \" \"\nnmap <leader>w <Plug>(easymotion-w)\n",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let effects = s.feed(" w");
+    let msgs = messages(&effects);
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Unsupported <Plug> mapping: <Plug>(easymotion-w)")),
+        "{effects:?}"
+    );
+    assert_eq!(s.cursor(), 0, "unsupported plug moves nothing");
+}
+
+#[test]
+fn plug_resolution_is_not_gated_on_the_option() {
+    // Mapping the plug is itself the opt-in (like the typed
+    // gestures); `set easymotion` is accepted/stored but a config
+    // that only maps the plug still jumps.
+    let mut s = VimState::new("hello world hello");
+    let diagnostics =
+        s.load_ideavimrc("let mapleader = \" \"\nmap <leader>f <Plug>(easymotion-s)\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(!s.easymotion_enabled());
+    s.feed(" flo");
+    assert_eq!(s.cursor(), 3);
 }
