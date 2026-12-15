@@ -9,7 +9,9 @@
 //! Rust 10k-line parse/viewport benches from #10).
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
-use kestrel_bench::{sample_c, sample_cpp, sample_rust, sample_swift};
+use kestrel_bench::{
+    sample_c, sample_cpp, sample_python, sample_rust, sample_swift, sample_tsx, sample_typescript,
+};
 use kestrel_syntax::{Language, LanguageRegistry, Parser};
 
 const LINES: usize = 5_000;
@@ -39,6 +41,9 @@ fn syntax_highlight_benches(c: &mut Criterion) {
     bench_language(c, Language::Swift, &sample_swift(LINES));
     bench_language(c, Language::C, &sample_c(LINES));
     bench_language(c, Language::Cpp, &sample_cpp(LINES));
+    bench_language(c, Language::Python, &sample_python(LINES));
+    bench_language(c, Language::TypeScript, &sample_typescript(LINES));
+    bench_language(c, Language::Tsx, &sample_tsx(LINES));
 }
 
 criterion_group!(benches, syntax_highlight_benches);

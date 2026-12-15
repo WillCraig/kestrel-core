@@ -20,6 +20,9 @@ const CASES: &[(&str, Language)] = &[
     ("swift", Language::Swift),
     ("c", Language::C),
     ("cpp", Language::Cpp),
+    ("python", Language::Python),
+    ("typescript", Language::TypeScript),
+    ("tsx", Language::Tsx),
 ];
 
 fn fixture_dir() -> std::path::PathBuf {

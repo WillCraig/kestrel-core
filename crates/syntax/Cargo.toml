@@ -21,6 +21,12 @@ tree-sitter-rust = "0.24"
 tree-sitter-swift = "0.7"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
+# MIT grammar crates (issue #34), checked against crates.io 2026-12-15:
+# tree-sitter-python 0.25 (MIT, ABI 15) and tree-sitter-typescript 0.23
+# (MIT, ABI 14; ships both the TypeScript and TSX grammars). Same
+# tree-sitter-language ^0.1 dependency as the other grammars.
+tree-sitter-python = "0.25"
+tree-sitter-typescript = "0.23"
 # MIT OR Apache-2.0: tree-sitter 0.25's QueryMatches iterator trait.
 streaming-iterator = "0.1"
 

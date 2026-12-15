@@ -323,25 +323,6 @@ max_ns_per_iter = 5_000_000 # measured ~0.41ms
 name = "git/rediff_window_100k_lines_1_edit"
 max_ns_per_iter = 1_000_000 # measured ~0.75us
 
-# Per-language parse+highlight of a 5k-line file (issues #33/#34/#37),
-# measured with criterion --quick on a cloud VM (2026-12-15); budgets
-# are ~4x measured. See benches/syntax_highlight.rs.
-[[bench]]
-name = "syntax/rust/parse_highlight_5k_lines"
-max_ns_per_iter = 300000000 # measured 73ms
-
-[[bench]]
-name = "syntax/swift/parse_highlight_5k_lines"
-max_ns_per_iter = 400000000 # measured 100ms
-
-[[bench]]
-name = "syntax/c/parse_highlight_5k_lines"
-max_ns_per_iter = 200000000 # measured 46ms
-
-[[bench]]
-name = "syntax/cpp/parse_highlight_5k_lines"
-max_ns_per_iter = 200000000 # measured 49ms
-
 [[bench]]
 name = "vim/word_forward_100k_lines"
 max_ns_per_iter = 10000
@@ -385,3 +366,31 @@ max_ns_per_iter = 800_000_000
 [[bench]]
 name = "find/replace_all_literal_compute_10mb"
 max_ns_per_iter = 1_000_000_000
+
+[[bench]]
+name = "syntax/rust/parse_highlight_5k_lines"
+max_ns_per_iter = 300000000 # measured 73ms
+
+[[bench]]
+name = "syntax/swift/parse_highlight_5k_lines"
+max_ns_per_iter = 400000000 # measured 100ms
+
+[[bench]]
+name = "syntax/c/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 46ms
+
+[[bench]]
+name = "syntax/cpp/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 49ms
+
+[[bench]]
+name = "syntax/python/parse_highlight_5k_lines"
+max_ns_per_iter = 110000000 # measured 27ms
+
+[[bench]]
+name = "syntax/typescript/parse_highlight_5k_lines"
+max_ns_per_iter = 125000000 # measured 30ms
+
+[[bench]]
+name = "syntax/tsx/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 49ms
