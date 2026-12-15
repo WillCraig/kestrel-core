@@ -3150,7 +3150,17 @@ impl VimState {
             }
             'J' => self.do_join(false),
             ':' => {
-                self.pending_ex = Some(String::new());
+                // A typed count becomes the range `.,.+count-1`
+                // (Vim probed: `2:s/...` rewrites the cursor line
+                // and the next one, `2:<CR>` goes to the next line).
+                // Taking the count also stops it leaking into
+                // whatever key follows the ex command.
+                self.register_prefix = None;
+                let prefilled = match self.count.take() {
+                    Some(n) if n > 1 => format!(".,.+{}", n - 1),
+                    _ => String::new(),
+                };
+                self.pending_ex = Some(prefilled);
             }
             '/' => self.begin_search(SearchDirection::Forward),
             '?' => self.begin_search(SearchDirection::Backward),
@@ -6069,6 +6079,39 @@ mod tests {
             s.registers().get(RegisterName::Numbered(1)).unwrap().text,
             "one"
         );
+    }
+
+    #[test]
+    fn typed_count_before_colon_becomes_range() {
+        // The cmdline is prefilled with `.,.+count-1` (#420, probed
+        // in Vim); a count of 1 prefills nothing (cursor line only).
+        let mut s = st("aa\nbb\nbb\nbb");
+        s.feed("2:");
+        assert_eq!(s.pending_ex.as_deref(), Some(".,.+1"));
+        s.feed("<Esc>");
+        s.feed("1:");
+        assert_eq!(s.pending_ex.as_deref(), Some(""));
+        s.feed("<Esc>");
+        // `:s` rewrites the cursor line and the next one only
+        // (line 1 is `aa`, so only line 2's `bb` changes).
+        s.feed("2:s/bb/XX/<CR>");
+        assert_eq!(s.text(), "aa\nXX\nbb\nbb");
+        // (The same prefill drives `:d`/`:normal`/`:g` ranges once
+        // those commands land — #437, still open.)
+        // Bare `2:<CR>` goes to the next line (range's last line).
+        let mut s = st("aa\nbb\ncc");
+        s.feed("2:<CR>");
+        assert_eq!(line_of_char(s.text(), s.cursor()), 1);
+        // The count does not leak into the next key after the ex
+        // command (or after Esc from the cmdline): `j` moves once.
+        let mut s = st("aa\nbb\ncc\ndd");
+        s.feed("2:s/aa/AA/<CR>");
+        let before = line_of_char(s.text(), s.cursor());
+        s.feed("j");
+        assert_eq!(line_of_char(s.text(), s.cursor()), before + 1);
+        let mut s = st("aa\nbb\ncc\ndd");
+        s.feed("2:<Esc>j");
+        assert_eq!(line_of_char(s.text(), s.cursor()), 1);
     }
 
     #[test]
