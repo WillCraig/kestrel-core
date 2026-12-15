@@ -844,27 +844,114 @@ fn canonical_form(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// One component-walked resolution: the lexical spelling (what the
+/// client asked for, component-popped) alongside the real path
+/// (each existing symlink prefix canonicalised as it was walked).
+/// They denote the same file until a `..` pops a symlink component
+/// itself — then the lexical pop lands in the wrong directory and
+/// only the real path names the file the OS would open (issue
+/// #569, the daemon analogue of #511).
+struct WalkedPath {
+    lexical: PathBuf,
+    real: PathBuf,
+    diverged: bool,
+}
+
+impl WalkedPath {
+    /// The path to hand to filesystem operations: the lexical
+    /// spelling whenever it still denotes the walked file (the
+    /// common case, preserving alias prefixes like `/var`), the
+    /// real path once a `..` popped a symlink.
+    fn return_path(&self) -> PathBuf {
+        if self.diverged {
+            self.real.clone()
+        } else {
+            self.lexical.clone()
+        }
+    }
+}
+
+/// Walks `raw`'s components from `start` (a root, or `/` for
+/// absolute paths), tracking lexical and real paths in parallel.
+/// A symlinked *directory* prefix canonicalises the real path (and
+/// arms divergence for a following `..`); a symlinked file prefix
+/// does not — the OS would refuse to traverse through it at all,
+/// and the lexical candidate keeps the pre-existing behaviour for
+/// that corner.
+fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
+    use std::path::Component;
+    let mut walked = WalkedPath {
+        lexical: start.to_path_buf(),
+        real: start.canonicalize().unwrap_or_else(|_| start.to_path_buf()),
+        diverged: false,
+    };
+    let mut last_was_dir_symlink = false;
+    for component in raw.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+                last_was_dir_symlink = false;
+            }
+            Component::ParentDir => {
+                if last_was_dir_symlink {
+                    walked.diverged = true;
+                }
+                last_was_dir_symlink = false;
+                walked.lexical.pop();
+                walked.real.pop();
+            }
+            Component::Normal(name) => {
+                walked.lexical.push(name);
+                walked.real.push(name);
+                last_was_dir_symlink = false;
+                if let Ok(md) = std::fs::symlink_metadata(&walked.real) {
+                    if md.file_type().is_symlink() {
+                        if let Ok(canonical) = walked.real.canonicalize() {
+                            if canonical.is_dir() {
+                                walked.real = canonical;
+                                last_was_dir_symlink = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walked
+}
+
 /// Resolves `raw_path` against canonical `roots` (see
 /// [`DaemonFs::resolve`]).
 ///
 /// Containment is decided on the canonical form, but the *lexical*
-/// candidate is returned: canonicalising first would rewrite alias
-/// prefixes (macOS `/var` → `/private/var`) in every path the daemon
-/// hands back (listing entries, watch events), and those paths must
-/// round-trip through the client's own lexical root check.
+/// candidate is returned whenever it still denotes the same file:
+/// canonicalising first would rewrite alias prefixes (macOS
+/// `/var` → `/private/var`) in every path the daemon hands back
+/// (listing entries, watch events), and those paths must
+/// round-trip through the client's own lexical root check. The
+/// exception is a `..` that pops a symlink component (issue
+/// #569): there the real walked path is returned, because the
+/// lexical spelling would open a different file than the OS
+/// resolves the client's path to.
 fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> {
     if raw_path.is_empty() {
         return Err((ErrorCode::InvalidInput, "path is empty".to_string()));
     }
     let raw = Path::new(raw_path);
     let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut lexically_inside = false;
     if raw.is_absolute() {
-        candidates.push(normalize_absolute(raw));
+        let walked = walk_components(Path::new("/"), raw);
+        lexically_inside = roots.iter().any(|root| walked.lexical.starts_with(root));
+        candidates.push(walked.return_path());
     } else {
         for root in roots {
-            let normalized = normalize_absolute(&root.join(raw));
-            if normalized.starts_with(root) {
-                candidates.push(normalized);
+            let walked = walk_components(root, raw);
+            if walked.lexical.starts_with(root) {
+                lexically_inside = true;
+            }
+            let candidate = walked.return_path();
+            if candidate.starts_with(root) || walked.lexical.starts_with(root) {
+                candidates.push(candidate);
             }
         }
         if candidates.is_empty() {
@@ -874,9 +961,6 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
             ));
         }
     }
-    let lexically_inside = candidates
-        .iter()
-        .any(|candidate| roots.iter().any(|root| candidate.starts_with(root)));
     let mut fallback: Option<PathBuf> = None;
     for candidate in candidates {
         let inside = canonical_form(&candidate)
@@ -1484,8 +1568,14 @@ impl<L: RemoteLink> RemoteFs<L> {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Lexically resolves a caller path to the wire path string,
-    /// enforcing the root confinement the trait promises.
+    /// Lexically checks a caller path against the root confinement
+    /// the trait promises, then sends it to the daemon
+    /// **unnormalised** (issue #569): a `..` after a symlink
+    /// component must reach the daemon intact so it resolves
+    /// against the post-symlink parent, like the OS/LocalFs parity
+    /// fix (#511). Normalising here first would silently retarget
+    /// the path at the lexical parent's file. The daemon re-checks
+    /// containment on the real resolved path regardless.
     fn remote_path(&self, path: &Path) -> Result<String, FsError> {
         if path.as_os_str().is_empty() {
             return Err(FsError::new(
@@ -1507,7 +1597,7 @@ impl<L: RemoteLink> RemoteFs<L> {
                 "path escapes the remote root",
             ));
         }
-        match normalized.to_str() {
+        match joined.to_str() {
             Some(path) => Ok(path.to_string()),
             None => Err(FsError::new(
                 FsErrorKind::InvalidPath,
@@ -2154,6 +2244,66 @@ mod tests {
         assert_eq!(
             fs.resolve(&format!("{base}/alias/file.txt")).unwrap(),
             root.0.join("alias/file.txt")
+        );
+    }
+
+    /// Regression (issue #569): `..` after a symlink component
+    /// resolves against the post-symlink parent (OS semantics, like
+    /// LocalFs #511), on both the daemon resolve and the client
+    /// wire path. The escaping variant refuses instead of serving
+    /// the lexical decoy file.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dotdot_after_symlink_uses_os_semantics() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        root.write("secret.txt", b"ROOT-SECRET");
+        root.write("sub/secret.txt", b"SUB-SECRET");
+        root.write("outside/keep.txt", b"keep");
+        symlink(root.0.join("outside"), root.0.join("sub/linkout")).unwrap();
+
+        // Daemon resolve: the returned path denotes the OS file.
+        let fs = daemon(&root);
+        let base = root.path_string();
+        let resolved = fs
+            .resolve(&format!("{base}/sub/linkout/../secret.txt"))
+            .unwrap();
+        assert_eq!(std::fs::read(&resolved).unwrap(), b"ROOT-SECRET");
+        assert_eq!(
+            std::fs::read(root.0.join("sub/linkout/../secret.txt")).unwrap(),
+            b"ROOT-SECRET",
+            "daemon resolution matches std::fs on the identical path"
+        );
+
+        // Client read + write through the same spelling: the
+        // unnormalised wire path must land on root/secret.txt and
+        // create root/new.txt (not the sub/ decoys).
+        let remote_fs = remote(&root);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("sub/linkout/../secret.txt"))).unwrap(),
+            b"ROOT-SECRET"
+        );
+        block_on(remote_fs.write_atomic(Path::new("sub/linkout/../new.txt"), b"new")).unwrap();
+        assert_eq!(std::fs::read(root.0.join("new.txt")).unwrap(), b"new");
+        assert!(!root.0.join("sub/new.txt").exists());
+
+        // Escape variant: escapelink points at a directory outside
+        // the roots, so the real target of
+        // `sub/escapelink/../secret.txt` (the holder dir's
+        // secret.txt) is outside — refuse rather than serving the
+        // lexical sub/secret.txt decoy.
+        let holder = TempRoot::new();
+        holder.write("inner/secret.txt", b"HOLDER-SECRET");
+        symlink(holder.0.join("inner"), root.0.join("sub/escapelink")).unwrap();
+        let (code, _) = fs
+            .resolve(&format!("{base}/sub/escapelink/../secret.txt"))
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::Forbidden);
+        assert!(block_on(remote_fs.read(Path::new("sub/escapelink/../secret.txt"))).is_err());
+        // The decoy was never served or touched.
+        assert_eq!(
+            std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
+            b"SUB-SECRET"
         );
     }
 
