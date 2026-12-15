@@ -189,9 +189,13 @@ pub fn selection_range(
     match kind {
         VisualKind::Char => {
             let (lo, hi) = (anchor.min(head), anchor.max(head));
+            // Clamp to the text length: on an empty buffer (or the
+            // trailing empty line) `hi + 1` would exceed it, handing
+            // consumers an out-of-bounds range.
+            let end = (hi + 1).min(chars.len());
             VisualSelection {
                 kind,
-                ranges: vec![lo..hi + 1],
+                ranges: vec![lo..end],
                 block_left: col_of(&chars, lo),
                 block_right: col_of(&chars, hi),
                 to_eol: false,
@@ -492,6 +496,34 @@ mod tests {
         let out = apply_visual_operator(text, &sel, Operator::Delete, 4);
         assert_eq!(out.text, "three");
         assert_eq!(out.content.unwrap().kind, RegisterKind::Linewise);
+    }
+
+    #[test]
+    fn char_selection_on_empty_buffer_is_empty_range() {
+        // Regression (#251): the char range was `0..1` on an empty
+        // buffer, which panicked downstream (`do_visual_put` slicing
+        // `chars[0..1]`) and handed an out-of-bounds range to the
+        // editor layer via `visual_selections()`.
+        let sel = selection_range("", 0, 0, VisualKind::Char, false);
+        assert_eq!(sel.ranges, vec![0..0]);
+        assert_eq!(sel.content("").text, "");
+        let out = apply_visual_operator("", &sel, Operator::Delete, 4);
+        assert_eq!(out.text, "");
+    }
+
+    #[test]
+    fn char_selection_on_trailing_empty_line_clamps_to_len() {
+        // Regression (#251): the virtual empty line after a trailing
+        // newline sits at offset `len`; its char range clamped to
+        // `len..len` instead of `len..len + 1`.
+        let sel = selection_range("abc\n", 4, 4, VisualKind::Char, false);
+        assert_eq!(sel.ranges, vec![4..4]);
+        let out = apply_visual_operator("abc\n", &sel, Operator::Delete, 4);
+        assert_eq!(out.text, "abc\n");
+        // A selection spanning into the trailing empty line also
+        // stops at `len`.
+        let sel = selection_range("abc\n", 0, 4, VisualKind::Char, false);
+        assert_eq!(sel.ranges, vec![0..4]);
     }
 
     #[test]

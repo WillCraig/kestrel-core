@@ -368,6 +368,51 @@ pub(crate) fn replace_ranges(
     Ok(execute(buffer, before, planned))
 }
 
+/// Replaces one char `range` with `text` as a single-edit transaction
+/// carrying explicit before/after selection sets (issue #205).
+///
+/// This is the bridge primitive for engines that own their own text
+/// model (the Vim replay engine): the caller computes the minimal
+/// diff against the buffer and the selections the new state needs,
+/// and undoing the edit restores both the old text and `before` —
+/// unlike staging the range as a selection and typing over it, which
+/// would record the staged selection as the undo restore point.
+///
+/// Reversed or out-of-bounds ranges are rejected without touching
+/// the buffer. An empty range with empty text is a no-op transaction.
+pub fn replace_range(
+    buffer: &mut Buffer,
+    range: Range<usize>,
+    text: &str,
+    before: &SelectionSet,
+    after: SelectionSet,
+) -> Result<EditOutcome, EditError> {
+    if range.start > range.end {
+        return Err(EditError::SelectionOutOfBounds {
+            offset: range.start,
+            len_chars: buffer.len_chars(),
+        });
+    }
+    // execute pairs each planned edit with one before-selection, so
+    // hand it a synthetic selection for this single range (the find
+    // replace_next pattern), then restore the caller's full before
+    // set on the transaction: undo must bring back every pre-edit
+    // selection (e.g. a block-visual multi-cursor), not one cursor.
+    let mut outcome = replace_ranges(
+        buffer,
+        std::slice::from_ref(&range),
+        &[text.to_owned()],
+        vec![Selection {
+            anchor: range.start,
+            head: range.end,
+        }],
+    )?;
+    outcome.transaction.before = before.clone();
+    outcome.transaction.after = after.clone();
+    outcome.selections = after;
+    Ok(outcome)
+}
+
 fn prepare(buffer: &Buffer, selections: &SelectionSet) -> Result<Vec<Selection>, EditError> {
     let normalized = normalize(selections);
     validate(buffer, &normalized)?;

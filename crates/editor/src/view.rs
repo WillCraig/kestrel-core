@@ -375,6 +375,42 @@ impl Editor {
         }
     }
 
+    /// Replaces the char `range` with `text` as one transaction and
+    /// installs `selections_after` (issue #205).
+    ///
+    /// The bridge entry point for engines that own their own text
+    /// model (the Vim replay engine in `kestrel-vim`): the caller
+    /// diffs its text against the buffer and replaces the changed
+    /// region in a single undo step whose restore selections are the
+    /// ones in effect now — no staged selection is recorded. With
+    /// `groupable_typing`, consecutive single-char insertions group
+    /// into one undo step like typed input (insert-mode typing fed
+    /// key by key); otherwise the edit is standalone (one feed = one
+    /// undo step, e.g. an operator, dot-repeat or macro playback).
+    ///
+    /// # Errors
+    ///
+    /// [`EditError`] when `range` is reversed or past the buffer end;
+    /// on error nothing changes.
+    pub fn apply_replace_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        selections_after: SelectionSet,
+        groupable_typing: bool,
+    ) -> Result<HandleOutcome, EditError> {
+        let len = self.buffer.len_chars();
+        let span = (range.start.min(len), range.end.min(len));
+        let owned = text.to_owned();
+        self.apply_edit(
+            move |buf, sels| {
+                edit::replace_range(buf, range.clone(), &owned, sels, selections_after.clone())
+            },
+            groupable_typing,
+            span,
+        )
+    }
+
     fn apply_edit<F>(
         &mut self,
         op: F,
@@ -974,6 +1010,70 @@ mod tests {
         editor.set_indent_language(Some(Language::Python));
         editor.handle(EditorCommand::InsertNewline).unwrap();
         assert_eq!(editor.buffer().text(), "def main():\n    ");
+    }
+
+    #[test]
+    fn apply_replace_range_is_one_transaction_restoring_selections() {
+        let mut editor = Editor::from_text("hello world");
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(0));
+        let outcome = editor
+            .apply_replace_range(0..6, "bye ", after, false)
+            .unwrap();
+        assert!(outcome.buffer_changed);
+        assert_eq!(editor.buffer().text(), "bye world");
+        editor.flush_undo_group();
+        assert_eq!(editor.undo_tree().transaction_count(), 1);
+        // Undo restores the pre-edit cursor (0), not a staged range.
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "hello world");
+        assert_eq!(cursors(&editor), vec![0]);
+
+        // Out-of-bounds and reversed ranges change nothing.
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(0));
+        assert!(editor
+            .apply_replace_range(50..60, "x", set.clone(), false)
+            .is_err());
+        let reversed = std::ops::Range { start: 3, end: 1 };
+        assert!(editor
+            .apply_replace_range(reversed, "x", set, false)
+            .is_err());
+        assert_eq!(editor.buffer().text(), "hello world");
+    }
+
+    #[test]
+    fn apply_replace_range_with_multi_selection_restores_all_cursors() {
+        // Regression (#265): a multi-selection editor (block visual)
+        // used to trip execute's before/planned pairing assert.
+        let mut editor = Editor::from_text("aaaa\nbbbb");
+        let mut before = SelectionSet::default();
+        before.add(Selection::cursor(0));
+        before.add(Selection::cursor(5));
+        editor
+            .handle(EditorCommand::SetSelections(before.clone()))
+            .unwrap();
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(1));
+        let outcome = editor.apply_replace_range(0..1, "X", after, false).unwrap();
+        assert!(outcome.buffer_changed);
+        assert_eq!(editor.buffer().text(), "Xaaa\nbbbb");
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "aaaa\nbbbb");
+        assert_eq!(editor.selections(), &before);
+    }
+
+    #[test]
+    fn apply_replace_range_groupable_typing_groups() {
+        let mut editor = Editor::from_text("");
+        for (i, ch) in ["a", "b", "c"].iter().enumerate() {
+            let mut after = SelectionSet::default();
+            after.add(Selection::cursor(i + 1));
+            editor.apply_replace_range(i..i, ch, after, true).unwrap();
+        }
+        assert_eq!(editor.buffer().text(), "abc");
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "");
     }
 
     #[test]

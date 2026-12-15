@@ -37,7 +37,11 @@
 //! `.git` ancestor; failing that, the starting directory itself
 //! (single-file mode). The existence probe is injected so the same
 //! walk works against the local filesystem today and the remote
-//! host's filesystem later.
+//! host's filesystem later. Definitions may also carry a strong
+//! marker tier ([`ServerDefinition::strong_root_markers`], Java's
+//! Gradle `settings` files) that is searched over the whole chain
+//! first, so a far strong marker beats a nearer weak one
+//! (issue #256); see [`ServerDefinition::detect_root`].
 //!
 //! Server health is modelled by [`ServerHealthTracker`]: an
 //! intentional exit stops the server, a crash schedules a restart
@@ -68,10 +72,12 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use kestrel_settings::EffectiveLanguageSettings;
 use kestrel_syntax::Language;
+use lsp_types::{ClientCapabilities, ClientInfo, InitializeParams, Uri, WorkspaceFolder};
 use serde_json::{json, Value};
 
 /// Marker checked when no language marker matches: the nearest version
@@ -115,6 +121,22 @@ pub struct ServerDefinition {
     /// File or directory names that mark a workspace root for this
     /// language (searched nearest-first, see [`find_root`]).
     pub root_markers: &'static [&'static str],
+    /// Preferred root markers: searched over the whole ancestor
+    /// chain before [`root_markers`](Self::root_markers), so a strong
+    /// marker far above beats a weak one nearer the file. Gradle is
+    /// the motivating case — a subproject's `build.gradle.kts` must
+    /// not shadow the root `settings.gradle.kts`, because the
+    /// settings file is what defines the build jdtls should import
+    /// (issue #256). Empty for every other language.
+    pub strong_root_markers: &'static [&'static str],
+    /// Relative workspace-storage suffix appended as `-data
+    /// <root>/<suffix>` on the default-command launch path (jdtls
+    /// only, see the Java definition). Empty means the server picks
+    /// its own storage (or needs none). The suffix rides under the
+    /// project root on purpose: it stays inside the daemon's `--root`
+    /// containment boundary and, for jdtls, under the already
+    /// default-ignored `.gradle/` tree (issue #257).
+    pub workspace_data_suffix: &'static str,
     /// JSON text for `initializationOptions`; empty means `null`.
     pub initialization_options_json: &'static str,
     /// Top-level key under which this server's
@@ -178,7 +200,19 @@ impl ServerDefinition {
 
     /// The workspace root for a file under `start_dir`, using this
     /// definition's markers (see [`find_root`]).
+    ///
+    /// The strong tier ([`strong_root_markers`](Self::strong_root_markers))
+    /// is searched over the whole ancestor chain first — the nearest
+    /// ancestor carrying a strong marker wins even when a weak marker
+    /// sits closer to the file — and only when no strong marker
+    /// exists anywhere above `start_dir` does the weak
+    /// [`root_markers`](Self::root_markers) walk (with its `.git` and
+    /// start-directory fallbacks) run. Languages with an empty strong
+    /// tier behave exactly as [`find_root`] alone.
     pub fn detect_root(&self, start_dir: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+        if let Some(root) = nearest_with_marker(start_dir, self.strong_root_markers, exists) {
+            return root;
+        }
         find_root(start_dir, self.root_markers, exists)
     }
 
@@ -303,6 +337,21 @@ impl ServerDefinition {
                 if let Some(e) = effective {
                     args.extend(e.lsp_args.iter().cloned());
                 }
+                // Deterministic workspace storage (jdtls `-data`):
+                // default path only, only with a known root, and
+                // never duplicate a user-supplied `-data` (issue
+                // #257). Configured commands returned above keep
+                // their owner's verbatim arguments.
+                if !self.workspace_data_suffix.is_empty() && !args.iter().any(|a| a == "-data") {
+                    if let Some(root) = root {
+                        args.push("-data".to_string());
+                        args.push(
+                            root.join(self.workspace_data_suffix)
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
+                }
                 (command, args)
             }
         };
@@ -340,6 +389,93 @@ pub struct LaunchPlan {
     pub configuration: Value,
     /// LSP `languageId`s this server accepts.
     pub language_ids: Vec<String>,
+}
+
+impl LaunchPlan {
+    /// Builds the `initialize` request parameters for this plan:
+    /// `rootUri` and `workspaceFolders` from [`root_path`](#structfield.root_path)
+    /// (as a `file://` URI), [`initialization_options`](#structfield.initialization_options)
+    /// forwarded when non-null, and Kestrel client info. A missing
+    /// root yields single-file mode (both root fields empty), and a
+    /// root that cannot form a URI is dropped rather than sent
+    /// malformed.
+    ///
+    /// This is the plan-aware counterpart of
+    /// [`crate::client::initialize_params`], which knows nothing
+    /// about registry plans: without it, a plan's root and
+    /// initialization options silently never reach the server
+    /// (issue #257). Callers supply the client capabilities
+    /// (usually [`crate::default_client_capabilities`]).
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// use kestrel_lsp::registry::ServerRegistry;
+    /// use kestrel_lsp::default_client_capabilities;
+    /// use kestrel_syntax::Language;
+    ///
+    /// let registry = ServerRegistry::builtin();
+    /// let plan = registry
+    ///     .for_language(Language::Java)
+    ///     .unwrap()
+    ///     .build_launch(None, Some(Path::new("/ws/advent-of-code")))
+    ///     .unwrap();
+    /// let params = plan.initialize_params(default_client_capabilities());
+    /// assert_eq!(
+    ///     params.root_uri.as_ref().map(|u| u.as_str()),
+    ///     Some("file:///ws/advent-of-code")
+    /// );
+    /// assert_eq!(params.workspace_folders.as_ref().unwrap().len(), 1);
+    /// assert!(params.initialization_options.is_none());
+    /// ```
+    // rootUri is deprecated by the LSP spec in favour of
+    // workspaceFolders, but older servers (and jdtls's fallback
+    // path) still read it; sending both is harmless and maximally
+    // compatible, so the deprecation is allowed here deliberately.
+    #[allow(deprecated)]
+    pub fn initialize_params(&self, capabilities: ClientCapabilities) -> InitializeParams {
+        let (root_uri, workspace_folders) = match &self.root_path {
+            Some(root) => {
+                let uri = Uri::from_str(&crate::remote::path_to_file_uri(&root.to_string_lossy()));
+                match uri {
+                    Ok(uri) => {
+                        let name = root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "workspace".to_string());
+                        let folder = WorkspaceFolder {
+                            uri: uri.clone(),
+                            name,
+                        };
+                        (Some(uri), Some(vec![folder]))
+                    }
+                    Err(_) => (None, None),
+                }
+            }
+            None => (None, None),
+        };
+        InitializeParams {
+            process_id: None,
+            root_uri,
+            initialization_options: if self.initialization_options.is_null() {
+                None
+            } else {
+                Some(self.initialization_options.clone())
+            },
+            capabilities,
+            trace: None,
+            workspace_folders,
+            client_info: Some(ClientInfo {
+                name: "kestrel".to_string(),
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            }),
+            locale: None,
+            work_done_progress_params: lsp_types::WorkDoneProgressParams {
+                work_done_token: None,
+            },
+            ..Default::default()
+        }
+    }
 }
 
 /// Deep-merges `overlay` onto `base`: two objects merge key by key
@@ -427,6 +563,8 @@ impl ServerRegistry {
                     command_candidates: &["sourcekit-lsp"],
                     default_args: &[],
                     root_markers: &["Package.swift"],
+                    strong_root_markers: &[],
+                    workspace_data_suffix: "",
                     initialization_options_json: "",
                     configuration_section: "sourcekit-lsp",
                     default_configuration_json: "",
@@ -441,6 +579,8 @@ impl ServerRegistry {
                     command_candidates: &[],
                     default_args: &[],
                     root_markers: &[],
+                    strong_root_markers: &[],
+                    workspace_data_suffix: "",
                     initialization_options_json: "",
                     configuration_section: "blood",
                     default_configuration_json: "",
@@ -453,6 +593,8 @@ impl ServerRegistry {
                     command_candidates: &["rust-analyzer"],
                     default_args: &[],
                     root_markers: &["Cargo.toml", "rust-toolchain.toml", "rust-toolchain"],
+                    strong_root_markers: &[],
+                    workspace_data_suffix: "",
                     initialization_options_json: "",
                     configuration_section: "rust-analyzer",
                     default_configuration_json: "",
@@ -465,6 +607,8 @@ impl ServerRegistry {
                     command_candidates: &["clangd"],
                     default_args: &[],
                     root_markers: CLANGD_ROOT_MARKERS,
+                    strong_root_markers: &[],
+                    workspace_data_suffix: "",
                     initialization_options_json: r#"{"clangdFileStatus":true}"#,
                     configuration_section: "clangd",
                     default_configuration_json: "",
@@ -477,6 +621,8 @@ impl ServerRegistry {
                     command_candidates: &["clangd"],
                     default_args: &[],
                     root_markers: CLANGD_ROOT_MARKERS,
+                    strong_root_markers: &[],
+                    workspace_data_suffix: "",
                     initialization_options_json: r#"{"clangdFileStatus":true}"#,
                     configuration_section: "clangd",
                     default_configuration_json: "",
@@ -494,6 +640,8 @@ impl ServerRegistry {
                         "setup.py",
                         "Pipfile",
                     ],
+                    strong_root_markers: &[],
+                    workspace_data_suffix: "",
                     initialization_options_json: "",
                     configuration_section: "pyright",
                     default_configuration_json: "",
@@ -506,6 +654,8 @@ impl ServerRegistry {
                     command_candidates: &["typescript-language-server"],
                     default_args: &["--stdio"],
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
+                    strong_root_markers: &[],
+                    workspace_data_suffix: "",
                     initialization_options_json: "",
                     configuration_section: "typescript",
                     default_configuration_json: "",
@@ -521,6 +671,8 @@ impl ServerRegistry {
                     command_candidates: &["typescript-language-server"],
                     default_args: &["--stdio"],
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
+                    strong_root_markers: &[],
+                    workspace_data_suffix: "",
                     initialization_options_json: "",
                     configuration_section: "typescript",
                     default_configuration_json: "",
@@ -530,8 +682,13 @@ impl ServerRegistry {
                 // `jdtls` launcher script is the conventional entry
                 // point; projects that manage the server differently
                 // override `lsp.command` in settings. Root markers are
-                // the Gradle build files plus `pom.xml` for Maven
-                // layouts (issues #103/#196). `initializationOptions`
+                // tiered (issue #256): the Gradle `settings` files are
+                // strong markers searched over the whole ancestor
+                // chain first, so a subproject `build.gradle.kts`
+                // never shadows the settings root that defines the
+                // build; the build files, `pom.xml` (Maven layouts,
+                // issues #103/#196) and `gradlew` are the weak tier.
+                // `initializationOptions`
                 // stays empty (jdtls needs none for a standard
                 // launcher); the defaults below ride
                 // `workspace/configuration` instead — notably
@@ -545,14 +702,16 @@ impl ServerRegistry {
                     language_ids: &["java"],
                     command_candidates: &["jdtls"],
                     default_args: &[],
-                    root_markers: &[
-                        "build.gradle",
-                        "build.gradle.kts",
-                        "settings.gradle",
-                        "settings.gradle.kts",
-                        "pom.xml",
-                        "gradlew",
-                    ],
+                    root_markers: &["build.gradle", "build.gradle.kts", "pom.xml", "gradlew"],
+                    strong_root_markers: &["settings.gradle", "settings.gradle.kts"],
+                    // Explicit Eclipse workspace storage under the
+                    // project's (already default-ignored) .gradle dir:
+                    // deterministic per project instead of whatever a
+                    // distro wrapper derives from the cwd basename
+                    // (issue #257). Appended only on the default
+                    // launch path — a configured command/shell args
+                    // stay verbatim.
+                    workspace_data_suffix: ".gradle/jdtls-workspace",
                     initialization_options_json: "",
                     configuration_section: "java",
                     default_configuration_json: r#"{"format":{"enabled":true},"completion":{"enabled":true},"signatureHelp":{"enabled":true},"configuration":{"updateBuildConfiguration":"automatic"},"saveActions":{"organizeImports":false}}"#,
@@ -929,7 +1088,13 @@ mod tests {
                 &["--stdio"],
             ),
             (Language::Tsx, "typescript-language-server", &["--stdio"]),
-            (Language::Java, "jdtls", &[]),
+            // Java's default launch carries the explicit workspace
+            // storage dir under the known root (issue #257).
+            (
+                Language::Java,
+                "jdtls",
+                &["-data", "/ws/.gradle/jdtls-workspace"],
+            ),
         ];
         for (language, command, args) in cases {
             let definition = registry.for_language(language).unwrap();
@@ -1211,7 +1376,13 @@ mod tests {
         assert!(java.root_markers.contains(&"pom.xml"));
         assert!(java.root_markers.contains(&"build.gradle"));
         assert!(java.root_markers.contains(&"build.gradle.kts"));
-        assert!(java.root_markers.contains(&"settings.gradle"));
+        // Settings files moved to the strong tier (issue #256): they
+        // must no longer be weak markers, or a nearer subproject
+        // build file could still shadow the settings root.
+        assert!(!java.root_markers.contains(&"settings.gradle"));
+        assert!(!java.root_markers.contains(&"settings.gradle.kts"));
+        assert!(java.strong_root_markers.contains(&"settings.gradle"));
+        assert!(java.strong_root_markers.contains(&"settings.gradle.kts"));
         assert!(java.initialization_options().is_null());
 
         // Maven layout: pom.xml at the repo root, source deep below.
@@ -1270,6 +1441,190 @@ mod tests {
         let config = java.configuration(&json!({ "java": { "format": null } }));
         assert!(config["java"].get("format").is_none(), "{config}");
         assert_eq!(config["java"]["completion"]["enabled"], true);
+    }
+
+    #[test]
+    fn jdtls_data_dir_appended_only_on_default_path_with_root() {
+        // Issue #257: explicit -data storage under <root>/.gradle.
+        let registry = ServerRegistry::builtin();
+        let java = registry.for_language(Language::Java).unwrap();
+        let plan = java.build_launch(None, Some(Path::new("/ws/aoc"))).unwrap();
+        assert_eq!(plan.args, ["-data", "/ws/aoc/.gradle/jdtls-workspace"]);
+
+        // No root known: nothing appended (the launcher's own
+        // default applies).
+        let plan = java.build_launch(None, None).unwrap();
+        assert!(plan.args.is_empty(), "{plan:?}");
+
+        // A configured command keeps its owner's verbatim arguments —
+        // no -data injection.
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "java".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: None,
+                    command: Some("/opt/jdtls/bin/jdtls".to_string()),
+                    args: Some(vec![
+                        "-configuration".to_string(),
+                        "/opt/jdtls/config".to_string(),
+                    ]),
+                }),
+            },
+        );
+        let plan = java
+            .build_launch(
+                Some(&settings.for_language("java")),
+                Some(Path::new("/ws/aoc")),
+            )
+            .unwrap();
+        assert_eq!(plan.command, "/opt/jdtls/bin/jdtls");
+        assert_eq!(plan.args, ["-configuration", "/opt/jdtls/config"]);
+
+        // Extra args without a configured command append first; a
+        // user-supplied -data is honoured and not duplicated.
+        let mut settings = kestrel_settings::Settings::default();
+        settings.languages.insert(
+            "java".to_string(),
+            kestrel_settings::LanguageOverride {
+                tab_width: None,
+                formatter: None,
+                lsp: Some(kestrel_settings::LspOverride {
+                    enabled: None,
+                    command: None,
+                    args: Some(vec!["-data".to_string(), "/custom/data".to_string()]),
+                }),
+            },
+        );
+        let plan = java
+            .build_launch(
+                Some(&settings.for_language("java")),
+                Some(Path::new("/ws/aoc")),
+            )
+            .unwrap();
+        assert_eq!(plan.args, ["-data", "/custom/data"]);
+
+        // Other servers are unaffected (no suffix configured).
+        let rust = registry.for_language(Language::Rust).unwrap();
+        let plan = rust.build_launch(None, Some(Path::new("/ws"))).unwrap();
+        assert!(plan.args.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    #[allow(deprecated)] // asserts the rootUri field is populated (see initialize_params)
+    fn launch_plan_initialize_params_carry_root_and_options() {
+        // Issue #257: plan root + initializationOptions reach the
+        // wire through LaunchPlan::initialize_params.
+        let registry = ServerRegistry::builtin();
+        let java = registry.for_language(Language::Java).unwrap();
+        let plan = java
+            .build_launch(None, Some(Path::new("/ws/advent-of-code")))
+            .unwrap();
+        let params = plan.initialize_params(crate::default_client_capabilities());
+        assert_eq!(
+            params.root_uri.as_ref().map(|u| u.as_str()),
+            Some("file:///ws/advent-of-code")
+        );
+        let folders = params.workspace_folders.clone().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].uri.as_str(), "file:///ws/advent-of-code");
+        assert_eq!(folders[0].name, "advent-of-code");
+        // jdtls takes no initializationOptions: omitted, not null.
+        assert!(params.initialization_options.is_none());
+
+        // clangd's options are forwarded verbatim.
+        let clangd = registry.for_language(Language::Cpp).unwrap();
+        let plan = clangd.build_launch(None, Some(Path::new("/ws"))).unwrap();
+        let params = plan.initialize_params(crate::default_client_capabilities());
+        assert_eq!(
+            params.initialization_options,
+            Some(json!({ "clangdFileStatus": true }))
+        );
+
+        // Single-file mode: no root fields at all.
+        let plan = java.build_launch(None, None).unwrap();
+        let params = plan.initialize_params(crate::default_client_capabilities());
+        assert!(params.root_uri.is_none());
+        assert!(params.workspace_folders.is_none());
+    }
+
+    #[test]
+    fn gradle_settings_root_beats_nearer_subproject_build_file() {
+        // Issue #256: multi-module Gradle layout — the settings file
+        // at the repo root defines the build, so a subproject's
+        // nearer build file must not become the jdtls workspace root.
+        let registry = ServerRegistry::builtin();
+        let java = registry.for_language(Language::Java).unwrap();
+        let exists = exists_from(&["/ws/settings.gradle.kts", "/ws/sub/build.gradle.kts"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/sub/src/main/java/aoc/day01"), &exists),
+            PathBuf::from("/ws")
+        );
+        // The Groovy-DSL settings spelling is strong too.
+        let exists = exists_from(&["/ws/settings.gradle", "/ws/sub/build.gradle"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/sub/src/main/java/aoc/day01"), &exists),
+            PathBuf::from("/ws")
+        );
+        // End to end through launch_for_path: the plan roots at /ws.
+        let settings = kestrel_settings::Settings::default();
+        let exists = exists_from(&["/ws/settings.gradle.kts", "/ws/sub/build.gradle.kts"]);
+        let plan = registry
+            .launch_for_path(
+                Path::new("/ws/sub/src/main/java/aoc/day01/Day01.java"),
+                &settings,
+                &exists,
+            )
+            .unwrap();
+        assert_eq!(plan.root_path.as_deref(), Some(Path::new("/ws")));
+    }
+
+    #[test]
+    fn gradle_nearest_settings_wins_and_weak_tier_still_applies() {
+        let registry = ServerRegistry::builtin();
+        let java = registry.for_language(Language::Java).unwrap();
+        // Nested independent builds: the nearest settings file above
+        // the file is its root, not the outermost one.
+        let exists = exists_from(&[
+            "/ws/settings.gradle.kts",
+            "/ws/inner/settings.gradle.kts",
+            "/ws/inner/build.gradle.kts",
+        ]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/inner/src/main/java/aoc"), &exists),
+            PathBuf::from("/ws/inner")
+        );
+        // No settings file anywhere: the weak tier behaves as before
+        // (nearest build file wins for a single-module project).
+        let exists = exists_from(&["/ws/build.gradle.kts"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            PathBuf::from("/ws")
+        );
+        // gradlew alone still roots the project.
+        let exists = exists_from(&["/ws/gradlew"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            PathBuf::from("/ws")
+        );
+        // A strong marker beats even a nearer .git ancestor: the
+        // settings search runs before the .git fallback entirely.
+        let exists = exists_from(&["/ws/settings.gradle.kts", "/ws/sub/.git"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/sub/src"), &exists),
+            PathBuf::from("/ws")
+        );
+        // Languages without a strong tier are unaffected: Rust still
+        // takes the nearest Cargo.toml.
+        let rust = registry.for_language(Language::Rust).unwrap();
+        assert!(rust.strong_root_markers.is_empty());
+        let exists = exists_from(&["/ws/Cargo.toml", "/ws/crate/Cargo.toml"]);
+        assert_eq!(
+            rust.detect_root(Path::new("/ws/crate/src"), &exists),
+            PathBuf::from("/ws/crate")
+        );
     }
 
     #[test]

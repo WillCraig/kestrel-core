@@ -93,7 +93,7 @@
 //! ```
 
 use std::ffi::{c_char, c_void, CString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use kestrel_git::commit::{CommitOptions, Identity};
@@ -1213,8 +1213,45 @@ pub unsafe extern "C" fn kestrel_git_file_history(
     })
 }
 
+/// Validates a caller-supplied repository-relative path for
+/// [`kestrel_git_diff_file`], mirroring the engine's component rules
+/// (`rel_path_bytes` in kestrel-git stage): no absolute paths, no
+/// `..`, not empty, never into `.git/`. The diff export reads the
+/// worktree file by joining this path onto the workdir, so anything
+/// the engine would reject must be rejected here first.
+fn validate_diff_path(path: &str) -> Result<(), String> {
+    let mut parts = 0usize;
+    let mut first_is_git = false;
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(os) => {
+                if parts == 0 {
+                    first_is_git = os == ".git";
+                }
+                parts += 1;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!("{path} contains `..`"));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("{path} is absolute"));
+            }
+        }
+    }
+    if parts == 0 {
+        return Err(format!("{path} is empty"));
+    }
+    if first_is_git {
+        return Err(format!("{path} points into `.git/`"));
+    }
+    Ok(())
+}
+
 /// Writes the diff JSON for one repository-relative `path` to `out`
-/// (see the module docs for the shape).
+/// (see the module docs for the shape). Paths that are absolute,
+/// contain `..`, are empty, or point into `.git/` are rejected with
+/// [`KestrelStatus::InvalidPath`] before anything is read.
 ///
 /// With `staged` non-zero the diff is HEAD → index. Otherwise it is
 /// index → worktree, where the new side is `live_text` when non-null
@@ -1258,6 +1295,10 @@ pub unsafe extern "C" fn kestrel_git_diff_file(
                 KestrelStatus::InvalidUtf8
             };
         };
+        if let Err(message) = validate_diff_path(&path) {
+            state.last_error = format!("invalid path: {message}");
+            return KestrelStatus::InvalidPath;
+        }
         let rel = Path::new(&path);
         let staged_flag = staged != 0;
         let (old_text, new_text) = if staged_flag {
@@ -2321,6 +2362,81 @@ mod tests {
             assert_eq!(kestrel_git_close(git), KestrelStatus::Ok);
             assert_eq!(kestrel_git_close(std::ptr::null_mut()), KestrelStatus::Ok);
         }
+    }
+
+    #[test]
+    fn diff_file_rejects_paths_outside_the_repo() {
+        let Some(fx) = Fixture::new() else {
+            return;
+        };
+        fx.write("tracked.txt", "one\n");
+        fx.git_ok(&["add", "tracked.txt"]);
+        fx.git_ok(&["commit", "-m", "init"]);
+        // A secret target outside the worktree, reachable both
+        // absolutely and via `..` from the repo root.
+        let secret_name = format!(
+            "kestrel-diff-secret-{}-{}.txt",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let secret = fx.dir.parent().unwrap().join(&secret_name);
+        fs::write(&secret, "SECRET\n").unwrap();
+        let git = open_fixture(&fx);
+        let mut out = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        let attempts: Vec<(String, u32)> = vec![
+            (secret.to_string_lossy().into_owned(), 0),
+            (format!("../{secret_name}"), 0),
+            (format!("../{secret_name}"), 1),
+            (".git/config".to_string(), 0),
+            (String::new(), 0),
+            (".".to_string(), 0),
+        ];
+        for (raw, staged) in &attempts {
+            let path = std::ffi::CString::new(raw.as_str()).unwrap();
+            assert_eq!(
+                unsafe {
+                    kestrel_git_diff_file(
+                        git,
+                        path.as_ptr(),
+                        *staged,
+                        std::ptr::null(),
+                        0,
+                        &mut out,
+                    )
+                },
+                KestrelStatus::InvalidPath,
+                "path {raw:?} staged={staged}"
+            );
+            assert!(
+                out.ptr.is_null() && out.len == 0,
+                "out zeroed on error for {raw:?}"
+            );
+            out = KestrelString {
+                ptr: b"stale!".as_ptr().cast(),
+                len: 99,
+            };
+        }
+        let mut error = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_git_last_error(git, &mut error) },
+            KestrelStatus::Ok
+        );
+        assert!(
+            unsafe { take_string(&error) }.contains("invalid path"),
+            "sticky error describes the rejection"
+        );
+        // A normal in-repo path still diffs.
+        let path = std::ffi::CString::new("tracked.txt").unwrap();
+        assert_eq!(
+            unsafe { kestrel_git_diff_file(git, path.as_ptr(), 0, std::ptr::null(), 0, &mut out) },
+            KestrelStatus::Ok
+        );
+        assert_eq!(json_at(&out)["path"], "tracked.txt");
+        assert_eq!(unsafe { kestrel_git_close(git) }, KestrelStatus::Ok);
+        let _ = fs::remove_file(&secret);
     }
 
     #[test]

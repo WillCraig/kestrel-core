@@ -108,7 +108,8 @@ typedef enum KestrelEventKind {
   /**
    * A diagnostic (`value` = severity: 1 error, 2 warning, 3 info,
    * 4 hint). `line` is zero-based, `column_utf16` a UTF-16 column,
-   * `message` the diagnostic text.
+   * `message` the diagnostic text, `path` the resolved
+   * workspace-relative file (empty when location-less).
    */
   Diagnostic = 1,
   /**
@@ -248,6 +249,27 @@ typedef struct KestrelEditor KestrelEditor;
 typedef struct KestrelGit KestrelGit;
 
 /**
+ * Opaque remote-workspace handle. Created by
+ * [`kestrel_remote_workspace_new`], released by
+ * [`kestrel_remote_workspace_close`]; never construct or inspect one
+ * directly.
+ */
+typedef struct KestrelRemoteWorkspace KestrelRemoteWorkspace;
+
+/**
+ * Opaque task-runner handle. Created by [`kestrel_task_runner_new`],
+ * released by [`kestrel_task_runner_close`]; never construct or
+ * inspect one directly.
+ */
+typedef struct KestrelTaskRunner KestrelTaskRunner;
+
+/**
+ * Opaque Vim handle. Created by [`kestrel_vim_new`], released by
+ * [`kestrel_vim_close`]; never construct or inspect one directly.
+ */
+typedef struct KestrelVim KestrelVim;
+
+/**
  * A core-owned string slice crossing the boundary.
  *
  * `ptr`/`len` describe `len` bytes that are **not** NUL-terminated and may
@@ -272,11 +294,11 @@ typedef struct KestrelString {
 /**
  * One queued event, handed out by [`kestrel_editor_next_event`].
  *
- * Ownership of `message`'s bytes passes to the caller, who must
- * release them exactly once with [`kestrel_string_free`] (an empty
- * message is a freeable no-op). All other fields are plain values.
- * After any error return from `kestrel_editor_next_event` the
- * out-struct holds the zeroed event and owns nothing.
+ * Ownership of `message`'s and `path`'s bytes passes to the caller,
+ * who must release each exactly once with [`kestrel_string_free`]
+ * (an empty string is a freeable no-op). All other fields are plain
+ * values. After any error return from `kestrel_editor_next_event`
+ * the out-struct holds the zeroed event and owns nothing.
  */
 typedef struct KestrelEvent {
   /**
@@ -305,6 +327,14 @@ typedef struct KestrelEvent {
    * [`kestrel_string_free`] exactly once.
    */
   struct KestrelString message;
+  /**
+   * Core-owned workspace-relative file path for located
+   * diagnostics (`/`-separated, resolved by
+   * [`EditorState::push_problems`]); empty for every other kind
+   * and for location-less problems. Release exactly like
+   * `message`. Appended in issue #206 (pre-release ABI).
+   */
+  struct KestrelString path;
 } KestrelEvent;
 
 /**
@@ -357,6 +387,42 @@ typedef int32_t (*KestrelGitSshHostKeyCallback)(void*,
  * thread. `current` / `maximum` are -1 when unknown.
  */
 typedef void (*KestrelGitProgressCallback)(void*, const char*, int64_t, int64_t);
+
+/**
+ * Receives one queued event's JSON bytes synchronously on the
+ * thread calling [`kestrel_remote_feed_frame`], before that call
+ * writes its effects JSON. Bytes are valid only for the call
+ * duration. Must not call back into the same workspace handle.
+ * Polling [`kestrel_remote_next_event`] sees the same events.
+ */
+typedef void (*KestrelRemoteEventCallback)(void*, const uint8_t*, size_t);
+
+/**
+ * Receives one queued event's JSON bytes (one `Value` serialized)
+ * synchronously on the thread calling
+ * [`kestrel_task_runner_feed_frame`], before that call writes its
+ * effects JSON. `event_json`/`event_len` borrow bytes valid only
+ * for the duration of the call (copy what you need). The callback
+ * must not call back into the same runner handle. Polling
+ * [`kestrel_task_runner_next_event`] sees the same events.
+ */
+typedef void (*KestrelTaskEventCallback)(void*, const uint8_t*, size_t);
+
+/**
+ * Clipboard read callback: return non-zero and fill `out` with a
+ * core-owned string (`kestrel_string_clone`) to supply the current
+ * pasteboard text (kind is always charwise on read), or 0 for
+ * "empty/unavailable".
+ */
+typedef int32_t (*KestrelVimClipboardGetCallback)(void*, struct KestrelString*);
+
+/**
+ * Clipboard write callback: receives the register text as a
+ * NUL-terminated string (text containing interior NULs is skipped,
+ * never truncated) plus its kind code (0 charwise, 1 linewise,
+ * 2 blockwise) and block width in chars (0 unless blockwise).
+ */
+typedef void (*KestrelVimClipboardSetCallback)(void*, const char*, int32_t, size_t);
 
 /**
  * Returns the core version as a static NUL-terminated string.
@@ -642,6 +708,65 @@ enum KestrelStatus kestrel_editor_text(const struct KestrelEditor *ed, struct Ke
  * `ed` must be a live handle from `kestrel_editor_open`, or null.
  */
 size_t kestrel_editor_len_utf16(const struct KestrelEditor *ed);
+
+/**
+ * Enables (`enabled != 0`) or disables Vim mode on an editor
+ * (issue #205). Enabling seeds the Vim engine from the editor's
+ * current text + primary cursor; enabling an already-enabled
+ * editor is a no-op (engine state is kept). Disabling drops the
+ * engine; the editor text/selections already reflect every feed.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_vim_enabled(struct KestrelEditor *ed, int32_t enabled);
+
+/**
+ * Whether Vim mode is currently enabled on the editor (1/0); 0 for
+ * a null handle or on panic.
+ *
+ * # Safety
+ * `ed` must be a live handle from `kestrel_editor_open`, or null.
+ */
+int32_t kestrel_editor_vim_enabled(const struct KestrelEditor *ed);
+
+/**
+ * Feeds one Vim notation sequence (`"dw"`, `"ciwbye<Esc>"`, `"."`)
+ * through the bridge onto the editor (issue #205): the resulting
+ * text change is applied as one undo transaction per feed
+ * (insert-mode typing fed key by key groups like typed input),
+ * selections follow the Vim cursor/visual segments, and a
+ * [`KestrelEventKind::BufferChanged`] event is queued iff the text
+ * changed. Feeding ends any IME composition (its text stays).
+ *
+ * Engine effects (`:w`, messages, shell commands) are not surfaced
+ * through the event queue yet; the shell reads mode/cursor through
+ * [`kestrel_editor_vim_mode`] and the selection exports.
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] when Vim mode is
+ * disabled, [`KestrelStatus::NullString`] for a null `notation`,
+ * and [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any
+ * error the editor is untouched.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `notation` a
+ * valid NUL-terminated string (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_vim_feed(struct KestrelEditor *ed, const char *notation);
+
+/**
+ * Writes the current Vim mode code (see `kestrel_vim::Mode::as_i32`:
+ * 0 normal, 1 insert, 2 visual, 3 visual-line, 4 visual-block,
+ * 5 select, 6 select-line, 7 select-block, 8 replace) to `out`.
+ * `*out` is zeroed first, so on error it holds 0. Reports
+ * [`KestrelStatus::InvalidArgument`] for a null `out` or when Vim
+ * mode is disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out`
+ * writable for one `i32` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_mode(const struct KestrelEditor *ed, int32_t *out);
 
 /**
  * Opens the repository at `path` (a worktree root or `.git`
@@ -1022,5 +1147,786 @@ enum KestrelStatus kestrel_git_push(struct KestrelGit *git,
  * `transport_out` must be writable for one `u32` (or null, reported).
  */
 enum KestrelStatus kestrel_git_transport_for_url(const char *url, uint32_t *transport_out);
+
+/**
+ * Creates a remote-workspace handle (no requests pending).
+ *
+ * # Safety
+ * No pointer arguments; the returned handle must be released with
+ * [`kestrel_remote_workspace_close`].
+ */
+struct KestrelRemoteWorkspace *kestrel_remote_workspace_new(void);
+
+/**
+ * Frees a remote-workspace handle, dropping pending state and
+ * queued events. Null is a no-op returning `Ok`. (Pending daemon
+ * operations are abandoned; the connection close ends them.)
+ *
+ * # Safety
+ * `ws` must come from [`kestrel_remote_workspace_new`] and must not
+ * be used afterwards.
+ */
+enum KestrelStatus kestrel_remote_workspace_close(struct KestrelRemoteWorkspace *ws);
+
+/**
+ * Writes the handle's last error message (empty after success) to
+ * `out`.
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported), and `out`
+ * writable for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_remote_workspace_last_error(const struct KestrelRemoteWorkspace *ws,
+                                                       struct KestrelString *out);
+
+/**
+ * Registers (or, with a null callback, clears) the synchronous
+ * event callback. `user_data` is caller-owned and must stay valid
+ * while the callback is registered.
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported). `user_data` must
+ * be valid for the callback's duration of use (the core never
+ * dereferences it).
+ */
+enum KestrelStatus kestrel_remote_set_event_callback(struct KestrelRemoteWorkspace *ws,
+                                                     KestrelRemoteEventCallback callback,
+                                                     void *user_data);
+
+/**
+ * Builds the session-opening `Hello` frame. `version` is the
+ * client implementation string (for daemon logs). `capabilities`
+ * is a JSON object (`exec`, `pty`, `lsp`, `fs_read`, `fs_write`,
+ * `fs_watch`, `search`; missing/non-bool fields are false) or null
+ * for this surface's set: exec, lsp, fs_read, fs_write, fs_watch,
+ * search (pty is owned by the terminal surface, not advertised).
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported); string arguments
+ * must be valid NUL-terminated UTF-8 or null (`capabilities`
+ * only); `frame_out` must be writable (or null, reported);
+ * `id_out` must be writable or null.
+ */
+enum KestrelStatus kestrel_remote_hello(struct KestrelRemoteWorkspace *ws,
+                                        const char *version,
+                                        const char *capabilities,
+                                        struct KestrelString *frame_out,
+                                        uint64_t *id_out);
+
+/**
+ * Builds an `FsRead` frame for `path` (daemon-side). `offset` and
+ * `max_bytes` are `-1` for "from start" / "to end", otherwise ≥ 0.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_read(struct KestrelRemoteWorkspace *ws,
+                                          const char *path,
+                                          int64_t offset,
+                                          int64_t max_bytes,
+                                          struct KestrelString *frame_out,
+                                          uint64_t *id_out);
+
+/**
+ * Builds an `FsWrite` frame replacing `path` with `data` (text;
+ * the protocol carries strings). `atomic` (0/1) asks the daemon
+ * for temp-file+rename.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_write(struct KestrelRemoteWorkspace *ws,
+                                           const char *path,
+                                           const char *data,
+                                           int32_t atomic,
+                                           struct KestrelString *frame_out,
+                                           uint64_t *id_out);
+
+/**
+ * Builds an `FsList` frame for directory `path`. `include_hidden`
+ * is 0/1.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_list(struct KestrelRemoteWorkspace *ws,
+                                          const char *path,
+                                          int32_t include_hidden,
+                                          struct KestrelString *frame_out,
+                                          uint64_t *id_out);
+
+/**
+ * Builds an `FsStat` frame for `path` (symlinks not followed).
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_stat(struct KestrelRemoteWorkspace *ws,
+                                          const char *path,
+                                          struct KestrelString *frame_out,
+                                          uint64_t *id_out);
+
+/**
+ * Builds an `FsWatch` subscription frame for `path`; its id is the
+ * subscription id echoed by every `fs_watch` event until cancelled
+ * or the daemon ends it with `exit`/`error`. `recursive` is 0/1.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_watch(struct KestrelRemoteWorkspace *ws,
+                                           const char *path,
+                                           int32_t recursive,
+                                           struct KestrelString *frame_out,
+                                           uint64_t *id_out);
+
+/**
+ * Builds a host-side `Search` frame under `root` for `pattern`.
+ * `regex`/`case_sensitive` are 0/1; `glob` is nullable;
+ * `max_results` is `-1` for unbounded, otherwise ≥ 0. Hits stream
+ * as `search_hit` events until `exit`/`error`.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_search(struct KestrelRemoteWorkspace *ws,
+                                         const char *root,
+                                         const char *pattern,
+                                         int32_t regex,
+                                         int32_t case_sensitive,
+                                         const char *glob,
+                                         int64_t max_results,
+                                         struct KestrelString *frame_out,
+                                         uint64_t *id_out);
+
+/**
+ * Builds a `Cancel` frame targeting `target_id` (a watch, search,
+ * LSP session, or any in-flight op). The cancel carries its own
+ * fresh id (written to `id_out`, answered by an `ack` event); the
+ * target's stream ends with `error` code `cancelled` unless it
+ * already finished.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_cancel(struct KestrelRemoteWorkspace *ws,
+                                         uint64_t target_id,
+                                         struct KestrelString *frame_out,
+                                         uint64_t *id_out);
+
+/**
+ * Builds an `LspSpawn` frame. `args_json` is a JSON array of
+ * strings; `env_json` is a nullable JSON object of string→string;
+ * `cwd` is nullable. The allocated id (written to `id_out`) is the
+ * LSP session id for [`kestrel_remote_lsp_data`] /
+ * [`kestrel_remote_lsp_close`] and the `lsp_data` events. An empty
+ * (or whitespace) `program` is `InvalidArgument`.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_lsp_spawn(struct KestrelRemoteWorkspace *ws,
+                                            const char *program,
+                                            const char *args_json,
+                                            const char *cwd,
+                                            const char *env_json,
+                                            struct KestrelString *frame_out,
+                                            uint64_t *id_out);
+
+/**
+ * Builds an `LspData` frame writing `data` to the server session's
+ * stdin. `session_id` must be a pending LSP session (from
+ * [`kestrel_remote_lsp_spawn`]); unknown ids are `InvalidArgument`.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_lsp_data(struct KestrelRemoteWorkspace *ws,
+                                           uint64_t session_id,
+                                           const char *data,
+                                           struct KestrelString *frame_out);
+
+/**
+ * Builds an `LspClose` frame ending the session. The session
+ * leaves the pending set when its terminal `exit`/`error` frame is
+ * fed back.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_lsp_close(struct KestrelRemoteWorkspace *ws,
+                                            uint64_t session_id,
+                                            struct KestrelString *frame_out);
+
+/**
+ * Feeds exactly one daemon frame (`bytes`/`len` = one
+ * `kestrel-remote-proto` frame, prefix included) and writes the
+ * effects JSON `{"outcome":"consumed"|"ignored","id":…}` to
+ * `effects_out`. Consumed frames queue their typed event (see the
+ * module docs) and update pending state; frames for unknown ids
+ * are `ignored`. Malformed input is `InvalidArgument` with the
+ * handle untouched.
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported); `bytes` must
+ * point to `len` readable bytes; `effects_out` must be writable
+ * (or null, reported — validated before the frame is consumed).
+ */
+enum KestrelStatus kestrel_remote_feed_frame(struct KestrelRemoteWorkspace *ws,
+                                             const uint8_t *bytes,
+                                             size_t len,
+                                             struct KestrelString *effects_out);
+
+/**
+ * Pops the oldest queued event as JSON to `out`. Returns `NoEvent`
+ * (with `out` zeroed) when the queue is drained.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_remote_workspace_last_error`].
+ */
+enum KestrelStatus kestrel_remote_next_event(struct KestrelRemoteWorkspace *ws,
+                                             struct KestrelString *out);
+
+/**
+ * Writes pending-request status JSON to `out`:
+ * `{"pending_count":…,"next_id":…,"watch_ids":[…],
+ * "search_ids":[…],"lsp_ids":[…],"queued_events":…}`
+ * (id arrays sorted ascending).
+ *
+ * # Safety
+ * Same out contract as [`kestrel_remote_workspace_last_error`].
+ */
+enum KestrelStatus kestrel_remote_status(const struct KestrelRemoteWorkspace *ws,
+                                         struct KestrelString *out);
+
+/**
+ * Writes the builtin registry's launch plan for the daemon-side
+ * file at `path` as JSON to `out`: `{server_id, language, command,
+ * args, root_path|null, initialization_options, configuration,
+ * language_ids}`, or JSON `null` when no server serves the path's
+ * extension. `root` (nullable) overrides root detection; null
+ * uses the file's parent directory (see the module docs for why no
+ * marker probe is possible here). Pure defaults: no settings
+ * layer is consulted. `language` is the engine's
+ * `Language::name` spelling (e.g. `Rust`, `C++`, `Swift`).
+ *
+ * # Safety
+ * `path`/`root` must be valid NUL-terminated UTF-8 or null
+ * (`root` only); `out` must be writable (or null, reported).
+ */
+enum KestrelStatus kestrel_lsp_launch_plan(const char *path,
+                                           const char *root,
+                                           struct KestrelString *out);
+
+/**
+ * Settings-aware sibling of [`kestrel_lsp_launch_plan`]: same JSON
+ * shape and `null` semantics, but the per-language effective
+ * settings from the `settings_json` document are honored —
+ * `languages.<language>.lsp.enabled` false yields JSON `null`, and
+ * a configured `command`/`args` replaces the registry defaults
+ * (verbatim; no registry arg surgery). `settings_json` null or
+ * empty/whitespace means defaults, identical to
+ * [`kestrel_lsp_launch_plan`]. Malformed settings JSON reports
+ * [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * # Safety
+ * `path`/`root`/`settings_json` must be valid NUL-terminated UTF-8
+ * or null (`root`/`settings_json` only); `out` must be writable
+ * (or null, reported).
+ */
+enum KestrelStatus kestrel_lsp_launch_plan_with_settings(const char *path,
+                                                         const char *root,
+                                                         const char *settings_json,
+                                                         struct KestrelString *out);
+
+/**
+ * Creates a task runner (no run in flight, nothing run yet).
+ *
+ * # Safety
+ * No pointer arguments; the returned handle must be released with
+ * [`kestrel_task_runner_close`].
+ */
+struct KestrelTaskRunner *kestrel_task_runner_new(void);
+
+/**
+ * Frees a task-runner handle, dropping queued events. Null is a
+ * no-op returning `Ok`.
+ *
+ * # Safety
+ * `runner` must come from [`kestrel_task_runner_new`] and must not
+ * be used afterwards.
+ */
+enum KestrelStatus kestrel_task_runner_close(struct KestrelTaskRunner *runner);
+
+/**
+ * Writes the handle's last error message (empty after success) to
+ * `out`.
+ *
+ * # Safety
+ * `runner` must be a live handle (or null, reported), and `out`
+ * writable for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_task_runner_last_error(const struct KestrelTaskRunner *runner,
+                                                  struct KestrelString *out);
+
+/**
+ * Registers (or, with a null callback, clears) the synchronous
+ * event callback. `user_data` is caller-owned and must stay valid
+ * while the callback is registered.
+ *
+ * # Safety
+ * `runner` must be a live handle (or null, reported). `user_data`
+ * must be valid for the callback's duration of use (the core never
+ * dereferences it).
+ */
+enum KestrelStatus kestrel_task_runner_set_event_callback(struct KestrelTaskRunner *runner,
+                                                          KestrelTaskEventCallback callback,
+                                                          void *user_data);
+
+/**
+ * Starts a task from its spec JSON and writes the daemon `Exec`
+ * frame to `frame_out` (send it verbatim). `id_out`, when non-null,
+ * receives the frame's request id.
+ *
+ * `spec_json` is one `TaskSpec` object (`label`/`command` required;
+ * `args`, `cwd`, `env`, `group` optional) — e.g. one entry of the
+ * [`kestrel_tasks_parse_file`] output. `root` is the workspace root
+ * on the daemon host (relative `cwd` resolves against it); `file`
+ * (nullable) and `line` (`-1` = none, otherwise ≥ 1) feed
+ * `$FILE`/`$LINE` expansion. Starting while a run is in flight, or
+ * with an empty (post-expansion) command, is `InvalidArgument` and
+ * leaves the runner untouched.
+ *
+ * # Safety
+ * `runner` must be a live handle (or null, reported); the string
+ * arguments must be valid NUL-terminated UTF-8 or null (`file`
+ * only); `frame_out` must be writable (or null, reported);
+ * `id_out` must be writable or null.
+ */
+enum KestrelStatus kestrel_task_runner_start_task(struct KestrelTaskRunner *runner,
+                                                  const char *spec_json,
+                                                  const char *root,
+                                                  const char *file,
+                                                  int32_t line,
+                                                  uint64_t now_ms,
+                                                  struct KestrelString *frame_out,
+                                                  uint64_t *id_out);
+
+/**
+ * Re-issues the last started run (the same expanded task) with a
+ * fresh request id, writing its frame to `frame_out`. When nothing
+ * has run yet this is `Ok` with an empty frame and `id_out` (when
+ * given) zeroed. While a run is in flight it is `InvalidArgument`.
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_task_runner_start_task`].
+ */
+enum KestrelStatus kestrel_task_runner_rerun_last(struct KestrelTaskRunner *runner,
+                                                  uint64_t now_ms,
+                                                  struct KestrelString *frame_out,
+                                                  uint64_t *id_out);
+
+/**
+ * Asks the daemon to abort the active run, writing the `Cancel`
+ * frame to `frame_out`. When idle this is `Ok` with an empty frame
+ * and `id_out` (when given) zeroed. The run then finishes when its
+ * stream ends with the cancelled terminal frame (feed it back
+ * through [`kestrel_task_runner_feed_frame`]).
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_task_runner_start_task`].
+ */
+enum KestrelStatus kestrel_task_runner_cancel(struct KestrelTaskRunner *runner,
+                                              struct KestrelString *frame_out,
+                                              uint64_t *id_out);
+
+/**
+ * Feeds exactly one daemon frame (`bytes`/`len` = one
+ * `kestrel-remote-proto` frame, prefix included) to the runner at
+ * monotonic `now_ms`, writing the effects JSON to `effects_out`:
+ * `{"outcome":"consumed"|"ignored"|"next"|"finished",
+ * "summary":{…}|null}`. On `next` (a plan compile step succeeded)
+ * the run step's `Exec` frame is in `frame_out`; otherwise
+ * `frame_out` is empty. Streamed output / problem / finished
+ * events are queued for [`kestrel_task_runner_next_event`] (and the
+ * synchronous callback, when set).
+ *
+ * Frames for a foreign id, `Ack`s, and any frame while idle are
+ * `ignored` — never an error. Malformed input (empty, truncated,
+ * trailing bytes, undecodable JSON) is `InvalidArgument` with the
+ * runner untouched.
+ *
+ * # Safety
+ * `runner` must be a live handle (or null, reported);
+ * `bytes` must point to `len` readable bytes; both outs must be
+ * writable (or null, reported — validated before the frame is
+ * consumed, so a null out never eats a frame).
+ */
+enum KestrelStatus kestrel_task_runner_feed_frame(struct KestrelTaskRunner *runner,
+                                                  const uint8_t *bytes,
+                                                  size_t len,
+                                                  uint64_t now_ms,
+                                                  struct KestrelString *frame_out,
+                                                  struct KestrelString *effects_out);
+
+/**
+ * Pops the oldest queued event as JSON to `out` (see the module
+ * docs for kinds). Returns `NoEvent` (with `out` zeroed) when the
+ * queue is drained.
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_next_event(struct KestrelTaskRunner *runner,
+                                                  struct KestrelString *out);
+
+/**
+ * Writes runner status JSON to `out`:
+ * `{"running":bool,"active_id":…|null,"has_last":bool,
+ * "problem_count":…,"queued_events":…}`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_status(const struct KestrelTaskRunner *runner,
+                                              struct KestrelString *out);
+
+/**
+ * Writes the problems matched so far (active run, or the last
+ * finished run's) as a JSON array to `out`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_problems(const struct KestrelTaskRunner *runner,
+                                                struct KestrelString *out);
+
+/**
+ * Writes the last finished run's summary JSON to `out`, or JSON
+ * `null` when no run has finished.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_last_summary(const struct KestrelTaskRunner *runner,
+                                                    struct KestrelString *out);
+
+/**
+ * Writes the active run's live capture JSON to `out` at monotonic
+ * `now_ms`: `{"elapsed_ms":…,"line_count":…,"summary":"running · …",
+ * "stdout_lines":[…],"stderr_lines":[…],"stdout_partial":…,
+ * "stderr_partial":…}`, or JSON `null` when no run is active (after
+ * finishing, use [`kestrel_task_runner_last_summary`] and
+ * [`kestrel_task_runner_output_text`]).
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_capture(const struct KestrelTaskRunner *runner,
+                                               uint64_t now_ms,
+                                               struct KestrelString *out);
+
+/**
+ * Writes the accumulated raw output text of the current (or last)
+ * run to `out` as `{"stdout":…,"stderr":…}` (chunks verbatim, ANSI
+ * intact; strip with [`kestrel_tasks_strip_ansi`] for display).
+ * Retained after the run finishes; reset by the next start.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_output_text(const struct KestrelTaskRunner *runner,
+                                                   struct KestrelString *out);
+
+/**
+ * Parses a `.kestrel/tasks.json` document (`text`) and writes the
+ * normalized `{"version":1,"tasks":[{…spec…}]}` JSON to `out`.
+ * Malformed or oversized input is `InvalidArgument` with `out`
+ * zeroed. There is no handle, so no sticky error is recorded;
+ * check the status.
+ *
+ * # Safety
+ * `text` must be a valid NUL-terminated string (or null,
+ * reported); `out` must be writable (or null, reported).
+ */
+enum KestrelStatus kestrel_tasks_parse_file(const char *text, struct KestrelString *out);
+
+/**
+ * Parses complete output `text` for problems (all matchers) and
+ * writes the JSON array (see the module docs) to `out`. For
+ * streamed output the runner's problem events are the source; this
+ * is for one-shot text (saved logs, pasted output).
+ *
+ * # Safety
+ * Same contract as [`kestrel_tasks_parse_file`].
+ */
+enum KestrelStatus kestrel_tasks_parse_problems(const char *text, struct KestrelString *out);
+
+/**
+ * Writes `text` with ANSI escape sequences stripped to `out`
+ * (CSI colour/cursor, OSC hyperlinks). Idempotent; never fails on
+ * well-formed string input.
+ *
+ * # Safety
+ * Same contract as [`kestrel_tasks_parse_file`].
+ */
+enum KestrelStatus kestrel_tasks_strip_ansi(const char *text, struct KestrelString *out);
+
+/**
+ * Creates a Vim state over `text` (null opens an empty buffer;
+ * invalid UTF-8 returns null). Free with [`kestrel_vim_close`].
+ *
+ * # Safety
+ * `text` must be a valid NUL-terminated string, or null.
+ */
+struct KestrelVim *kestrel_vim_new(const char *text);
+
+/**
+ * Frees a Vim handle. Null is a no-op returning `Ok`.
+ *
+ * # Safety
+ * `vim` must come from [`kestrel_vim_new`] and must not be used
+ * afterwards.
+ */
+enum KestrelStatus kestrel_vim_close(struct KestrelVim *vim);
+
+/**
+ * Writes the handle's last error message (empty after success) to
+ * `out`.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported), and `out`
+ * writable for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_last_error(const struct KestrelVim *vim, struct KestrelString *out);
+
+/**
+ * Feeds one notation string (`"dw"`, `"ciwbye<Esc>"`,
+ * `"<C-V>jld"`, `"/pat<CR>"`, `":%s/a/b/g<CR>"`) and writes the
+ * effects JSON array (see the module docs) to `out`. The fake
+ * clock does not advance; use [`kestrel_vim_feed_at`] for timeout
+ * behavior.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `notation` must
+ * be a valid NUL-terminated string; `out` must be writable (or
+ * null, reported).
+ */
+enum KestrelStatus kestrel_vim_feed(struct KestrelVim *vim,
+                                    const char *notation,
+                                    struct KestrelString *out);
+
+/**
+ * Like [`kestrel_vim_feed`], but sets the engine clock to `at_ms`
+ * first, so mapping timeouts (`timeoutlen`) apply.
+ *
+ * # Safety
+ * Same contract as [`kestrel_vim_feed`].
+ */
+enum KestrelStatus kestrel_vim_feed_at(struct KestrelVim *vim,
+                                       const char *notation,
+                                       uint64_t at_ms,
+                                       struct KestrelString *out);
+
+/**
+ * Advances the engine clock to `at_ms`, expiring a pending mapping
+ * whose `timeoutlen` elapsed (a lone buffered Insert `j` lands as
+ * text; an exact mapping fires), and writes any effects JSON.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `out` writable
+ * (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_poll_at(struct KestrelVim *vim,
+                                       uint64_t at_ms,
+                                       struct KestrelString *out);
+
+/**
+ * Writes the current buffer text to `out`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_vim_last_error`].
+ */
+enum KestrelStatus kestrel_vim_text(const struct KestrelVim *vim, struct KestrelString *out);
+
+/**
+ * Writes the status JSON object (see the module docs) to `out`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_vim_last_error`].
+ */
+enum KestrelStatus kestrel_vim_status(const struct KestrelVim *vim, struct KestrelString *out);
+
+/**
+ * Writes which-key hints for the currently buffered mapping prefix
+ * (leader-level hints when nothing is buffered) as a JSON array:
+ * `[{"name", "keys_display", "description", "hidden": bool,
+ * "is_group": bool}]`. Empty when `which-key` is off or no config
+ * declared hints.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_vim_last_error`].
+ */
+enum KestrelStatus kestrel_vim_which_key_hints(const struct KestrelVim *vim,
+                                               struct KestrelString *out);
+
+/**
+ * Loads an `.ideavimrc` text into the state (options, mappings,
+ * which-key model) and writes loader diagnostics JSON
+ * (`[{"line": n, "message": string}]`, empty for a clean file) to
+ * `out`. Loading never aborts on a bad line; each problem is a
+ * diagnostic.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `text` must be a
+ * valid NUL-terminated string; `out` must be writable (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_vim_load_ideavimrc(struct KestrelVim *vim,
+                                              const char *text,
+                                              struct KestrelString *out);
+
+/**
+ * Loads Will's shipped default ideavimrc (zero diagnostics) and
+ * writes the diagnostics JSON to `out` like
+ * [`kestrel_vim_load_ideavimrc`].
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_vim_load_ideavimrc`].
+ */
+enum KestrelStatus kestrel_vim_load_shipped_ideavimrc(struct KestrelVim *vim,
+                                                      struct KestrelString *out);
+
+/**
+ * Moves the cursor to char offset `pos` (clamped by the engine;
+ * for shell taps/clicks).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_cursor(struct KestrelVim *vim, size_t pos);
+
+/**
+ * Replaces the buffer text (keeps the mode and registers; drops
+ * visual selections and pending operators) and moves the cursor
+ * to char offset `cursor` exactly (no Normal-mode clamp, so a
+ * shell caret at end-of-line in Insert mode round-trips). This is
+ * the sync entry point for edits made outside Vim (IME-committed
+ * text, Pencil selections, undo): the shell calls it when its
+ * text diverges, instead of recreating the handle and losing
+ * registers/macros. `modified` becomes true iff the text changed.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `text` must be
+ * a valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_set_text(struct KestrelVim *vim, const char *text, size_t cursor);
+
+/**
+ * Sets the current file name (for `%` and `:e %`).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `name` must be a
+ * valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_set_filename(struct KestrelVim *vim, const char *name);
+
+/**
+ * Sets the `>`/`<` shift width in columns (engine clamps to ≥ 1).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_shiftwidth(struct KestrelVim *vim, size_t columns);
+
+/**
+ * Sets the full-page line count for `<C-F>`/`<C-B>`.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_page_lines(struct KestrelVim *vim, size_t lines);
+
+/**
+ * Sets the `commentstring` for `gcc`/`gc{motion}` (e.g. `"// %s"`).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `value` must be
+ * a valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_set_commentstring(struct KestrelVim *vim, const char *value);
+
+/**
+ * Sets the soft-wrap width in columns used by `gj`/`gk` (0 off).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_wrap_width(struct KestrelVim *vim, size_t columns);
+
+/**
+ * Marks the buffer clean (call after a successful `:w` write).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_mark_saved(struct KestrelVim *vim);
+
+/**
+ * Marks the buffer dirty (e.g. a write failed in the shell).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_mark_modified(struct KestrelVim *vim);
+
+/**
+ * Queues substitute-confirmation answers for upcoming `:s///c`
+ * commands: each character of `answers` answers one confirmation
+ * (`y`/`Y` yes, `n`/`N` no; anything else is rejected and nothing
+ * is queued). An exhausted queue declines, like the engine.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `answers` must
+ * be a valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_queue_confirmations(struct KestrelVim *vim, const char *answers);
+
+/**
+ * Writes one register's content as JSON to `out`:
+ * `{"text": string, "kind": "charwise"|"linewise"|"blockwise",
+ * "width": number|null}`, or the JSON literal `null` when the
+ * register is empty. `name` is the single register character as
+ * typed after `"` (`a`–`z`, `A`–`Z`, `0`–`9`, `-`, `+`, `*`, `/`,
+ * `%`, `"`, `_`); anything else (or a multi-char string) reports
+ * [`KestrelStatus::InvalidArgument`].
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `name` must be a
+ * valid NUL-terminated string; `out` must be writable (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_vim_register(const struct KestrelVim *vim,
+                                        const char *name,
+                                        struct KestrelString *out);
+
+/**
+ * Installs pasteboard callbacks for `clipboard=unnamedplus`
+ * routing (null callbacks restore the engine's in-memory
+ * clipboard). User-data pointers must stay valid while the handle
+ * is alive. Callbacks run on the feeding thread. Without
+ * `unnamedplus` in force the callbacks are dormant.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); callbacks must
+ * be valid C callbacks (or null) honoring the
+ * [`KestrelVimClipboardGetCallback`] /
+ * [`KestrelVimClipboardSetCallback`] contracts.
+ */
+enum KestrelStatus kestrel_vim_set_clipboard_callbacks(struct KestrelVim *vim,
+                                                       KestrelVimClipboardGetCallback get,
+                                                       void *get_user_data,
+                                                       KestrelVimClipboardSetCallback set,
+                                                       void *set_user_data);
 
 #endif  /* KESTREL_H */

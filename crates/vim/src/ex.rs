@@ -80,7 +80,7 @@ impl LineExpr {
             LineBase::Dollar => last as i64,
             LineBase::Dot => cursor_line.min(last) as i64,
         };
-        (base + self.offset).clamp(0, last as i64) as usize
+        base.saturating_add(self.offset).clamp(0, last as i64) as usize
     }
 }
 
@@ -323,7 +323,7 @@ fn parse_line_expr(s: &str) -> Result<(Option<LineExpr>, &str), String> {
                         .parse()
                         .map_err(|_| "E16: Invalid address".to_string())?
                 };
-                offset += sign * n;
+                offset = offset.saturating_add(sign * n);
                 rest = &rest[1 + digits..];
             }
             _ => break,

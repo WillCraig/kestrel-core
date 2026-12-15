@@ -471,6 +471,13 @@ advertised.
   kinds carry per-kind `value`/`code`/`line`/`column_utf16` fields plus a core-owned `message`
   (severity / stream+exit code / status code + path) from crate-side producer helpers. The queue
   caps at 1024 events (oldest dropped) and closing an editor frees unconsumed messages.
+  Task/LSP producers landed with #206: `push_problems` resolves each `Problem`'s
+  as-written path against the workspace root + known files into the event's
+  trailing `path` field (appended pre-release), converts 1-based line/col to
+  0-based line + UTF-16 column (measured against the resolved file's buffer
+  when supplied), maps Error/Warning/Note → 1/2/3, and queues location-less
+  problems at line/col 0; `push_response`/`push_run_summary` stream daemon
+  `Output` chunks and the exit notification as `TaskOutput` events.
 
 ## Remote protocol
 
@@ -701,7 +708,16 @@ A definition carries command candidates, default args (`--stdio` where the serve
 markers, `initializationOptions`, and its `workspace/configuration` section. Root detection walks
 from the file's directory to the nearest marker ancestor, then the nearest `.git` ancestor, then
 the starting directory (single-file mode); the existence probe is injected so the same walk runs
-against the remote filesystem. Launch plans take `kestrel-settings` per-language overrides: a
+against the remote filesystem. A definition may carry strong root markers searched over the whole
+chain first (Java's `settings.gradle(.kts)`, issue #256): the nearest strong-marker ancestor wins
+even over a nearer weak marker, so a subproject `build.gradle.kts` never shadows the Gradle
+settings root jdtls must import. Default launch paths may append a deterministic workspace-storage
+arg from a per-definition suffix (jdtls `-data <root>/.gradle/jdtls-workspace`, issue #257;
+configured commands stay verbatim). `LaunchPlan::initialize_params` turns a plan into wire
+`initialize` params (root URI/folders + initialization options), and the bundled
+`SessionHandler` answers `workspace/configuration` from the plan, acks progress-capability
+registration, and routes `publishDiagnostics` into `DiagnosticsStore` against buffers supplied
+by the shell — the production handler wiring for a remote jdtls session. Launch plans take `kestrel-settings` per-language overrides: a
 configured command takes its configured args verbatim, extra configured args append to the
 defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
@@ -881,3 +897,19 @@ one key-sequence replay engine on top:
   `ia`/`aa` (quote-aware argument splitting, `aa` takes the
   following separator, or the preceding blanks on the last
   argument). All four replay live against `tests/vim-corpus`.
+- Editor bridge (#205, `kestrel-vim::bridge` + capi `kestrel_vim_*`):
+  `VimBridge::feed(editor, notation)` runs the replay engine and
+  applies the minimal common-prefix/suffix diff to the editor via
+  `Editor::apply_replace_range` — one feed is one undo transaction
+  (standalone), except single-char insert-mode insertions which
+  group like typed input. Selections come from
+  `VimState::visual_selections()` (blockwise = per-line
+  multi-cursors; the segment containing the Vim cursor carries it as
+  its head). External editor changes reconcile in
+  `sync_from_editor` (cursor adopts in place; divergent text
+  reseeds). Conformance: `tests/vim-corpus/tests/bridge_replay.rs`
+  replays the whole corpus bridged vs `VimState` alone (one pinned
+  reference-engine panic, #229). Capi exposes
+  `kestrel_editor_set_vim_enabled` / `kestrel_editor_vim_feed` /
+  `kestrel_editor_vim_mode` / `kestrel_editor_vim_enabled`; engine effects (`:w`,
+  messages) are not yet surfaced through the event queue.
