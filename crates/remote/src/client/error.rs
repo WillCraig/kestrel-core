@@ -40,6 +40,10 @@ pub enum Error {
     Closed,
     /// A frame from the daemon could not be decoded.
     Protocol(kestrel_remote_proto::DecodeError),
+    /// An outgoing request could not be framed: its encoding
+    /// exceeds the protocol frame limit, or serialization failed.
+    /// Returned instead of panicking at the sender.
+    Encode(kestrel_remote_proto::EncodeError),
     /// The daemon answered with an unexpected protocol version.
     ProtocolMismatch {
         /// Protocol version the client speaks.
@@ -89,6 +93,7 @@ impl fmt::Display for Error {
             Error::Timeout => write!(f, "connection timed out"),
             Error::Closed => write!(f, "connection closed by peer"),
             Error::Protocol(e) => write!(f, "daemon protocol error: {e}"),
+            Error::Encode(e) => write!(f, "cannot frame request: {e}"),
             Error::ProtocolMismatch { expected, got } => write!(
                 f,
                 "daemon protocol mismatch: client speaks {expected}, daemon speaks {got}"
@@ -120,6 +125,7 @@ impl std::error::Error for Error {
             Error::KnownHosts(e) => Some(e),
             Error::BadKey(e) => Some(e),
             Error::Protocol(e) => Some(e),
+            Error::Encode(e) => Some(e),
             _ => None,
         }
     }
@@ -146,6 +152,12 @@ impl From<russh::keys::Error> for Error {
 impl From<kestrel_remote_proto::DecodeError> for Error {
     fn from(e: kestrel_remote_proto::DecodeError) -> Self {
         Error::Protocol(e)
+    }
+}
+
+impl From<kestrel_remote_proto::EncodeError> for Error {
+    fn from(e: kestrel_remote_proto::EncodeError) -> Self {
+        Error::Encode(e)
     }
 }
 

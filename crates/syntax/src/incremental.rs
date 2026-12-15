@@ -386,9 +386,14 @@ impl HighlightCache {
     /// Invalidates an edit in old-source coordinates (`old_len` is the
     /// old source length, `edit` replaces `old_range`): spans touching
     /// the edit are dropped, later spans shift by the length delta,
-    /// and coverage is cut at the edit and shifted after it.
+    /// and coverage is cut at the edit and shifted after it. Coverage
+    /// is also cut over every dropped span's extent (transformed
+    /// through the edit): coverage must never claim bytes whose span
+    /// was dropped, or the viewport refill would trust it and the
+    /// token would stay permanently unstyled.
     pub fn invalidate_for_edit(&mut self, old_range: Range<usize>, inserted_len: usize) {
         let delta = inserted_len as isize - old_range.len() as isize;
+        let mut dropped: Vec<Range<usize>> = Vec::new();
         self.spans.retain_mut(|span| {
             // Touching counts as intersecting: the edit may extend the
             // token the span styles.
@@ -399,6 +404,7 @@ impl HighlightCache {
                 }
                 return true;
             }
+            dropped.push(span.start_byte..span.end_byte);
             false
         });
         // Coverage: keep the part before the edit, drop the part the
@@ -421,6 +427,22 @@ impl HighlightCache {
             }
         }
         self.covered = covered;
+        // Cut coverage over dropped spans' extents, transformed
+        // through the edit (the parts before/after the replaced
+        // range shift exactly like kept spans/coverage do).
+        for extent in dropped {
+            let before_end = extent.end.min(old_range.start);
+            if extent.start < before_end {
+                self.covered =
+                    subtract_range(std::mem::take(&mut self.covered), extent.start..before_end);
+            }
+            let after_start = (extent.start.max(old_range.end) as isize + delta).max(0) as usize;
+            let after_end = (extent.end as isize + delta).max(0) as usize;
+            if after_start < after_end {
+                self.covered =
+                    subtract_range(std::mem::take(&mut self.covered), after_start..after_end);
+            }
+        }
     }
 
     /// Drops cached spans intersecting any of `ranges` (new-source
@@ -436,8 +458,15 @@ impl HighlightCache {
                 .iter()
                 .any(|range| start <= range.end && range.start <= end)
         };
-        self.spans
-            .retain(|span| !hits(span.start_byte, span.end_byte));
+        let mut dropped: Vec<Range<usize>> = Vec::new();
+        self.spans.retain(|span| {
+            if hits(span.start_byte, span.end_byte) {
+                dropped.push(span.start_byte..span.end_byte);
+                false
+            } else {
+                true
+            }
+        });
         let mut covered = Vec::with_capacity(self.covered.len());
         for interval in self.covered.drain(..) {
             // Subtract every invalidating range from this interval.
@@ -464,7 +493,35 @@ impl HighlightCache {
             covered.extend(pieces);
         }
         self.covered = covered;
+        // Spans dropped for merely touching a range lose coverage
+        // over their whole extent too (see `invalidate_for_edit`):
+        // the half-open subtraction above only cuts the ranges
+        // themselves, which would leave boundary-touching bytes
+        // covered by no span.
+        for extent in dropped {
+            self.covered = subtract_range(std::mem::take(&mut self.covered), extent);
+        }
     }
+}
+
+/// Subtracts `cut` from every interval in `intervals` (half-open),
+/// preserving order. Used to stop coverage claiming bytes whose
+/// span was just dropped.
+fn subtract_range(intervals: Vec<Range<usize>>, cut: Range<usize>) -> Vec<Range<usize>> {
+    let mut out = Vec::with_capacity(intervals.len());
+    for interval in intervals {
+        if cut.end <= interval.start || interval.end <= cut.start {
+            out.push(interval);
+            continue;
+        }
+        if interval.start < cut.start {
+            out.push(interval.start..cut.start);
+        }
+        if cut.end < interval.end {
+            out.push(cut.end..interval.end);
+        }
+    }
+    out
 }
 
 /// A unit of background reparse work produced by
@@ -1224,9 +1281,64 @@ mod tests {
         cache.invalidate_ranges(&std::iter::once(3..10).collect::<Vec<_>>());
         // Keyword ends at the range start (touching) and drops; the
         // string starts at the range end (touching) and drops too.
+        // Dropped spans also lose coverage over their extents, so
+        // only the never-styled tail [14, 20) stays covered.
         assert!(cache.is_empty());
-        assert_eq!(cache.covered_ranges(), &[0..3, 10..20]);
+        assert_eq!(cache.covered_ranges().len(), 1);
+        assert_eq!(cache.covered_ranges()[0], 14..20);
         invariants(&cache);
+    }
+
+    #[test]
+    fn cache_edit_invalidation_touching_span_loses_coverage() {
+        use crate::Scope;
+        // Regression: a span starting exactly at the edit's end
+        // (the `+` in `1+2` when `1` is edited) is dropped as
+        // touching, but its bytes stayed covered — and the
+        // viewport refill trusts coverage, so it never came back.
+        let mut cache = HighlightCache::new();
+        cache.insert_spans(&[
+            HighlightSpan::new(0, 3, Scope::Keyword),
+            HighlightSpan::new(18, 19, Scope::Operator),
+        ]);
+        cache.add_coverage(0..20);
+        cache.invalidate_for_edit(17..18, 1);
+        let spans: Vec<(usize, usize, Scope)> = cache
+            .all()
+            .iter()
+            .map(|s| (s.start_byte, s.end_byte, s.scope))
+            .collect();
+        assert_eq!(spans, vec![(0, 3, Scope::Keyword)]);
+        assert_eq!(cache.covered_ranges(), &[0..17, 19..20]);
+        assert_eq!(cache.uncovered(0..20), vec![17..19]);
+        invariants(&cache);
+    }
+
+    #[test]
+    fn exact_ranges_edit_keeps_adjacent_token_highlighted() {
+        // Session-level repro of the cache bug above: same-shape
+        // edit (tree-sitter reports no changed ranges), exact-ranges
+        // mode, token adjacent to the edit.
+        let source = "fn f() { let x = 1+2; }";
+        let (mut session, mut parser) = session_with(source);
+        let before = session.highlight_viewport(0..source.len());
+        assert!(before.iter().any(|s| s.scope == crate::Scope::Operator));
+        let at = source.find("1+2").unwrap();
+        let edit = ByteEdit::new(at..at + 1, b"9".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let job = session
+            .apply_edit(edit, Arc::clone(&new_source), 1, None)
+            .with_exact_changed_ranges(true);
+        let token = CancellationToken::new();
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert_eq!(session.commit(result), CommitOutcome::Applied);
+        let spans = session.highlight_viewport(0..new_source.len());
+        let fresh_tree = parser.parse(&new_source, None).unwrap();
+        let expected = session
+            .highlighter()
+            .highlight_all(&fresh_tree, &new_source);
+        assert_eq!(spans, expected);
+        invariants(session.cache());
     }
 
     #[test]

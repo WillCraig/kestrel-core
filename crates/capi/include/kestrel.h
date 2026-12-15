@@ -1008,7 +1008,9 @@ enum KestrelStatus kestrel_git_file_history(struct KestrelGit *git,
 
 /**
  * Writes the diff JSON for one repository-relative `path` to `out`
- * (see the module docs for the shape).
+ * (see the module docs for the shape). Paths that are absolute,
+ * contain `..`, are empty, or point into `.git/` are rejected with
+ * [`KestrelStatus::InvalidPath`] before anything is read.
  *
  * With `staged` non-zero the diff is HEAD → index. Otherwise it is
  * index → worktree, where the new side is `live_text` when non-null
@@ -1147,6 +1149,89 @@ enum KestrelStatus kestrel_git_push(struct KestrelGit *git,
  * `transport_out` must be writable for one `u32` (or null, reported).
  */
 enum KestrelStatus kestrel_git_transport_for_url(const char *url, uint32_t *transport_out);
+
+/**
+ * Builds an `initialize` request params document from launch-plan
+ * JSON (the output of
+ * [`kestrel_lsp_launch_plan`](crate::remote::kestrel_lsp_launch_plan)
+ * / `kestrel_lsp_launch_plan_with_settings`): `root_path` becomes
+ * `rootUri` + one workspace folder, `initialization_options` is
+ * forwarded when non-null. `capabilities_json` (nullable) supplies
+ * caller `ClientCapabilities` JSON; null/empty uses the engine
+ * defaults ([`default_client_capabilities`]). Malformed inputs
+ * report [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * # Safety
+ * `plan_json` must be a valid NUL-terminated string or null
+ * (reported); `capabilities_json` likewise or null; `out` must be
+ * writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_initialize_params_json(const char *plan_json,
+                                                      const char *capabilities_json,
+                                                      struct KestrelString *out);
+
+/**
+ * Builds `CompletionParams` JSON for `uri` at (`line`,
+ * `character`). `trigger_kind`: 1 = manual, 2 = trigger character
+ * (`trigger_character` required, non-empty), 3 = incomplete-list
+ * refresh; any other value reports
+ * [`KestrelStatus::InvalidArgument`]. An unparsable `uri` likewise.
+ *
+ * # Safety
+ * `uri`/`trigger_character` must be valid NUL-terminated strings
+ * or null (`trigger_character` only; reported when required);
+ * `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_completion_params_json(const char *uri,
+                                                      uint32_t line,
+                                                      uint32_t character,
+                                                      int32_t trigger_kind,
+                                                      const char *trigger_character,
+                                                      struct KestrelString *out);
+
+/**
+ * Builds `TextDocumentPositionParams` JSON — the shared params
+ * shape for hover, definition, references, and signature help.
+ *
+ * # Safety
+ * `uri` must be a valid NUL-terminated string or null (reported);
+ * `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_position_params_json(const char *uri,
+                                                    uint32_t line,
+                                                    uint32_t character,
+                                                    struct KestrelString *out);
+
+/**
+ * Normalizes a `Hover` result JSON document to display markdown
+ * written to `out` as a plain (non-JSON) string: `MarkupContent`
+ * verbatim, `MarkedString` language blocks fenced, arrays joined.
+ * JSON `null` (no hover) yields an empty string with
+ * [`KestrelStatus::Ok`]. Malformed JSON or a non-Hover document
+ * reports [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * # Safety
+ * `response_json` must be a valid NUL-terminated string or null
+ * (reported); `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_normalize_hover_json(const char *response_json,
+                                                    struct KestrelString *out);
+
+/**
+ * Normalizes any `GotoDefinitionResponse` JSON variant (scalar
+ * `Location`, array, or `LocationLink` array) to a flat JSON array
+ * of `{uri, target_range, target_selection_range,
+ * origin_selection_range|null}`. JSON `null` yields `"[]"` with
+ * [`KestrelStatus::Ok`]. Malformed JSON or a non-conforming
+ * document reports [`KestrelStatus::InvalidArgument`] with `out`
+ * zeroed.
+ *
+ * # Safety
+ * `response_json` must be a valid NUL-terminated string or null
+ * (reported); `out` must be writable or null (reported).
+ */
+enum KestrelStatus kestrel_lsp_normalize_goto_json(const char *response_json,
+                                                   struct KestrelString *out);
 
 /**
  * Creates a remote-workspace handle (no requests pending).
@@ -1417,6 +1502,27 @@ enum KestrelStatus kestrel_remote_status(const struct KestrelRemoteWorkspace *ws
 enum KestrelStatus kestrel_lsp_launch_plan(const char *path,
                                            const char *root,
                                            struct KestrelString *out);
+
+/**
+ * Settings-aware sibling of [`kestrel_lsp_launch_plan`]: same JSON
+ * shape and `null` semantics, but the per-language effective
+ * settings from the `settings_json` document are honored —
+ * `languages.<language>.lsp.enabled` false yields JSON `null`, and
+ * a configured `command`/`args` replaces the registry defaults
+ * (verbatim; no registry arg surgery). `settings_json` null or
+ * empty/whitespace means defaults, identical to
+ * [`kestrel_lsp_launch_plan`]. Malformed settings JSON reports
+ * [`KestrelStatus::InvalidArgument`] with `out` zeroed.
+ *
+ * # Safety
+ * `path`/`root`/`settings_json` must be valid NUL-terminated UTF-8
+ * or null (`root`/`settings_json` only); `out` must be writable
+ * (or null, reported).
+ */
+enum KestrelStatus kestrel_lsp_launch_plan_with_settings(const char *path,
+                                                         const char *root,
+                                                         const char *settings_json,
+                                                         struct KestrelString *out);
 
 /**
  * Creates a task runner (no run in flight, nothing run yet).

@@ -95,6 +95,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -105,6 +106,7 @@ use std::time::{Duration, Instant};
 use kestrel_remote_proto::{EnvEntry, ErrorCode, Request, Response};
 
 use crate::pty::LossyUtf8Decoder;
+use crate::roots::RootSet;
 
 /// Waiter poll interval while a child runs; 2 ms keeps exit-reporting
 /// latency negligible (mirrors the PTY waiter).
@@ -145,6 +147,9 @@ pub enum LspError {
     /// Spawning the server process failed (missing program, empty program
     /// name, or the child died before its pipes could be taken).
     SpawnFailed(String),
+    /// The requested working directory resolves outside every
+    /// configured daemon root (nothing is spawned).
+    Forbidden(String),
 }
 
 impl std::fmt::Display for LspError {
@@ -163,6 +168,9 @@ impl std::fmt::Display for LspError {
             LspError::SpawnFailed(message) => {
                 write!(f, "failed to start language server: {message}")
             }
+            LspError::Forbidden(message) => {
+                write!(f, "language server cwd forbidden: {message}")
+            }
         }
     }
 }
@@ -176,6 +184,7 @@ impl LspError {
             LspError::DuplicateId(_) => ErrorCode::InvalidInput,
             LspError::NotFound(_) => ErrorCode::NotFound,
             LspError::SpawnFailed(_) => ErrorCode::Io,
+            LspError::Forbidden(_) => ErrorCode::Forbidden,
             // No wire code fits resource exhaustion or a full input
             // queue; both are daemon-side conditions, reported Internal.
             LspError::TooManySessions { .. } | LspError::InputQueueFull(_) => ErrorCode::Internal,
@@ -280,6 +289,11 @@ struct SessionHandle {
 pub struct LspManager {
     tx: SyncSender<Response>,
     config: LspConfig,
+    /// Daemon `--root` restriction, when configured: spawn cwds are
+    /// resolved through it (and spawned in the resolved path),
+    /// exactly like Exec/PTY. `None` preserves the raw-cwd behaviour
+    /// for library users.
+    roots: Option<Arc<RootSet>>,
     sessions: Arc<Mutex<HashMap<u64, SessionState>>>,
 }
 
@@ -300,6 +314,26 @@ impl LspManager {
         Self {
             tx,
             config: config.sanitized(),
+            roots: None,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Creates a manager confined to `roots` (the daemon's `--root`
+    /// set): every spawn cwd is resolved through the root set and
+    /// the server spawns in the resolved path; a cwd resolving
+    /// outside every root fails with [`LspError::Forbidden`] before
+    /// anything is spawned. Mirrors
+    /// [`PtyManager::with_config_and_roots`](crate::pty::PtyManager::with_config_and_roots).
+    pub fn with_config_and_roots(
+        tx: SyncSender<Response>,
+        config: LspConfig,
+        roots: Arc<RootSet>,
+    ) -> Self {
+        Self {
+            tx,
+            config: config.sanitized(),
+            roots: Some(roots),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -329,17 +363,22 @@ impl LspManager {
     }
 
     /// Spawns a language server: `program` with `args`, in `cwd` (the
-    /// daemon's working directory when `None`), with `env` layered over
-    /// the daemon's inherited environment, and starts piping its stdout
-    /// to the client.
+    /// daemon's working directory when `None`, or the first root
+    /// when the manager was built with
+    /// [`with_config_and_roots`](Self::with_config_and_roots)), with
+    /// `env` layered over the daemon's inherited environment, and
+    /// starts piping its stdout to the client.
     ///
     /// Outcomes are reported both here and on the response channel:
     /// [`Response::LspSpawned`] followed by `LspData` chunks on success,
     /// or a terminal [`Response::Error`] ([`LspError::error_code`]) when
     /// the program is empty or cannot start ([`ErrorCode::Io`]), the id
-    /// is already running ([`ErrorCode::InvalidInput`]), or the session
-    /// cap is hit ([`ErrorCode::Internal`]). An id may be reused once
-    /// its terminal frame has been sent.
+    /// is already running ([`ErrorCode::InvalidInput`]), the session
+    /// cap is hit ([`ErrorCode::Internal`]), or — with roots
+    /// configured — the cwd resolves outside every root
+    /// ([`ErrorCode::Forbidden`], nothing spawned, the id is not
+    /// consumed). An id may be reused once its terminal frame has
+    /// been sent.
     pub fn spawn(
         &self,
         id: u64,
@@ -353,6 +392,22 @@ impl LspManager {
             send_response(&self.tx, err.to_response(id));
             return Err(err);
         }
+        // Root restriction first (like Exec/PTY): resolve the cwd
+        // and spawn in the resolved path — never the raw client
+        // string, whose kernel resolution (daemon cwd, symlinks)
+        // would diverge from the checked path. A forbidden cwd
+        // spawns nothing and does not consume the id.
+        let cwd_dir: Option<PathBuf> = match &self.roots {
+            Some(roots) => match roots.resolve_cwd(cwd) {
+                Ok(dir) => Some(dir),
+                Err(forbidden) => {
+                    let err = LspError::Forbidden(forbidden.to_string());
+                    send_response(&self.tx, err.to_response(id));
+                    return Err(err);
+                }
+            },
+            None => cwd.map(PathBuf::from),
+        };
         {
             let mut sessions = self.sessions.lock().unwrap();
             if sessions.contains_key(&id) {
@@ -379,8 +434,8 @@ impl LspManager {
 
         let mut command = Command::new(program);
         command.args(args);
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
+        if let Some(dir) = &cwd_dir {
+            command.current_dir(dir);
         }
         for entry in env {
             command.env(&entry.key, &entry.value);
@@ -1222,6 +1277,59 @@ while True:
             Some(Response::Exit { id: 5, .. })
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_cwd_outside_roots_is_forbidden_and_relative_cwd_resolves_under_root() {
+        // Regression: the daemon gated LspSpawn cwds against --root
+        // but spawned with the raw client string, so "." landed in
+        // the daemon's cwd and symlink tricks escaped. The manager
+        // now resolves and spawns in the resolved path.
+        let base = temp_dir("lsp-roots");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let roots = Arc::new(RootSet::new([root.clone()]).unwrap());
+        let (tx, rx) = sync_channel(64);
+        let manager = LspManager::with_config_and_roots(tx, LspConfig::default(), roots);
+
+        let err = manager
+            .spawn(7, "/bin/pwd", &[], Some(outside.to_str().unwrap()), &[])
+            .unwrap_err();
+        assert!(matches!(err, LspError::Forbidden(_)), "{err:?}");
+        assert!(matches!(
+            recv_one(&rx),
+            Response::Error {
+                id: 7,
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        assert_eq!(manager.running_count(), 0);
+
+        // The id was not consumed; a relative cwd resolves under
+        // the root (here "." is the root itself, not the daemon's
+        // process cwd).
+        manager.spawn(7, "/bin/pwd", &[], Some("."), &[]).unwrap();
+        let mut session = Session::default();
+        pump_until(&rx, &mut session, 7, Session::terminal);
+        let data: String = session
+            .frames
+            .iter()
+            .filter_map(|f| match f {
+                Response::LspData { data, .. } => Some(data.as_str()),
+                _ => None,
+            })
+            .collect();
+        let expected = std::fs::canonicalize(&root).unwrap();
+        assert!(
+            data.contains(expected.to_str().unwrap()),
+            "pwd output {data:?} must contain root {}",
+            expected.display()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

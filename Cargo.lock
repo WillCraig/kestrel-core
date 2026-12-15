@@ -2713,8 +2713,10 @@ dependencies = [
  "kestrel-remote",
  "kestrel-remote-proto",
  "kestrel-render",
+ "kestrel-settings",
  "kestrel-tasks",
  "kestrel-vim",
+ "lsp-types",
  "proptest",
  "serde_json",
 ]
