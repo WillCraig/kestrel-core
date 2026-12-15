@@ -2301,9 +2301,18 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
     if text.is_empty() {
         return KestrelStatus::InvalidArgument;
     }
+    if text.ends_with(std::path::MAIN_SEPARATOR) {
+        // Trailing separator (issue #606): `Path::file_name` ignores
+        // it (`"/dir/newfile/"` yields `Some("newfile")`), so without
+        // this check the save would silently create a regular file
+        // at the slashless path and report `Ok` — or `IoError` for an
+        // existing directory — instead of the documented
+        // `InvalidArgument` for a path with no file to write.
+        return KestrelStatus::InvalidArgument;
+    }
     let path = Path::new(&text);
     let Some(file_name) = path.file_name() else {
-        // "/", "..", or a trailing-slash directory path: no file to write.
+        // "/" or "..": no file to write.
         return KestrelStatus::InvalidArgument;
     };
     // Root the atomic writer at the parent directory (#452): a bare
@@ -5318,6 +5327,79 @@ mod tests {
                 std::fs::read(dir.join("ok.txt")).unwrap(),
                 ffi_save_bytes(ed)
             );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_path_trailing_slash_is_invalid_argument() {
+        // Regression (issue #606): `Path::file_name` ignores a
+        // trailing separator, so "/dir/newfile/" used to create a
+        // regular file and report Ok (marking the editor saved),
+        // and an existing-directory trailing-slash path yielded
+        // IoError — both contradict the documented InvalidArgument
+        // for paths with no file to write. Both save variants share
+        // the impl, so both are pinned here.
+        let dir = save_test_dir("trailing-slash");
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let mut dirty: i32 = 0;
+
+            // Nonexistent target spelled with a trailing slash:
+            // refused, and no slashless file is created.
+            let newfile = dir.join("newfile");
+            let slashed = CString::new(format!("{}/", newfile.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(
+                !newfile.exists(),
+                "trailing-slash save must not create the slashless file"
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(!newfile.exists());
+
+            // Existing directory with a trailing slash: the
+            // documented InvalidArgument, not IoError.
+            let subdir = dir.join("subdir");
+            std::fs::create_dir_all(&subdir).unwrap();
+            let slashed_dir = CString::new(format!("{}/", subdir.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, slashed_dir.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(subdir.is_dir());
+
+            // Repeated trailing separators are refused too.
+            let double_slashed = CString::new(format!("{}//", newfile.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, double_slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(!newfile.exists());
+
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "refused saves leave the editor dirty");
+
+            // The slashless path still saves normally afterwards.
+            let good = CString::new(newfile.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, good.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(std::fs::read(&newfile).unwrap(), ffi_save_bytes(ed));
             assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
             assert_eq!(dirty, 0);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
