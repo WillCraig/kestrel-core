@@ -15,6 +15,12 @@
 //!
 //! Matching is **smart-case**: a query containing an uppercase character is
 //! matched case-sensitively, otherwise it is matched case-insensitively.
+//! Case-insensitive matching uses per-character simple case folding, not
+//! full case folding: `ß` does not expand to `ss`, `İ` (whose lowercase is
+//! `i` plus a combining dot) is not matched by `i`, and the Greek final
+//! sigma `ς` stays distinct from `σ`. This is a deliberate trade: paths
+//! are overwhelmingly ASCII, and per-character folding keeps matched
+//! indices one-to-one with query characters.
 //!
 //! Indices are always *character* indices (not byte offsets) into the
 //! candidate, which is what the editor's highlighting needs. ASCII inputs
@@ -197,6 +203,74 @@ pub fn fuzzy_top_k<'a, C: AsRef<str> + Sync>(
         .collect()
 }
 
+/// Score every candidate against `query`, returning one alignment score
+/// per candidate (`None` for non-matches), in input order.
+///
+/// This is the batch counterpart of [`fuzzy_top_k`] for callers that
+/// rank by more than the fuzzy score alone (the file finder adds
+/// recency/open-buffer boosts, then applies its own tie-breaking): it
+/// computes exactly the same scores as [`fuzzy_score`] /
+/// [`fuzzy_match`], reusing scratch buffers per worker and scoring in
+/// parallel over scoped threads when there are enough candidates to
+/// amortise spawning them. An empty query scores every candidate `0`.
+///
+/// # Examples
+///
+/// ```
+/// use kestrel_search::fuzzy_batch_scores;
+///
+/// let paths = ["src/main.rs", "README.md"];
+/// let scores = fuzzy_batch_scores("mrs", &paths);
+/// assert!(scores[0].is_some());
+/// assert_eq!(scores[1], None);
+/// ```
+pub fn fuzzy_batch_scores<C: AsRef<str> + Sync>(query: &str, candidates: &[C]) -> Vec<Option<i32>> {
+    let mut scores = vec![None; candidates.len()];
+    if candidates.is_empty() {
+        return scores;
+    }
+    let case_sensitive = is_case_sensitive(query);
+    let workers = parallel_workers(candidates.len());
+    if workers <= 1 {
+        let mut scratch = Scratch::default();
+        for (slot, candidate) in scores.iter_mut().zip(candidates.iter()) {
+            *slot =
+                score_only_with_scratch(query, candidate.as_ref(), case_sensitive, &mut scratch);
+        }
+        return scores;
+    }
+    let chunk_size = candidates.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rest_scores: &mut [Option<i32>] = &mut scores;
+        let mut rest_candidates: &[C] = candidates;
+        let mut handles = Vec::new();
+        while !rest_candidates.is_empty() {
+            let take = chunk_size.min(rest_candidates.len());
+            let (cand_chunk, cand_rest) = rest_candidates.split_at(take);
+            let (score_chunk, score_rest) = std::mem::take(&mut rest_scores).split_at_mut(take);
+            rest_scores = score_rest;
+            rest_candidates = cand_rest;
+            handles.push(scope.spawn(move || {
+                let mut scratch = Scratch::default();
+                for (slot, candidate) in score_chunk.iter_mut().zip(cand_chunk.iter()) {
+                    *slot = score_only_with_scratch(
+                        query,
+                        candidate.as_ref(),
+                        case_sensitive,
+                        &mut scratch,
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            // As in `fuzzy_top_k`, a panicking worker leaves its chunk
+            // unscored (`None`) instead of poisoning the caller.
+            let _ = handle.join();
+        }
+    });
+    scores
+}
+
 fn parallel_workers(candidate_count: usize) -> usize {
     if candidate_count < MIN_PARALLEL_CANDIDATES {
         return 1;
@@ -303,9 +377,26 @@ fn score_only_with_scratch(
 }
 
 fn score_only(query: &str, candidate: &str) -> Option<i32> {
-    let mut scratch = Scratch::default();
     let case_sensitive = is_case_sensitive(query);
-    score_only_with_scratch(query, candidate, case_sensitive, &mut scratch)
+    // Reuse one Scratch per thread: the DP buffers grow to the
+    // largest candidate seen, and allocating/growing them from
+    // empty for every candidate dominated `fuzzy_score` when it is
+    // called in a loop over tens of thousands of paths (the file
+    // finder's per-keystroke path). `score_only_with_scratch` never
+    // re-enters `score_only`, so the RefCell borrow cannot conflict.
+    thread_local! {
+        static SCORE_SCRATCH: std::cell::RefCell<Scratch> =
+            const { std::cell::RefCell::new(Scratch {
+                prev_pos: Vec::new(),
+                cur_pos: Vec::new(),
+                prev_scores: Vec::new(),
+                cur_scores: Vec::new(),
+            }) };
+    }
+    SCORE_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        score_only_with_scratch(query, candidate, case_sensitive, &mut scratch)
+    })
 }
 
 /// One matchable unit: an ASCII byte on the fast path, a `char` otherwise.
@@ -845,6 +936,30 @@ mod tests {
     }
 
     #[test]
+    fn unicode_case_folding_is_simple_and_smart_case() {
+        // Lowercase (insensitive) queries fold non-ASCII capitals in
+        // both directions; uppercase queries stay sensitive, exactly
+        // as for ASCII (see the module docs on simple vs full folding).
+        assert!(fuzzy_match("ä", "ÄPFEL.rs").is_some());
+        assert!(fuzzy_match("Ä", "äpfel.rs").is_none());
+        assert!(fuzzy_match("Ä", "Äpfel.rs").is_some());
+        assert!(fuzzy_match("σ", "ΣΣ.rs").is_some());
+        assert!(fuzzy_match("Σ", "σωσ").is_none());
+        // Full-folding expansions are out of scope and pinned here so
+        // the limitation is a decision, not an accident.
+        assert!(
+            fuzzy_match("ς", "ΣΣ.rs").is_none(),
+            "final sigma is distinct"
+        );
+        assert!(fuzzy_match("i", "İ.rs").is_none(), "İ folds to two chars");
+        assert!(
+            fuzzy_match("ss", "ß.rs").is_none(),
+            "ß does not expand to ss"
+        );
+        assert!(fuzzy_match("ß", "SS.rs").is_none());
+    }
+
+    #[test]
     fn long_candidates_match() {
         let candidate = format!("{}src/main.rs", "a".repeat(500));
         let m = fuzzy_match("mrs", &candidate).unwrap();
@@ -906,6 +1021,31 @@ mod tests {
                 "{q:?} vs {c:?}"
             );
         }
+    }
+
+    #[test]
+    fn batch_scores_agree_with_match() {
+        let long = "a".repeat(64);
+        let candidates = [
+            "src/main.rs",
+            "src/models.rs",
+            "README.md",
+            "src/Mé.rs",
+            "",
+            long.as_str(),
+        ];
+        for query in ["", "mrs", "Mé", "xyz", "a"] {
+            let batch = fuzzy_batch_scores(query, &candidates);
+            assert_eq!(batch.len(), candidates.len());
+            for (i, candidate) in candidates.iter().enumerate() {
+                assert_eq!(
+                    batch[i],
+                    fuzzy_match(query, candidate).map(|m| m.score),
+                    "{query:?} vs {candidate:?}"
+                );
+            }
+        }
+        assert!(fuzzy_batch_scores::<&str>("mrs", &[]).is_empty());
     }
 
     /// Independent recomputation of an alignment's score from its indices,

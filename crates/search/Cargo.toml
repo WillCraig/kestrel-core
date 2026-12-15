@@ -8,6 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# File finder (issue #56) builds directly on the worktree scanner (#17):
+# `FinderIndex::from_file_tree` / `sync_with_file_tree` consume its
+# `FileTree`. Own crate, MIT.
+kestrel-project = { path = "../project" }
 globset = { workspace = true }
 grep-matcher = { workspace = true }
 grep-regex = { workspace = true }
