@@ -49,3 +49,11 @@ max_ns_per_iter = 1_000_000
 [[bench]]
 name = "settings/json_schema"
 max_ns_per_iter = 500_000
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_after_1k_edits"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_no_edits"
+max_ns_per_iter = 5000000
