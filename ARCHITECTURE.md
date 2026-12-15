@@ -306,12 +306,12 @@ a host running **`kestrel-remote`** (macOS or Linux).
 | Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |
 |---|---|---|---|
 | Swift | tree-sitter-swift 0.7 (alex-pinkus, MIT) — wired, hand-written query | sourcekit-lsp | `swift build` / `swift run` / xcodebuild |
-| Blood | *none yet* — slot reserved, compiler not public | TBD (blood-lang.org) | TBD |
+| Blood | *none yet* — compiler not public; lexer fallback highlighter wired (`docs/blood.md`) | TBD (blood-lang.org) | TBD |
 | Rust | tree-sitter-rust (MIT) | rust-analyzer | `cargo build/run/test` |
 | C++ | tree-sitter-cpp 0.23 (MIT) — wired, hand-written query | clangd | CMake / make / custom |
 | C | tree-sitter-c 0.24 (MIT) — wired, hand-written query | clangd | make / custom |
-| Python | tree-sitter-python (MIT) | pyright or basedpyright / pylsp | `python` / `pytest` |
-| TypeScript | tree-sitter-typescript (MIT) | typescript-language-server | `node` / `bun` / `npm run` |
+| Python | tree-sitter-python 0.25 (MIT) — wired, hand-written query | pyright or basedpyright / pylsp | `python` / `pytest` |
+| TypeScript | tree-sitter-typescript 0.23 (MIT) — wired for `.ts` and TSX (`.tsx`) with hand-written queries | typescript-language-server | `node` / `bun` / `npm run` |
 
 Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
 an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
