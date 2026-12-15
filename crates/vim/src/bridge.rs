@@ -82,6 +82,12 @@ pub struct VimBridge {
     /// equality across a reseed is coincidence, not proof of
     /// unchanged text. The fast paths require an epoch match too.
     synced_epoch: u64,
+    /// The editor's primary selection head at that same sync
+    /// (issue #600): cursor adoption keys on whether the editor
+    /// cursor moved since the sync, so a divergence built on the
+    /// Vim side (a `vim_mut()` motion) is never clobbered by the
+    /// editor's stale cursor.
+    synced_editor_head: usize,
 }
 
 impl VimBridge {
@@ -97,6 +103,7 @@ impl VimBridge {
             synced_version: editor.buffer().version(),
             synced_text_version,
             synced_epoch: editor.buffer_epoch(),
+            synced_editor_head: head,
         }
     }
 
@@ -113,6 +120,7 @@ impl VimBridge {
             synced_version: u64::MAX,
             synced_text_version: u64::MAX,
             synced_epoch: u64::MAX,
+            synced_editor_head: usize::MAX,
         }
     }
 
@@ -154,11 +162,15 @@ impl VimBridge {
     /// from the editor text + primary cursor — the previous
     /// registers/search/dot-repeat history is discarded, because the
     /// engine's snapshot history no longer describes the buffer.
-    /// The applied ideavimrc config (mappings/options), filename,
+    /// The applied ideavimrc config (mappings), the live options
+    /// (interactive `:set` toggles included), filename,
     /// commentstring, shiftwidth, page lines, wrap width, sneak
-    /// gate and easymotion overlay opt-in carry over (#305, #473):
-    /// they are configuration, not buffer history, so an external
-    /// edit must not silently revert the editor to Vim defaults.
+    /// gate and easymotion overlay opt-in carry over (#305, #473,
+    /// #600): they are configuration, not buffer history, so an
+    /// external edit must not silently revert the editor to Vim
+    /// defaults. Insert/Replace mode carries over too (#600), so
+    /// typing continues in mode after an IME/touch edit; Visual
+    /// and Select anchors do not survive the fresh state.
     pub fn sync_from_editor(&mut self, editor: &Editor) {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
         if editor.buffer().version() == self.synced_version
@@ -173,6 +185,7 @@ impl VimBridge {
             // [`vim_mut`](Self::vim_mut) is preserved for
             // `sync_to_editor`, not reseeded away.
             self.adopt_external_cursor(editor, head);
+            self.record_editor_head(editor);
             return;
         }
         let text = editor.buffer().text();
@@ -196,6 +209,8 @@ impl VimBridge {
                     old.wrap_width(),
                     old.sneak_enabled(),
                     old.easymotion_overlay_enabled(),
+                    old.options().clone(),
+                    old.mode(),
                 )
             };
             let clipboard = self.vim.registers_mut().take_clipboard();
@@ -215,13 +230,31 @@ impl VimBridge {
             vim.set_sneak(carried.6);
             vim.set_easymotion_overlay(carried.7);
             vim.registers_mut().set_clipboard(clipboard);
-            vim.set_cursor(head);
+            // Live options win over the config file's: an
+            // interactive `:set` toggle never wrote back into
+            // `applied_config`, so reapplying the config alone
+            // would silently revert it (issue #600).
+            vim.set_options(carried.8);
+            // Insert/Replace survive the reseed so in-flight
+            // typing continues in mode (issue #600); Visual and
+            // Select anchors cannot outlive the fresh state.
+            if matches!(carried.9, Mode::Insert | Mode::Replace) {
+                vim.set_mode(carried.9);
+            }
+            set_vim_cursor(&mut vim, head);
             self.vim = vim;
         }
         // Both slow-path branches leave editor text == Vim text.
         self.synced_version = editor.buffer().version();
         self.synced_text_version = self.vim.text_version();
         self.synced_epoch = editor.buffer_epoch();
+        self.record_editor_head(editor);
+    }
+
+    /// Records the editor's primary selection head as the sync
+    /// baseline for [`Self::adopt_external_cursor`] (issue #600).
+    fn record_editor_head(&mut self, editor: &Editor) {
+        self.synced_editor_head = editor.selections().as_slice().first().map_or(0, |s| s.head);
     }
 
     /// Adopts an external cursor move (touch tap, IME caret move)
@@ -231,13 +264,20 @@ impl VimBridge {
     /// untouched so goal-column/motion state survives key-by-key
     /// feeds.
     fn adopt_external_cursor(&mut self, editor: &Editor, head: usize) {
+        // The editor cursor has not moved since the last sync:
+        // any divergence is Vim-side (a `vim_mut()` motion built
+        // ahead of `sync_to_editor`), which owns the cursor
+        // until it applies (issue #600).
+        if head == self.synced_editor_head {
+            return;
+        }
         let in_sync = editor
             .selections()
             .as_slice()
             .iter()
             .any(|s| s.head == self.vim.cursor());
         if !in_sync {
-            self.vim.set_cursor(head);
+            set_vim_cursor(&mut self.vim, head);
         }
     }
 
@@ -289,12 +329,14 @@ impl VimBridge {
             && self.vim.text_version() == self.synced_text_version
         {
             let _ = editor.handle(EditorCommand::SetSelections(selections_for(&self.vim)));
+            self.record_editor_head(editor);
             return false;
         }
         let changed = apply_vim_to_editor(editor, &self.vim);
         self.synced_version = editor.buffer().version();
         self.synced_text_version = self.vim.text_version();
         self.synced_epoch = editor.buffer_epoch();
+        self.record_editor_head(editor);
         changed
     }
 
@@ -335,6 +377,18 @@ impl VimBridge {
 
 /// Copies the Vim display options onto `editor` (see
 /// [`VimBridge::sync_display_options`]): the gutter is present when
+/// Places the Vim cursor at an externally supplied position,
+/// honouring the mode's clamp (issue #600): Insert/Replace may
+/// sit after the last character of a line (`set_cursor_exact`);
+/// Normal/Visual clamp onto a character (`set_cursor`).
+fn set_vim_cursor(vim: &mut VimState, pos: usize) {
+    if matches!(vim.mode(), Mode::Insert | Mode::Replace) {
+        vim.set_cursor_exact(pos);
+    } else {
+        vim.set_cursor(pos);
+    }
+}
+
 /// `number` or `relativenumber` is set (Vim shows the number column
 /// for either), and its numbering mode follows the two toggles.
 fn sync_display_options(editor: &mut Editor, options: &crate::options::VimOptions) {
@@ -689,6 +743,69 @@ mod tests {
         bridge.feed(&mut editor, "dw");
         assert_eq!(editor.buffer().text(), "new world");
         assert_eq!(bridge.vim().text(), "new world");
+    }
+
+    #[test]
+    fn external_edit_while_inserting_keeps_insert_mode() {
+        // Regression (#600): an external edit (IME commit, touch
+        // insert) reseeds the bridge mid-insert; the mode must
+        // survive or the next typed keys run as Normal commands.
+        let mut editor = Editor::from_text("hello");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "iX");
+        editor
+            .handle(EditorCommand::InsertText("!".to_owned()))
+            .unwrap();
+        bridge.feed(&mut editor, "y");
+        assert_eq!(editor.buffer().text(), "X!yhello");
+        assert_eq!(bridge.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn tap_at_line_end_while_inserting_is_not_clamped_back() {
+        // Regression (#600): a touch tap past the last char while
+        // inserting must adopt exactly; the Normal-mode clamp
+        // used to shift the insertion point one char left.
+        let mut editor = Editor::from_text("ab\ncd");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "i");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(5));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        bridge.feed(&mut editor, "x");
+        assert_eq!(editor.buffer().text(), "ab\ncdx");
+    }
+
+    #[test]
+    fn vim_mut_cursor_divergence_survives_sync_from_editor() {
+        // Regression (#600): a cursor moved through vim_mut()
+        // (editor untouched) must not be clobbered back to the
+        // editor's stale cursor by the next sync.
+        let mut editor = Editor::from_text("one two three");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.vim_mut().feed("w");
+        bridge.sync_from_editor(&editor);
+        assert_eq!(bridge.vim().cursor(), 4);
+        bridge.feed(&mut editor, "dw");
+        assert_eq!(editor.buffer().text(), "one three");
+    }
+
+    #[test]
+    fn interactive_set_toggle_survives_external_edit_reseed() {
+        // Regression (#600): interactive :set writes only the
+        // live options, so a reseed reapplying the stale config
+        // used to revert the toggle.
+        let mut editor = Editor::from_text("hello");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.vim_mut().load_shipped_ideavimrc();
+        assert!(bridge.vim().options().number);
+        bridge.feed(&mut editor, ":set number!<CR>");
+        assert!(!bridge.vim().options().number);
+        editor
+            .handle(EditorCommand::InsertText("!".to_owned()))
+            .unwrap();
+        bridge.feed(&mut editor, "w");
+        assert!(!bridge.vim().options().number);
     }
 
     #[test]

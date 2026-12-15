@@ -1035,6 +1035,14 @@ impl VimState {
         self.mode
     }
 
+    /// Restores a mode on a freshly reseeded state (issue #600):
+    /// the bridge carries Insert/Replace across an external-edit
+    /// reseed so in-flight typing continues in mode. Crate-only —
+    /// shells drive modes through keys, never this setter.
+    pub(crate) fn set_mode(&mut self, mode: crate::Mode) {
+        self.mode = mode;
+    }
+
     /// Whether the buffer has unsaved changes (key-driven edits set
     /// this; `:w` effects clear it via [`Self::mark_saved`]).
     pub fn modified(&self) -> bool {
