@@ -51,7 +51,12 @@
 //! "visual_selections": [[start,end]], "pending_mapping": notation
 //! string, "show_mode": bool, "show_cmd": bool, "sneak_enabled":
 //! bool, "wrap_width": number, "now_ms": number,
-//! "which_key_delay_ms": number}`. Modes are
+//! "which_key_delay_ms": number, "options": {"number": bool,
+//! "relativenumber": bool, "wrap": bool, "scrolloff": number,
+//! "sidescrolloff": number, "timeout": bool, "timeoutlen": number,
+//! "which_key": bool}}` (the options object is additive, #349;
+//! the editor path exposes the same JSON via
+//! `kestrel_editor_vim_status`). Modes are
 //! `normal|insert|visual|visual_line|visual_block|select|
 //! select_line|select_block|replace`; operators are their key
 //! spellings (`d`, `c`, `y`, `>`, `<`, `=`, `g~`, `gu`, `gU`).
@@ -221,7 +226,7 @@ pub(crate) fn diagnostics_value(
         .collect::<Vec<_>>())
 }
 
-fn status_value(state: &VimState) -> serde_json::Value {
+pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
     let search_input = state.search_input().map(|(direction, text)| {
         serde_json::json!({
             "direction": match direction {
@@ -258,14 +263,44 @@ fn status_value(state: &VimState) -> serde_json::Value {
         "wrap_width": state.wrap_width(),
         "now_ms": state.now_ms(),
         "which_key_delay_ms": state.which_key_delay_ms(),
+        // Display/behaviour options in force (additive, #349): the
+        // shell renderer/status bar reads these instead of
+        // duplicating the ideavimrc values.
+        "options": {
+            "number": state.options().number,
+            "relativenumber": state.options().relativenumber,
+            "wrap": state.options().wrap,
+            "scrolloff": state.options().scrolloff,
+            "sidescrolloff": state.options().sidescrolloff,
+            "timeout": state.options().timeout,
+            "timeoutlen": state.options().timeoutlen,
+            "which_key": state.options().which_key,
+        },
     })
 }
 
-struct ClipboardBridge {
-    get: KestrelVimClipboardGetCallback,
-    get_data: *mut c_void,
-    set: KestrelVimClipboardSetCallback,
-    set_data: *mut c_void,
+/// Which-Key hints JSON for `state` (shared by the pure and
+/// editor-path exports, #349).
+pub(crate) fn which_key_hints_value(state: &VimState) -> serde_json::Value {
+    serde_json::json!(state
+        .which_key_hints()
+        .iter()
+        .map(|e| serde_json::json!({
+            "name": e.name,
+            "keys_display": e.keys_display,
+            "description": e.description,
+            "hidden": e.hidden,
+            "is_group": e.is_group,
+            "next_key": e.keys.last().map(|k| k.notation()).unwrap_or_default(),
+        }))
+        .collect::<Vec<_>>())
+}
+
+pub(crate) struct ClipboardBridge {
+    pub(crate) get: KestrelVimClipboardGetCallback,
+    pub(crate) get_data: *mut c_void,
+    pub(crate) set: KestrelVimClipboardSetCallback,
+    pub(crate) set_data: *mut c_void,
 }
 
 // SAFETY: only invoked with the shell's user-data pointers, whose
@@ -557,19 +592,7 @@ pub unsafe extern "C" fn kestrel_vim_which_key_hints(
         let Ok(state) = (unsafe { state_ref(vim) }) else {
             return KestrelStatus::NullHandle;
         };
-        let value = serde_json::json!(state
-            .state
-            .which_key_hints()
-            .iter()
-            .map(|e| serde_json::json!({
-                "name": e.name,
-                "keys_display": e.keys_display,
-                "description": e.description,
-                "hidden": e.hidden,
-                "is_group": e.is_group,
-                "next_key": e.keys.last().map(|k| k.notation()).unwrap_or_default(),
-            }))
-            .collect::<Vec<_>>());
+        let value = which_key_hints_value(&state.state);
         // SAFETY: `out` checked non-null and writable per contract.
         unsafe { json_out(out, &value) }
     })
