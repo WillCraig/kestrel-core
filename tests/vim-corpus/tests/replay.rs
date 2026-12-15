@@ -536,7 +536,10 @@ fn corpus_register_text(content: &kestrel_vim::register::RegisterContent) -> Str
 /// Replays one `needs: "51"` case against `VimState` and returns the
 /// first mismatch found (empty string when the case passes).
 /// Options mirror the corpus assumptions (README): `shiftwidth=4`,
-/// `autoindent`, the pointer-style unnamed register
+/// no file name (newline entry keeps its legacy copy-indent/plain
+/// `<CR>` behaviour; the #595 editor-style opener indent applies
+/// only to buffers with a detected language), the pointer-style
+/// unnamed register
 /// (`clipboard=unnamedplus` is Will's config default in the engine;
 /// the corpus asserts pointer-model register contents), and the
 /// commentary/surround/mini-ai/argtextobj plugins enabled — since

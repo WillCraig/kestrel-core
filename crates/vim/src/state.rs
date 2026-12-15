@@ -267,6 +267,17 @@ pub enum VimEffect {
         /// subdirectory).
         raw: String,
     },
+    /// `gx` — open the URL under the cursor (#740, following the
+    /// `gf` precedent of #531). The engine never opens anything
+    /// itself: it extracts the `scheme://…` span at the cursor and
+    /// the shell opens the result in a browser (reporting its own
+    /// failure when no handler exists).
+    OpenUrl {
+        /// The URL exactly as written under the cursor (any
+        /// surrounding quotes/brackets and trailing sentence
+        /// punctuation excluded).
+        url: String,
+    },
     /// `:bd[elete]` — delete a buffer (#532). The target is carried
     /// verbatim for the shell, which owns the buffer list: `range`
     /// is the leading buffer-number address (`:2bd`, `:%bd`), `name`
@@ -1617,6 +1628,40 @@ impl VimState {
     /// The indent width in columns.
     pub fn shiftwidth(&self) -> usize {
         self.shiftwidth
+    }
+
+    /// The `kestrel-syntax` language detected from the buffer file
+    /// name, if any (issue #595). Newline entry (`o`/`O`/insert
+    /// `<CR>`) asks [`Self::suggested_newline_indent`] only for a
+    /// known language — mirroring the editor, whose `InsertNewline`
+    /// falls back to a plain break when it has no indent language
+    /// (`Editor::indent_language`) — so plain/non-code files keep
+    /// the legacy copy-indent (and plain-`<CR>`) behaviour.
+    fn indent_language(&self) -> Option<kestrel_syntax::Language> {
+        let name = self.filename.as_ref()?;
+        kestrel_syntax::Language::from_path(std::path::Path::new(name))
+    }
+
+    /// The indentation the editor's own Enter would insert for a
+    /// break at byte offset `byte_offset` in the current text
+    /// (issue #595): `kestrel_syntax::indent::suggest_indent` over
+    /// this buffer, with one level = this state's `shiftwidth`
+    /// (the filename-derived width, or an explicit user choice).
+    /// Reusing the editor's rules — opener-ended lines gain a
+    /// level, a closer-first remainder dedents, Python `:`/Java
+    /// arrow continuations and Java text blocks are handled, and
+    /// tab-indented files stay tab-indented — instead of duplicating
+    /// them here. `None` when no language is detected from the
+    /// file name (callers keep the legacy behaviour).
+    fn suggested_newline_indent(&self, byte_offset: usize) -> Option<String> {
+        let language = self.indent_language()?;
+        let options = kestrel_syntax::indent::IndentOptions::spaces(self.shiftwidth.max(1));
+        Some(kestrel_syntax::indent::suggest_indent(
+            &self.text,
+            byte_offset,
+            language,
+            &options,
+        ))
     }
 
     /// The page size (lines) for `<C-f>`/`<C-b>`.
@@ -3851,7 +3896,7 @@ impl VimState {
         match key {
             Key::Esc | Key::Ctrl('c') => self.leave_insert(),
             Key::Enter => {
-                self.insert_char('\n', key);
+                self.insert_newline(key);
             }
             Key::Backspace => self.insert_backspace(key),
             Key::Char(c) => self.insert_char(c, key),
@@ -4139,6 +4184,50 @@ impl VimState {
             _ => self.cursor,
         };
         self.sync_goal();
+        self.note_insert_key(key);
+    }
+
+    /// Insert-mode `<CR>` (issue #595): split the line at the
+    /// cursor and indent the new line like the editor's Enter —
+    /// `suggest_indent` at the cursor (an opener before the cursor
+    /// gains a level, a closer-first remainder dedents, otherwise
+    /// the line's indent is copied). Block-insert sessions,
+    /// Replace mode, and buffers with no detected language keep
+    /// the legacy plain `'\n'` insert exactly (Replace overwrites
+    /// the char at the cursor with the break, block sessions
+    /// accumulate the typed text). The break takes the current
+    /// line's terminator style on the smart path (CRLF lines open
+    /// a CRLF line, as `o`/`O` do, #639); the legacy path inserts
+    /// a bare `'\n'` as before.
+    fn insert_newline(&mut self, key: Key) {
+        let is_block = self
+            .insert_session
+            .as_ref()
+            .map(|s| s.block.is_some())
+            .unwrap_or(false);
+        if is_block || self.mode != crate::Mode::Insert {
+            self.insert_char('\n', key);
+            return;
+        }
+        let byte = byte_of_char(&self.text, self.cursor);
+        let Some(indent) = self.suggested_newline_indent(byte) else {
+            self.insert_char('\n', key);
+            return;
+        };
+        let le = line_end_char(&self.text, self.cursor);
+        let term: &str = if line_end_char_content(&self.text, self.cursor) < le {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let new_len = term.chars().count() + indent.chars().count();
+        let at = byte_of_char(&self.text, self.cursor);
+        let mapped = self.mapped_marks_for_edit(self.cursor, 0, new_len);
+        self.text.insert_str(at, term);
+        self.text.insert_str(at + term.len(), &indent);
+        self.bump_text_version();
+        self.install_marks_for_edit(mapped);
+        self.cursor += new_len;
         self.note_insert_key(key);
     }
 
@@ -4872,6 +4961,35 @@ impl VimState {
         }
     }
 
+    /// `gx` (#740): open the URL or file under the cursor, like
+    /// Vim/netrw. A `scheme://…` span at the cursor emits
+    /// [`VimEffect::OpenUrl`]; otherwise a file-like name (one
+    /// containing `.` or `/`, as in `Day1.java` or `src/Day1.java`)
+    /// reuses [`VimEffect::OpenFile`] exactly like `gf`, resolved
+    /// the same way. Anything else (a plain word, punctuation, an
+    /// empty buffer) is a no-op message, never a silent swallow and
+    /// never a bogus open. The shell performs the actual open.
+    fn do_gx(&mut self) {
+        self.count = None;
+        if let Some(url) = url_at_cursor(&self.text, self.cursor) {
+            self.effects.push(VimEffect::OpenUrl { url });
+            return;
+        }
+        match filename_at_cursor(&self.text, self.cursor) {
+            Some(raw) if looks_like_file_for_gx(&raw) => {
+                let path = resolve_open_file_path(
+                    &raw,
+                    self.filename.as_deref(),
+                    self.workspace_root.as_deref(),
+                );
+                self.effects.push(VimEffect::OpenFile { path, raw });
+            }
+            _ => self
+                .effects
+                .push(VimEffect::Message("No URL or file under cursor".into())),
+        }
+    }
+
     fn dispatch_g_normal(&mut self, key: Key) {
         self.pending_g = false;
         let Key::Char(c) = key else {
@@ -4916,6 +5034,14 @@ impl VimState {
                 // pending (`dgf`) this arm is skipped and the
                 // fallthrough below cancels, as before.
                 self.do_gf();
+                return;
+            }
+            'x' if self.pending_operator.is_none() => {
+                // `gx`: open the URL or file under the cursor
+                // (#740). Not an operator motion — with an operator
+                // pending (`dgx`) this arm is skipped and the
+                // fallthrough below cancels, like `dgf`.
+                self.do_gx();
                 return;
             }
             'j' => {
@@ -5400,6 +5526,13 @@ impl VimState {
                         // file under the cursor (#531, like `gq`).
                         self.exit_visual();
                         self.do_gf();
+                    }
+                    'x' => {
+                        // Visual `gx`: leave Visual and open the
+                        // URL or file under the cursor (#740, like
+                        // `gf`).
+                        self.exit_visual();
+                        self.do_gx();
                     }
                     'c' if self.options.commentary => {
                         self.do_visual_commentary();
@@ -8186,11 +8319,21 @@ impl VimState {
             }
             InsertEntry::NewLineBelow => {
                 let le = line_end(&chars, self.cursor);
-                let indent: Vec<char> = chars[line_start(&chars, self.cursor)..le]
-                    .iter()
-                    .take_while(|&&c| is_blank(c))
-                    .copied()
-                    .collect();
+                // Issue #595: a detected language indents like the
+                // editor's Enter at the end of this line (an
+                // opener-ended line gains one shiftwidth, a plain
+                // line copies its indent); otherwise the legacy
+                // copy-indent in the `None` arm stands.
+                let indent: Vec<char> = match self
+                    .suggested_newline_indent(byte_of_char(&self.text, content_end(&chars, le)))
+                {
+                    Some(suggested) => suggested.chars().collect(),
+                    None => chars[line_start(&chars, self.cursor)..le]
+                        .iter()
+                        .take_while(|&&c| is_blank(c))
+                        .copied()
+                        .collect(),
+                };
                 let mut out = chars.clone();
                 // CRLF line: the new line opens after the existing
                 // "\r\n" with its own "\r\n", never split between
@@ -8214,11 +8357,32 @@ impl VimState {
             InsertEntry::NewLineAbove => {
                 let ls = line_start(&chars, self.cursor);
                 let le = line_end(&chars, self.cursor);
-                let indent: Vec<char> = chars[ls..le]
+                let copied: Vec<char> = chars[ls..le]
                     .iter()
                     .take_while(|&&c| is_blank(c))
                     .copied()
                     .collect();
+                // Issue #595: a detected language indents like the
+                // editor's Enter on the line *above* the new line,
+                // so ask `suggest_indent` at the `'\n'` ending that
+                // previous line (char `ls - 1`): an opener there
+                // gains one shiftwidth (the first body line after
+                // `{` opens at body level), a plain line copies the
+                // previous line's indent. Asking at the current
+                // line's start instead would let a closer-first
+                // current line (e.g. `}`) dedent the new line —
+                // wrong here, because that closer stays on the
+                // following line, not on the new one. On the first
+                // line there is no line above, so the legacy
+                // copy-indent stands.
+                let indent: Vec<char> = if ls == 0 {
+                    copied
+                } else {
+                    match self.suggested_newline_indent(byte_of_char(&self.text, ls - 1)) {
+                        Some(suggested) => suggested.chars().collect(),
+                        None => copied,
+                    }
+                };
                 let mut out = chars.clone();
                 for (i, ch) in indent.iter().enumerate() {
                     out.insert(ls + i, *ch);
@@ -8431,6 +8595,88 @@ fn filename_at_cursor(text: &str, cursor: usize) -> Option<String> {
     } else {
         Some(token)
     }
+}
+
+/// Whether `c` may appear inside a URL span for `gx` (#740):
+/// anything except whitespace, quotes and brackets — the span
+/// stop set Vim/netrw uses, so `(https://example.com)` and
+/// `"https://example.com"` yield the bare URL. Sentence
+/// punctuation at the end of the span is trimmed separately in
+/// [`url_at_cursor`].
+fn is_url_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+}
+
+/// The URL at `cursor` (char offset) for `gx` (#740): the maximal
+/// run of [`is_url_char`] around the cursor, trimmed of trailing
+/// sentence punctuation (`. , ; : ! ?`), from which a
+/// `scheme://…` URL is cut. The scheme is the run of scheme
+/// characters (`https`, `file`, `ftp`, … — any
+/// letter-led `[A-Za-z0-9+.-]` run) ending at the first `://`,
+/// so a prefix glued to the span (`url=https://…`) does not
+/// leak in, and the cursor must sit at or after the scheme
+/// start. Returns `None` when the cursor is not on a URL
+/// character or the span holds no `://` with a valid scheme and
+/// a non-empty rest.
+fn url_at_cursor(text: &str, cursor: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let cur = *chars.get(cursor)?;
+    if !is_url_char(cur) {
+        return None;
+    }
+    let mut start = cursor;
+    while start > 0 && is_url_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = cursor + 1;
+    while end < chars.len() && is_url_char(chars[end]) {
+        end += 1;
+    }
+    while end > start && matches!(chars[end - 1], '.' | ',' | ';' | ':' | '!' | '?') {
+        end -= 1;
+    }
+    // First `://` in the span.
+    let mut delim = None;
+    let mut i = start;
+    while i + 2 < end {
+        if chars[i] == ':' && chars[i + 1] == '/' && chars[i + 2] == '/' {
+            delim = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let delim = delim?;
+    // The scheme is the scheme-character run ending at `://`.
+    let mut scheme_start = delim;
+    while scheme_start > start {
+        let c = chars[scheme_start - 1];
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            break;
+        }
+        scheme_start -= 1;
+    }
+    if scheme_start == delim || !chars[scheme_start].is_ascii_alphabetic() {
+        return None;
+    }
+    // Something must follow `://`, and the cursor must be on the
+    // URL itself (at or after the scheme start).
+    if end <= delim + 3 || cursor < scheme_start {
+        return None;
+    }
+    Some(chars[scheme_start..end].iter().collect())
+}
+
+/// Whether a `gx` file-name token looks like a file rather than a
+/// plain word (#740): it must carry a `.` or a `/` (`Day1.java`,
+/// `src/Day1.java`, `../shared/Input.java`) and at least one
+/// alphanumeric, so plain words, `.`/`..` and `/` alone are the
+/// no-op message instead of a bogus open.
+fn looks_like_file_for_gx(raw: &str) -> bool {
+    (raw.contains('.') || raw.contains('/')) && raw.chars().any(|c| c.is_alphanumeric())
 }
 
 /// Lexically normalises a `/`-separated path: empty and `.`
@@ -10376,6 +10622,137 @@ mod tests {
     }
 
     #[test]
+    fn gx_opens_https_url_mid_span() {
+        // Issue #740: `gx` with the cursor in the middle of an
+        // `https://…` span emits the whole URL as an OpenUrl
+        // effect (previously: silence).
+        let mut s = st("go https://example.com/day1 end");
+        s.feed("w");
+        s.feed("10l");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+        assert_eq!(s.text(), "go https://example.com/day1 end");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn gx_url_span_stops_at_brackets_and_sentence_punctuation() {
+        // Quotes/brackets delimit the span and a trailing `.`
+        // is sentence punctuation, not part of the URL.
+        let mut s = st("(https://example.com/day1)");
+        s.feed("l");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+        let mut s = st("see https://example.com/day1.");
+        s.feed("w");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+        // `file://` is a URL scheme too, not an OpenFile.
+        let mut s = st("file:///tmp/Day1.java");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "file:///tmp/Day1.java".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gx_opens_file_under_cursor_like_gf() {
+        // Issue #740: `gx` on a file name reuses the `gf`
+        // OpenFile channel, resolved against the current file's
+        // directory the same way.
+        let mut s = st("see Day1.java here");
+        s.set_filename("/aoc/src/Main.java");
+        s.feed("w");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenFile {
+                path: "/aoc/src/Day1.java".to_string(),
+                raw: "Day1.java".to_string(),
+            }]
+        );
+        assert_eq!(s.text(), "see Day1.java here");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn gx_on_plain_word_is_a_noop_message() {
+        // A plain word is neither a URL nor a file-like name:
+        // no open effect, just the no-op message (and nothing
+        // changes). Punctuation and an empty buffer agree.
+        let mut s = st("hello world");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::Message(
+                "No URL or file under cursor".to_string()
+            )]
+        );
+        assert_eq!(s.text(), "hello world");
+        assert_eq!(s.cursor(), 0);
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        let mut s = st("hello (world)");
+        s.feed("f(");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::Message(
+                "No URL or file under cursor".to_string()
+            )]
+        );
+        let mut s = st("");
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::Message(
+                "No URL or file under cursor".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn gx_is_not_an_operator_motion_and_count_works() {
+        // `dgx` cancels (no deletion, no OpenUrl), like `dgf`…
+        let mut s = st("go https://example.com/day1 end");
+        s.feed("w");
+        let effects = s.feed("dgx");
+        assert_eq!(s.text(), "go https://example.com/day1 end");
+        assert!(effects.is_empty(), "got {effects:?}");
+        // …and a count is accepted, like `2gF`.
+        assert_eq!(
+            s.feed("2gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gx_in_visual_exits_visual_and_opens() {
+        let mut s = st("go https://example.com/day1 end");
+        s.feed("w");
+        s.feed("v");
+        assert_eq!(s.mode(), crate::Mode::Visual);
+        assert_eq!(
+            s.feed("gx"),
+            vec![VimEffect::OpenUrl {
+                url: "https://example.com/day1".to_string(),
+            }]
+        );
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
     fn filename_derives_shiftwidth_from_language() {
         // Java/Gradle indent 4 (the Advent of Code day-in-the-life:
         // `>>` on a fresh DayNN.java must not insert Vim's 8).
@@ -10442,6 +10819,158 @@ mod tests {
         assert_eq!(s.shiftwidth(), 4);
         s.feed(">>");
         assert_eq!(s.text(), "    int x;");
+    }
+
+    #[test]
+    fn newline_below_after_opener_gains_one_shiftwidth_595() {
+        // The issue probe: `3Go` after the method opener in a Java
+        // file opens the body line at 8 spaces (the method line's
+        // 4 + one filename-derived shiftwidth), not the legacy
+        // copy-indent of 4.
+        let mut s = st(
+            "class Day15 {\n\n    static long solve(String data) {\n        return 0;\n    }\n}",
+        );
+        s.set_filename("Day15.java");
+        assert_eq!(s.shiftwidth(), 4);
+        s.feed("3GoX<Esc>");
+        assert_eq!(
+            s.text(),
+            "class Day15 {\n\n    static long solve(String data) {\n        X\n        return 0;\n    }\n}"
+        );
+        assert_eq!(s.cursor(), s.text().find("        X").unwrap() + 8);
+
+        // `[`/`(` openers gain a level too (the editor's rules via
+        // `suggest_indent`, not a Java-only special case).
+        let mut s = st("let xs = vec![");
+        s.set_filename("main.rs");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "let xs = vec![\n    X");
+
+        // An explicit shiftwidth wins over the filename-derived
+        // one as the gained level (4 + 2 here).
+        let mut s = st("    static long solve(String data) {");
+        s.set_shiftwidth(2);
+        s.set_filename("Day15.java");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "    static long solve(String data) {\n      X");
+
+        // A tab-indented file gains a tab, not trailing spaces
+        // (`suggest_indent`'s homogeneous-indent rule, #344).
+        let mut s = st("\tclass Day15 {\n\t\tstatic long solve(String data) {");
+        s.set_filename("Day15.java");
+        s.feed("joX<Esc>");
+        assert_eq!(
+            s.text(),
+            "\tclass Day15 {\n\t\tstatic long solve(String data) {\n\t\t\tX"
+        );
+    }
+
+    #[test]
+    fn newline_above_indents_from_line_above_595() {
+        let java =
+            "class Day15 {\n    static long solve(String data) {\n        return 0;\n    }\n}";
+        // `O` on the method line (above it: the class opener)
+        // opens at class-body level, 4 spaces.
+        let mut s = st(java);
+        s.set_filename("Day15.java");
+        s.feed("2GOX<Esc>");
+        assert_eq!(
+            s.text(),
+            "class Day15 {\n    X\n    static long solve(String data) {\n        return 0;\n    }\n}"
+        );
+        // `O` on the closer line opens at body level (8), from the
+        // previous statement line — the closer stays on the line
+        // below, so it must not dedent the new line.
+        let mut s = st(java);
+        s.set_filename("Day15.java");
+        s.feed("4GOX<Esc>");
+        assert_eq!(
+            s.text(),
+            "class Day15 {\n    static long solve(String data) {\n        return 0;\n        X\n    }\n}"
+        );
+        // On the first line there is no line above: the legacy
+        // copy-indent of the current line stands.
+        let mut s = st("    static long solve(String data) {\n        return 0;\n    }");
+        s.set_filename("Day15.java");
+        s.feed("OX<Esc>");
+        assert_eq!(
+            s.text(),
+            "    X\n    static long solve(String data) {\n        return 0;\n    }"
+        );
+    }
+
+    #[test]
+    fn insert_enter_splits_and_indents_like_editor_595() {
+        // After an opener: +1 level.
+        let mut s = st("    static long solve(String data) {");
+        s.set_filename("Day15.java");
+        s.feed("A<CR>X<Esc>");
+        assert_eq!(s.text(), "    static long solve(String data) {\n        X");
+
+        // Closer-first remainder: the `}` that follows the split
+        // dedents the new line back to the opener line's level
+        // (4), not the body level (8).
+        let text = "    static long solve(String data) {}";
+        let mut s = st(text);
+        s.set_filename("Day15.java");
+        s.set_cursor(text.find('}').unwrap());
+        s.feed("i<CR>");
+        assert_eq!(s.text(), "    static long solve(String data) {\n    }");
+        assert_eq!(s.cursor(), s.text().find("\n    }").unwrap() + 5);
+
+        // A plain mid-line split copies the line's indent.
+        let text = "    hello world";
+        let mut s = st(text);
+        s.set_filename("Day15.java");
+        s.set_cursor(text.find('w').unwrap());
+        s.feed("i<CR>");
+        assert_eq!(s.text(), "    hello \n    world");
+
+        // Python block colon (editor rule reused, not just
+        // brackets): +1 level after `def f():`.
+        let mut s = st("def f():");
+        s.set_filename("main.py");
+        s.feed("A<CR>X<Esc>");
+        assert_eq!(s.text(), "def f():\n    X");
+
+        // CRLF: the smart break opens a CRLF line (#639 style).
+        let mut s = st("    static long solve(String data) {\r\n        return 0;\r\n    }\r\n");
+        s.set_filename("Day15.java");
+        s.feed("A<CR>X<Esc>");
+        assert_eq!(
+            s.text(),
+            "    static long solve(String data) {\r\n        X\r\n        return 0;\r\n    }\r\n"
+        );
+    }
+
+    #[test]
+    fn newline_indent_plain_line_copies_and_plain_file_unchanged_595() {
+        // Plain statement line in a code file: still copies indent.
+        let mut s = st("    static long x;\n    static long y;");
+        s.set_filename("Day15.java");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "    static long x;\n    X\n    static long y;");
+
+        // Unknown extension: no detected language, so `o` keeps
+        // the legacy copy-indent (no +shiftwidth after `{`).
+        let mut s = st("    if (x) {");
+        s.set_filename("notes.txt");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "    if (x) {\n    X");
+
+        // No file name at all: same legacy copy-indent.
+        let mut s = st("    if (x) {");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "    if (x) {\n    X");
+
+        // Plain file insert `<CR>` after an opener: the legacy
+        // bare break, with no indent inserted.
+        let text = "foo {bar}";
+        let mut s = st(text);
+        s.set_filename("notes.txt");
+        s.set_cursor(text.find('{').unwrap() + 1);
+        s.feed("i<CR>");
+        assert_eq!(s.text(), "foo {\nbar}");
     }
 
     #[test]

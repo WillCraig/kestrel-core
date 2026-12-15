@@ -13489,7 +13489,7 @@
     4
    ],
    "expect_mode": "normal",
-   "notes": "o copies the current line's indent (autoindent)"
+   "notes": "o copies the current line's indent: plain statement line, and the corpus harness sets no filename/language, so the #595 editor-style opener indent for detected languages does not apply"
   },
   {
    "id": "ins-i-empty-001",
