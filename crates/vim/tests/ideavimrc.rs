@@ -1205,6 +1205,36 @@ fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
 }
 
 #[test]
+fn ex_move_copy_yank_through_state() {
+    // Issue #525: :move/:copy/:yank used to be E492.
+    let mut s = shipped("l1\nl2\nl3\nl4");
+    s.feed(":m .+1<CR>");
+    assert_eq!(s.text(), "l2\nl1\nl3\nl4");
+    s.feed("u");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl4", "one undo step");
+
+    let mut s = shipped("l1\nl2\nl3\nl4");
+    s.feed(":1t3<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl1\nl4");
+
+    // :y fills the unnamed register linewise without editing.
+    let mut s = shipped("l1\nl2\nl3");
+    s.feed(":2y<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    s.feed("Gp");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl2");
+
+    // Moving into itself reports E134 and changes nothing.
+    let mut s = shipped("l1\nl2\nl3");
+    let fx = s.feed(":2,3m2<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    assert!(
+        messages(&fx).iter().any(|m| m.starts_with("E134")),
+        "{fx:?}"
+    );
+}
+
+#[test]
 fn gcc_is_noop_in_json_files() {
     // Issue #533: JSON has no comments, so gcc must not insert
     // `//`. The derivation is by file name; an explicit
