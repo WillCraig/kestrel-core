@@ -924,7 +924,11 @@ one key-sequence replay engine on top:
   gestures only (MIT-clean-room): commentary (`gcc`/`gc{motion}`/
   Visual `gc`), surround (`ys`/`yss`/`cs`/`ds`/`S`, `gsa`/`gsd`/`gsr`
   aliases, bracket padding, tags) and the `iq/aq`/`ib/ab` text
-  objects (core since #98) plus `ia/aa`, gated by `set argtextobj`.
+  objects (core since #98) plus `ia/aa`. Since #351,
+  `set commentary`/`set surround`/`set mini-ai` gate their gestures
+  (off by default; `set no<plugin>` disables at runtime; with
+  mini-ai off `iq`/`aq` do not exist and `ib`/`ab` are the classic
+  paren-only objects). `ia`/`aa` stay core-always (#182).
   Known limits:
   `smap` is parsed but there is no Select mode yet; `set sneak`
   parses but has no engine; wrapped-display `gj`/`gk` uses naive
@@ -937,7 +941,8 @@ one key-sequence replay engine on top:
   `gcc`/`gc{motion}`/visual `gc` line toggling over the buffer's
   `commentstring` (`VimState::set_commentstring`, default `// %s`);
   mini.ai text objects `iq`/`aq` (any quote) and `ib`/`ab` (any
-  bracket — replaces the classic `ib`=parens alias); argtextobj
+  bracket — replaces the classic `ib`=parens alias when
+  `set mini-ai` is on, #351); argtextobj
   `ia`/`aa` (quote-aware argument splitting, `aa` takes the
   following separator, or the preceding blanks on the last
   argument). All four replay live against `tests/vim-corpus`.
