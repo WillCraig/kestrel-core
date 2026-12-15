@@ -891,6 +891,41 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn at_colon_repeats_last_ex_command() {
+    // Issue #628: `@:` was a no-op (register `:` is always empty).
+    // It repeats the last executed ex command; a count repeats
+    // it that many times.
+    let mut s = shipped("one two one two");
+    s.feed(":s/one/1/<CR>");
+    assert_eq!(s.text(), "1 two one two");
+    s.feed("@:");
+    assert_eq!(s.text(), "1 two 1 two", "@: repeats the :s");
+
+    // (Cumulative command so each repeat is observable; a
+    // pattern-based one would re-match its own replacement
+    // under `smartcase`.)
+    let mut s = shipped("ab");
+    s.feed(":s/$/x/<CR>");
+    assert_eq!(s.text(), "abx");
+    s.feed("2@:");
+    assert_eq!(s.text(), "abxxx", "counted @: repeats twice");
+
+    // No ex command yet: no-op.
+    let mut s = shipped("one");
+    s.feed("@:");
+    assert_eq!(s.text(), "one");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // After `:g…`, `@:` repeats the whole `:g` command, not its
+    // inner command.
+    let mut s = shipped("one\ntwo\none");
+    s.feed(":g/one/s/one/1/<CR>");
+    assert_eq!(s.text(), "1\ntwo\n1");
+    s.feed("@:"); // :g/one/s/one/1/ again: no matches left
+    assert_eq!(s.text(), "1\ntwo\n1");
+}
+
+#[test]
 fn gn_gn_select_next_and_previous_matches() {
     // Issue #620: `gn`/`gN` were silent no-ops. Vim: select the
     // next/previous match of the last search (Visual), or operate

@@ -637,6 +637,8 @@ pub struct VimState {
     recording: Option<char>,
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
+    /// Last executed ex command, for `@:` (issue #628).
+    last_ex_command: Option<String>,
     macro_depth: usize,
     dot_depth: usize,
     /// Remaining macro/dot/mapping expansions for the current
@@ -813,6 +815,7 @@ impl VimState {
             recording: None,
             macros: HashMap::new(),
             last_macro: None,
+            last_ex_command: None,
             macro_depth: 0,
             dot_depth: 0,
             expansion_budget: MAX_EXPANSIONS_PER_FEED,
@@ -2564,6 +2567,14 @@ impl VimState {
     }
 
     fn run_ex(&mut self, input: &str) {
+        // `@:` repeats the last executed ex command (issue #628);
+        // recorded even on parse failure, as in Vim's history.
+        // The `:g` loop below saves/restores this around its inner
+        // commands so `@:` repeats the whole `:g…`, not the inner.
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            self.last_ex_command = Some(trimmed.to_string());
+        }
         if self.run_ex_config_command(input) {
             return;
         }
@@ -2867,6 +2878,9 @@ impl VimState {
             }
             return;
         }
+        // Inner commands must not overwrite the recorded `@:`
+        // target (issue #628): it stays the whole `:g…` command.
+        let saved_ex_command = self.last_ex_command.clone();
         let mut delta: i64 = 0;
         for &li in &matched {
             let total = self.line_count_now();
@@ -2891,6 +2905,7 @@ impl VimState {
             self.effects.extend(tail);
             delta += self.line_count_now() as i64 - before;
         }
+        self.last_ex_command = saved_ex_command;
     }
 
     // -- config-layer commands (window keys, gs aliases) -----------------
@@ -6858,6 +6873,22 @@ impl VimState {
     }
 
     fn play_macro(&mut self, reg: char) {
+        if reg == ':' {
+            // `@:` repeats the last ex command (issue #628), a
+            // counted prefix (`2@:`) repeats it that many times.
+            // It does not clobber the `@@` target.
+            let times = self.count.take().unwrap_or(1);
+            if !self.take_expansion() {
+                self.expansion_exhausted("E223: recursive macro");
+                return;
+            }
+            if let Some(cmd) = self.last_ex_command.clone() {
+                for _ in 0..times {
+                    self.run_ex(&cmd);
+                }
+            }
+            return;
+        }
         let keys = match reg {
             '@' => self
                 .last_macro
