@@ -12,12 +12,30 @@ kestrel-buffer = { path = "../buffer" }
 
 [dev-dependencies]
 criterion = { workspace = true }
+kestrel-buffer = { path = "../buffer" }
+kestrel-editor = { path = "../editor" }
+kestrel-project = { path = "../project" }
 kestrel-search = { path = "../search" }
-kestrel-theme = { path = "../theme" }
 kestrel-text = { path = "../text" }
+kestrel-render = { path = "../render" }
+kestrel-remote-proto = { path = "../remote-proto" }
+kestrel-theme = { path = "../theme" }
 
 [[bench]]
 name = "core"
+harness = false
+
+[[bench]]
+name = "wrap"
+harness = false
+
+[[bench]]
+name = "movement"
+harness = false
+
+
+[[bench]]
+name = "remote_proto"
 harness = false
 
 [lints]

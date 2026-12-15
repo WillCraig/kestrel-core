@@ -58,3 +58,120 @@ max_ns_per_iter = 100000000
 [[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
 max_ns_per_iter = 5000000
+
+[[bench]]
+name = "text/layout_viewport_60_cold"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "text/layout_viewport_60_warm"
+max_ns_per_iter = 250000
+
+[[bench]]
+name = "text/layout_viewport_60_cold_no_cache"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "text/hit_test_column_for_x"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "text/rewrap_100k_lines"
+max_ns_per_iter = 1000000000
+
+[[bench]]
+name = "text/incremental_edit_100k_lines"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "movement/next_grapheme_line_sweep"
+max_ns_per_iter = 20_000 # measured 2.51 µs for a full 51-grapheme line sweep (~49 ns/step)
+
+[[bench]]
+name = "movement/prev_grapheme_line_sweep"
+max_ns_per_iter = 20_000 # measured 2.56 µs
+
+[[bench]]
+name = "movement/next_word_start_subword_line"
+max_ns_per_iter = 30_000 # measured 3.75 µs for a full subword sweep of one line
+
+[[bench]]
+name = "movement/smart_line_start_line"
+max_ns_per_iter = 2_000 # measured 127 ns for one smart-home call
+
+[[bench]]
+name = "movement/move_down_10k_lines_mid"
+max_ns_per_iter = 1_500_000 # measured 157 µs; dominated by &str char<->byte conversion to the cursor
+
+[[bench]]
+name = "movement/prev_grapheme_100k_doc_end"
+max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see movement.rs module docs)
+
+[[bench]]
+name = "render/encode_60_line_viewport"
+# Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_exec"
+max_ns_per_iter = 5000
+
+[[bench]]
+name = "remote-proto/decode_exec"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_hello"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_stream_100_frames"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_error"
+max_ns_per_iter = 2000
+
+[[bench]]
+name = "buffer/load_streaming_10mb"
+max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
+
+[[bench]]
+name = "buffer/load_streaming_100mb"
+max_ns_per_iter = 1000000000 # measured ~224ms for a full streaming load
+
+[[bench]]
+name = "editor/type_char_1000_cursors_100k_lines"
+max_ns_per_iter = 4_000_000 # measured 763-886µs mean locally (issue #4 target: <1ms)
+
+[[bench]]
+name = "editor/undo_record_typing_100"
+max_ns_per_iter = 50000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_record_standalone_100"
+max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_undo_redo_burst_100"
+max_ns_per_iter = 50000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_jump_to_root_100_nodes"
+max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_record_with_pruning_200"
+max_ns_per_iter = 5000000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "project/scan_100k_files"
+max_ns_per_iter = 2_000_000_000
+
+# Incremental rescan of one 100-file directory inside the same tree:
+# the work a filesystem event should cost, orders of magnitude below
+# a full scan. Measured locally at ~1.4ms when added.
+
+[[bench]]
+name = "project/rescan_one_dir_100_files"
+max_ns_per_iter = 100_000_000

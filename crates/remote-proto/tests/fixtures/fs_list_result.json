@@ -1,0 +1,21 @@
+{
+  "type": "fs_list_result",
+  "id": 33,
+  "path": "/work/app/src",
+  "entries": [
+    {
+      "name": "main.rs",
+      "path": "/work/app/src/main.rs",
+      "kind": "file",
+      "size": 128,
+      "modified_unix_secs": 1700000000
+    },
+    {
+      "name": "nested",
+      "path": "/work/app/src/nested",
+      "kind": "directory",
+      "size": null,
+      "modified_unix_secs": null
+    }
+  ]
+}

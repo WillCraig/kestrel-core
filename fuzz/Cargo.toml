@@ -1,16 +1,8 @@
-# cargo-fuzz targets. This crate is intentionally detached from the
-# workspace ([workspace] with no members, plus cargo-fuzz metadata) so
-# `cargo test --workspace` on stable never tries to build it: libfuzzer-sys
-# needs nightly via `cargo fuzz run <target>`.
-[workspace]
-
 [package]
 name = "kestrel-fuzz"
-description = "cargo-fuzz targets for Kestrel parsers of untrusted input"
 version = "0.0.0"
-edition = "2021"
-license = "MIT"
 publish = false
+edition = "2021"
 
 [package.metadata]
 cargo-fuzz = true
@@ -19,7 +11,46 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 unicode-segmentation = "1"
 kestrel-text = { path = "../crates/text" }
+kestrel-render = { path = "../crates/render" }
+kestrel-remote-proto = { path = "../crates/remote-proto" }
+kestrel-buffer = { path = "../crates/buffer" }
 kestrel-theme = { path = "../crates/theme" }
+
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
+[workspace]
+
+[[bin]]
+name = "width"
+path = "fuzz_targets/width.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_request"
+path = "fuzz_targets/decode_request.rs"
+
+[[bin]]
+name = "decode_response"
+path = "fuzz_targets/decode_response.rs"
+
+[[bin]]
+name = "load"
+path = "fuzz_targets/load.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "theme_json"
@@ -31,13 +62,6 @@ bench = false
 [[bin]]
 name = "parse_hex"
 path = "fuzz_targets/parse_hex.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "width"
-path = "fuzz_targets/width.rs"
 test = false
 doc = false
 bench = false
