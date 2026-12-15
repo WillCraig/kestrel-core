@@ -528,14 +528,34 @@ fn atomic_temp_name(file_name: &OsString) -> String {
 /// symlink path they intend to write *through*: the rename replaces
 /// the link itself (the discard path refuses symlinks outright).
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, None)
+}
+
+/// Like [`write_atomic`], but the replacement file gets
+/// `mode_override` permissions (Unix `0o7777` bits) instead of
+/// preserving the existing destination's. The mode is applied to
+/// the temp file before any content is written, so there is never
+/// a window where the new bytes sit at the wrong permissions —
+/// the failure mode issue #506 fixed for the preserve case, and
+/// issue #757 for the snapshot-restore case, where the destination
+/// at restore time carries the *checkout's* mode, not the
+/// snapshot's. Off Unix the override is ignored, like every other
+/// mode handling here.
+pub(crate) fn write_atomic_with_mode(
+    path: &Path,
+    data: &[u8],
+    #[allow(unused_variables)] mode_override: Option<u32>,
+) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
     })?;
     #[cfg(unix)]
-    let existing_mode = std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|md| md.file_type().is_file())
-        .map(|md| md.permissions().mode() & 0o7777);
+    let existing_mode = mode_override.map(|m| m & 0o7777).or_else(|| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|md| md.file_type().is_file())
+            .map(|md| md.permissions().mode() & 0o7777)
+    });
     let file_name = path
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
@@ -692,6 +712,28 @@ mod tests {
         write_atomic(&file, b"#!/bin/sh\nexit 0\n").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o750);
+    }
+
+    /// Issue #757: `write_atomic_with_mode` lands the override mode
+    /// (not the existing destination's) on the replacement, while
+    /// `None` keeps the preserve-existing behaviour.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_mode_applies_override_mode() {
+        let temp = TempDir::new();
+        let file = temp.path().join("data.txt");
+        write_atomic(&file, b"one").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_atomic_with_mode(&file, b"two", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o600);
+
+        // None preserves whatever the destination now has.
+        write_atomic_with_mode(&file, b"three", None).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o600);
     }
 
     #[test]
