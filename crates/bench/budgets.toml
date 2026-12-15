@@ -268,4 +268,44 @@ frame_path = false
 
 # -- Added on main by parallel PRs ----------------------------------------
 
+# Project/theme/settings benches (WillCraig/kestrel-core#71/#72/#73,
+# merged; values verbatim). Off the frame path.
+[[bench]]
+name = "theme/style_for_1k_scopes"
+max_ns_per_iter = 10_000_000 # 10ms; measured ~0.46ms per 1,000 lookups
+frame_path = false
 
+[[bench]]
+name = "theme/load_kestrel_night_json"
+max_ns_per_iter = 5_000_000 # 5ms; measured ~5us
+frame_path = false
+
+[[bench]]
+name = "theme/contrast_audit_high_contrast"
+max_ns_per_iter = 2_000_000 # 2ms; measured ~10us
+frame_path = false
+
+[[bench]]
+name = "project/scan_100k_files"
+max_ns_per_iter = 2_000_000_000
+frame_path = false
+
+[[bench]]
+name = "project/rescan_one_dir_100_files"
+max_ns_per_iter = 100_000_000
+frame_path = false
+
+[[bench]]
+name = "settings/parse_jsonc"
+max_ns_per_iter = 500_000
+frame_path = false
+
+[[bench]]
+name = "settings/resolve_layers"
+max_ns_per_iter = 1_000_000
+frame_path = false
+
+[[bench]]
+name = "settings/json_schema"
+max_ns_per_iter = 500_000
+frame_path = false

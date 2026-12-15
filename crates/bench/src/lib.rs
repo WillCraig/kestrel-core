@@ -9,6 +9,9 @@
 /// are reached and how parallel PRs add budget entries.
 pub mod gate;
 
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 /// Generates "lines" lines of code-like text.
 pub fn sample_text(lines: usize) -> String {
     let mut s = String::with_capacity(lines * 40);
@@ -36,6 +39,51 @@ pub fn mixed_width_lines(lines: usize) -> Vec<String> {
         .collect()
 }
 
+/// A fresh, not-yet-created directory path under the system temp dir,
+/// unique per call. Pair with [`generate_file_tree`] and
+/// [`remove_generated_tree`].
+pub fn generated_tree_root(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!(
+        "kestrel-bench-{tag}-{}-{nanos}",
+        std::process::id()
+    ))
+}
+
+/// Generates a project-shaped fixture tree under `root`:
+/// `dir_{top}/sub_{sub}/file_{n}.rs` for each combination, and returns
+/// the number of files created. With `(100, 10, 100)` this is the
+/// 100k-file tree used by the scanner benches.
+pub fn generate_file_tree(
+    root: &Path,
+    top_dirs: usize,
+    sub_dirs_per_top: usize,
+    files_per_subdir: usize,
+) -> usize {
+    let mut total = 0usize;
+    for top in 0..top_dirs {
+        for sub in 0..sub_dirs_per_top {
+            let dir = root
+                .join(format!("dir_{top:03}"))
+                .join(format!("sub_{sub:03}"));
+            std::fs::create_dir_all(&dir).expect("create generated fixture directory");
+            for file in 0..files_per_subdir {
+                std::fs::write(dir.join(format!("file_{file:04}.rs")), b"// fixture\n")
+                    .expect("write generated fixture file");
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+/// Best-effort removal of a tree made by [`generate_file_tree`].
+pub fn remove_generated_tree(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +93,16 @@ mod tests {
         let t = sample_text(100);
         assert_eq!(t.lines().count(), 100);
         assert_eq!(kestrel_buffer::Buffer::from_text(&t).line_count(), 101);
+    }
+
+    #[test]
+    fn generated_file_tree_creates_requested_files() {
+        let root = generated_tree_root("fixture-test");
+        let total = generate_file_tree(&root, 2, 2, 3);
+        assert_eq!(total, 12);
+        assert!(root.join("dir_001/sub_001/file_0002.rs").is_file());
+        assert!(root.join("dir_000/sub_000/file_0000.rs").is_file());
+        remove_generated_tree(&root);
+        assert!(!root.exists());
     }
 }

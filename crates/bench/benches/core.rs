@@ -1,15 +1,21 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
-use kestrel_bench::{mixed_width_lines, sample_text};
+use kestrel_bench::{
+    generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_text,
+};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_project::{FileTree, ScanOptions};
 use kestrel_render::encode::{
     decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
 };
 use kestrel_search::fuzzy_score;
+use kestrel_settings::{jsonc, Settings, SettingsStack};
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
+use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use std::io::Cursor;
+use std::path::Path;
 
 /// Synthetic file contents of at least `target` bytes (repeated code lines).
 fn synthetic_file_bytes(target: usize) -> Vec<u8> {
@@ -525,6 +531,119 @@ fn render_benches(c: &mut Criterion) {
     });
 }
 
+fn project_benches(c: &mut Criterion) {
+    // Generated once, outside the timed loops: 100 top-level dirs x
+    // 10 subdirs x 100 files = 100_000 files (101_100 entries with
+    // directories and the root).
+    let root = generated_tree_root("scan-100k");
+    let total = generate_file_tree(&root, 100, 10, 100);
+    assert_eq!(total, 100_000);
+    let options = ScanOptions {
+        respect_global_gitignore: false,
+        respect_parent_ignores: false,
+        ..ScanOptions::default()
+    };
+
+    let mut group = c.benchmark_group("project");
+    group.bench_function("scan_100k_files", |b| {
+        b.iter(|| FileTree::scan(black_box(&root), &options).unwrap())
+    });
+
+    let mut tree = FileTree::scan(&root, &options).unwrap();
+    group.bench_function("rescan_one_dir_100_files", |b| {
+        b.iter(|| {
+            tree.rescan_dir(black_box(Path::new("dir_000/sub_000")), &options)
+                .unwrap()
+        })
+    });
+    group.finish();
+
+    remove_generated_tree(&root);
+}
+
+fn theme_benches(c: &mut Criterion) {
+    let night = Theme::kestrel_night();
+    let scopes = [
+        "keyword.control",
+        "entity.name.type",
+        "entity.name.function",
+        "string.quoted.double",
+        "constant.numeric.decimal",
+        "constant.language",
+        "entity.name.constant.macro",
+        "variable.parameter",
+        "property.access",
+        "comment.line.double-slash",
+        "storage.type.rust",
+        "markup.heading.markdown",
+    ];
+    // Highlight path: resolve a screenful of representative scopes.
+    c.bench_function("theme/style_for_1k_scopes", |b| {
+        b.iter(|| {
+            let mut bold = 0;
+            for scope in scopes.iter().cycle().take(1_000) {
+                let style = night.style_for(black_box(scope));
+                bold += u32::from(style.bold);
+            }
+            black_box(bold)
+        })
+    });
+    c.bench_function("theme/load_kestrel_night_json", |b| {
+        b.iter(|| Theme::from_json_str(black_box(kestrel_theme::KESTREL_NIGHT_JSON)).unwrap())
+    });
+    c.bench_function("theme/contrast_audit_high_contrast", |b| {
+        let hc = Theme::kestrel_night_high_contrast();
+        b.iter(|| black_box(hc.contrast_violations(MIN_CONTRAST_AA).len()))
+    });
+}
+
+const SETTINGS_TEXT: &str = r#"{
+    // Kestrel user settings
+    "tab_width": 2,
+    "font_size": 15.5,
+    "theme": "Kestrel Night",
+    "vim_mode": false,
+    "soft_wrap": true,
+    "formatter": "prettier",
+    "lsp": {
+        "enabled": true,
+        "command": "typescript-language-server",
+        "args": ["--stdio", "--log-level", "off"],
+    },
+    "languages": {
+        "rust": { "tab_width": 4, "formatter": "rustfmt", "lsp": { "command": "rust-analyzer" } },
+        "swift": { "tab_width": 4, "formatter": "swift-format", "lsp": { "enabled": true } },
+        "python": { "tab_width": 4, "formatter": "ruff format" },
+        "c": { "tab_width": 4, "lsp": { "command": "clangd", "args": ["--background-index"] } },
+        "cpp": { "tab_width": 4, "lsp": { "command": "clangd" } },
+        "typescript": { "tab_width": 2, "formatter": "prettier --write" },
+    },
+}
+"#;
+
+const PROJECT_TEXT: &str = r#"{
+    /* per-worktree overrides */
+    "tab_width": 4,
+    "languages": {
+        "rust": { "formatter": "rustfmt --edition 2021" },
+        "python": { "lsp": { "command": "pyright" } },
+    },
+}
+"#;
+
+fn settings_benches(c: &mut Criterion) {
+    c.bench_function("settings/parse_jsonc", |b| {
+        b.iter(|| jsonc::parse(black_box(SETTINGS_TEXT)).unwrap())
+    });
+    c.bench_function("settings/resolve_layers", |b| {
+        let mut stack = SettingsStack::new();
+        stack.set_user_text(SETTINGS_TEXT).unwrap();
+        stack.set_project_text(PROJECT_TEXT).unwrap();
+        b.iter(|| stack.resolve().unwrap())
+    });
+    c.bench_function("settings/json_schema", |b| b.iter(Settings::json_schema));
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -536,6 +655,9 @@ criterion_group!(
     layout_benches,
     editor_benches,
     undo_benches,
-    render_benches
+    render_benches,
+    project_benches,
+    theme_benches,
+    settings_benches
 );
 criterion_main!(benches);

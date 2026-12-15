@@ -18,13 +18,17 @@ toml = "0.8"
 # Used by benches/ and the lib unit test, not by the gate binary.
 kestrel-buffer = { path = "../buffer" }
 criterion = { workspace = true }
+kestrel-buffer = { path = "../buffer" }
 kestrel-editor = { path = "../editor" }
+kestrel-project = { path = "../project" }
 kestrel-search = { path = "../search" }
 # Property tests for the gate comparators/parsers (MIT/Apache-2.0, tests only).
 proptest = { workspace = true }
 kestrel-text = { path = "../text" }
 kestrel-render = { path = "../render" }
 kestrel-remote-proto = { path = "../remote-proto" }
+kestrel-theme = { path = "../theme" }
+kestrel-settings = { path = "../settings" }
 
 [[bench]]
 name = "core"
