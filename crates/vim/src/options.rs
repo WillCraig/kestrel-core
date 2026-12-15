@@ -71,6 +71,10 @@ pub struct VimOptions {
     /// `sneak` — two-character jump (`s{aa}`/`S{aa}`); engine in
     /// `VimState::set_sneak` (#209), synced from this option.
     pub sneak: bool,
+    /// `easymotion` — bundled easymotion plugin (#460): enables the
+    /// `<Plug>(easymotion-s)` / `(easymotion-f)` mappings (two-char
+    /// sneak-style jump, one-char find). Label overlay not rendered.
+    pub easymotion: bool,
     /// `which-key` — enable the pending-key hint popup model.
     pub which_key: bool,
     /// `shiftwidth` — indent step for `>`/`<`.
@@ -111,6 +115,7 @@ impl Default for VimOptions {
             argtextobj: false,
             nerdtree: false,
             sneak: false,
+            easymotion: false,
             which_key: false,
             shiftwidth: 8,
             shiftwidth_explicit: false,
@@ -143,6 +148,7 @@ fn bool_option(options: &VimOptions, name: &str) -> Option<bool> {
         "argtextobj" => options.argtextobj,
         "nerdtree" => options.nerdtree,
         "sneak" => options.sneak,
+        "easymotion" => options.easymotion,
         "which-key" => options.which_key,
         _ => return None,
     })
@@ -274,7 +280,7 @@ impl VimOptions {
     /// when off; `unnamedplus`/`ideaput` appear only inside the
     /// `clipboard=` line, as in Vim.
     pub fn list_lines(&self) -> Vec<String> {
-        const BOOLS: [&str; 19] = [
+        const BOOLS: [&str; 20] = [
             "number",
             "relativenumber",
             "wrap",
@@ -293,6 +299,7 @@ impl VimOptions {
             "argtextobj",
             "nerdtree",
             "sneak",
+            "easymotion",
             "which-key",
         ];
         const VALUES: [&str; 7] = [
@@ -434,6 +441,7 @@ impl VimOptions {
             "argtextobj" => self.argtextobj = on,
             "nerdtree" => self.nerdtree = on,
             "sneak" => self.sneak = on,
+            "easymotion" => self.easymotion = on,
             "which-key" => self.which_key = on,
             other => return Err(format!("E518: Unknown option: {other}")),
         }
@@ -496,6 +504,10 @@ mod tests {
         assert!(o.which_key);
         o.apply_token("nowhich-key").unwrap();
         assert!(!o.which_key);
+        o.apply_token("easymotion").unwrap();
+        assert!(o.easymotion);
+        o.apply_token("noeasymotion").unwrap();
+        assert!(!o.easymotion);
         // Option names are case-sensitive in the file (`NERDTree`), but
         // the canonical lookup is exact; `nerdtree` also works.
         o.apply_token("nerdtree").unwrap();
@@ -547,7 +559,8 @@ mod tests {
         o.apply_token("scrolloff=3").unwrap();
         let all = o.describe_all();
         let lines: Vec<&str> = all.lines().collect();
-        assert_eq!(lines.len(), 26, "one line per known option: {lines:?}");
+        assert_eq!(lines.len(), 27, "one line per known option: {lines:?}");
+        assert!(lines.contains(&"noeasymotion"));
         assert!(lines.contains(&"number"));
         assert!(lines.contains(&"wrap"));
         assert!(lines.contains(&"scrolloff=3"));

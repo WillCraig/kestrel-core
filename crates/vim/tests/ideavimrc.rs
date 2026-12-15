@@ -836,6 +836,62 @@ imap <A-k> <Action>(MoveLineUp)\n";
 }
 
 #[test]
+fn easymotion_plugs_jump_find_and_gate() {
+    // Issue #460: IdeaVim's README example config —
+    // `set easymotion` + `map <leader>f <Plug>(easymotion-s)`.
+    const CFG: &str = "set easymotion\n\
+let mapleader = \" \"\n\
+map <leader>f <Plug>(easymotion-s)\n\
+map <leader>e <Plug>(easymotion-f)\n\
+map <leader>w <Plug>(easymotion-w)\n";
+
+    let mut s = VimState::new("hello world hello");
+    assert!(s.load_ideavimrc(CFG).is_empty());
+    s.feed(" flo");
+    assert_eq!(s.cursor(), 3, "easymotion-s = two-char jump to first lo");
+    // Count lands on the nth match, like sneak.
+    let mut s = VimState::new("hello world hello");
+    s.load_ideavimrc(CFG);
+    s.feed("2 flo");
+    assert_eq!(s.cursor(), 15);
+    // easymotion-f = one-char forward find.
+    let mut s = VimState::new("hello world");
+    s.load_ideavimrc(CFG);
+    s.feed(" el");
+    assert_eq!(s.cursor(), 2);
+    // Operator form deletes inclusively to the sneak target.
+    let mut s = VimState::new("hello world");
+    s.load_ideavimrc(CFG);
+    s.feed("d flo");
+    assert_eq!(s.text(), " world");
+    // Unsupported plugs say so instead of failing silently.
+    let mut s = VimState::new("hello world");
+    s.load_ideavimrc(CFG);
+    let fx = s.feed(" w");
+    assert!(
+        messages(&fx)
+            .iter()
+            .any(|m| m.contains("Unknown <Plug>") && m.contains("(easymotion-w)")),
+        "{fx:?}"
+    );
+    assert_eq!(s.cursor(), 0);
+
+    // Without `set easymotion` the plugs report the missing plugin.
+    let cfg_off = CFG.replace("set easymotion\n", "");
+    let mut s = VimState::new("hello world hello");
+    assert!(s.load_ideavimrc(&cfg_off).is_empty());
+    let fx = s.feed(" f");
+    assert!(
+        messages(&fx)
+            .iter()
+            .any(|m| m.contains("easymotion is not enabled")),
+        "{fx:?}"
+    );
+    assert_eq!(s.cursor(), 0);
+    assert_eq!(s.mode(), Mode::Normal);
+}
+
+#[test]
 fn user_config_overrides_shipped_leader() {
     // A user file with a different leader falls back to itself, not
     // to the shipped defaults (the shell decides which to load).

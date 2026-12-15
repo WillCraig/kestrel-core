@@ -343,6 +343,24 @@ pub fn tokenize_rhs(text: &str, leader: &str, localleader: &str) -> Result<Vec<R
             continue;
         }
         if lower == "plug" {
+            // Parenthesised names (`<Plug>(easymotion-s)`, the
+            // vim-easymotion/IdeaVim spelling) keep their parens so
+            // `enter_plug` can match them verbatim (#460).
+            if next < chars.len() && chars[next] == '(' {
+                let mut j = next + 1;
+                let mut name = String::from("(");
+                while j < chars.len() && chars[j] != ')' {
+                    name.push(chars[j]);
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return Err(format!("unterminated <Plug>(…) in {text:?}"));
+                }
+                name.push(')');
+                out.push(RhsToken::Plug(name));
+                i = j + 1;
+                continue;
+            }
             let mut j = next;
             let mut name = String::new();
             while j < chars.len()
@@ -885,6 +903,10 @@ mod tests {
         assert_eq!(toks, vec![RhsToken::Action("SaveAll".into())]);
         let toks = tokenize_rhs("<Plug>YSurround", " ", "\\").unwrap();
         assert_eq!(toks, vec![RhsToken::Plug("YSurround".into())]);
+        // Parenthesised plug names keep their parens (#460).
+        let toks = tokenize_rhs("<Plug>(easymotion-s)", " ", "\\").unwrap();
+        assert_eq!(toks, vec![RhsToken::Plug("(easymotion-s)".into())]);
+        assert!(tokenize_rhs("<Plug>(easymotion-s", " ", "\\").is_err());
         let toks = tokenize_rhs("<Nop>", " ", "\\").unwrap();
         assert_eq!(toks, vec![RhsToken::Nop]);
         let toks = tokenize_rhs("<C-w>h", " ", "\\").unwrap();

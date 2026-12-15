@@ -1481,6 +1481,37 @@ impl VimState {
             "CSurround" => {
                 self.pending_surround = Some(SurroundPending::ChangeOld);
             }
+            // Easymotion plugs (#460): `(easymotion-s)` is the
+            // two-character jump (the sneak engine), `(easymotion-f)`
+            // the one-character forward find. The label overlay is
+            // not rendered, so both land on the first match (sneak /
+            // `f` semantics). Other easymotion plugs fall through
+            // to the unknown-plug message below.
+            "(easymotion-s)" if !self.options.easymotion => {
+                self.effects.push(VimEffect::Message(
+                    "easymotion is not enabled (set easymotion)".into(),
+                ));
+            }
+            "(easymotion-s)" => {
+                self.pending_sneak = Some(PendingSneak {
+                    backward: false,
+                    buf: String::new(),
+                    op: self.pending_operator.take(),
+                    motion_count: self.count.take(),
+                });
+            }
+            "(easymotion-f)" if !self.options.easymotion => {
+                self.effects.push(VimEffect::Message(
+                    "easymotion is not enabled (set easymotion)".into(),
+                ));
+            }
+            "(easymotion-f)" => {
+                self.pending_find = Some(PendingFind {
+                    kind: FindOf::ToNext,
+                    op: self.pending_operator.take(),
+                    motion_count: self.count.take(),
+                });
+            }
             other => {
                 self.effects.push(VimEffect::Message(format!(
                     "Unknown <Plug> mapping: <Plug>{other}"
