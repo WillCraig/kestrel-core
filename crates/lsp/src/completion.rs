@@ -117,7 +117,12 @@ pub mod snippet {
     //!   unterminated or invalid construct degrades to literal text
     //!   (starting with the `$`), and nesting is capped at
     //!   [`MAX_DEPTH`] so hostile input cannot overflow the stack.
-    //!   This module is fuzzed by `fuzz/fuzz_targets/snippet_parse.rs`.
+    //!   Total parser work is additionally bounded by a budget
+    //!   proportional to the input length: past it, further nested
+    //!   constructs degrade to literal text, so deeply nested
+    //!   *unclosed* placeholders cannot cause super-linear parse
+    //!   time. This module is fuzzed by
+    //!   `fuzz/fuzz_targets/snippet_parse.rs`.
     //!
     //! ```
     //! use kestrel_lsp::completion::snippet::expand_snippet;
@@ -176,9 +181,23 @@ pub mod snippet {
         /// Parses `input`. Total: any input yields a snippet (invalid
         /// constructs become literal text); see the module docs.
         pub fn parse(input: &str) -> Snippet {
+            let chars: Vec<char> = input.chars().collect();
+            // Failed descents re-scan the suffix (the cursor is
+            // restored and the text re-parsed at the outer level), so
+            // deeply nested *unclosed* placeholders otherwise cost
+            // super-linear — in practice exponential — time (found by
+            // the snippet_parse fuzzer: a 444-byte input that never
+            // returned). The budget is ~64 rescans of the input: far
+            // above anything a well-formed or singly-malformed snippet
+            // needs (successful parses consume each char once), and
+            // past it the parser degrades constructs to literal text,
+            // preserving totality with linear worst-case time.
+            let budget = chars.len().saturating_mul(64).saturating_add(8192);
             let mut parser = Parser {
-                chars: input.chars().collect(),
+                chars,
                 pos: 0,
+                steps: 0,
+                budget,
             };
             let (nodes, _) = parser.parse_nodes(0, false);
             Snippet { nodes }
@@ -248,6 +267,13 @@ pub mod snippet {
     struct Parser {
         chars: Vec<char>,
         pos: usize,
+        /// Chars consumed across *all* descent attempts (including
+        /// failed ones that restore `pos`), for the work budget.
+        steps: usize,
+        /// When `steps` exceeds this, no new nested descent starts:
+        /// constructs degrade to literal text instead. Bounds total
+        /// parse time linearly in input length (see `Snippet::parse`).
+        budget: usize,
     }
 
     impl Parser {
@@ -263,8 +289,14 @@ pub mod snippet {
             let c = self.peek();
             if c.is_some() {
                 self.pos += 1;
+                self.steps += 1;
             }
             c
+        }
+
+        /// Whether the descent budget is exhausted (see `budget`).
+        fn over_budget(&self) -> bool {
+            self.steps > self.budget
         }
 
         /// Parses nodes until EOF (or, when `stop_at_close`, the first
@@ -284,6 +316,7 @@ pub mod snippet {
                         Some(escaped @ ('$' | '\\' | '}')) => {
                             text.push(escaped);
                             self.pos += 2;
+                            self.steps += 2;
                         }
                         _ => {
                             text.push('\\');
@@ -345,7 +378,7 @@ pub mod snippet {
                                 self.bump();
                                 return Some(SnippetNode::TabStop(index));
                             }
-                            Some(':') if depth < MAX_DEPTH => {
+                            Some(':') if depth < MAX_DEPTH && !self.over_budget() => {
                                 self.bump();
                                 let (children, closed) = self.parse_nodes(depth + 1, true);
                                 if closed {
@@ -376,7 +409,7 @@ pub mod snippet {
                                     default: None,
                                 });
                             }
-                            Some(':') if depth < MAX_DEPTH => {
+                            Some(':') if depth < MAX_DEPTH && !self.over_budget() => {
                                 self.bump();
                                 let (children, closed) = self.parse_nodes(depth + 1, true);
                                 if closed {
@@ -1194,6 +1227,29 @@ mod tests {
     }
 
     // -- Snippet: structure ------------------------------------------------
+
+    #[test]
+    fn snippet_deeply_nested_unclosed_placeholders_terminate() {
+        // Regression (snippet_parse fuzz timeout, #241): nested
+        // unclosed `${1:` constructs made parse time explode via
+        // repeated failed descents + cursor restore. The work budget
+        // must degrade them to literal text and return promptly;
+        // tabstop invariants (the fuzzer's contract) still hold.
+        let input = format!("{}x", "${1:".repeat(500));
+        let expanded = expand_snippet(&input);
+        assert!(expanded.text.ends_with('x'));
+        for stop in &expanded.tabstops {
+            assert!(stop.start <= stop.end && stop.end <= expanded.text.len());
+            assert!(expanded.text.is_char_boundary(stop.start));
+            assert!(expanded.text.is_char_boundary(stop.end));
+        }
+        // Moderately nested *closed* placeholders still parse as
+        // placeholders (budget not reached on well-formed input).
+        let closed = format!("{}x{}", "${1:".repeat(40), "}".repeat(40));
+        let expanded = expand_snippet(&closed);
+        assert_eq!(expanded.text, "x");
+        assert!(expanded.tabstops.iter().any(|t| t.index == 1));
+    }
 
     #[test]
     fn snippet_plain_text_and_escapes() {
