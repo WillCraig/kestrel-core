@@ -115,6 +115,23 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
 
+### Text layout contract (`kestrel-text::layout`)
+
+- `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
+  CoreText implements it on iOS; `MonospaceShaper` is the test/bench fallback
+  (extended graphemes via `unicode-segmentation`, column widths via
+  `unicode-width`, tabs to stops). Sizes are sanitized, never panic.
+- `LayoutCache` is a bounded intrusive LRU (default 512 lines) keyed by
+  (content hash, font, size), returning shared `Arc<LaidOutLine>`s, with
+  hit/miss/eviction stats. Hash hits are verified against the stored text
+  and font, so collisions cost a reshape, never wrong glyphs.
+- Coordinates: columns are char indices (matching `kestrel-buffer`), x is
+  points from the line start. `x_for_column` snaps interior-cluster columns
+  to the cluster start; `column_for_x` splits a cluster at its midpoint
+  (ties downstream) and clamps out-of-range input. Lines are shaped without
+  their terminators. Bidi/RTL visual reordering is out of scope for the
+  monospace fallback; clusters are stored in increasing-x order.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.
@@ -135,10 +152,25 @@ nothing in core depends on UIKit, Metal or Swift.
 - Strings cross as NUL-terminated UTF-8 in, and core-owned `(ptr, len)` slices out, valid until the next
   call on the same handle unless documented.
 - Positions cross the boundary as **UTF-16 offsets** for UIKit text input (UITextInput) and as
-  **char offsets** internally; the buffer keeps both indexes.
+  **char offsets** internally; the buffer keeps both indexes. `kestrel-buffer`'s index module is the
+  single implementation of every conversion between char, byte, UTF-16 and `Point { line, col }`
+  offsets, with `col` counted in UTF-16 code units (LSP-style). All conversions clamp out-of-range
+  input instead of panicking, snap mid-character offsets down to the owning char, and run in O(log n)
+  rope seeks. Line breaks are exactly LF, CRLF and CR (ropey's `cr_lines` feature — never
+  `unicode_lines`, whose extra breaks would diverge from LSP positions).
 - No panics cross the boundary: every exported function catches unwinds and returns an error code.
 - Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
   with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
+- Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
+  packed little-endian layout the shell walks with zero parsing allocations. A 24-byte header
+  (`KDL1` magic, version `u16`, flags, primitive/damage/glyph counts, total length) is followed by
+  the damage rects (`x, y, w, h` as `f32` — empty means full redraw) for partial redraw, then the
+  primitives in paint order, each a 1-byte tag plus payload: rect (20 bytes), glyph run (origin,
+  colour, count, then per glyph `glyph_id u32` + `dx, dy f32` relative to the run origin — ids and
+  positions, never text), and caret (16 bytes). Colours pack `0xRRGGBBAA` in a little-endian `u32`.
+  Payloads are unaligned by design; readers use unaligned loads. A Rust decoder exists for tests
+  and rejects any non-canonical blob. Encoding a 60-line viewport frame budgets < 0.5 ms
+  (`crates/bench/budgets.toml`).
 - Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
   event queue once per frame — no Swift closures called from background Rust threads.
 

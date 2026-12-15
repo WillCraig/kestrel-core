@@ -1,16 +1,40 @@
 [package]
-name = "kestrel-remote-proto-fuzz"
-edition = "2021"
-license = "MIT"
+name = "kestrel-fuzz"
+version = "0.0.0"
 publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
 
 [dependencies]
-kestrel-remote-proto = { path = "../crates/remote-proto" }
 libfuzzer-sys = "0.4"
+unicode-segmentation = "1"
+kestrel-text = { path = "../crates/text" }
+kestrel-render = { path = "../crates/render" }
+kestrel-remote-proto = { path = "../crates/remote-proto" }
 
-# Detached from the workspace (cargo-fuzz manages this manifest itself)
-# and excluded from the workspace build.
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
 [workspace]
+
+[[bin]]
+name = "width"
+path = "fuzz_targets/width.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "decode_request"

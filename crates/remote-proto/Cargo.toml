@@ -13,7 +13,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 # Property-based round-trip tests over the whole message set (MIT OR Apache-2.0).
-proptest = "=1.5.0"
+proptest = { workspace = true }
 
 [lints]
 workspace = true
