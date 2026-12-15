@@ -80,6 +80,10 @@ pub enum Motion {
     Column,
     /// `$` — to the last character of the line (count lines down).
     LineEnd,
+    /// `g_` — to the last non-blank character of the line
+    /// ([count - 1] lines down; inclusive, unlike `$` it skips
+    /// trailing blanks).
+    LastNonBlank,
     /// `gg` — to a line (first line by default), first non-blank.
     FirstLine,
     /// `G` — to a line (last line by default), first non-blank.
@@ -207,6 +211,7 @@ impl MotionSpec {
             | Motion::WordEndBackward
             | Motion::WordEndBackwardBig
             | Motion::LineEnd
+            | Motion::LastNonBlank
             | Motion::Column
             | Motion::FindChar(_)
             | Motion::TillChar(_) => MotionEffect::Inclusive,
@@ -414,6 +419,7 @@ fn parse_body(rest: &str) -> Option<Motion> {
         "^" => Some(Motion::FirstNonBlank),
         "|" => Some(Motion::Column),
         "$" => Some(Motion::LineEnd),
+        "g_" => Some(Motion::LastNonBlank),
         "gg" => Some(Motion::FirstLine),
         "G" => Some(Motion::LastLine),
         ";" => Some(Motion::RepeatFind),
@@ -472,8 +478,8 @@ fn parse_find_body(rest: &str) -> Option<Motion> {
 ///   virtual step (see the paragraph code): `5}` on a paragraph with no
 ///   following empty line fails without moving, while `}` alone jumps to
 ///   the last character.
-/// * `0`, `^`, `$`, `gg`, `G` and counted `%` always succeed (except
-///   `2$`… on the last line and `%` with count > 100, which fail), even
+/// * `0`, `^`, `$`, `g_`, `gg`, `G` and counted `%` always succeed (except
+///   `2$`/`2g_`… on the last line and `%` with count > 100, which fail), even
 ///   when the cursor is already at the target.
 ///
 /// A failed motion never changes `ctx.goal_column`. On success the goal
@@ -779,6 +785,29 @@ impl<'a> Engine<'a> {
         } else {
             self.prev_char(end).map_or(line_start, |(start, _)| start)
         }
+    }
+
+    /// Last non-blank (`g_`, #755): scan back from the content end
+    /// over blanks (space/tab). A trailing `'\r'` is not content —
+    /// on a CRLF line the content end excludes it, so `g_` lands
+    /// before the blanks, never on the `'\r'`. An all-blank (or
+    /// empty) line falls back to the line start.
+    fn last_nonblank_of_line(&self, line_start: usize) -> usize {
+        let mut end = self.line_end_of(line_start);
+        if end > line_start && self.prev_char(end).is_some_and(|(_, ch)| ch == '\r') {
+            end -= 1;
+        }
+        let mut pos = end;
+        while pos > line_start {
+            let Some((start, ch)) = self.prev_char(pos) else {
+                break;
+            };
+            if ch != ' ' && ch != '\t' {
+                return start;
+            }
+            pos = start;
+        }
+        line_start
     }
 
     fn byte_at_col(&self, line_start: usize, col: usize) -> usize {
@@ -1483,6 +1512,14 @@ impl<'a> Engine<'a> {
                 let target_start = self.move_down(line_start, count - 1);
                 Some(self.last_char_of_line(target_start))
             }
+            Motion::LastNonBlank => {
+                if count >= 2 && self.line_end_of(cursor) == self.len() {
+                    // Like `$`: a count ≥ 2 on the last line is an error.
+                    return None;
+                }
+                let target_start = self.move_down(line_start, count - 1);
+                Some(self.last_nonblank_of_line(target_start))
+            }
             Motion::FirstLine => {
                 let target = match spec.count {
                     Some(n) => {
@@ -1659,6 +1696,23 @@ mod tests {
         Case { name: "$ on empty line", text: "abc\n\ndef", cursor: 4, keys: "$", expected: Some(4) },
         Case { name: "2$ on last line fails", text: "abc\ndef", cursor: 5, keys: "2$", expected: None },
         Case { name: "99$ clamps to last line end", text: "abc\nde", cursor: 0, keys: "99$", expected: Some(5) },
+        // g_ (last non-blank, #755): unlike $, trailing blanks are skipped.
+        Case { name: "g_ basic last non-blank", text: "ab  \n", cursor: 0, keys: "g_", expected: Some(1) },
+        Case { name: "$ lands on last blank", text: "ab  \n", cursor: 0, keys: "$", expected: Some(3) },
+        Case { name: "g_ skips tab blanks", text: "ab\t \ncd", cursor: 0, keys: "g_", expected: Some(1) },
+        Case { name: "g_ no trailing blanks", text: "abcd\nx", cursor: 0, keys: "g_", expected: Some(3) },
+        Case { name: "g_ already at target succeeds", text: "ab  ", cursor: 1, keys: "g_", expected: Some(1) },
+        Case { name: "2g_ one line down", text: "ab  \ncd  \nef", cursor: 0, keys: "2g_", expected: Some(6) },
+        Case { name: "3g_ two lines down", text: "ab  \ncd  \nef  ", cursor: 0, keys: "3g_", expected: Some(11) },
+        Case { name: "99g_ clamps to last line", text: "ab  \ncd", cursor: 0, keys: "99g_", expected: Some(6) },
+        Case { name: "2g_ on last line fails", text: "ab\ncd  ", cursor: 3, keys: "2g_", expected: None },
+        Case { name: "g_ all-blank line to line start", text: "ab\n   \ncd", cursor: 0, keys: "2g_", expected: Some(3) },
+        Case { name: "g_ empty line", text: "ab\n\ncd", cursor: 3, keys: "g_", expected: Some(3) },
+        Case { name: "g_ CRLF excludes CR over blanks", text: "ab  \r\ncd", cursor: 0, keys: "g_", expected: Some(1) },
+        Case { name: "g_ CRLF no trailing blanks", text: "ab\r\ncd", cursor: 0, keys: "g_", expected: Some(1) },
+        Case { name: "g_ CRLF all-blank line", text: "ab\n   \r\ncd", cursor: 0, keys: "2g_", expected: Some(3) },
+        Case { name: "g_ CRLF count down", text: "ab  \r\ncd  \r\nef", cursor: 0, keys: "2g_", expected: Some(7) },
+        Case { name: "empty buffer g_ succeeds at 0", text: "", cursor: 0, keys: "g_", expected: Some(0) },
         Case { name: "^ basic", text: "    hello world", cursor: 9, keys: "^", expected: Some(4) },
         Case { name: "^ ignores count", text: "    hello world", cursor: 9, keys: "2^", expected: Some(4) },
         Case { name: "^ all-blank line to last char", text: "   \nx", cursor: 1, keys: "^", expected: Some(2) },
@@ -1800,6 +1854,14 @@ mod tests {
         let text = "abcdefghij\nxy\nabcdefghij";
         let results = apply_seq(text, 0, &["$", "j", "j"]);
         assert_eq!(results, vec![Some(9), Some(12), Some(23)]);
+    }
+
+    #[test]
+    fn g_underscore_sets_concrete_goal_column() {
+        // Unlike `$`, `g_` leaves a concrete column goal: the `j`
+        // after it keeps the landing column, not end-of-line.
+        let text = "ab  \nlonger\nx";
+        assert_eq!(apply_seq(text, 0, &["g_", "j"]), vec![Some(1), Some(6)]);
     }
 
     #[test]
@@ -2040,6 +2102,8 @@ mod tests {
             ("50%", Some((Motion::Percent, Some(50)))),
             ("{", Some((Motion::ParagraphBackward, None))),
             ("$", Some((Motion::LineEnd, None))),
+            ("g_", Some((Motion::LastNonBlank, None))),
+            ("2g_", Some((Motion::LastNonBlank, Some(2)))),
             ("2^", Some((Motion::FirstNonBlank, Some(2)))),
             ("", None),
             ("3", None),
@@ -2070,6 +2134,8 @@ mod tests {
         assert_eq!(spec("ge").effect(&no_ctx), MotionEffect::Inclusive);
         assert_eq!(spec("b").effect(&no_ctx), MotionEffect::Exclusive);
         assert_eq!(spec("$").effect(&no_ctx), MotionEffect::Inclusive);
+        assert_eq!(spec("g_").effect(&no_ctx), MotionEffect::Inclusive);
+        assert_eq!(spec("2g_").effect(&no_ctx), MotionEffect::Inclusive);
         assert_eq!(spec("0").effect(&no_ctx), MotionEffect::Exclusive);
         assert_eq!(spec("j").effect(&no_ctx), MotionEffect::Linewise);
         assert_eq!(spec("gg").effect(&no_ctx), MotionEffect::Linewise);
@@ -2143,6 +2209,7 @@ mod tests {
             Just(Motion::LineStart),
             Just(Motion::FirstNonBlank),
             Just(Motion::LineEnd),
+            Just(Motion::LastNonBlank),
             Just(Motion::FirstLine),
             Just(Motion::LastLine),
             Just(Motion::RepeatFind),
@@ -2219,8 +2286,8 @@ mod tests {
                     | Motion::FirstNonBlank => {
                         prop_assert_eq!(line_of(&text, next), line_of(&text, cursor));
                     }
-                    Motion::LineEnd => {
-                        // $ lands on the cursor's line, or count-1 below it.
+                    Motion::LineEnd | Motion::LastNonBlank => {
+                        // $ / g_ land on the cursor's line, or count-1 below it.
                         let extra = NonZeroUsize::new(count).map_or(0, |n| n.get() - 1);
                         prop_assert!(line_of(&text, next) >= line_of(&text, cursor));
                         prop_assert!(line_of(&text, next) <= line_of(&text, cursor) + extra);

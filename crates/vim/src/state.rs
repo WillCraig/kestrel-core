@@ -4845,6 +4845,15 @@ impl VimState {
                 };
                 self.complete_motion(spec);
             }
+            '_' => {
+                // `g_` (#755): last non-blank of the line, inclusive
+                // for operators; a count moves count-1 lines down.
+                let spec = MotionSpec {
+                    motion: Motion::LastNonBlank,
+                    count: self.count.take().and_then(NonZeroUsize::new),
+                };
+                self.complete_motion(spec);
+            }
             ';' => {
                 self.do_change_list(true);
             }
@@ -5216,6 +5225,15 @@ impl VimState {
                         };
                         let spec = MotionSpec {
                             motion,
+                            count: self.count.take().and_then(NonZeroUsize::new),
+                        };
+                        self.complete_motion(spec);
+                    }
+                    '_' => {
+                        // Visual `g_` (#755): extend the head to the
+                        // last non-blank character of the line.
+                        let spec = MotionSpec {
+                            motion: Motion::LastNonBlank,
                             count: self.count.take().and_then(NonZeroUsize::new),
                         };
                         self.complete_motion(spec);
@@ -5933,6 +5951,7 @@ impl VimState {
                         | Motion::WordEndBackward
                         | Motion::WordEndBackwardBig
                         | Motion::LineStart
+                        | Motion::LastNonBlank
                         | Motion::FirstNonBlank => v.to_eol = false,
                         _ => {}
                     }
@@ -8335,6 +8354,7 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::FirstNonBlank => "^".into(),
         Motion::Column => "|".into(),
         Motion::LineEnd => "$".into(),
+        Motion::LastNonBlank => "g_".into(),
         Motion::FirstLine => "gg".into(),
         Motion::LastLine => "G".into(),
         Motion::FindChar(c) => format!("f{}", notation_char(c)),
@@ -8553,6 +8573,87 @@ mod tests {
         s.feed("gggP");
         assert_eq!(s.text(), "bbb\naaa\nbbb");
         assert_eq!(s.cursor(), 4);
+    }
+
+    #[test]
+    fn replay_g_underscore_last_nonblank() {
+        // #755 probe: over "ab  \n", `g_` lands on 'b' (char 1)
+        // while `$` lands on the last blank (char 3).
+        let mut s = st("ab  \ncd");
+        s.feed("g_");
+        assert_eq!(s.cursor(), 1);
+        let mut s = st("ab  \ncd");
+        s.feed("$");
+        assert_eq!(s.cursor(), 3);
+
+        // A count moves count-1 lines down first.
+        let mut s = st("ab  \ncd  \nef");
+        s.feed("2g_");
+        assert_eq!(s.cursor(), 6);
+
+        // Inclusive for operators: `dg_` deletes through 'b' and
+        // leaves the trailing blanks; `yg_` yanks only "ab".
+        let mut s = st("ab  \ncd");
+        s.feed("dg_");
+        assert_eq!(s.text(), "  \ncd");
+        assert_eq!(s.cursor(), 0);
+        let mut s = st("ab  \ncd");
+        s.feed("yg_");
+        assert_eq!(s.text(), "ab  \ncd");
+        assert_eq!(s.registers().get(RegisterName::Unnamed).unwrap().text, "ab");
+
+        // Operator counts multiply like `$`'s: `d2g_` and `2dg_`
+        // both reach the last non-blank of the next line.
+        let mut s = st("ab  \ncd  \nef");
+        s.feed("d2g_");
+        assert_eq!(s.text(), "  \nef");
+        let mut s = st("ab  \ncd  \nef");
+        s.feed("2dg_");
+        assert_eq!(s.text(), "  \nef");
+
+        // `2g_` on the last line fails and aborts the operator.
+        let mut s = st("ab\ncd  ");
+        s.feed("j");
+        s.feed("d2g_");
+        assert_eq!(s.text(), "ab\ncd  ");
+
+        // Dot-repeat replays `dg_`.
+        let mut s = st("ab  \ncd  \nef");
+        s.feed("dg_");
+        s.feed("j.");
+        assert_eq!(s.text(), "  \n  \nef");
+
+        // Visual `g_` extends the head; a count goes lines down.
+        let mut s = st("ab  \ncd");
+        s.feed("vg_");
+        assert_eq!(s.cursor(), 1);
+        assert_eq!(s.visual_selections(), vec![0..2]);
+        s.feed("d");
+        assert_eq!(s.text(), "  \ncd");
+        let mut s = st("ab  \ncd  ");
+        s.feed("v2g_");
+        assert_eq!(s.cursor(), 6);
+
+        // `cg_` changes only through the last non-blank, and its
+        // dot-repeat replays the same range on the next line.
+        let mut s = st("ab  \ncd  \nef");
+        s.feed("cg_X<Esc>j.");
+        assert_eq!(s.text(), "X  \nX  \nef");
+
+        // Block visual `g_` lands on the last non-blank column; it
+        // does not stretch the block to end-of-line like `$` does.
+        let mut s = st("ab  \nlonger  \nx");
+        s.feed("<C-V>g_y");
+        assert_eq!(s.registers().get(RegisterName::Unnamed).unwrap().text, "ab");
+
+        // CRLF (#755): the content end excludes the '\r', so `g_`
+        // (and `dg_`) never land on or delete it.
+        let mut s = st("ab  \r\ncd");
+        s.feed("g_");
+        assert_eq!(s.cursor(), 1);
+        let mut s = st("ab  \r\ncd");
+        s.feed("dg_");
+        assert_eq!(s.text(), "  \r\ncd");
     }
 
     #[test]
