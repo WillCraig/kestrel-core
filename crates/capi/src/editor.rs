@@ -118,6 +118,7 @@ use kestrel_editor::{
     Editor, EditorCommand, HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
 };
 use kestrel_remote_proto::{Response, Stream};
+use kestrel_syntax::indent::IndentOptions;
 use kestrel_syntax::{Highlighter, Language, LanguageRegistry};
 use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
@@ -1287,6 +1288,70 @@ fn vim_mode_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
     KestrelStatus::Ok
 }
 
+/// Maps an indent-language code to a language: `-1` clears the
+/// language (`Some(None)`), `0..=8` select by the stable ABI table
+/// below, anything else is `None` (unknown code). The discriminants
+/// are frozen like [`KestrelCommand`]'s — append never, reorder never;
+/// they mirror `Language::ALL`'s order at the time of writing.
+fn indent_language_from_code(code: i32) -> Option<Option<Language>> {
+    Some(match code {
+        -1 => None,
+        0 => Some(Language::Swift),
+        1 => Some(Language::Blood),
+        2 => Some(Language::Rust),
+        3 => Some(Language::Cpp),
+        4 => Some(Language::C),
+        5 => Some(Language::Python),
+        6 => Some(Language::TypeScript),
+        7 => Some(Language::Tsx),
+        8 => Some(Language::Java),
+        _ => return None,
+    })
+}
+
+fn set_indent_language_impl(ed: *mut KestrelEditor, language_code: i32) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    match indent_language_from_code(language_code) {
+        Some(language) => {
+            state.editor.set_indent_language(language);
+            KestrelStatus::Ok
+        }
+        None => KestrelStatus::InvalidArgument,
+    }
+}
+
+fn set_indent_options_impl(
+    ed: *mut KestrelEditor,
+    language_code: i32,
+    use_tabs: i32,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    match indent_language_from_code(language_code) {
+        Some(Some(language)) => {
+            let options = if use_tabs != 0 {
+                IndentOptions::tabs()
+            } else {
+                IndentOptions::for_language(language)
+            };
+            state.editor.set_indent_options(language, options);
+            KestrelStatus::Ok
+        }
+        // `-1` clears, exactly like the language setter; `use_tabs`
+        // is then ignored.
+        Some(None) => {
+            state.editor.set_indent_language(None);
+            KestrelStatus::Ok
+        }
+        None => KestrelStatus::InvalidArgument,
+    }
+}
+
 fn vim_load_ideavimrc_impl(
     ed: *mut KestrelEditor,
     text: *const c_char,
@@ -1805,6 +1870,47 @@ pub unsafe extern "C" fn kestrel_editor_vim_mode(
     out: *mut i32,
 ) -> KestrelStatus {
     guard_status(|| vim_mode_impl(ed, out))
+}
+
+/// Sets the language whose auto-indent [`KestrelCommand::InsertNewline`]
+/// follows (issue #343): newline then indents one level after an
+/// opener-ended line and dedents before a closer, using the
+/// language's default indent unit (see
+/// `kestrel_syntax::indent::IndentOptions::for_language`).
+///
+/// `language_code` is a stable ABI discriminant: `-1` clears the
+/// language (plain copy-the-line's-indent behaviour, the default);
+/// otherwise `0` Swift, `1` Blood, `2` Rust, `3` C++, `4` C,
+/// `5` Python, `6` TypeScript, `7` TSX, `8` Java. Any other code
+/// reports [`KestrelStatus::InvalidArgument`] and changes nothing.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_indent_language(
+    ed: *mut KestrelEditor,
+    language_code: i32,
+) -> KestrelStatus {
+    guard_status(|| set_indent_language_impl(ed, language_code))
+}
+
+/// Like [`kestrel_editor_set_indent_language`], with explicit indent
+/// units from the shell's tab settings: `use_tabs != 0` indents with
+/// one tab per level, `use_tabs == 0` uses the language default.
+/// `language_code == -1` clears the language (`use_tabs` ignored);
+/// unknown codes report [`KestrelStatus::InvalidArgument`] and change
+/// nothing. When the file's own indent style disagrees with the unit,
+/// the file's style wins for the added/removed level (issue #344).
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_indent_options(
+    ed: *mut KestrelEditor,
+    language_code: i32,
+    use_tabs: i32,
+) -> KestrelStatus {
+    guard_status(|| set_indent_options_impl(ed, language_code, use_tabs))
 }
 
 /// Installs syntax highlighting for the editor's document (issue
@@ -3406,6 +3512,148 @@ BUILD FAILED in 2s\n";
             assert_eq!(ffi_editor_text(ed), "jjone two");
             assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
             assert_eq!(mode, 1, "still Insert without the jj mapping");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn indent_language_through_c_abi_drives_newline() {
+        // Regression (#343): auto-indent was unreachable from the
+        // shell — InsertNewline only copied the line's indent.
+        unsafe {
+            // Java (code 8): Enter after `{` adds one 4-space level.
+            let ed = kestrel_editor_open(c"class Day01 {".as_ptr());
+            assert!(!ed.is_null());
+            assert_eq!(
+                kestrel_editor_set_indent_language(std::ptr::null_mut(), 8),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_set_indent_language(ed, 8), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 13, 13),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n    ");
+
+            // Unknown codes change nothing: Java auto-indent stays on.
+            for code in [9, -2, i32::MAX] {
+                assert_eq!(
+                    kestrel_editor_set_indent_language(ed, code),
+                    KestrelStatus::InvalidArgument,
+                    "code {code}"
+                );
+            }
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n    \n    ");
+
+            // -1 clears: Enter now only copies the current line's indent.
+            assert_eq!(
+                kestrel_editor_set_indent_language(ed, -1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n    \n    \n    ");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Rust (code 2): before a closer, Enter dedents to column 0.
+            let ed = kestrel_editor_open(c"fn main() {}".as_ptr());
+            assert_eq!(kestrel_editor_set_indent_language(ed, 2), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 11, 11),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "fn main() {\n}");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn indent_options_tabs_and_defaults_through_c_abi() {
+        unsafe {
+            // Tabs unit for Java.
+            let ed = kestrel_editor_open(c"class Day01 {".as_ptr());
+            assert_eq!(
+                kestrel_editor_set_indent_options(std::ptr::null_mut(), 8, 1),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_set_indent_options(ed, 8, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 13, 13),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n\t");
+
+            // use_tabs == 0 restores the language default (4 spaces).
+            assert_eq!(
+                kestrel_editor_set_indent_options(ed, 8, 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n\t\n    ");
+
+            // Unknown language code: error, previous setting kept
+            // (the next Enter still indents by the Java default).
+            assert_eq!(
+                kestrel_editor_set_indent_options(ed, 42, 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::InsertNewline.as_i32(),
+                    std::ptr::null()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class Day01 {\n\t\n    \n    ");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
