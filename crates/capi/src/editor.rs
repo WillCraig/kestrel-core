@@ -194,7 +194,7 @@
 //! ```
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, OsString};
 use std::io::Cursor;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1375,15 +1375,18 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
         }
     }
     // Highlight only the covered range from the committed tree.
+    // Go through the session cache (head == committed here) so
+    // the spans survive into the next edit's issuance serve —
+    // highlighting directly left the cache empty and the first
+    // edit after open/reseed served no colours at all (#604).
     let spans = {
         let session = state
             .syntax_session
-            .as_ref()
+            .as_mut()
             .expect("session present after sync");
-        let (Some(tree), Some(source)) = (session.committed_tree(), session.committed_source())
-        else {
+        if session.committed_tree().is_none() || session.committed_source().is_none() {
             return;
-        };
+        }
         let buffer = state.editor.buffer();
         let start_char = buffer.line_start_char(covered_start);
         let end_char = if covered_end >= buffer.line_count() {
@@ -1392,7 +1395,7 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
             buffer.line_start_char(covered_end)
         };
         let byte_range = buffer.char_to_byte(start_char)..buffer.char_to_byte(end_char);
-        session.highlighter().highlight(tree, source, byte_range)
+        session.highlight_viewport(byte_range)
     };
     state
         .editor
@@ -2298,21 +2301,46 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
     if text.is_empty() {
         return KestrelStatus::InvalidArgument;
     }
+    if text.ends_with(std::path::MAIN_SEPARATOR) {
+        // Trailing separator (issue #606): `Path::file_name` ignores
+        // it (`"/dir/newfile/"` yields `Some("newfile")`), so without
+        // this check the save would silently create a regular file
+        // at the slashless path and report `Ok` — or `IoError` for an
+        // existing directory — instead of the documented
+        // `InvalidArgument` for a path with no file to write.
+        return KestrelStatus::InvalidArgument;
+    }
     let path = Path::new(&text);
     let Some(file_name) = path.file_name() else {
-        // "/", "..", or a trailing-slash directory path: no file to write.
+        // "/" or "..": no file to write.
         return KestrelStatus::InvalidArgument;
     };
     // Root the atomic writer at the parent directory (#452): a bare
     // filename's parent is "" (the process cwd); otherwise the parent
     // as given (absolute, or relative to the process cwd).
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let root = if parent.as_os_str().is_empty() {
-        Path::new(".")
+    let mut root = if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
     } else {
-        parent
+        parent.to_path_buf()
     };
-    let Ok(fs) = LocalFs::new(root) else {
+    let mut target_name: OsString = file_name.to_os_string();
+    // Live symlink final component (issue #652): root at the
+    // *target's* parent and write by the target's name, so a link to
+    // a file in another directory saves through the link instead of
+    // failing `OutsideRoot` against the destination's parent.
+    // Dangling links and loops keep the parent-rooted behaviour
+    // (refused by `LocalFs`, issues #507/#590-family); non-symlink
+    // destinations are untouched.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if let (Some(tparent), Some(tname)) = (canonical.parent(), canonical.file_name()) {
+                root = tparent.to_path_buf();
+                target_name = tname.to_os_string();
+            }
+        }
+    }
+    let Ok(fs) = LocalFs::new(&root) else {
         // Missing parent, parent is a file, or not canonicalizable:
         // nothing was written and the editor stays dirty.
         return KestrelStatus::IoError;
@@ -2325,7 +2353,7 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
         // `git checkout`, iCloud sync) because the shell's earlier
         // check_external poll cannot close that window. The plain
         // variant keeps unconditional Save-As semantics.
-        match block_on(fs.read(Path::new(file_name))) {
+        match block_on(fs.read(Path::new(&target_name))) {
             Ok(disk) => match state.editor.check_external_change(Some(&disk)) {
                 ExternalChange::Unchanged | ExternalChange::LocalOnly => {}
                 ExternalChange::ExternalOnly | ExternalChange::Conflict => {
@@ -2341,7 +2369,7 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
         }
     }
     let bytes = state.editor.buffer().to_bytes();
-    if block_on(fs.write_atomic(Path::new(file_name), &bytes)).is_err() {
+    if block_on(fs.write_atomic(Path::new(&target_name), &bytes)).is_err() {
         return KestrelStatus::IoError;
     }
     state.editor.mark_saved();
@@ -2885,6 +2913,26 @@ fn vim_set_filename_impl(ed: *mut KestrelEditor, name: *const c_char) -> Kestrel
         return KestrelStatus::InvalidArgument;
     };
     bridge.vim_mut().set_filename(name);
+    KestrelStatus::Ok
+}
+
+fn vim_set_workspace_root_impl(ed: *mut KestrelEditor, root: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `root` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(root) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let root = valid.to_owned();
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    bridge.vim_mut().set_workspace_root(root);
     KestrelStatus::Ok
 }
 
@@ -4394,6 +4442,23 @@ pub unsafe extern "C" fn kestrel_editor_vim_set_filename(
     guard_status(|| vim_set_filename_impl(ed, name))
 }
 
+/// Sets the workspace root on the editor's Vim engine, used to
+/// resolve `gf` file names when the buffer filename has no
+/// directory component (#531). An empty string clears it.
+/// Reports [`KestrelStatus::InvalidArgument`] when Vim mode is
+/// disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `root` must
+/// be a valid NUL-terminated string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_set_workspace_root(
+    ed: *mut KestrelEditor,
+    root: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| vim_set_workspace_root_impl(ed, root))
+}
+
 /// Sets the full-page line count for `<C-f>`/`<C-b>` (half-page
 /// `<C-d>`/`<C-u>` use half of it), from the shell's viewport
 /// height. The engine clamps to at least 2. Reports
@@ -5141,6 +5206,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_writes_through_cross_directory_symlink() {
+        // Regression (issue #652): the destination is a symlink to a
+        // file in a sibling directory. Rooting the writer at the
+        // destination's parent made the target `OutsideRoot` and the
+        // save failed `IoError`; it must write through the link
+        // (target updated, link intact, editor clean) for both the
+        // plain and guarded variants.
+        let dir = save_test_dir("symlink-sibling");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let real = b.join("real.txt");
+        std::fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink("../b/real.txt", a.join("link.txt")).unwrap();
+        let link = a.join("link.txt");
+
+        for guarded in [false, true] {
+            let ed = unsafe { kestrel_editor_open_bytes(b"old".as_ptr(), 3) };
+            assert!(!ed.is_null());
+            unsafe {
+                assert_eq!(
+                    kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                    KestrelStatus::Ok
+                );
+                let cpath = CString::new(link.to_str().unwrap()).unwrap();
+                let status = if guarded {
+                    kestrel_editor_save_to_path_guarded(ed, cpath.as_ptr())
+                } else {
+                    kestrel_editor_save_to_path(ed, cpath.as_ptr())
+                };
+                assert_eq!(status, KestrelStatus::Ok, "guarded={guarded}");
+                assert_eq!(std::fs::read(&real).unwrap(), b"!old");
+                assert!(
+                    a.join("link.txt")
+                        .symlink_metadata()
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "the link itself is preserved"
+                );
+                let mut dirty: i32 = 0;
+                assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+                assert_eq!(dirty, 0, "save through symlink marks clean");
+                assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+            }
+            // Reset for the next variant: target back to the opened bytes.
+            std::fs::write(&real, b"old").unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_to_path_errors_leave_dirty_state_unchanged() {
         // Issue #452: missing parent / directory target → IoError,
@@ -5208,6 +5327,79 @@ mod tests {
                 std::fs::read(dir.join("ok.txt")).unwrap(),
                 ffi_save_bytes(ed)
             );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_path_trailing_slash_is_invalid_argument() {
+        // Regression (issue #606): `Path::file_name` ignores a
+        // trailing separator, so "/dir/newfile/" used to create a
+        // regular file and report Ok (marking the editor saved),
+        // and an existing-directory trailing-slash path yielded
+        // IoError — both contradict the documented InvalidArgument
+        // for paths with no file to write. Both save variants share
+        // the impl, so both are pinned here.
+        let dir = save_test_dir("trailing-slash");
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let mut dirty: i32 = 0;
+
+            // Nonexistent target spelled with a trailing slash:
+            // refused, and no slashless file is created.
+            let newfile = dir.join("newfile");
+            let slashed = CString::new(format!("{}/", newfile.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(
+                !newfile.exists(),
+                "trailing-slash save must not create the slashless file"
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(!newfile.exists());
+
+            // Existing directory with a trailing slash: the
+            // documented InvalidArgument, not IoError.
+            let subdir = dir.join("subdir");
+            std::fs::create_dir_all(&subdir).unwrap();
+            let slashed_dir = CString::new(format!("{}/", subdir.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, slashed_dir.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(subdir.is_dir());
+
+            // Repeated trailing separators are refused too.
+            let double_slashed = CString::new(format!("{}//", newfile.display())).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, double_slashed.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(!newfile.exists());
+
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "refused saves leave the editor dirty");
+
+            // The slashless path still saves normally afterwards.
+            let good = CString::new(newfile.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, good.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(std::fs::read(&newfile).unwrap(), ffi_save_bytes(ed));
             assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
             assert_eq!(dirty, 0);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
@@ -6965,6 +7157,38 @@ BUILD FAILED in 2s\n";
     }
 
     #[test]
+    fn first_frame_after_edit_keeps_surviving_highlight_colours() {
+        // Regression (#604): the synchronous highlight path must
+        // populate the session cache, or the first edit after
+        // open serves an empty cache and every colour vanishes
+        // until the background reparse commits.
+        let ed = unsafe { kestrel_editor_open(c"public final class Day01 { }".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(before >= 10, "keywords coloured after open: {before}");
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"x ".as_ptr()),
+                KestrelStatus::Ok
+            );
+            // The issuance frame dispatches the background reparse
+            // inside this very refresh, so it deterministically
+            // serves the edit-invalidated cache: keywords away
+            // from the edit (`final`, `class`, shifted) survive.
+            let issuance = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(
+                issuance > 0,
+                "surviving keywords stay coloured while reparse is pending: {before} -> {issuance}"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
     fn set_language_highlights_viewport_after_scrolling_outside_initial_coverage() {
         // Issue #407: only the viewport ± margin is highlighted per
         // frame, so scrolling far past the initial coverage must
@@ -7521,6 +7745,62 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
             assert_eq!(ffi_editor_text(ed), "x = 1");
             assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_gf_open_file_effect_through_editor_c_abi() {
+        // #531: on the editor path, `gf` retains an `open_file`
+        // effect drained via `kestrel_editor_vim_effects`, with
+        // the path resolved against the buffer filename's
+        // directory (set through the same filename surface).
+        let ed = unsafe { kestrel_editor_open(c"see Main.java here".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            // Disabled / null errors mirror the filename setter.
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, c"/aoc".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(std::ptr::null_mut(), c"/aoc".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_filename(ed, c"/aoc/src/Day01.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_set_workspace_root(ed, c"/aoc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"w".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"gf".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "see Main.java here");
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                drained.contains("\"kind\":\"open_file\"")
+                    && drained.contains("\"path\":\"/aoc/src/Main.java\"")
+                    && drained.contains("\"raw\":\"Main.java\""),
+                "{drained}"
+            );
+            // Drained: a second call is empty.
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(take_ffi_string(&out), "[]");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
