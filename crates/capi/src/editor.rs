@@ -2373,11 +2373,41 @@ fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
             // jj, smartcase, plugin gates), not Vim defaults. The
             // shell can replace it via `kestrel_editor_vim_load_ideavimrc`.
             bridge.vim_mut().load_shipped_ideavimrc();
+            bridge.sync_display_options(&mut state.editor);
             state.vim = Some(bridge);
         }
     } else {
         state.vim = None;
         state.vim_effects.clear();
+    }
+    KestrelStatus::Ok
+}
+
+/// Which display option a `kestrel_editor_set_*` export toggles
+/// (issue #519): soft wrap, gutter presence, or the gutter
+/// numbering mode.
+enum DisplayOption {
+    Wrap,
+    ShowGutter,
+    AbsoluteLineNumbers,
+    RelativeLineNumbers,
+}
+
+fn set_display_option_impl(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+    option: DisplayOption,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let on = enabled != 0;
+    match option {
+        DisplayOption::Wrap => state.editor.set_wrap_enabled(on),
+        DisplayOption::ShowGutter => state.editor.set_show_gutter(on),
+        DisplayOption::AbsoluteLineNumbers => state.editor.set_absolute_line_numbers(on),
+        DisplayOption::RelativeLineNumbers => state.editor.set_relative_line_numbers(on),
     }
     KestrelStatus::Ok
 }
@@ -2554,6 +2584,7 @@ fn vim_load_ideavimrc_impl(
         return KestrelStatus::InvalidArgument;
     };
     let diagnostics = bridge.vim_mut().load_ideavimrc(&text);
+    bridge.sync_display_options(&mut state.editor);
     let value = crate::vim::diagnostics_value(&diagnostics);
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { json_out(out, &value) }
@@ -2576,6 +2607,7 @@ fn vim_load_shipped_ideavimrc_impl(
         return KestrelStatus::InvalidArgument;
     };
     let diagnostics = bridge.vim_mut().load_shipped_ideavimrc();
+    bridge.sync_display_options(&mut state.editor);
     let value = crate::vim::diagnostics_value(&diagnostics);
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { json_out(out, &value) }
@@ -3626,6 +3658,68 @@ pub unsafe extern "C" fn kestrel_editor_vim_enabled(ed: *const KestrelEditor) ->
         unsafe { state_ref(ed) }.map_or(0, |s| i32::from(s.vim.is_some()))
     })
     .unwrap_or(0)
+}
+
+/// Enables (`enabled != 0`) or disables soft wrapping on the editor
+/// (issue #519). Enabling takes effect on the next
+/// [`kestrel_frame`] (the wrap map builds at that viewport's width);
+/// disabling drops it immediately. The Vim path needs no shell
+/// call: `<leader>uw` / `:set wrap` sync through the bridge.
+/// Reports [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_wrap_enabled(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| set_display_option_impl(ed, enabled, DisplayOption::Wrap))
+}
+
+/// Shows (`enabled != 0`) or hides the line-number gutter on the
+/// editor (issue #519); takes effect on the next frame (the text
+/// origin shifts by the gutter width). Reports
+/// [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_show_gutter(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| set_display_option_impl(ed, enabled, DisplayOption::ShowGutter))
+}
+
+/// Sets absolute gutter numbers (Vim `number`, issue #519): with
+/// relative numbers on, the cursor line shows its absolute number
+/// when this is set and `0` when it is clear. Reports
+/// [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_absolute_line_numbers(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| set_display_option_impl(ed, enabled, DisplayOption::AbsoluteLineNumbers))
+}
+
+/// Sets relative gutter numbers (Vim `relativenumber`, issue
+/// #519): lines other than the cursor line show their distance
+/// from it. Takes effect on the next frame. Reports
+/// [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_relative_line_numbers(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| set_display_option_impl(ed, enabled, DisplayOption::RelativeLineNumbers))
 }
 
 /// Feeds one Vim notation sequence (`"dw"`, `"ciwbye<Esc>"`, `"."`)
@@ -7996,6 +8090,62 @@ BUILD FAILED in 2s\n";
                 kestrel_editor_vim_load_shipped_ideavimrc(std::ptr::null_mut(), &mut out),
                 KestrelStatus::NullHandle
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn display_option_exports_and_vim_toggle_sync() {
+        // Issue #519: the shipped toggles (<leader>uw/ul/uL) must
+        // reach the EditorConfig the frame renderer reads, and the
+        // shell must have direct C exports for the same switches.
+        let ed = unsafe { kestrel_editor_open(c"l1\nl2\nl3".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Null-handle reporting for every new export.
+            for status in [
+                kestrel_editor_set_wrap_enabled(std::ptr::null_mut(), 1),
+                kestrel_editor_set_show_gutter(std::ptr::null_mut(), 1),
+                kestrel_editor_set_absolute_line_numbers(std::ptr::null_mut(), 1),
+                kestrel_editor_set_relative_line_numbers(std::ptr::null_mut(), 1),
+            ] {
+                assert_eq!(status, KestrelStatus::NullHandle);
+            }
+
+            // Enabling Vim loads the shipped config (nowrap, number
+            // + relativenumber) and syncs it onto the editor.
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            let config = |ed: *mut KestrelEditor| {
+                state_ref(ed).expect("live editor").editor.config().clone()
+            };
+            let cfg = config(ed);
+            assert!(!cfg.wrap_enabled, "shipped nowrap");
+            assert!(cfg.show_gutter && cfg.absolute_line_numbers && cfg.relative_line_numbers);
+
+            // <leader>uw through the editor Vim feed flips wrap in
+            // the render config (not just VimOptions).
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c" uw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert!(config(ed).wrap_enabled, "<leader>uw reached EditorConfig");
+
+            // Direct exports flip individual switches.
+            assert_eq!(kestrel_editor_set_wrap_enabled(ed, 0), KestrelStatus::Ok);
+            assert!(!config(ed).wrap_enabled);
+            assert_eq!(
+                kestrel_editor_set_relative_line_numbers(ed, 0),
+                KestrelStatus::Ok
+            );
+            assert!(!config(ed).relative_line_numbers);
+            assert_eq!(kestrel_editor_set_show_gutter(ed, 0), KestrelStatus::Ok);
+            assert!(!config(ed).show_gutter);
+            assert_eq!(
+                kestrel_editor_set_absolute_line_numbers(ed, 0),
+                KestrelStatus::Ok
+            );
+            assert!(!config(ed).absolute_line_numbers);
+
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

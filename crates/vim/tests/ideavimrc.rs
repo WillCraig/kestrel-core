@@ -2,6 +2,8 @@
 //! applied to [`VimState`], feeding key sequences and asserting
 //! text, cursor, mode, registers and emitted command ids.
 
+use kestrel_editor::Editor;
+use kestrel_vim::bridge::VimBridge;
 use kestrel_vim::config::VimConfig;
 use kestrel_vim::state::{Key, VimEffect, VimState};
 use kestrel_vim::Mode;
@@ -918,6 +920,48 @@ fn user_config_overrides_shipped_leader() {
     let fx = s.feed(",ff");
     assert_eq!(commands(&fx), vec!["vim.clearSearchHighlight"]);
     assert_eq!(s.mappings().leader(), &[Key::Char(',')][..]);
+}
+
+#[test]
+fn shipped_display_toggles_sync_to_editor_rendering() {
+    // Issue #519: <leader>uw/ul/uL toggled VimOptions (and emitted
+    // shell command effects) but never reached the Editor's frame
+    // configuration, so wrap/gutter rendering never changed.
+    let mut editor = Editor::from_text("l1\nl2\nl3");
+    let mut bridge = VimBridge::new(&editor);
+    assert!(bridge.vim_mut().load_shipped_ideavimrc().is_empty());
+    bridge.sync_display_options(&mut editor);
+    // Shipped: nowrap, number + relativenumber on.
+    assert!(!editor.wrap_enabled());
+    assert!(editor.config().show_gutter);
+    assert!(editor.config().absolute_line_numbers);
+    assert!(editor.config().relative_line_numbers);
+
+    // <leader>uw turns soft wrap on in the editor, through the feed.
+    bridge.feed(&mut editor, " uw");
+    assert!(editor.wrap_enabled(), "wrap! reached the Editor");
+    bridge.feed(&mut editor, " uw");
+    assert!(!editor.wrap_enabled());
+
+    // <leader>ul drops absolute numbers; the gutter stays (relative).
+    bridge.feed(&mut editor, " ul");
+    assert!(
+        editor.config().show_gutter,
+        "relativenumber keeps the gutter"
+    );
+    assert!(!editor.config().absolute_line_numbers);
+    assert!(editor.config().relative_line_numbers);
+
+    // <leader>uL drops relative too: both off hides the gutter.
+    bridge.feed(&mut editor, " uL");
+    assert!(!editor.config().show_gutter);
+    assert!(!editor.config().absolute_line_numbers);
+    assert!(!editor.config().relative_line_numbers);
+
+    // Typed :set toggles sync the same way.
+    bridge.feed(&mut editor, ":set number!<CR>");
+    assert!(editor.config().show_gutter);
+    assert!(editor.config().absolute_line_numbers);
 }
 
 #[test]
