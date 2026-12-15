@@ -13,7 +13,7 @@
 //! | Clang/GCC ([`MatcherKind::Clang`]) | `file.c:3:5: error: … [-W…]`, `fatal error:`, GCC `In function` prelude lines ignored, `collect2: error: …` location-less link failures |
 //! | TypeScript ([`MatcherKind::Tsc`]) | `src/main.ts(3,5): error TS2322: …`, the `file:3:5 - error TS…` form, and `--pretty` location-then-message blocks |
 //! | Python ([`MatcherKind::Python`]) | tracebacks anchored at the innermost frame with the exception line as the message, pytest `test.py:12: SomeError` lines |
-//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame), Gradle `* What went wrong:` failure blocks, Kotlin `e:`/`w:` diagnostics and DSL `Line N:` script errors, Groovy `build.gradle: N: …` errors, JUnit 5 failures anchored at the first non-framework frame |
+//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame), Gradle `* What went wrong:` failure blocks, Kotlin `e:`/`w:` diagnostics and DSL `Line N:` script errors, Groovy `build.gradle: N: …` errors, JUnit 5 failures anchored at the first non-framework frame, plus Gradle's short console form (`<Exception> at File.java:N`, no frames) |
 //!
 //! Matchers auto-detect per line, so one parser fed the default
 //! [`MatcherKind::ALL`] set handles mixed output (e.g. a Gradle build
@@ -758,6 +758,27 @@ impl ProblemParser {
                     _ => return,
                 }
             } else if self.junit.as_ref().is_some_and(|j| j.exception.is_none()) {
+                // Gradle's short console format prints no frames to
+                // wait for: `<Exception> at <File>.java:<line>` is
+                // already the located failure.
+                if let Some((code, exception, file, ln)) = parse_junit_short_exception(trimmed) {
+                    let j = self.junit.take().unwrap();
+                    let message = match j.test {
+                        Some(test) => format!("{test}: {exception}"),
+                        None => exception,
+                    };
+                    let mut prob = Problem::located(
+                        Severity::Error,
+                        message,
+                        MatcherKind::Java,
+                        file,
+                        Some(ln),
+                        None,
+                    );
+                    prob.code = Some(code);
+                    self.emit(prob, done);
+                    return;
+                }
                 match parse_junit_exception(trimmed) {
                     Some((code, message)) => {
                         let j = self.junit.as_mut().unwrap();
@@ -1582,6 +1603,47 @@ fn parse_junit_exception(trimmed: &str) -> Option<(String, String)> {
     Some((head.to_string(), text.trim_end().to_string()))
 }
 
+/// Parses Gradle's *short* JUnit console exception line (the
+/// default `testLogging` format, which prints no stack trace and
+/// no assertion message):
+/// `org.opentest4j.AssertionFailedError at Day01Test.java:8`.
+/// Returns `(exception class, exception text, file, line)`; the
+/// exception text is the class alone, or `class: message` when the
+/// toolchain prints one. Only JVM-source locations count, mirroring
+/// the frame anchor in the JUnit state.
+fn parse_junit_short_exception(trimmed: &str) -> Option<(String, String, String, u32)> {
+    let text = trimmed.strip_prefix("=> ").unwrap_or(trimmed);
+    let at = text.rfind(" at ")?;
+    let (head, loc) = (&text[..at], &text[at + " at ".len()..]);
+    let (file, line, _col) = parse_location_suffix(loc)?;
+    let line = line?;
+    if line == 0 || file.is_empty() {
+        return None;
+    }
+    if MatcherKind::from_extension(&file) != Some(MatcherKind::Java) {
+        return None;
+    }
+    let (code, message) = match head.split_once(": ") {
+        Some((code, message)) => (code, Some(message.trim_end())),
+        None => (head, None),
+    };
+    if code.is_empty()
+        || code.contains(' ')
+        || !code.contains('.')
+        || !(code.ends_with("Exception")
+            || code.ends_with("Error")
+            || code.contains("opentest4j.")
+            || code.contains("junit."))
+    {
+        return None;
+    }
+    let exception = match message {
+        Some(message) if !message.is_empty() => format!("{code}: {message}"),
+        _ => code.to_string(),
+    };
+    Some((code.to_string(), exception, file, line))
+}
+
 /// Gradle's run summary: `1 test completed, 1 failed`.
 fn is_junit_summary_line(trimmed: &str) -> bool {
     trimmed.starts_with(|c: char| c.is_ascii_digit())
@@ -1883,6 +1945,35 @@ Execution failed for task ':test'.
 BUILD FAILED in 2s
 ";
 
+    /// Gradle's default short test-logging format (Gradle 8.10,
+    /// verified live): no stack frames, no assertion message —
+    /// just `<Exception> at <File>.java:<line>` under each header.
+    const GRADLE_JUNIT_SHORT_FAILURE: &str = "\
+> Task :test FAILED
+
+Day02Test > npe() FAILED
+    java.lang.NullPointerException at Day02Test.java:15
+
+Day02Test > boom() FAILED
+    java.lang.IllegalStateException at Day02Test.java:9
+
+Day01Test > part1() FAILED
+    org.opentest4j.AssertionFailedError at Day01Test.java:8
+
+3 tests completed, 3 failed
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///home/dev/aoc/build/reports/tests/test/index.html
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+
+BUILD FAILED in 8s
+";
+
     const JUNIT_CONSOLE: &str = "\
 JUnit Jupiter:Day01Test:part1()
   MethodSource [className = 'aoc.day01.Day01Test', methodName = 'part1', methodParameterTypes = '']
@@ -2134,6 +2225,75 @@ BUILD SUCCESSFUL in 2s
     }
 
     #[test]
+    fn junit_short_console_format_anchors_each_failure() {
+        let problems = parse_problems(GRADLE_JUNIT_SHORT_FAILURE);
+        // One located problem per FAILED block, plus the location-less
+        // `:test` summary from the `* What went wrong:` block.
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        let cases = [
+            (
+                "Day02Test > npe(): java.lang.NullPointerException",
+                "java.lang.NullPointerException",
+                "Day02Test.java",
+                15,
+            ),
+            (
+                "Day02Test > boom(): java.lang.IllegalStateException",
+                "java.lang.IllegalStateException",
+                "Day02Test.java",
+                9,
+            ),
+            (
+                "Day01Test > part1(): org.opentest4j.AssertionFailedError",
+                "org.opentest4j.AssertionFailedError",
+                "Day01Test.java",
+                8,
+            ),
+        ];
+        for (problem, (message, code, file, line)) in problems.iter().zip(cases) {
+            assert_eq!(problem.severity, Severity::Error);
+            assert_eq!(problem.kind, MatcherKind::Java);
+            assert_eq!(problem.message, message);
+            assert_eq!(problem.code.as_deref(), Some(code));
+            assert_eq!(problem.file.as_deref(), Some(file));
+            assert_eq!(problem.line, Some(line));
+            assert_eq!(problem.col, None);
+        }
+        let summary = &problems[3];
+        assert!(!summary.has_location(), "{summary:?}");
+        assert_eq!(summary.code.as_deref(), Some(":test"));
+    }
+
+    #[test]
+    fn junit_short_format_keeps_an_optional_message() {
+        let text = "Day02Test > boom() FAILED\n    java.lang.IllegalStateException: boom goes here at Day02Test.java:9\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(
+            problems[0].message,
+            "Day02Test > boom(): java.lang.IllegalStateException: boom goes here"
+        );
+        assert_eq!(problems[0].line, Some(9));
+    }
+
+    #[test]
+    fn junit_short_format_rejects_non_jvm_and_framework_only_lines() {
+        // A native/unknown-source location or a non-JVM file must not
+        // anchor (same conservative rule as the frame anchor).
+        for text in [
+            "Day01Test > part1() FAILED\n    org.opentest4j.AssertionFailedError at Native Method\n",
+            "Day01Test > part1() FAILED\n    org.opentest4j.AssertionFailedError at notes.txt:8\n",
+            "Day01Test > part1() FAILED\n    some helper at Day01Test.java:8\n",
+        ] {
+            let problems = parse_problems(text);
+            assert!(
+                problems.iter().all(|p| !p.has_location()),
+                "{text:?} -> {problems:?}"
+            );
+        }
+    }
+
+    #[test]
     fn junit_failure_without_user_frame_still_emits() {
         let text = "\
 Day01Test > part2() FAILED
@@ -2282,6 +2442,7 @@ BUILD FAILED in 1s
             JAVA_TRACE,
             GRADLE_COMPILE_FAILURE,
             GRADLE_JUNIT_FAILURE,
+            GRADLE_JUNIT_SHORT_FAILURE,
             JUNIT_CONSOLE,
             KOTLIN_DSL,
             KOTLIN_SCRIPT,
