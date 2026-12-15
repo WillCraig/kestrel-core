@@ -15,6 +15,12 @@
 #define MAX_PENDING_EVENTS 1024
 
 /**
+ * How long an unknown-host-key prompt may wait for the shell's
+ * decision before the connect fails closed (design §2.5.3).
+ */
+#define HOST_KEY_PROMPT_TIMEOUT_SECS 120
+
+/**
  * One editor command crossing the C boundary.
  *
  * Discriminants are stable ABI (append-only, like [`KestrelStatus`]).
@@ -201,6 +207,54 @@ typedef enum KestrelGitUntrackedMode {
 } KestrelGitUntrackedMode;
 
 /**
+ * Typed terminal-failure classification for a carrier handle.
+ * Read with [`kestrel_remote_ssh_failure_kind`]; `NoFailure` while
+ * the carrier is live or closed cleanly by the shell. Discriminants
+ * are part of the C ABI: append only. (Variant names share the C
+ * namespace, so `NoFailure` rather than a colliding `None`.)
+ */
+typedef enum KestrelRemoteSshFailureKind {
+  /**
+   * No failure (live, or locally closed).
+   */
+  NoFailure = 0,
+  /**
+   * The server rejected the public key.
+   */
+  AuthFailed = 1,
+  /**
+   * A pinned host key did not match the presented key. Hard
+   * failure: never auto-trusted, never prompted.
+   */
+  HostKeyChanged = 2,
+  /**
+   * The user (or a racing close) rejected an unknown host key.
+   */
+  HostKeyRejected = 3,
+  /**
+   * No host-key decision arrived within the prompt timeout.
+   */
+  HostKeyPromptTimeout = 4,
+  /**
+   * The connect/handshake exceeded its timeout.
+   */
+  Timeout = 5,
+  /**
+   * The host could not be reached (TCP/russh transport failure).
+   */
+  Unreachable = 6,
+  /**
+   * The daemon channel ended (exit status and/or stderr tail in
+   * the close reason).
+   */
+  DaemonExited = 7,
+  /**
+   * Anything else (including a null handle passed to the getter).
+   */
+  Other = 8,
+} KestrelRemoteSshFailureKind;
+
+/**
  * Error codes returned by every fallible Kestrel export.
  *
  * The discriminants are part of the stable C ABI: they are frozen once
@@ -283,6 +337,14 @@ typedef enum KestrelStatus {
    * left unmutated: no text change, no selection move.
    */
   InvalidPattern = 13,
+  /**
+   * The SSH carrier's bounded send queue was full (wave 2B,
+   * `kestrel_remote_ssh_send`): backpressure, not a bug. The
+   * caller must buffer the frame and retry after draining,
+   * never drop it silently. Appended here; discriminants 0–13
+   * are unchanged.
+   */
+  WouldBlock = 14,
 } KestrelStatus;
 
 /**
@@ -308,6 +370,13 @@ typedef struct KestrelEditor KestrelEditor;
  * calls per handle (see the module docs).
  */
 typedef struct KestrelGit KestrelGit;
+
+/**
+ * Opaque carrier handle created by [`kestrel_remote_ssh_open`] and
+ * released by [`kestrel_remote_ssh_close`]; never construct or
+ * inspect one directly.
+ */
+typedef struct KestrelRemoteSsh KestrelRemoteSsh;
 
 /**
  * Opaque remote-workspace handle. Created by
@@ -523,6 +592,40 @@ typedef void (*KestrelGitProgressCallback)(void*, const char*, int64_t, int64_t)
  * Polling [`kestrel_remote_next_event`] sees the same events.
  */
 typedef void (*KestrelRemoteEventCallback)(void*, const uint8_t*, size_t);
+
+/**
+ * Presents an unknown host key for a trust decision. Invoked on the
+ * runtime thread during the handshake; the shell must answer with
+ * [`kestrel_remote_ssh_host_key_decide`] (from any thread) within
+ * [`HOST_KEY_PROMPT_TIMEOUT_SECS`]. `fingerprint_sha256_b64` carries
+ * no `SHA256:` prefix and no `=` padding; `key_type` is the OpenSSH
+ * algorithm name (e.g. `ssh-ed25519`).
+ */
+typedef void (*KestrelRemoteSshHostKeyCallback)(void*,
+                                                uint64_t,
+                                                const char*,
+                                                uint16_t,
+                                                const char*,
+                                                const char*);
+
+/**
+ * Receives inbound carrier bytes (daemon stdout) on the runtime
+ * thread. `data`/`len` are valid only for the call.
+ */
+typedef void (*KestrelRemoteSshDataCallback)(void*, const uint8_t*, size_t);
+
+/**
+ * Fires once the session channel is exec'ing the daemon and queued
+ * frames will flow.
+ */
+typedef void (*KestrelRemoteSshReadyCallback)(void*);
+
+/**
+ * Fires exactly once when the carrier reaches its terminal state.
+ * `reason` is a NUL-terminated string valid only for the call, or
+ * null when the shell closed the handle itself.
+ */
+typedef void (*KestrelRemoteSshCloseCallback)(void*, const char*);
 
 /**
  * Receives one queued event's JSON bytes (one `Value` serialized)
@@ -2960,6 +3063,129 @@ enum KestrelStatus kestrel_lsp_launch_plan_with_probe(const char *path,
                                                       const char *settings_json,
                                                       const char *probe_output,
                                                       struct KestrelString *out);
+
+/**
+ * Opens an SSH carrier to `host:port` as `username`, exec'ing
+ * `kestrel-remote --stdio` once authenticated, and returns
+ * immediately (the runtime thread connects asynchronously; watch
+ * the `ready` callback, buffering early frames shell-side).
+ *
+ * - `identity_pem`/`identity_len` are the OpenSSH private key the
+ *   shell already produces (copied and parsed once here).
+ *   `identity_passphrase` is nullable.
+ * - `daemon_path` is nullable: null resolves
+ *   `$HOME/.kestrel/bin/kestrel-remote` on the host (one probe
+ *   channel). A non-null path must be absolute.
+ * - `roots_json` is a JSON array of strings (nullable/empty for no
+ *   `--root` flags).
+ * - `expected_fingerprint_sha256_b64` is nullable: when present the
+ *   carrier pins to it silently (mismatch hard-fails, never
+ *   prompts); when null an unknown host key prompts through
+ *   `host_key_cb` with a 120 s fail-closed timeout.
+ * - `connect_timeout_secs` 0 selects the core default (15 s).
+ *
+ * Returns null on invalid arguments (null/empty host or username,
+ * unparseable identity, relative `daemon_path`, malformed roots,
+ * negative timeout) or panic; the shell must treat null as an SSH
+ * failure, never retry over another transport silently.
+ *
+ * # Safety
+ * String arguments must be valid NUL-terminated UTF-8 or null where
+ * nullable; `identity_pem` must point at `identity_len` readable
+ * bytes (or be null with `identity_len == 0`, reported as null).
+ * Callback user-data pointers must stay valid until
+ * [`kestrel_remote_ssh_close`] returns.
+ */
+struct KestrelRemoteSsh *kestrel_remote_ssh_open(const char *host,
+                                                 uint16_t port,
+                                                 const char *username,
+                                                 const uint8_t *identity_pem,
+                                                 size_t identity_len,
+                                                 const char *identity_passphrase,
+                                                 const char *daemon_path,
+                                                 const char *roots_json,
+                                                 const char *expected_fingerprint_sha256_b64,
+                                                 int64_t connect_timeout_secs,
+                                                 KestrelRemoteSshHostKeyCallback host_key_cb,
+                                                 void *host_key_user_data,
+                                                 KestrelRemoteSshDataCallback data_cb,
+                                                 void *data_user_data,
+                                                 KestrelRemoteSshReadyCallback ready_cb,
+                                                 void *ready_user_data,
+                                                 KestrelRemoteSshCloseCallback close_cb,
+                                                 void *close_user_data);
+
+/**
+ * Queues whole-frame bytes for the daemon without blocking.
+ * Thread-safe (the one multi-threaded entry point besides
+ * `decide`): copies `data` into the bounded send queue.
+ *
+ * Returns `Ok` when queued, [`KestrelStatus::WouldBlock`] when the
+ * queue is full (backpressure: buffer shell-side and retry, never
+ * drop), [`KestrelStatus::NullHandle`] for a null handle, and
+ * [`KestrelStatus::InvalidArgument`] for a null `data` with
+ * non-zero length or a closed/closing handle.
+ *
+ * # Safety
+ * `ssh` must be a live handle from [`kestrel_remote_ssh_open`] (or
+ * null, reported), and `data` must point at `len` readable bytes
+ * (or be null with `len == 0`).
+ */
+enum KestrelStatus kestrel_remote_ssh_send(struct KestrelRemoteSsh *ssh,
+                                           const uint8_t *data,
+                                           size_t len);
+
+/**
+ * Answers a pending unknown-host-key prompt. Thread-safe by design:
+ * it only completes the verifier's answer slot and never runs user
+ * code. `trusted != 0` accepts (the shell persists its pin on this
+ * path); `0` rejects and the connect fails closed.
+ *
+ * Returns `Ok` when the id was pending, `NullHandle` for a null
+ * handle, and `InvalidArgument` for an unknown/already-decided id.
+ *
+ * # Safety
+ * `ssh` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_remote_ssh_host_key_decide(struct KestrelRemoteSsh *ssh,
+                                                      uint64_t request_id,
+                                                      int32_t trusted);
+
+/**
+ * Closes the carrier: stops callbacks, cancels any pending host-key
+ * prompt, signals the runtime thread, and waits (bounded by 5 s)
+ * for it to retire. Null is a no-op returning `Ok`. A second close
+ * of the same handle is a contract violation (use-after-close, as
+ * everywhere in capi); the shell guards exactly-once.
+ *
+ * Must not be called from a carrier callback (the runtime thread).
+ *
+ * # Safety
+ * `ssh` must come from [`kestrel_remote_ssh_open`] and must not be
+ * used afterwards.
+ */
+enum KestrelStatus kestrel_remote_ssh_close(struct KestrelRemoteSsh *ssh);
+
+/**
+ * Writes the handle's sticky terminal error (empty while live or
+ * cleanly closed) to `out`.
+ *
+ * # Safety
+ * `ssh` must be a live handle (or null, reported), and `out`
+ * writable for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_remote_ssh_last_error(const struct KestrelRemoteSsh *ssh,
+                                                 struct KestrelString *out);
+
+/**
+ * Returns the typed terminal-failure classification (see
+ * [`KestrelRemoteSshFailureKind`]). A null handle reports `Other`.
+ * Never panics.
+ *
+ * # Safety
+ * `ssh` must be a live handle or null.
+ */
+enum KestrelRemoteSshFailureKind kestrel_remote_ssh_failure_kind(const struct KestrelRemoteSsh *ssh);
 
 /**
  * Creates a task runner (no run in flight, nothing run yet).

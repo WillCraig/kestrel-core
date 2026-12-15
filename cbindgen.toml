@@ -32,6 +32,8 @@ include = [
     "KestrelVim",
     "KestrelTaskRunner",
     "KestrelRemoteWorkspace",
+    "KestrelRemoteSsh",
+    "KestrelRemoteSshFailureKind",
 ]
 
 

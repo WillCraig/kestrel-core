@@ -2721,7 +2721,9 @@ dependencies = [
  "kestrel-vim",
  "lsp-types",
  "proptest",
+ "russh",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -49,6 +49,7 @@ pub mod git;
 pub mod lsp;
 pub mod recovery;
 pub mod remote;
+pub mod remote_ssh;
 pub mod tasks;
 pub mod vim;
 
@@ -111,12 +112,18 @@ pub enum KestrelStatus {
     /// find FFI; discriminants 0–12 are unchanged. The editor is
     /// left unmutated: no text change, no selection move.
     InvalidPattern = 13,
+    /// The SSH carrier's bounded send queue was full (wave 2B,
+    /// `kestrel_remote_ssh_send`): backpressure, not a bug. The
+    /// caller must buffer the frame and retry after draining,
+    /// never drop it silently. Appended here; discriminants 0–13
+    /// are unchanged.
+    WouldBlock = 14,
 }
 
 impl KestrelStatus {
     /// All variants, in discriminant order. Useful for exhaustive mapping in
     /// the shell and for tests of ABI stability.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Ok,
         Self::NullHandle,
         Self::NullString,
@@ -131,6 +138,7 @@ impl KestrelStatus {
         Self::Corrupt,
         Self::IoError,
         Self::InvalidPattern,
+        Self::WouldBlock,
     ];
 
     /// Whether the call succeeded.
@@ -188,6 +196,7 @@ impl KestrelStatus {
             11 => Some(Self::Corrupt),
             12 => Some(Self::IoError),
             13 => Some(Self::InvalidPattern),
+            14 => Some(Self::WouldBlock),
             _ => None,
         }
     }
@@ -945,6 +954,7 @@ mod tests {
             (KestrelStatus::Corrupt, 11),
             (KestrelStatus::IoError, 12),
             (KestrelStatus::InvalidPattern, 13),
+            (KestrelStatus::WouldBlock, 14),
         ];
         assert_eq!(KestrelStatus::ALL.len(), expected.len());
         for (status, code) in expected {
@@ -953,7 +963,7 @@ mod tests {
             assert_eq!(status.is_ok(), code == 0);
         }
         assert_eq!(KestrelStatus::from_i32(-1), None);
-        assert_eq!(KestrelStatus::from_i32(14), None);
+        assert_eq!(KestrelStatus::from_i32(15), None);
         assert_eq!(KestrelStatus::from_i32(i32::MAX), None);
     }
 

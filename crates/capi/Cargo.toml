@@ -36,9 +36,19 @@ kestrel-vim = { path = "../vim" }
 kestrel-tasks = { path = "../tasks" }
 kestrel-remote-proto = { path = "../remote-proto" }
 # Remote workspace surface: frame builders/routing plus the LSP launch
-# registry (#202). The daemon itself (kestrel-remote) is dev-only, for
-# shuttle tests that run builder frames through a real DaemonFs.
+# registry (#202).
 kestrel-lsp = { path = "../lsp" }
+# SSH carrier (wave 2B, `remote_ssh`): the russh client half of
+# kestrel-remote (`SshConnection`, `Identity`, daemon bootstrap paths)
+# promoted from dev-only to a runtime dependency. russh/tokio are
+# already in the tree via kestrel-git (same versions pinned there and
+# in kestrel-remote), so no new packages enter the lockfile graph;
+# shuttle tests below keep using the daemon half.
+kestrel-remote = { path = "../remote" }
+# Carrier runtime thread + handshake types (wave 2B). Versions track
+# kestrel-remote/kestrel-git exactly so one russh is built.
+russh = "0.66"
+tokio = { workspace = true, features = ["net"] }
 # Settings-aware launch plans (issue #259 follow-up): the shell passes
 # its settings document JSON to kestrel_lsp_launch_plan_with_settings.
 kestrel-settings = { path = "../settings" }
@@ -61,8 +71,12 @@ lsp-types = { workspace = true }
 proptest = { workspace = true }
 # Test-only: decode KDL1 frame blobs produced through the C ABI.
 kestrel-render = { path = "../render" }
-# Test-only: shuttle builder frames through a real in-process daemon.
+# Test-only: shuttle builder frames through a real in-process daemon
+# (the crate is also a runtime dependency now, above).
 kestrel-remote = { path = "../remote" }
+# Test-only: the carrier integration tests drive an in-process russh
+# fake server on a multi-thread runtime (mirrors kestrel-git).
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 
 [lints]
 workspace = true
