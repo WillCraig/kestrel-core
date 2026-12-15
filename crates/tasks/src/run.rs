@@ -58,7 +58,7 @@
 
 use std::collections::BTreeMap;
 
-use kestrel_remote_proto::{EnvEntry, Request, Response};
+use kestrel_remote_proto::{EnvEntry, ErrorCode, Request, Response};
 
 use crate::problems::{Problem, ProblemParser};
 use crate::run_config::{RunConfig, RunPlan};
@@ -497,6 +497,47 @@ impl TaskRunner {
         Some(cancel_request(id, target))
     }
 
+    /// Finishes the in-flight run because the connection to the
+    /// daemon is gone (socket drop, iPad sleep, daemon death): no
+    /// terminal frame for the active exec will ever arrive, so
+    /// without this the runner stays `is_running` forever and every
+    /// later start/rerun fails `AlreadyRunning`. The run ends as
+    /// [`RunOutcome::Failed`] with [`ErrorCode::Io`]: problems matched
+    /// so far and elapsed/line totals are preserved exactly as a
+    /// daemon `Error` frame would leave them, and the summary is
+    /// retained for [`last_summary`](Self::last_summary) /
+    /// [`rerun_last`](Self::rerun_last). An empty `message` becomes
+    /// a clear default naming the drop. Returns `None` when idle —
+    /// there is nothing to finish and no state changes.
+    pub fn connection_lost(
+        &mut self,
+        now_ms: u64,
+        message: impl Into<String>,
+    ) -> Option<RunSummary> {
+        let mut active = self.active.take()?;
+        let message = message.into();
+        let message = if message.trim().is_empty() {
+            "connection to the remote daemon was lost while the run was in flight".to_string()
+        } else {
+            message
+        };
+        active.parser.finish();
+        active.capture.on_error(ErrorCode::Io, message, now_ms);
+        let outcome = match active.capture.outcome().cloned() {
+            Some(outcome) => outcome,
+            None => RunOutcome::Failed(
+                ErrorCode::Io,
+                "connection lost while the run was in flight".to_string(),
+            ),
+        };
+        match self.finish(active, outcome, now_ms) {
+            ApplyOutcome::Finished(summary) => Some(summary),
+            // `finish` always reports Finished; keep this total
+            // instead of panicking on a state-machine invariant.
+            _ => self.last_summary.clone(),
+        }
+    }
+
     /// Re-issues the last started task/plan/config (plan reruns start
     /// again from the compile step) with a fresh request id.
     /// `Ok(None)` when nothing has run yet; `Err(AlreadyRunning)` —
@@ -881,6 +922,78 @@ mod tests {
                 ));
             }
             other => panic!("expected Finished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connection_lost_finishes_run_and_unblocks_rerun() {
+        // Socket drop / iPad sleep mid-run: no terminal frame will
+        // ever arrive, so the runner must finish the run itself
+        // instead of wedging on AlreadyRunning forever (#401).
+        let expanded = TaskSpec::new("Rust: Build", "cargo").expand(&TaskContext::new("/work/app"));
+        let mut runner = TaskRunner::new();
+        // Idle: nothing to finish, no state change.
+        assert_eq!(runner.connection_lost(100, "gone"), None);
+
+        let id = runner
+            .start_task(&expanded, "/work/app", 1_000)
+            .unwrap()
+            .id();
+        runner.apply(
+            &out(
+                id,
+                Stream::Stderr,
+                "error[E0308]: x\n  --> src/main.rs:4:13\n",
+            ),
+            1_100,
+        );
+        let summary = runner
+            .connection_lost(2_500, "socket closed after iPad sleep")
+            .expect("active run finishes");
+        assert_eq!(summary.label, "Rust: Build");
+        assert_eq!(
+            summary.outcome,
+            RunOutcome::Failed(ErrorCode::Io, "socket closed after iPad sleep".to_string())
+        );
+        assert_eq!(summary.exit_code(), None);
+        assert!(!summary.succeeded());
+        assert_eq!(summary.elapsed_ms, 1_500);
+        assert_eq!(
+            summary.problems.len(),
+            1,
+            "matched problems survive the drop"
+        );
+        assert!(!runner.is_running());
+        assert_eq!(runner.last_summary(), Some(&summary));
+        // A second call is an idle no-op and keeps the summary.
+        assert_eq!(runner.connection_lost(3_000, "again"), None);
+        assert_eq!(runner.last_summary(), Some(&summary));
+        // Late frames for the dead run are ignored, and rerun works.
+        assert_eq!(
+            runner.apply(&Response::Exit { id, code: 0 }, 3_100),
+            ApplyOutcome::Ignored
+        );
+        match runner.rerun_last(4_000) {
+            Ok(Some(Request::Exec { id: new_id, .. })) => assert_ne!(new_id, id),
+            other => panic!("expected rerun after connection loss, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connection_lost_with_empty_message_uses_clear_default() {
+        let expanded = TaskSpec::new("Echo", "echo").expand(&TaskContext::new("/w"));
+        let mut runner = TaskRunner::new();
+        runner.start_task(&expanded, "/w", 0).unwrap();
+        let summary = runner.connection_lost(10, "  ").unwrap();
+        match summary.outcome {
+            RunOutcome::Failed(code, message) => {
+                assert_eq!(code, ErrorCode::Io);
+                assert!(
+                    message.contains("connection") && message.contains("lost"),
+                    "default message must name the drop: {message:?}"
+                );
+            }
+            other => panic!("expected Failed(Io), got {other:?}"),
         }
     }
 

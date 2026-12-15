@@ -43,6 +43,10 @@ struct FakeState {
     /// When true, `uname -sm` is accepted but never answered, like a
     /// wedged host that completes auth then stalls.
     hang_uname: bool,
+    /// When true, public-key auth is never answered, like a host
+    /// that completes the SSH handshake then stalls (sleeping Mac,
+    /// wedged sshd). The client's connect timeout must cover auth.
+    hang_auth: bool,
     /// When set, the `--stdio` channel immediately reports this
     /// (stderr, exit status) and closes, like a daemon that failed
     /// startup validation (e.g. a bad `--root`).
@@ -60,6 +64,7 @@ fn test_state() -> FakeState {
         protocol: PROTOCOL_VERSION,
         daemon_version: "0.2.0".to_string(),
         hang_uname: false,
+        hang_auth: false,
         daemon_startup_failure: None,
         uploaded: Arc::new(Mutex::new(Vec::new())),
         commands: Arc::new(Mutex::new(Vec::new())),
@@ -111,6 +116,11 @@ impl server::Handler for FakeHandler {
         _user: &str,
         _key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, russh::Error> {
+        if self.state.hang_auth {
+            // Never reply: the client must stop waiting via its
+            // connect timeout (which covers auth since #403).
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
         if self.state.accept_auth {
             Ok(Auth::Accept)
         } else {
@@ -479,6 +489,35 @@ async fn server_rejecting_auth_yields_auth_failed() {
         Err(e) => panic!("expected AuthFailed, got {e:?}"),
         Ok(_) => panic!("expected AuthFailed, connected"),
     }
+}
+
+#[tokio::test]
+async fn connect_times_out_when_host_stalls_auth() {
+    // Regression (#403): the connect timeout wrapped only the
+    // TCP+handshake phase, so a host that completes the handshake
+    // but never answers auth hung SshConnection::connect (and any
+    // connect_with_backoff loop) forever. The whole setup now runs
+    // under the one deadline the config documents.
+    let mut state = test_state();
+    state.hang_auth = true;
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let config = config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    )
+    .with_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    match SshConnection::connect(&config).await {
+        Err(Error::Timeout) => {}
+        Err(e) => panic!("expected Timeout, got {e:?}"),
+        Ok(_) => panic!("expected Timeout, connected"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "connect hung past its timeout during auth: {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]

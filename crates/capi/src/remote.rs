@@ -28,6 +28,12 @@
 //! `Exit`/`Error`. [`kestrel_remote_status`] lists what is pending.
 //! [`kestrel_remote_cancel`] takes any target id; cancelling an
 //! unknown id is not an error (the daemon ignores it too).
+//! When the connection itself dies (the shell owns the socket, so
+//! only the shell sees the drop — iPad sleep, Wi-Fi loss, daemon
+//! exit), call [`kestrel_remote_connection_lost`]: it terminates
+//! every pending id with one synthesized terminal `error` event
+//! and clears the pending set, so nothing waits forever for frames
+//! from a dead session and a reconnected shell starts clean.
 //!
 //! # Events
 //!
@@ -133,8 +139,8 @@ use std::path::Path;
 
 use kestrel_lsp::registry::{LaunchPlan, ServerRegistry};
 use kestrel_remote_proto::{
-    Capabilities, EnvEntry, FsEntry, FsKind, FsStat, Request, Response, SearchHit, WatchEvent,
-    PROTOCOL_VERSION,
+    Capabilities, EnvEntry, ErrorCode, FsEntry, FsKind, FsStat, Request, Response, SearchHit,
+    WatchEvent, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -1317,6 +1323,69 @@ pub unsafe extern "C" fn kestrel_remote_status(
     })
 }
 
+/// Reports that the connection to the daemon is gone (socket drop,
+/// iPad sleep, daemon death; issue #402) and terminates every
+/// pending request locally: each pending id gets exactly one queued
+/// terminal `{"kind":"error","id":…,"code":"io","message":…}`
+/// event (ascending id order; the synchronous event callback sees
+/// them too), the pending set is cleared, and the effects JSON
+/// `{"outcome":"connection_lost","terminated":N}` is written to
+/// `effects_out`. `message` (nullable) becomes the error detail;
+/// null/empty uses a built-in message naming the drop. On an idle
+/// handle this is `Ok` with `terminated` 0 and no events.
+///
+/// The shell owns the socket and calls this when it closes or on
+/// wake-from-sleep before reconnecting; frames fed afterwards for
+/// the old ids are `ignored` (see [`kestrel_remote_feed_frame`]),
+/// and new requests on the reconnected session allocate fresh ids.
+///
+/// # Safety
+/// `ws` must be a live handle (or null, reported); `message` must
+/// be valid NUL-terminated UTF-8 or null; `effects_out` must be
+/// writable (or null, reported — validated before any state is
+/// touched, so a null out never eats the termination).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_connection_lost(
+    ws: *mut KestrelRemoteWorkspace,
+    message: *const c_char,
+    effects_out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if effects_out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `effects_out` writable.
+        unsafe { zero_out(effects_out) };
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(ws) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `message` is a valid string or null.
+        let message = match unsafe { optional_string(message) } {
+            Ok(Some(text)) if !text.trim().is_empty() => text,
+            Ok(_) => "connection to the remote daemon was lost".to_string(),
+            Err(status) => return fail(state, status, "message is not UTF-8"),
+        };
+        let mut ids: Vec<u64> = state.pending.keys().copied().collect();
+        ids.sort_unstable();
+        let terminated = ids.len();
+        for id in &ids {
+            push_event(
+                state,
+                json!({
+                    "kind": "error", "id": id,
+                    "code": ErrorCode::Io.as_str(), "message": message,
+                }),
+            );
+        }
+        state.pending.clear();
+        state.last_error.clear();
+        let effects = json!({"outcome": "connection_lost", "terminated": terminated});
+        // SAFETY: `effects_out` checked non-null above.
+        unsafe { json_out(effects_out, &effects) }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // LSP launch plan (pure helper, no handle).
 // ---------------------------------------------------------------------------
@@ -1733,6 +1802,182 @@ mod tests {
         let value = read_json(&out);
         free(&out);
         value
+    }
+
+    #[test]
+    fn connection_lost_terminates_every_pending_kind_in_id_order() {
+        // #402: socket drop / iPad sleep — the shell (socket owner)
+        // reports the loss; every pending id gets one terminal
+        // error and the pending set clears.
+        let ws = new_ws();
+        // One pending id of each kind: unary (FsStat), watch, search, LSP.
+        let mut frame = KestrelString::EMPTY;
+        let mut unary_id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_stat(ws, c("/w/a.rs").as_ptr(), &mut frame, &mut unary_id) },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let mut watch_id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_watch(ws, c("/w").as_ptr(), 1, &mut frame, &mut watch_id) },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let mut search_id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_search(
+                    ws,
+                    c("/w").as_ptr(),
+                    c("needle").as_ptr(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    -1,
+                    &mut frame,
+                    &mut search_id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let mut lsp_id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_lsp_spawn(
+                    ws,
+                    c("clangd").as_ptr(),
+                    c("[]").as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut frame,
+                    &mut lsp_id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        assert_eq!(status_json(ws)["pending_count"], 4);
+
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_connection_lost(
+                    ws,
+                    c("socket closed after iPad sleep").as_ptr(),
+                    &mut effects,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let parsed = read_json(&effects);
+        free(&effects);
+        assert_eq!(parsed["outcome"], "connection_lost");
+        assert_eq!(parsed["terminated"], 4);
+
+        let events = drain(ws);
+        assert_eq!(events.len(), 4);
+        let mut seen_ids = Vec::new();
+        for event in &events {
+            assert_eq!(event["kind"], "error");
+            assert_eq!(event["code"], "io");
+            assert_eq!(event["message"], "socket closed after iPad sleep");
+            seen_ids.push(event["id"].as_u64().unwrap());
+        }
+        assert_eq!(seen_ids, vec![unary_id, watch_id, search_id, lsp_id]);
+        assert_eq!(status_json(ws)["pending_count"], 0);
+
+        // Frames for the dead session's ids are now ignored.
+        let (status, effects) = feed(
+            ws,
+            &Response::Exit {
+                id: search_id,
+                code: 0,
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "ignored");
+        assert!(drain(ws).is_empty());
+
+        // Second report on the drained handle: terminated 0, no events.
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_connection_lost(ws, std::ptr::null(), &mut effects) },
+            KestrelStatus::Ok
+        );
+        let parsed = read_json(&effects);
+        free(&effects);
+        assert_eq!(parsed["terminated"], 0);
+        assert!(drain(ws).is_empty());
+        close_ws(ws);
+    }
+
+    #[test]
+    fn connection_lost_idle_default_message_and_validation() {
+        let ws = new_ws();
+        // Idle + null message: Ok, terminated 0, no events.
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_connection_lost(ws, std::ptr::null(), &mut effects) },
+            KestrelStatus::Ok
+        );
+        let parsed = read_json(&effects);
+        free(&effects);
+        assert_eq!(
+            parsed,
+            json!({"outcome": "connection_lost", "terminated": 0})
+        );
+        assert!(drain(ws).is_empty());
+
+        // Null message with a pending request: built-in default names the drop.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_stat(ws, c("/w/a.rs").as_ptr(), &mut frame, std::ptr::null_mut())
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_connection_lost(ws, std::ptr::null(), &mut effects) },
+            KestrelStatus::Ok
+        );
+        free(&effects);
+        let events = drain(ws);
+        assert_eq!(events.len(), 1);
+        let message = events[0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("connection") && message.contains("lost"),
+            "default message names the drop: {message:?}"
+        );
+
+        // Null effects out: InvalidArgument and pending state untouched.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_stat(ws, c("/w/b.rs").as_ptr(), &mut frame, std::ptr::null_mut())
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        assert_eq!(
+            unsafe { kestrel_remote_connection_lost(ws, std::ptr::null(), std::ptr::null_mut()) },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(status_json(ws)["pending_count"], 1);
+
+        // Null handle with a valid out: NullHandle, out zeroed.
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_connection_lost(std::ptr::null_mut(), std::ptr::null(), &mut effects)
+            },
+            KestrelStatus::NullHandle
+        );
+        assert_eq!(effects.len, 0);
+        close_ws(ws);
     }
 
     #[test]

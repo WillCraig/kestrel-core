@@ -73,6 +73,26 @@ impl SshConnection {
     /// For automatic retries wrap this with
     /// [`connect_with_backoff`](super::connect_with_backoff).
     pub async fn connect(config: &ConnectionConfig) -> Result<Self> {
+        // One deadline for the whole setup — TCP connect, SSH
+        // handshake *and* authentication (issue #403). Previously the
+        // timeout wrapped only `russh::client::connect`, so a host
+        // that completed the handshake but stalled auth (sleeping
+        // Mac, wedged sshd) hung the connect — and any
+        // `connect_with_backoff` retry loop — forever.
+        if config.connect_timeout.is_zero() {
+            Self::connect_inner(config).await
+        } else {
+            match tokio::time::timeout(config.connect_timeout, Self::connect_inner(config)).await {
+                Ok(result) => result,
+                Err(_) => Err(Error::Timeout),
+            }
+        }
+    }
+
+    /// The unbounded setup half of [`SshConnection::connect`]:
+    /// TCP + handshake, RSA hash probe, public-key auth. Callers
+    /// apply the configured deadline (see `connect`).
+    async fn connect_inner(config: &ConnectionConfig) -> Result<Self> {
         let russh_config = Arc::new(russh::client::Config {
             keepalive_interval: Some(Duration::from_secs(15)),
             ..Default::default()
@@ -82,16 +102,9 @@ impl SshConnection {
             port: config.port,
             verifier: Arc::clone(&config.verifier),
         };
-        let connecting =
-            russh::client::connect(russh_config, (config.host.as_str(), config.port), handler);
-        let mut handle = if config.connect_timeout.is_zero() {
-            connecting.await?
-        } else {
-            match tokio::time::timeout(config.connect_timeout, connecting).await {
-                Ok(result) => result?,
-                Err(_) => return Err(Error::Timeout),
-            }
-        };
+        let mut handle =
+            russh::client::connect(russh_config, (config.host.as_str(), config.port), handler)
+                .await?;
         // RSA signatures must use a hash the server advertised in
         // `server-sig-algs` (legacy SHA-1 `ssh-rsa` is widely rejected);
         // other key types ignore the hash argument.
