@@ -5985,6 +5985,14 @@ impl VimState {
                     }
                     t
                 };
+                // `set ideajoin` (Will's config): IDEA's join lines
+                // strips trailing blanks before joining instead of
+                // keeping them the way Vim's J does (issue #527).
+                if self.options.ideajoin {
+                    while matches!(joined.last(), Some(c) if is_blank(*c)) {
+                        joined.pop();
+                    }
+                }
                 let join_pos = joined.len();
                 if !no_space
                     && !joined.is_empty()
