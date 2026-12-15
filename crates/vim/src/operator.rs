@@ -261,6 +261,36 @@ impl OpRange {
         chars[start..end].contains(&'\n')
     }
 
+    /// [`Self::content`] computed directly on the string (#339):
+    /// byte-slices the operated range instead of going through a
+    /// whole-document `Vec<char>`.
+    pub fn content_str(&self, text: &str) -> RegisterContent {
+        let (start, end) = self.clamped_bounds(char_len(text));
+        let slice = slice_char_range(text, start..end);
+        match self.kind {
+            RangeKind::Linewise => RegisterContent::linewise(slice),
+            RangeKind::Charwise => RegisterContent::charwise(slice),
+        }
+    }
+
+    /// [`Self::is_large`] computed directly on the string (#339).
+    pub fn is_large_str(&self, text: &str) -> bool {
+        if self.kind == RangeKind::Linewise {
+            return true;
+        }
+        let (start, end) = self.clamped_bounds(char_len(text));
+        let bs = byte_of_char(text, start);
+        let be = byte_of_char(text, end);
+        text[bs..be].contains('\n')
+    }
+
+    /// [`Self::lines`] computed directly on the string (#339).
+    pub fn lines_str(&self, text: &str) -> (usize, usize) {
+        let (start, end) = self.clamped_bounds(char_len(text));
+        let last_pos = if end > start { end - 1 } else { start };
+        (line_of_char(text, start), line_of_char(text, last_pos))
+    }
+
     /// The 0-based line indices spanned by this range.
     pub fn lines(&self, chars: &[char]) -> (usize, usize) {
         let (start, end) = self.clamped_bounds(chars.len());
@@ -281,8 +311,10 @@ pub fn range_for_motion(
     spec: MotionSpec,
     ctx: &mut MotionContext,
 ) -> Option<OpRange> {
-    let chars: Vec<char> = text.chars().collect();
-    let cursor = clamp_normal_cursor(&chars, cursor);
+    // Byte-based (#339): the motion engine already works on `&str`
+    // without allocating; the range fixups below only scan around
+    // the cursor/target lines instead of materializing `Vec<char>`.
+    let cursor = clamp_normal_cursor_str(text, cursor);
     let effect = spec.effect(ctx);
     let target = match apply_motion(text, cursor, spec, ctx) {
         Some(t) => t,
@@ -292,7 +324,7 @@ pub fn range_for_motion(
             // of aborting the operator (probed: `dw` on the last word,
             // and on a one-char buffer, deletes to EOL).
             if matches!(spec.motion, Motion::WordForward | Motion::WordForwardBig) {
-                let le = line_end(&chars, cursor);
+                let le = line_end_char(text, cursor);
                 if cursor < le {
                     return Some(OpRange {
                         start: cursor,
@@ -306,15 +338,10 @@ pub fn range_for_motion(
     };
     Some(match effect {
         MotionEffect::Linewise => {
-            let (first, last) = if target >= cursor {
-                (line_of(&chars, cursor), line_of(&chars, target))
-            } else {
-                (line_of(&chars, target), line_of(&chars, cursor))
-            };
-            let ranges = line_ranges(&chars);
+            let (lo, hi) = (cursor.min(target), cursor.max(target));
             OpRange {
-                start: ranges[first].0,
-                end: ranges[last].1,
+                start: line_start_char(text, lo),
+                end: line_end_char(text, hi),
                 kind: RangeKind::Linewise,
             }
         }
@@ -329,7 +356,7 @@ pub fn range_for_motion(
         MotionEffect::Exclusive => {
             if target > cursor {
                 // dw-style: never eat the newline into the next line.
-                let mut end = if target > 0 && chars.get(target - 1) == Some(&'\n') {
+                let mut end = if target > 0 && char_at(text, target - 1) == Some('\n') {
                     target - 1
                 } else {
                     target
@@ -338,8 +365,8 @@ pub fn range_for_motion(
                 // of the buffer includes that char for operators
                 // (Vim: `dw` on the last word deletes the whole word).
                 if matches!(spec.motion, Motion::WordForward | Motion::WordForwardBig)
-                    && !chars.is_empty()
-                    && target == chars.len() - 1
+                    && !text.is_empty()
+                    && target == char_len(text) - 1
                 {
                     end = target + 1;
                 }
@@ -363,15 +390,25 @@ pub fn range_for_motion(
 
 /// Computes the range for a doubled operator (`dd` × `count` lines).
 pub fn linewise_range(text: &str, cursor: usize, count: usize) -> OpRange {
-    let chars: Vec<char> = text.chars().collect();
-    let ranges = line_ranges(&chars);
-    let first = line_of(&chars, cursor).min(ranges.len() - 1);
-    let last = first
-        .saturating_add(count.saturating_sub(1))
-        .min(ranges.len() - 1);
+    // Byte-based (#339): walk newlines from the cursor's line start
+    // instead of building the whole line table.
+    let cursor_byte = byte_of_char(text, cursor);
+    let start_byte = text[..cursor_byte].rfind('\n').map_or(0, |i| i + 1);
+    let mut last_byte = start_byte;
+    for _ in 1..count {
+        match text[last_byte..].find('\n') {
+            Some(i) => last_byte += i + 1,
+            // Past the last line: stay on it, as the clamped table
+            // indexing did.
+            None => break,
+        }
+    }
+    let end_byte = text[last_byte..]
+        .find('\n')
+        .map_or(text.len(), |i| last_byte + i);
     OpRange {
-        start: ranges[first].0,
-        end: ranges[last].1,
+        start: char_of_byte(text, start_byte),
+        end: char_of_byte(text, end_byte),
         kind: RangeKind::Linewise,
     }
 }
@@ -1019,31 +1056,48 @@ pub struct OpOutcome {
     pub changed: bool,
 }
 
-/// Applies `op` over `range` in `text`. `shiftwidth` is the indent step
-/// for `>`/`<`. Linewise deletes remove whole lines including one
-/// trailing newline per line (see module docs).
-pub fn apply_operator(
-    text: &str,
+/// The result of applying an operator in place (see
+/// [`apply_operator_in_place`]): everything about [`OpOutcome`] except
+/// the text, which the caller already holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpApply {
+    /// The new cursor (char offset).
+    pub cursor: usize,
+    /// Register payload for delete/change/yank; `None` for indent/case.
+    pub content: Option<RegisterContent>,
+    /// Whether Vim enters Insert mode next (`c` operators).
+    pub enter_insert: bool,
+    /// Whether the text changed.
+    pub changed: bool,
+}
+
+/// Applies `op` over `range` in `text`, mutating it in place by
+/// splicing byte ranges (#339): one `String` clone in
+/// [`apply_operator`], then `drain`/`replace_range` memmoves — never a
+/// whole-document `Vec<char>` decode/encode round-trip. `cursor` is a
+/// char offset on entry and on return, like the char-offset API
+/// everywhere in this crate; conversions go through
+/// [`byte_of_char`] (ASCII fast path).
+pub(crate) fn apply_operator_in_place(
+    text: &mut String,
     cursor: usize,
     op: Operator,
     range: OpRange,
     shiftwidth: usize,
-) -> OpOutcome {
-    let mut chars = to_chars(text);
-    let cursor = clamp_normal_cursor(&chars, cursor);
+) -> OpApply {
+    let len_chars = char_len(text);
+    let cursor = clamp_normal_cursor_str(text, cursor);
     // A reversed or out-of-bounds range (see [`OpRange::normalized`])
     // operates on its ordered, clamped bounds instead of slicing
     // backwards through the helpers below.
     let range = range.normalized();
     let range = OpRange {
-        start: range.start.min(chars.len()),
-        end: range.end.min(chars.len()),
+        start: range.start.min(len_chars),
+        end: range.end.min(len_chars),
         kind: range.kind,
     };
-    let content = range.content(&chars);
     match op {
-        Operator::Yank => OpOutcome {
-            text: text.to_string(),
+        Operator::Yank => OpApply {
             // Vim puts the cursor on the first yanked char — even when
             // the range starts ahead of it (`yi"` with the cursor on
             // the opening quote lands on the first inner char) — but a
@@ -1055,43 +1109,45 @@ pub fn apply_operator(
             } else {
                 range.start
             },
-            content: Some(content),
+            content: Some(range.content_str(text)),
             enter_insert: false,
             changed: false,
         },
         Operator::Delete | Operator::Change => {
+            let content = Some(range.content_str(text));
             // A linewise change (`cc`, `V`+`c`, `cip`) replaces the lines
             // with a single empty line to type into; a linewise delete
             // removes them outright.
             let new_cursor = if op == Operator::Change && range.kind == RangeKind::Linewise {
-                change_linewise(&mut chars, range)
+                change_linewise_str(text, range)
+            } else if range.kind == RangeKind::Linewise {
+                delete_linewise_str(text, range)
             } else {
-                delete_range(&mut chars, range)
+                let bs = byte_of_char(text, range.start);
+                let be = byte_of_char(text, range.end);
+                text.drain(bs..be);
+                // A charwise change enters Insert at the deletion point,
+                // which may be one past the last char (EOF) — Normal-mode
+                // clamping to the last char would offset typing by one.
+                if op == Operator::Change {
+                    range.start.min(char_len(text))
+                } else {
+                    clamp_normal_cursor_str(text, range.start)
+                }
             };
-            // A charwise change enters Insert at the deletion point,
-            // which may be one past the last char (EOF) — Normal-mode
-            // clamping to the last char would offset typing by one.
-            let new_cursor = if op == Operator::Change && range.kind == RangeKind::Charwise {
-                range.start.min(chars.len())
-            } else {
-                new_cursor
-            };
-            OpOutcome {
-                text: chars.iter().collect(),
+            OpApply {
                 cursor: new_cursor,
-                content: Some(content),
+                content,
                 enter_insert: op == Operator::Change,
                 changed: true,
             }
         }
         Operator::IndentRight | Operator::IndentLeft | Operator::Equal => {
-            let (first, last) = range.lines(&chars);
-            let changed = shift_lines(&mut chars, first, last, op, shiftwidth);
-            let ranges = line_ranges(&chars);
-            let line_idx = line_of(&chars, cursor).min(ranges.len() - 1);
-            let new_cursor = first_nonblank(&chars, ranges[line_idx]);
-            OpOutcome {
-                text: chars.iter().collect(),
+            let (first, last) = range.lines_str(text);
+            let changed = shift_lines_str(text, first, last, op, shiftwidth);
+            let line = line_range_by_index_char(text, line_of_char(text, cursor));
+            let new_cursor = first_nonblank_char(text, line);
+            OpApply {
                 cursor: new_cursor,
                 content: None,
                 enter_insert: false,
@@ -1099,46 +1155,74 @@ pub fn apply_operator(
             }
         }
         Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
-            let mut changed = false;
-            let end = range.end.min(chars.len());
-            for c in &mut chars[range.start..end] {
-                let mapped = match op {
-                    Operator::Lowercase => c.to_lowercase().next().unwrap_or(*c),
-                    Operator::Uppercase => c.to_uppercase().next().unwrap_or(*c),
-                    _ => {
-                        if c.is_lowercase() {
-                            c.to_uppercase().next().unwrap_or(*c)
-                        } else if c.is_uppercase() {
-                            c.to_lowercase().next().unwrap_or(*c)
-                        } else {
-                            *c
+            let bs = byte_of_char(text, range.start);
+            let be = byte_of_char(text, range.end);
+            let (mapped, changed) = {
+                let src = &text[bs..be];
+                let mut mapped = String::with_capacity(src.len());
+                let mut changed = false;
+                for c in src.chars() {
+                    // Case mapping takes the first char of the mapped
+                    // char, exactly as the `Vec<char>` version did.
+                    let m = match op {
+                        Operator::Lowercase => c.to_lowercase().next().unwrap_or(c),
+                        Operator::Uppercase => c.to_uppercase().next().unwrap_or(c),
+                        _ => {
+                            if c.is_lowercase() {
+                                c.to_uppercase().next().unwrap_or(c)
+                            } else if c.is_uppercase() {
+                                c.to_lowercase().next().unwrap_or(c)
+                            } else {
+                                c
+                            }
                         }
+                    };
+                    if m != c {
+                        changed = true;
                     }
-                };
-                if mapped != *c {
-                    changed = true;
+                    mapped.push(m);
                 }
-                *c = mapped;
-            }
+                (mapped, changed)
+            };
+            text.replace_range(bs..be, &mapped);
             // Vim lands on the first operated char: the range start
             // charwise (even ahead of the cursor, `gUi"` on the quote),
             // the first non-blank of the first line when linewise
             // (`gUU` on an indented line).
             let case_cursor = if range.kind == RangeKind::Linewise {
-                let (first, _) = range.lines(&chars);
-                let ranges = line_ranges(&chars);
-                first_nonblank(&chars, ranges[first.min(ranges.len() - 1)])
+                let (first, _) = range.lines_str(text);
+                first_nonblank_char(text, line_range_by_index_char(text, first))
             } else {
                 range.start
             };
-            OpOutcome {
-                text: chars.iter().collect(),
+            OpApply {
                 cursor: case_cursor,
                 content: None,
                 enter_insert: false,
                 changed,
             }
         }
+    }
+}
+
+/// Applies `op` over `range` in `text`. `shiftwidth` is the indent step
+/// for `>`/`<`. Linewise deletes remove whole lines including one
+/// trailing newline per line (see module docs).
+pub fn apply_operator(
+    text: &str,
+    cursor: usize,
+    op: Operator,
+    range: OpRange,
+    shiftwidth: usize,
+) -> OpOutcome {
+    let mut owned = text.to_string();
+    let out = apply_operator_in_place(&mut owned, cursor, op, range, shiftwidth);
+    OpOutcome {
+        text: owned,
+        cursor: out.cursor,
+        content: out.content,
+        enter_insert: out.enter_insert,
+        changed: out.changed,
     }
 }
 
@@ -1152,38 +1236,88 @@ pub fn apply_operator(
 /// the deleted range's trailing newline is retained by the fixup below
 /// when the range is not at EOF... to keep it simple and predictable:
 /// linewise changes collapse to a single empty line explicitly.
-fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
-    if range.kind == RangeKind::Charwise {
-        splice(chars, range.start..range.end.min(chars.len()), &[]);
-        return clamp_normal_cursor(chars, range.start);
-    }
-    let ranges = line_ranges(chars);
-    let first_line = ranges
-        .iter()
-        .position(|&(s, _)| s == range.start)
-        .unwrap_or(0);
-    let del_end = if range.end < chars.len() && chars[range.end] == '\n' {
+fn delete_linewise_str(text: &mut String, range: OpRange) -> usize {
+    let len_chars = char_len(text);
+    // The line table search this replaces found the first line whose
+    // start equals `range.start` (defaulting to line 0): line starts
+    // are offset 0 and the offsets just past each `'\n'`.
+    let first_line = if range.start == 0 || char_at(text, range.start - 1) == Some('\n') {
+        line_of_char(text, range.start)
+    } else {
+        0
+    };
+    let del_end = if range.end < len_chars && char_at(text, range.end) == Some('\n') {
         range.end + 1
     } else {
-        range.end.min(chars.len())
+        range.end.min(len_chars)
     };
-    let reaches_eof = del_end >= chars.len();
-    splice(chars, range.start..del_end, &[]);
+    let reaches_eof = del_end >= len_chars;
+    let bs = byte_of_char(text, range.start);
+    let be = byte_of_char(text, del_end);
+    text.drain(bs..be);
     if reaches_eof
         && range.start > 0
-        && chars.get(range.start - 1) == Some(&'\n')
-        && !chars.is_empty()
+        && char_at(text, range.start - 1) == Some('\n')
+        && !text.is_empty()
     {
         // `dd` on the last line: drop the now-dangling newline so the
         // previous line is the last line, unless everything was deleted.
-        chars.remove(range.start - 1);
+        // `'\n'` is one byte and `range.start - 1` is its char offset.
+        let at = byte_of_char(text, range.start - 1);
+        text.drain(at..at + 1);
     }
-    if chars.is_empty() {
+    if text.is_empty() {
         return 0;
     }
-    let new_ranges = line_ranges(chars);
-    let idx = first_line.min(new_ranges.len() - 1);
-    first_nonblank(chars, new_ranges[idx])
+    first_nonblank_char(text, line_range_by_index_char(text, first_line))
+}
+
+/// String form of [`change_linewise`] (#339): the same linewise-change
+/// replacement spliced into `text` by byte range, returning the
+/// insert-point cursor (char offset, after the retained indent).
+pub(crate) fn change_linewise_str(text: &mut String, range: OpRange) -> usize {
+    let range = range.normalized();
+    let len_chars = char_len(text);
+    let range = OpRange {
+        start: range.start.min(len_chars),
+        end: range.end.min(len_chars),
+        kind: range.kind,
+    };
+    let had_trailing_newline = range.end < len_chars && char_at(text, range.end) == Some('\n');
+    let del_end = if had_trailing_newline {
+        range.end + 1
+    } else {
+        range.end
+    };
+    let start = range.start;
+    // Vim's linewise change keeps the first deleted line's indent on
+    // the replacement line (`cc` on an indented line starts Insert
+    // after that indent; probed against Vim 9.1 with autoindent).
+    // Blanks are ASCII, so byte and char counts coincide here.
+    let bs = byte_of_char(text, start);
+    let range_end_byte = byte_of_char(text, range.end);
+    let del_end_byte = byte_of_char(text, del_end);
+    let indent_len = {
+        let bytes = &text.as_bytes()[bs..range_end_byte];
+        let mut n = 0usize;
+        while n < bytes.len() && matches!(bytes[n], b' ' | b'\t') {
+            n += 1;
+        }
+        n
+    };
+    let indent = text[bs..bs + indent_len].to_string();
+    text.drain(bs..del_end_byte);
+    // Vim's linewise change replaces the lines with ONE empty line to
+    // type into. When the deleted lines carried their trailing
+    // newline with them, put one newline back so the empty line
+    // exists; at EOF the preceding newline (or empty buffer) already
+    // provides it.
+    if had_trailing_newline {
+        text.insert(bs, '\n');
+    }
+    text.insert_str(bs, &indent);
+    // Insert point: after the retained indent (may be EOF).
+    (start + indent_len).min(char_len(text))
 }
 
 /// Linewise change helper: replaces whole lines with one empty line
@@ -1229,8 +1363,8 @@ pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
     (start + indent.len()).min(chars.len())
 }
 
-fn shift_lines(
-    chars: &mut Vec<char>,
+fn shift_lines_str(
+    text: &mut String,
     first: usize,
     last: usize,
     op: Operator,
@@ -1239,31 +1373,32 @@ fn shift_lines(
     let sw = shiftwidth.max(1);
     let mut changed = false;
     // Work bottom-up so earlier splices don't move later line offsets.
+    // Each line is located by scanning newline bytes to its index
+    // instead of rebuilding the whole line table per line (#339);
+    // the index clamps to the last line, matching the old
+    // `li >= ranges.len()` skip for in-range indices.
     for li in (first..=last).rev() {
-        let ranges = line_ranges(chars);
-        if li >= ranges.len() {
-            continue;
-        }
-        let (ls, le) = ranges[li];
+        let (ls, le) = line_range_by_index_char(text, li);
         match op {
             Operator::IndentRight => {
                 if ls == le {
                     continue; // empty lines stay empty, as with indent programs
                 }
-                let indent: Vec<char> = std::iter::repeat_n(' ', sw).collect();
-                splice(chars, ls..ls, &indent);
+                let at = byte_of_char(text, ls);
+                let indent = " ".repeat(sw);
+                text.insert_str(at, &indent);
                 changed = true;
             }
             Operator::IndentLeft => {
                 let mut cols = 0usize;
                 let mut remove_end = ls;
                 while remove_end < le && cols < sw {
-                    match chars[remove_end] {
-                        ' ' => {
+                    match char_at(text, remove_end) {
+                        Some(' ') => {
                             cols += 1;
                             remove_end += 1;
                         }
-                        '\t' => {
+                        Some('\t') => {
                             cols += sw;
                             remove_end += 1;
                         }
@@ -1271,7 +1406,9 @@ fn shift_lines(
                     }
                 }
                 if remove_end > ls {
-                    splice(chars, ls..remove_end, &[]);
+                    let bs = byte_of_char(text, ls);
+                    let be = byte_of_char(text, remove_end);
+                    text.drain(bs..be);
                     changed = true;
                 }
             }
@@ -1283,15 +1420,32 @@ fn shift_lines(
                 if li == 0 {
                     continue;
                 }
-                let above = ranges[li - 1];
-                let above_indent: Vec<char> = chars[above.0..above.1]
-                    .iter()
-                    .take_while(|&&c| is_blank(c))
-                    .copied()
-                    .collect();
-                let cur_indent_len = chars[ls..le].iter().take_while(|&&c| is_blank(c)).count();
+                let above = line_range_by_index_char(text, li - 1);
+                // Blanks are ASCII: byte and char counts coincide.
+                let above_indent = {
+                    let bs = byte_of_char(text, above.0);
+                    let be = byte_of_char(text, above.1);
+                    let bytes = &text.as_bytes()[bs..be];
+                    let mut n = 0usize;
+                    while n < bytes.len() && matches!(bytes[n], b' ' | b'\t') {
+                        n += 1;
+                    }
+                    text[bs..bs + n].to_string()
+                };
+                let cur_indent_len = {
+                    let bs = byte_of_char(text, ls);
+                    let be = byte_of_char(text, le);
+                    let bytes = &text.as_bytes()[bs..be];
+                    let mut n = 0usize;
+                    while n < bytes.len() && matches!(bytes[n], b' ' | b'\t') {
+                        n += 1;
+                    }
+                    n
+                };
                 if cur_indent_len > 0 || !above_indent.is_empty() {
-                    splice(chars, ls..ls + cur_indent_len, &above_indent);
+                    let bs = byte_of_char(text, ls);
+                    let be = byte_of_char(text, ls + cur_indent_len);
+                    text.replace_range(bs..be, &above_indent);
                     changed = true;
                 }
             }
@@ -1328,11 +1482,11 @@ pub fn apply_operator_text_object(
     if op == Operator::Change && range.kind == RangeKind::Linewise {
         // `cip` changes the paragraph text but stays linewise-aware:
         // Vim replaces the lines with one empty line.
-        let chars = &mut to_chars(text);
-        let content = range.content(chars);
-        let cur = change_linewise(chars, range);
+        let content = range.content_str(text);
+        let mut owned = text.to_string();
+        let cur = change_linewise_str(&mut owned, range);
         return Some(OpOutcome {
-            text: chars.iter().collect(),
+            text: owned,
             cursor: cur,
             content: Some(content),
             enter_insert: true,

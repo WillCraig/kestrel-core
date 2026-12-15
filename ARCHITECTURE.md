@@ -738,7 +738,9 @@ A definition carries command candidates, default args (`--stdio` where the serve
 markers, `initializationOptions`, and its `workspace/configuration` section. Root detection walks
 from the file's directory to the nearest marker ancestor, then the nearest `.git` ancestor, then
 the starting directory (single-file mode); the existence probe is injected so the same walk runs
-against the remote filesystem. A definition may carry strong root markers searched over the whole
+against the remote filesystem. The capi launch-plan exports pass a real-filesystem probe for
+absolute paths when no root is given (issue #361); paths absent locally fall back to the parent
+directory. A definition may carry strong root markers searched over the whole
 chain first (Java's `settings.gradle(.kts)`, issue #256): the nearest strong-marker ancestor wins
 even over a nearer weak marker, so a subproject `build.gradle.kts` never shadows the Gradle
 settings root jdtls must import. Default launch paths may append a deterministic workspace-storage
