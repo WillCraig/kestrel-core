@@ -295,3 +295,17 @@ path = "fuzz_targets/problem_match.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "find_query"
+path = "fuzz_targets/find_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_pipeline"
+path = "fuzz_targets/frame_pipeline.rs"
+test = false
+doc = false
+bench = false
