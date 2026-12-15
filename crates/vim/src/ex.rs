@@ -181,17 +181,50 @@ fn pattern_haystack(text: &str) -> String {
 /// 0-based line index of every match start of `re` in `haystack`,
 /// in order (issue #644). `line_count` clamps a final empty match
 /// at EOF onto the last line.
+///
+/// The scan is overlapping (issue #743): `find_iter` resumes at the
+/// previous match's end, so a match starting *inside* a multi-line
+/// match is never seen — Vim's `:g/a\na/` on `a\na\na` marks both
+/// start lines. Instead, after a match the search resumes just
+/// past the first `\n` inside it (or at its end when it contains
+/// none, or one char past an empty match): starts before that
+/// `\n` share the recorded match's line, and no later-line start
+/// can hide before the resume point, so the recorded lines are
+/// exactly the lines some match starts on, in order.
 fn match_start_lines(re: &regex::Regex, haystack: &str, line_count: usize) -> Vec<usize> {
     let last = line_count.saturating_sub(1);
-    re.find_iter(haystack)
-        .map(|m| {
-            haystack[..m.start()]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count()
-                .min(last)
-        })
-        .collect()
+    let mut starts = Vec::new();
+    let mut pos = 0usize;
+    // Newline count up to `counted_to` bytes, kept incrementally so
+    // the scan stays linear instead of recounting from byte 0 per
+    // match. Match starts are non-decreasing, so this never rewinds.
+    let mut counted_to = 0usize;
+    let mut line = 0usize;
+    while pos <= haystack.len() {
+        let Some(m) = re.find_at(haystack, pos) else {
+            break;
+        };
+        line += haystack[counted_to..m.start()]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        counted_to = m.start();
+        starts.push(line.min(last));
+        pos = if m.start() == m.end() {
+            // Empty match: step one char past it (as `find_iter`
+            // does) so the scan always makes progress.
+            match haystack[m.end()..].chars().next() {
+                Some(ch) => m.end() + ch.len_utf8(),
+                None => break,
+            }
+        } else {
+            match haystack[m.start()..m.end()].find('\n') {
+                Some(nl) => m.start() + nl + 1,
+                None => m.end(),
+            }
+        };
+    }
+    starts
 }
 
 /// The buffer's lines without terminators, for pattern addresses.
@@ -2643,6 +2676,37 @@ mod tests {
         let text = "a foo\nbar x\nmid\nfoo\nbar y";
         let (out, _) = run_search(text, ":g/foo\\nbar/d", 0, SearchOptions::default(), None);
         assert_eq!(out.text, "bar x\nmid\nbar y");
+    }
+
+    #[test]
+    fn overlapping_multiline_global_selects_every_start_line() {
+        // Regression (issue #743, Vim 9.1 probed): :g/a\na/ on
+        // "a\na\na" marks lines 1 and 2 — the second match starts
+        // inside the first. A non-overlapping scan deletes only
+        // the first line.
+        let (out, _) = run_search("a\na\na\n", ":g/a\\na/d", 0, SearchOptions::default(), None);
+        assert_eq!(out.text, "a\n");
+    }
+
+    #[test]
+    fn overlapping_pattern_addresses_find_inner_starts() {
+        // Regression (issue #743, Vim 9.1 probed): backward from
+        // the last line, ?a.\na? lands on the second overlapping
+        // start ("a2"), not the first ("a1") a non-overlapping
+        // scan would report.
+        let text = "x\na1\na2\na3\ny";
+        let (out, _) = run_search(
+            text,
+            ":?a.\\na?d",
+            text.len(),
+            SearchOptions::default(),
+            None,
+        );
+        assert_eq!(out.text, "x\na1\na3\ny");
+        // Forward from the top finds the first start; the bare
+        // goto lands on its line.
+        let (out, _) = run_search(text, ":/a.\\na/", 0, SearchOptions::default(), None);
+        assert_eq!(out.cursor, 2);
     }
 
     #[test]
