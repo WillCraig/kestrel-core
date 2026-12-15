@@ -245,6 +245,32 @@ file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
   expansion (`$1`, `${name}`, `$$`) re-matches with one char of context
   per side so boundary-sensitive patterns expand correctly.
 
+### LSP navigation contract (`kestrel-lsp::navigation`)
+
+`NavigationService<T: LspRequester>` implements go-to definition /
+declaration / typeDefinition / implementation, references, hover,
+signature help, document/workspace symbols, and rename
+(`prepareRename` + `rename`) over any request transport — the
+production `LspClient`, or a fake in tests. It does not depend on the
+language-server registry (#41): callers supply the transport plus the
+`ServerCapabilities` negotiated at `initialize`, and features the
+server did not advertise fail locally as `NavigationError::Unsupported`
+(a `-32601` reply maps to the same outcome). Results are normalized
+for the UI: all go-to shapes become `Vec<NavigationTarget>`, hover
+becomes markdown (`HoverInfo`), and both document-symbol wire shapes
+become one tree (`DocumentSymbolNode`, with a depth-first `flatten()`
+for outline lists). Rename returns a `WorkspaceEditPlan`: the server's
+edit validated (well-formed, non-overlapping ranges; annotation ids
+resolvable — read from the wire JSON directly, because `lsp-types`'
+untagged `OneOf<TextEdit, AnnotatedTextEdit>` drops `annotationId`),
+with per-document edits sorted into reverse document order and the
+expected document version carried for the editor to check before
+applying. `default_client_capabilities()` advertises these features
+(markdown-first hover/signature help, `LocationLink`, hierarchical
+document symbols, `prepareRename`, versioned `documentChanges` with
+resource operations); `workspace/applyEdit` is deliberately not
+advertised.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.

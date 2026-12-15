@@ -1,6 +1,6 @@
 //! LSP client: JSON-RPC framing, request routing and capability handling.
 //!
-//! Two layers:
+//! Three layers:
 //!
 //! * [`transport`] — hardened LSP base-protocol framing over any
 //!   `AsyncRead`/`AsyncWrite` pair, plus a streaming [`transport::FrameDecoder`].
@@ -9,6 +9,12 @@
 //!   by id with cancellation and timeouts, server-request and
 //!   notification handlers, and versioned document sync
 //!   (`didOpen`/`didChange`/`didSave`/`didClose`), built on `lsp-types`.
+//! * [`navigation`] — [`navigation::NavigationService`]: go-to
+//!   definition/declaration/typeDefinition/implementation, references,
+//!   hover (as markdown), signature help, document/workspace symbols,
+//!   and rename (`prepareRename` plus a validated
+//!   [`navigation::WorkspaceEditPlan`] application model), gated on
+//!   the server capabilities negotiated at `initialize`.
 //!
 //! ```
 //! use kestrel_lsp::{decode_message, encode_message};
@@ -20,6 +26,7 @@
 //! ```
 
 pub mod client;
+pub mod navigation;
 pub mod transport;
 
 pub use client::{
@@ -29,6 +36,13 @@ pub use client::{
     NullHandler, RequestKey, ServerRequest, DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT, ERROR_INVALID_PARAMS, ERROR_METHOD_NOT_FOUND,
     ERROR_REQUEST_CANCELLED, MAX_PENDING_REQUESTS,
+};
+pub use navigation::{
+    active_parameter, active_signature, normalize_document_symbols, normalize_goto_response,
+    normalize_workspace_symbols, parameter_label_text, provider_supported, ClientNavigationService,
+    DocumentEditPlan, DocumentSymbolNode, HoverInfo, LspRequester, NavigationError,
+    NavigationFeature, NavigationService, NavigationTarget, PlannedOperation, PlannedTextEdit,
+    PrepareRenameInfo, WorkspaceEditPlan, WorkspaceSymbolInfo,
 };
 pub use transport::{
     decode_message, encode_bytes, encode_message, request, FrameDecoder, FrameError, LspTransport,
