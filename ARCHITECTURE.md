@@ -115,6 +115,20 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
 
+### Settings contract (`kestrel-settings`)
+
+Settings files are JSONC (comments and trailing commas; `crates/settings/src/jsonc.rs`
+is a span-carrying parser, so every value and key knows its byte range and
+line/column). Layers merge coded defaults < user < project: objects deep-merge,
+scalars and arrays replace, and `null` in a higher layer clears that layer's
+value, revealing the layer below. `languages.<name>` (case-insensitive) carries
+per-language `tab_width`, `formatter` and `lsp` overrides. Each layer is validated
+when loaded — unknown keys, wrong types and out-of-range values error with the
+layer name, dotted key path and source span — and reload is atomic (a bad new
+file leaves the old settings in place, reporting the effective keys that changed).
+`Settings::json_schema()` emits the JSON Schema editors use to complete a
+settings file.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.

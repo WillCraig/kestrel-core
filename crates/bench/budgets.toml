@@ -1,0 +1,24 @@
+# Absolute criterion budgets for GitHub-hosted runners (see ARCHITECTURE.md
+# "Benchmark gate in CI"). Format:
+#
+#   [[bench]]
+#   name = "<criterion bench id>"
+#   max_median_ms = <budget>
+#
+# A bench whose median exceeds its budget fails CI. Values carry roughly
+# 20-40x headroom over fast local hardware to absorb shared-runner
+# variance, while still catching order-of-magnitude regressions (e.g. an
+# accidental quadratic scan of a settings file). Tighten as the
+# regression gate (head-vs-main comparison on PRs) lands.
+
+[[bench]]
+name = "settings/parse_jsonc"
+max_median_ms = 0.5
+
+[[bench]]
+name = "settings/resolve_layers"
+max_median_ms = 1.0
+
+[[bench]]
+name = "settings/json_schema"
+max_median_ms = 0.5
