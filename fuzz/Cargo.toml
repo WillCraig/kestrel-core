@@ -101,6 +101,13 @@ name = "replace_preview"
 path = "fuzz_targets/replace_preview.rs"
 
 [[bin]]
+name = "pty_output"
+path = "fuzz_targets/pty_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "finder"
 path = "fuzz_targets/finder.rs"
 test = false
@@ -132,6 +139,12 @@ doc = false
 [[bin]]
 name = "motion"
 path = "fuzz_targets/motion.rs"
+
+[[bin]]
+name = "vim_visual"
+path = "fuzz_targets/vim_visual.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "keymap_json"
