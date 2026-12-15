@@ -210,9 +210,41 @@ pub struct OpRange {
 }
 
 impl OpRange {
+    /// The same range with `start <= end`.
+    ///
+    /// Ranges are built from a cursor and a motion/search target, and
+    /// a wrapping target (a backward search that wraps past the top
+    /// of the buffer, or a forward search that wraps past the bottom)
+    /// lands on the opposite side of the cursor from the direction
+    /// travelled — so a range assembled as `(target, cursor)` for a
+    /// backward motion, or `(cursor, target)` for a forward one, can
+    /// come out reversed (#229). Normalizing at the consumption sites
+    /// keeps a reversed range from slicing backwards anywhere.
+    pub fn normalized(self) -> Self {
+        if self.start <= self.end {
+            self
+        } else {
+            OpRange {
+                start: self.end,
+                end: self.start,
+                kind: self.kind,
+            }
+        }
+    }
+
+    /// Ordered `(start, end)` bounds clamped to `len` chars, for
+    /// slicing a buffer of that length.
+    fn clamped_bounds(&self, len: usize) -> (usize, usize) {
+        let range = self.normalized();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        (start, end)
+    }
+
     /// The operated text as a register payload for delete/change/yank.
     pub fn content(&self, chars: &[char]) -> RegisterContent {
-        let slice = slice_to_string(chars, self.start..self.end.min(chars.len()));
+        let (start, end) = self.clamped_bounds(chars.len());
+        let slice = slice_to_string(chars, start..end);
         match self.kind {
             RangeKind::Linewise => RegisterContent::linewise(slice),
             RangeKind::Charwise => RegisterContent::charwise(slice),
@@ -222,16 +254,20 @@ impl OpRange {
     /// Whether the range is a "large" delete (linewise or multi-line),
     /// for numbered-register routing.
     pub fn is_large(&self, chars: &[char]) -> bool {
-        self.kind == RangeKind::Linewise
-            || chars[self.start..self.end.min(chars.len())].contains(&'\n')
+        if self.kind == RangeKind::Linewise {
+            return true;
+        }
+        let (start, end) = self.clamped_bounds(chars.len());
+        chars[start..end].contains(&'\n')
     }
 
     /// The 0-based line indices spanned by this range.
     pub fn lines(&self, chars: &[char]) -> (usize, usize) {
-        (
-            line_of(chars, self.start),
-            line_of(chars, self.end.saturating_sub(1).min(chars.len())),
-        )
+        let (start, end) = self.clamped_bounds(chars.len());
+        // An empty span sits on its start line; `end - 1` would step
+        // it onto the previous line when it starts a line.
+        let last_pos = if end > start { end - 1 } else { start };
+        (line_of(chars, start), line_of(chars, last_pos))
     }
 }
 
@@ -995,6 +1031,15 @@ pub fn apply_operator(
 ) -> OpOutcome {
     let mut chars = to_chars(text);
     let cursor = clamp_normal_cursor(&chars, cursor);
+    // A reversed or out-of-bounds range (see [`OpRange::normalized`])
+    // operates on its ordered, clamped bounds instead of slicing
+    // backwards through the helpers below.
+    let range = range.normalized();
+    let range = OpRange {
+        start: range.start.min(chars.len()),
+        end: range.end.min(chars.len()),
+        kind: range.kind,
+    };
     let content = range.content(&chars);
     match op {
         Operator::Yank => OpOutcome {
@@ -1149,6 +1194,12 @@ fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
 /// Vim's `cc` empty-line behaviour. (Kept here so the rule lives next
 /// to the other linewise rules.)
 pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
+    let range = range.normalized();
+    let range = OpRange {
+        start: range.start.min(chars.len()),
+        end: range.end.min(chars.len()),
+        kind: range.kind,
+    };
     let had_trailing_newline = range.end < chars.len() && chars[range.end] == '\n';
     let del_end = if had_trailing_newline {
         range.end + 1
@@ -1756,5 +1807,97 @@ mod tests {
         // Outside every pair: no object.
         assert_eq!(obj_range("alpha beta", 2, "ia", 1), None);
         assert_eq!(obj_range(t, 0, "ia", 1), None);
+    }
+
+    #[test]
+    fn reversed_op_range_operates_on_ordered_bounds() {
+        // #229: a wrapping search built the range (29, 17) and
+        // register routing panicked slicing it. Every consumer now
+        // sees the ordered span [17, 29).
+        let text = "start Foo middle foo FOO end foo";
+        let chars = to_chars(text);
+        let range = OpRange {
+            start: 29,
+            end: 17,
+            kind: RangeKind::Charwise,
+        };
+        assert_eq!(range.normalized().start, 17);
+        assert_eq!(range.normalized().end, 29);
+        assert_eq!(range.content(&chars).text, "foo FOO end ");
+        assert!(!range.is_large(&chars));
+        assert_eq!(range.lines(&chars), (0, 0));
+
+        let out = apply_operator(text, 17, Operator::Delete, range, 4);
+        assert_eq!(out.text, "start Foo middle foo");
+        assert_eq!(out.cursor, 17);
+        assert_eq!(out.content.unwrap().text, "foo FOO end ");
+
+        let out = apply_operator("hello world", 0, Operator::Uppercase, range, 4);
+        assert_eq!(out.text, "hello world");
+    }
+
+    // -- property tests -----------------------------------------------------
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Any `OpRange` — reversed, out of bounds, either kind —
+        /// normalizes to ordered clamped bounds: `content`/`is_large`
+        /// agree with the ordered slice, and applying any operator
+        /// over it never panics and lands the cursor in bounds.
+        #[test]
+        fn op_range_arbitrary_bounds_normalize_without_panicking(
+            text_chars in prop::collection::vec(
+                prop_oneof![Just('a'), Just('b'), Just('F'), Just(' '), Just('\n')],
+                0..32,
+            ),
+            a in 0..64usize,
+            b in 0..64usize,
+            linewise in any::<bool>(),
+            op_pick in 0..4usize,
+        ) {
+            let text: String = text_chars.iter().collect();
+            let chars = &text_chars;
+            let len = chars.len();
+            let kind = if linewise {
+                RangeKind::Linewise
+            } else {
+                RangeKind::Charwise
+            };
+            let range = OpRange { start: a, end: b, kind };
+            let lo = a.min(b).min(len);
+            let hi = a.max(b).min(len).max(lo);
+            let slice: String = chars[lo..hi].iter().collect();
+
+            let normalized = range.normalized();
+            prop_assert!(normalized.start <= normalized.end);
+            prop_assert_eq!(normalized.start, a.min(b));
+            prop_assert_eq!(normalized.end, a.max(b));
+            prop_assert_eq!(range.content(chars).text, slice.clone());
+            prop_assert_eq!(range.is_large(chars), linewise || slice.contains('\n'));
+            let (first, last) = range.lines(chars);
+            prop_assert!(first <= last);
+            prop_assert_eq!(first, line_of(chars, lo));
+            let last_pos = if hi > lo { hi - 1 } else { lo };
+            prop_assert_eq!(last, line_of(chars, last_pos));
+
+            let op = match op_pick {
+                0 => Operator::Delete,
+                1 => Operator::Yank,
+                2 => Operator::Uppercase,
+                _ => Operator::ToggleCase,
+            };
+            let out = apply_operator(&text, a.min(len), op, range, 4);
+            let out_len = out.text.chars().count();
+            prop_assert!(out.cursor <= out_len);
+            if op == Operator::Yank {
+                prop_assert_eq!(out.text.clone(), text);
+            }
+            if op == Operator::Delete && !linewise {
+                let mut expected: Vec<char> = chars[..lo].to_vec();
+                expected.extend_from_slice(&chars[hi..]);
+                prop_assert_eq!(out.text, expected.iter().collect::<String>());
+            }
+        }
     }
 }

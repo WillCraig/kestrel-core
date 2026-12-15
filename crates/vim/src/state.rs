@@ -484,6 +484,11 @@ pub struct VimState {
     /// Recursive-mapping expansion depth (also suppresses macro
     /// recording capture for expanded keys).
     mapping_depth: usize,
+    /// The last config applied via `load_ideavimrc`/`apply_config`
+    /// (#305), retained so a bridge reseed after an external edit
+    /// can restore mappings/options instead of reverting to Vim
+    /// defaults.
+    applied_config: Option<crate::config::VimConfig>,
     /// `InsertEnter` autocmd timeout override, if configured.
     insert_timeout: Option<bool>,
     /// `InsertLeave` autocmd timeout override, if configured.
@@ -570,6 +575,7 @@ impl VimState {
             mapping_since_ms: 0,
             now_ms: 0,
             mapping_depth: 0,
+            applied_config: None,
             insert_timeout: None,
             normal_timeout: None,
             pending_ctrl_w: false,
@@ -778,6 +784,7 @@ impl VimState {
     /// registers and shift width), mappings, Which-Key model and the
     /// autocmd timeout overrides.
     pub fn apply_config(&mut self, config: VimConfig) {
+        self.applied_config = Some(config.clone());
         self.options = config.options;
         self.mapping_table = config.mappings;
         self.which_key_model = config.which_key;
@@ -807,6 +814,37 @@ impl VimState {
     pub fn set_options(&mut self, options: VimOptions) {
         self.options = options;
         self.sync_options();
+        if let Some(config) = &mut self.applied_config {
+            config.options = self.options.clone();
+        }
+    }
+
+    /// The config last applied via [`Self::load_ideavimrc`] /
+    /// [`Self::apply_config`], if any (#305). The bridge re-applies
+    /// it after an external-edit reseed.
+    pub fn applied_config(&self) -> Option<&crate::config::VimConfig> {
+        self.applied_config.as_ref()
+    }
+
+    /// The buffer filename set via [`Self::set_filename`], if any.
+    pub fn filename(&self) -> Option<&str> {
+        self.filename.as_deref()
+    }
+
+    /// Whether the commentstring was set explicitly (vs derived
+    /// from the filename).
+    pub fn commentstring_is_explicit(&self) -> bool {
+        self.commentstring_explicit
+    }
+
+    /// The indent width in columns.
+    pub fn shiftwidth(&self) -> usize {
+        self.shiftwidth
+    }
+
+    /// The page size (lines) for `<C-f>`/`<C-b>`.
+    pub fn page_lines(&self) -> usize {
+        self.page_lines
     }
 
     fn sync_options(&mut self) {
@@ -2250,9 +2288,15 @@ impl VimState {
                     }
                 }
                 if self.cursor > 0 {
-                    let mut chars = to_chars(&self.text);
-                    chars.remove(self.cursor - 1);
-                    self.text = chars.iter().collect();
+                    // Delete the char before the cursor in place
+                    // (#326): byte span via the prev char boundary,
+                    // no whole-document Vec<char> rebuild.
+                    let end = byte_of_char(&self.text, self.cursor);
+                    let start = self.text[..end]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(byte, _)| byte);
+                    self.text.drain(start..end);
                     self.cursor -= 1;
                 }
                 self.note_insert_key(key);
@@ -2326,22 +2370,27 @@ impl VimState {
             return;
         }
         if self.mode == crate::Mode::Replace {
-            let mut chars = to_chars(&self.text);
-            if self.cursor < chars.len() {
-                chars[self.cursor] = c;
+            // Overwrite the char at the cursor in place (#326).
+            let byte = byte_of_char(&self.text, self.cursor);
+            if byte < self.text.len() {
+                let old_len = self.text[byte..]
+                    .chars()
+                    .next()
+                    .map_or(0, |old| old.len_utf8());
+                self.text.drain(byte..byte + old_len);
+                self.text.insert(byte, c);
             } else {
-                chars.push(c);
+                self.text.push(c);
             }
-            self.text = chars.iter().collect();
             self.cursor += 1;
             self.note_insert_key(key);
             return;
         }
-        let mut chars = to_chars(&self.text);
-        let at = self.cursor.min(chars.len());
-        chars.insert(at, c);
-        self.text = chars.iter().collect();
-        self.cursor = at + 1;
+        // Insert in place (#326): byte offset of the char cursor,
+        // String::insert memmoves the tail — no Vec<char> rebuild.
+        let at = byte_of_char(&self.text, self.cursor);
+        self.text.insert(at, c);
+        self.cursor += 1;
         self.note_insert_key(key);
     }
 
@@ -4603,17 +4652,25 @@ impl VimState {
             )));
             return;
         };
-        let range = match dir {
-            SearchDirection::Forward => OpRange {
-                start: self.cursor,
-                end: start + 1,
-                kind: RangeKind::Charwise,
-            },
-            SearchDirection::Backward => OpRange {
-                start,
-                end: self.cursor,
-                kind: RangeKind::Charwise,
-            },
+        // The search wraps (`wrapscan`), so the target can land on
+        // either side of the cursor regardless of `dir`: a backward
+        // search from the first match wraps to the last one past the
+        // cursor (`?foo` then `dn` on corpus `search-dn-001`), and
+        // symmetrically forward. Vim operates on the text between
+        // the cursor and the target match, exclusive of the match —
+        // probed against Vim 9.1 for both wrapped and unwrapped
+        // `dn`/`dN` — so build the ordered range from the two
+        // endpoints rather than assuming `dir` orders them (#229).
+        if start == self.cursor {
+            // The only match is the one under the cursor (the search
+            // wrapped all the way around): Vim does nothing.
+            self.cancel_pending_counts();
+            return;
+        }
+        let range = OpRange {
+            start: self.cursor.min(start),
+            end: self.cursor.max(start),
+            kind: RangeKind::Charwise,
         };
         let body = format!("{}{}", op_ctx.op.keys(), if reverse { "N" } else { "n" });
         self.execute_operator(

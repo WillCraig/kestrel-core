@@ -682,7 +682,47 @@ max_ns_per_iter = 10000000
 [[bench]]
 name = "tasks/feed_problems_streaming_256kib"
 max_ns_per_iter = 10000000
+
+# Test-result parsers (issue #316): 200-case JUnit XML (20 suites,
+# 20 failures with stack traces) and the matching Gradle console
+# events. Measured ~92µs / ~51µs (criterion --quick, cloud VM);
+# budgets leave ~10x headroom for shared CI runners.
+[[bench]]
+name = "tasks/parse_junit_xml_200_cases"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "tasks/parse_gradle_console_200_cases"
+max_ns_per_iter = 500000
 [[bench]]
 name = "vim/feed_dia"
 max_ns_per_iter = 50000
+frame_path = true
+
+# End-to-end keystroke-to-frame through the C API on a 10k-line Java
+# file (issue #317; criterion --quick, cloud VM, 2026-12-15). The
+# thread bar is < 4ms keystroke-to-frame. The Vim insert leg was
+# tightened to 4ms by #326 (measured ~116us after the bridge
+# version fast-path + byte diff and in-place insert edits; was
+# ~1.59ms). The dw leg keeps its pre-fix ceiling until the
+# operator-path rebuild issue (#339) lands.
+
+[[bench]]
+name = "e2e/capi_type_to_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~64µs; thread bar <4ms
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_vim_insert_to_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~116µs after #326 (was ~1.59ms)
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_vim_dw_to_frame_java10k"
+max_ns_per_iter = 12_000_000 # measured ~1.32ms after #326; tightens to 4ms with #339
+frame_path = true
+
+[[bench]]
+name = "e2e/editor_highlight_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~0.30ms; thread bar <4ms
 frame_path = true
