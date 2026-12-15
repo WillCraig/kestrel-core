@@ -42,7 +42,7 @@
 //! assert_eq!(content.text, "hello ");
 //! ```
 
-use crate::motion::{apply_motion, MotionContext, MotionEffect, MotionSpec};
+use crate::motion::{apply_motion, Motion, MotionContext, MotionEffect, MotionSpec};
 use crate::register::{splice, RegisterContent};
 use crate::text::*;
 
@@ -228,8 +228,27 @@ pub fn range_for_motion(
     let chars_len = text.chars().count();
     let cursor = clamp_normal_cursor(chars_len, cursor);
     let effect = spec.effect(ctx);
-    let target = apply_motion(text, cursor, spec, ctx)?;
     let chars: Vec<char> = text.chars().collect();
+    let target = match apply_motion(text, cursor, spec, ctx) {
+        Some(t) => t,
+        None => {
+            // Vim operator special case: `dw`/`dW` when the word
+            // motion runs out of words deletes to end-of-line instead
+            // of aborting the operator (probed: `dw` on the last word,
+            // and on a one-char buffer, deletes to EOL).
+            if matches!(spec.motion, Motion::WordForward | Motion::WordForwardBig) {
+                let le = line_end(&chars, cursor);
+                if cursor < le {
+                    return Some(OpRange {
+                        start: cursor,
+                        end: le,
+                        kind: RangeKind::Charwise,
+                    });
+                }
+            }
+            return None;
+        }
+    };
     Some(match effect {
         MotionEffect::Linewise => {
             let (first, last) = if target >= cursor {
@@ -255,11 +274,20 @@ pub fn range_for_motion(
         MotionEffect::Exclusive => {
             if target > cursor {
                 // dw-style: never eat the newline into the next line.
-                let end = if target > 0 && chars.get(target - 1) == Some(&'\n') {
+                let mut end = if target > 0 && chars.get(target - 1) == Some(&'\n') {
                     target - 1
                 } else {
                     target
                 };
+                // A word-forward motion clamped at the very last char
+                // of the buffer includes that char for operators
+                // (Vim: `dw` on the last word deletes the whole word).
+                if matches!(spec.motion, Motion::WordForward | Motion::WordForwardBig)
+                    && !chars.is_empty()
+                    && target == chars.len() - 1
+                {
+                    end = target + 1;
+                }
                 OpRange {
                     start: cursor,
                     end,
@@ -635,6 +663,14 @@ pub fn apply_operator(
             } else {
                 delete_range(&mut chars, range)
             };
+            // A charwise change enters Insert at the deletion point,
+            // which may be one past the last char (EOF) — Normal-mode
+            // clamping to the last char would offset typing by one.
+            let new_cursor = if op == Operator::Change && range.kind == RangeKind::Charwise {
+                range.start.min(chars.len())
+            } else {
+                new_cursor
+            };
             OpOutcome {
                 text: chars.iter().collect(),
                 cursor: new_cursor,
@@ -741,19 +777,24 @@ fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
 /// Vim's `cc` empty-line behaviour. (Kept here so the rule lives next
 /// to the other linewise rules.)
 pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
-    let del_end = if range.end < chars.len() && chars[range.end] == '\n' {
+    let had_trailing_newline = range.end < chars.len() && chars[range.end] == '\n';
+    let del_end = if had_trailing_newline {
         range.end + 1
     } else {
         range.end.min(chars.len())
     };
     let start = range.start;
     splice(chars, start..del_end, &[]);
-    // If the whole buffer vanished, `chars` is the single empty line.
-    // If we deleted the last line(s) and a dangling newline remains at
-    // EOF, the cursor sits on the empty trailing line — Vim's `cc` on
-    // the last line leaves exactly that. No fixup needed.
-    let _ = start;
-    clamp_normal_cursor(chars.len(), start)
+    // Vim's linewise change replaces the lines with ONE empty line to
+    // type into. When the deleted lines carried their trailing
+    // newline with them, put one newline back so the empty line
+    // exists; at EOF the preceding newline (or empty buffer) already
+    // provides it.
+    if had_trailing_newline {
+        chars.insert(start, '\n');
+    }
+    // Insert point: may be EOF on the empty trailing line.
+    start.min(chars.len())
 }
 
 fn shift_lines(

@@ -1,6 +1,15 @@
 //! Benchmark fixtures shared by the criterion benches in benches/.
+//!
 //! Realistic editor workloads live in [`workloads`].
+//!
+//! Also home of the CI benchmark gate ([`gate`]): absolute budgets in
+//! budgets.toml plus the noise-adjusted regression check the
+//! .github/workflows/bench.yml workflow runs on every PR.
 
+/// CI benchmark gate: budgets, criterion-result comparison, and the
+/// deliberately-slowed self-test. See the module docs for how verdicts
+/// are reached and how parallel PRs add budget entries.
+pub mod gate;
 pub mod workloads;
 
 use std::path::{Path, PathBuf};

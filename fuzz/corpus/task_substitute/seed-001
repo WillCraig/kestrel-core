@@ -1,0 +1,1 @@
+build $FILE -o $ROOT/out $UNKNOWN $
