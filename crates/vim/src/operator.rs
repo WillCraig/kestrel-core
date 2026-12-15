@@ -239,10 +239,9 @@ pub fn range_for_motion(
     spec: MotionSpec,
     ctx: &mut MotionContext,
 ) -> Option<OpRange> {
-    let chars_len = text.chars().count();
-    let cursor = clamp_normal_cursor(chars_len, cursor);
-    let effect = spec.effect(ctx);
     let chars: Vec<char> = text.chars().collect();
+    let cursor = clamp_normal_cursor(&chars, cursor);
+    let effect = spec.effect(ctx);
     let target = match apply_motion(text, cursor, spec, ctx) {
         Some(t) => t,
         None => {
@@ -343,7 +342,7 @@ pub fn range_for_text_object(
     count: usize,
 ) -> Option<OpRange> {
     let chars: Vec<char> = text.chars().collect();
-    let cursor = clamp_normal_cursor(chars.len(), cursor);
+    let cursor = clamp_normal_cursor(&chars, cursor);
     let count = count.max(1);
     let (start, end) = match spec.kind {
         TextObjectKind::Word => word_range(&chars, cursor, false, spec.outer, count)?,
@@ -870,12 +869,22 @@ pub fn apply_operator(
     shiftwidth: usize,
 ) -> OpOutcome {
     let mut chars = to_chars(text);
-    let cursor = clamp_normal_cursor(chars.len(), cursor);
+    let cursor = clamp_normal_cursor(&chars, cursor);
     let content = range.content(&chars);
     match op {
         Operator::Yank => OpOutcome {
             text: text.to_string(),
-            cursor: range.start.min(cursor),
+            // Vim puts the cursor on the first yanked char — even when
+            // the range starts ahead of it (`yi"` with the cursor on
+            // the opening quote lands on the first inner char) — but a
+            // linewise yank (`yy`, `yj`, …) leaves the cursor where it
+            // is. Text-object yanks override the linewise case to the
+            // object start (see `apply_operator_text_object`).
+            cursor: if range.kind == RangeKind::Linewise {
+                cursor
+            } else {
+                range.start
+            },
             content: Some(content),
             enter_insert: false,
             changed: false,
@@ -941,9 +950,20 @@ pub fn apply_operator(
                 }
                 *c = mapped;
             }
+            // Vim lands on the first operated char: the range start
+            // charwise (even ahead of the cursor, `gUi"` on the quote),
+            // the first non-blank of the first line when linewise
+            // (`gUU` on an indented line).
+            let case_cursor = if range.kind == RangeKind::Linewise {
+                let (first, _) = range.lines(&chars);
+                let ranges = line_ranges(&chars);
+                first_nonblank(&chars, ranges[first.min(ranges.len() - 1)])
+            } else {
+                range.start
+            };
             OpOutcome {
                 text: chars.iter().collect(),
-                cursor: range.start.min(cursor),
+                cursor: case_cursor,
                 content: None,
                 enter_insert: false,
                 changed,
@@ -965,7 +985,7 @@ pub fn apply_operator(
 fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
     if range.kind == RangeKind::Charwise {
         splice(chars, range.start..range.end.min(chars.len()), &[]);
-        return clamp_normal_cursor(chars.len(), range.start);
+        return clamp_normal_cursor(chars, range.start);
     }
     let ranges = line_ranges(chars);
     let first_line = ranges
@@ -1133,7 +1153,15 @@ pub fn apply_operator_text_object(
             changed: true,
         });
     }
-    Some(apply_operator(text, cursor, op, range, shiftwidth))
+    let mut out = apply_operator(text, cursor, op, range, shiftwidth);
+    if op == Operator::Yank && range.kind == RangeKind::Linewise {
+        // A paragraph text-object yank lands on the object's first
+        // line start, unlike a linewise motion yank (`yy`/`yj`), which
+        // leaves the cursor put (probed against Vim 9.1: `yip`/`yap`
+        // move, `yy`/`yj`/`yk`/`yG` do not).
+        out.cursor = range.start;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1173,6 +1201,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.text, "hello \nnext");
+        // Cursor rests on the last char of the line, not on the break.
+        assert_eq!(out.cursor, 5);
     }
 
     #[test]
@@ -1373,6 +1403,44 @@ mod tests {
         let out =
             apply_operator_text_object("HELLO world", 1, Operator::Lowercase, spec, 1, 4).unwrap();
         assert_eq!(out.text, "hello world");
+    }
+
+    #[test]
+    fn yank_cursor_rules() {
+        // Charwise yank lands on the first yanked char, even ahead of
+        // the cursor: `yi"` with the cursor on the opening quote.
+        let spec = TextObjectSpec {
+            kind: TextObjectKind::Quote('"'),
+            outer: false,
+        };
+        let out =
+            apply_operator_text_object("say \"hello world\" loudly", 4, Operator::Yank, spec, 1, 4)
+                .unwrap();
+        assert_eq!(out.cursor, 5);
+        // Linewise motion yank (`yy` range) leaves the cursor put.
+        let out = apply_operator(
+            "one\ntwo\nthree",
+            6,
+            Operator::Yank,
+            linewise_range("one\ntwo\nthree", 6, 1),
+            4,
+        );
+        assert_eq!(out.cursor, 6);
+        // Paragraph text-object yank lands on the object start.
+        let spec = TextObjectSpec {
+            kind: TextObjectKind::Paragraph,
+            outer: false,
+        };
+        let out = apply_operator_text_object(
+            "first para\nsecond\n\nnext para",
+            14,
+            Operator::Yank,
+            spec,
+            1,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.cursor, 0);
     }
 
     #[test]

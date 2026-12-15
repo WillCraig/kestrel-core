@@ -85,6 +85,16 @@ pub enum GitError {
     IndexWrite(String),
     /// Reading or writing a worktree file failed.
     Io(String),
+    /// No author/committer identity configured (and none supplied).
+    MissingIdentity(String),
+    /// A supplied or configured identity is malformed.
+    InvalidIdentity(String),
+    /// The commit message is empty after cleanup.
+    EmptyCommitMessage,
+    /// The index tree equals HEAD's tree (and empty commits are not allowed).
+    NothingToCommit,
+    /// Amend was requested but HEAD has no commit yet.
+    NoHeadCommit,
     /// A branch or reference name is not valid.
     InvalidRefName(String),
     /// The named branch or revision could not be found.
@@ -126,6 +136,13 @@ impl fmt::Display for GitError {
             GitError::UnmergedEntries(m) => write!(f, "unmerged entries for: {m}"),
             GitError::IndexWrite(m) => write!(f, "failed to write index: {m}"),
             GitError::Io(m) => write!(f, "io error: {m}"),
+            GitError::MissingIdentity(m) => {
+                write!(f, "missing {m} identity (set user.name/user.email)")
+            }
+            GitError::InvalidIdentity(m) => write!(f, "invalid identity: {m}"),
+            GitError::EmptyCommitMessage => write!(f, "empty commit message"),
+            GitError::NothingToCommit => write!(f, "nothing to commit"),
+            GitError::NoHeadCommit => write!(f, "no HEAD commit to amend"),
             GitError::InvalidRefName(m) => write!(f, "invalid branch or reference name: {m}"),
             GitError::BranchNotFound(m) => write!(f, "branch or revision not found: {m}"),
             GitError::CheckoutConflict(paths) => write!(
@@ -161,7 +178,12 @@ impl std::error::Error for GitError {
             | GitError::BinaryFile(_)
             | GitError::UnmergedEntries(_)
             | GitError::IndexWrite(_)
-            | GitError::Io(_) => None,
+            | GitError::Io(_)
+            | GitError::MissingIdentity(_)
+            | GitError::InvalidIdentity(_)
+            | GitError::EmptyCommitMessage
+            | GitError::NothingToCommit
+            | GitError::NoHeadCommit => None,
             GitError::InvalidRefName(_)
             | GitError::BranchNotFound(_)
             | GitError::CheckoutConflict(_)
