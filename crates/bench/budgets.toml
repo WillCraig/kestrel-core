@@ -281,3 +281,25 @@ max_ns_per_iter = 3_000_000_000
 [[bench]]
 name = "search/project_50k_files/streaming_parallel/50000"
 max_ns_per_iter = 3_000_000_000
+
+# Issue #54 frame pipeline: keystroke -> encoded frame for a 60-row
+# viewport in a 100k-line file. The keystroke budgets are the issue's
+# CI acceptance bar (< 2 ms, leaving headroom inside the 8 ms
+# keystroke-to-pixel budget for Metal). Measured 2026-12-15 with
+# criterion --quick on a cloud VM (rustc 1.100): keystroke ~72µs,
+# wrapped ~74µs, cold ~380µs, multi-cursor undo ~71µs.
+[[bench]]
+name = "editor/frame_keystroke_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_keystroke_wrapped_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_cold_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/undo_multi_cursor_100"
+max_ns_per_iter = 500_000

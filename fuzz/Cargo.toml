@@ -19,6 +19,7 @@ arbitrary = { version = "1", features = ["derive"] }
 kestrel-settings = { path = "../crates/settings" }
 kestrel-remote = { path = "../crates/remote" }
 kestrel-search = { path = "../crates/search" }
+kestrel-editor = { path = "../crates/editor" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -93,3 +94,10 @@ path = "fuzz_targets/project_search.rs"
 [[bin]]
 name = "replace_preview"
 path = "fuzz_targets/replace_preview.rs"
+
+[[bin]]
+name = "frame_pipeline"
+path = "fuzz_targets/frame_pipeline.rs"
+test = false
+doc = false
+bench = false

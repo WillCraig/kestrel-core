@@ -1167,6 +1167,9 @@ name = "kestrel-editor"
 version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
+ "kestrel-render",
+ "kestrel-text",
+ "kestrel-theme",
  "proptest",
  "unicode-segmentation",
 ]

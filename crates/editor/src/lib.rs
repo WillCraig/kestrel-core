@@ -1,4 +1,9 @@
 //! Editor core: selections, multi-cursor editing, movement and the undo tree.
+//!
+//! The frame pipeline (issue #54) lives in [`view`] (the [`Editor`]
+//! handle/command surface) and [`frame`] (viewport → encoded display
+//! list): one `handle` edit is one undo-tree transaction, and one
+//! `frame` call lays out only the visible rows.
 
 pub mod movement;
 
@@ -7,11 +12,20 @@ pub mod undo;
 
 pub mod edit;
 
+/// Frame production: visible-rows-only layout bridged to the encoded
+/// display list, with gutter, selections, carets and highlights.
+pub mod frame;
+
+/// The editor view: `Editor::handle(command)` and `Editor::frame(viewport)`.
+pub mod view;
+
 pub use edit::{
     backspace, delete_forward, insert_newline, insert_newline_with_hook, insert_text, paste, Edit,
     EditError, EditOutcome, NewlineContext, Transaction,
 };
+pub use frame::{FrameTheme, HighlightSpan, Viewport};
 pub use kestrel_buffer::Buffer;
+pub use view::{Editor, EditorCommand, EditorConfig, EditorUndoTree, HandleOutcome};
 
 /// A selection in char offsets. "head" is where the cursor is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

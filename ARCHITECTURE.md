@@ -93,7 +93,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | Crate | Role | Depends on |
 |---|---|---|
 | `kestrel-buffer` | Rope storage, edits, anchors, snapshots, line/UTF-16 indexing | ropey |
-| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions | buffer |
+| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions, frame pipeline (`view`/`frame`) | buffer, text, render, theme |
 | `kestrel-text` | Display columns, shaping interface, soft wrap, line layout cache | — |
 | `kestrel-syntax` | Language registry, tree-sitter parse/highlight/fold/indent | buffer |
 | `kestrel-lsp` | LSP client: framing, lifecycle, completion, diagnostics, navigation | lsp-types |
@@ -166,7 +166,9 @@ settings file.
 - `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
   CoreText implements it on iOS; `MonospaceShaper` is the test/bench fallback
   (extended graphemes via `unicode-segmentation`, column widths via
-  `unicode-width`, tabs to stops). Sizes are sanitized, never panic.
+  `width::grapheme_width` — the single width model also used by the wrap
+  providers (`MonospaceWidth`, `ColumnWidth`, per-scalar via
+  `width::char_grapheme_width`), tabs to stops). Sizes are sanitized, never panic.
 - `LayoutCache` is a bounded intrusive LRU (default 512 lines) keyed by
   (content hash, font, size), returning shared `Arc<LaidOutLine>`s, with
   hit/miss/eviction stats. Hash hits are verified against the stored text
@@ -177,6 +179,26 @@ settings file.
   (ties downstream) and clamps out-of-range input. Lines are shaped without
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
+
+### Frame pipeline (`kestrel-editor::view` + `::frame`, issue #54)
+
+`Editor` owns the buffer, selections, undo tree `UndoTree<edit::Transaction,
+SelectionSet>`, layout cache, shaper and optional `WrapMap<MonospaceWidth>`.
+`Editor::handle(command)` applies text commands as one multi-cursor
+`edit::Transaction` recorded in the undo tree (one handle edit = one undo
+step; consecutive typing may group further), and `Editor::frame(viewport)` /
+`encode_frame(viewport, out)` produce the encoded display list for the
+visible rows only: background, gutter line numbers, current-line and
+selection rects, glyph runs, carets. Shaping is bridged here
+(`text::layout::Glyph` → `render::encode::EncodedGlyph`, runs split at
+highlight boundaries) so `kestrel-render` stays free of `kestrel-text`.
+Highlights installed via `set_highlights` (computed on a `Buffer::snapshot`
+in the background) colour glyphs when present and never block a frame.
+Soft wrap, when enabled, is built once per viewport width and spliced
+incrementally per edit. Damage in v1 is always the full viewport rect.
+Measured keystroke → encoded frame for a 60-row viewport mid-100k-line
+file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
+`crates/bench`, budgets in `budgets.toml` at the issue's < 2 ms CI bar).
 
 ## Threading model
 

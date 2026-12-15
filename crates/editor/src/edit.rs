@@ -127,6 +127,25 @@ impl Transaction {
     }
 }
 
+/// The multi-cursor [`Transaction`] is the undoable unit of
+/// [`crate::undo::UndoTree`]: one recorded transaction is exactly one
+/// undo step, no matter how many cursors it touched.
+///
+/// A lone [`Edit`] cannot implement [`crate::undo::Edit`] — its inverse
+/// needs the deleted text, which only the transaction captured — so the
+/// tree is instantiated as `UndoTree<Transaction, SelectionSet>` (the
+/// editor view's `EditorUndoTree`). Inverting swaps forward and inverse
+/// edits via [`Transaction::inverse`]; applying an inverted transaction
+/// with [`Transaction::apply`] performs the undo, and applying the
+/// original performs the redo. Consecutive typing transactions may
+/// still group into one tree node under the tree's grouping rules, but
+/// each transaction always applies and reverts atomically.
+impl crate::undo::Edit for Transaction {
+    fn invert(&self) -> Self {
+        self.clone().inverse()
+    }
+}
+
 fn apply_edits(buffer: &mut Buffer, edits: &[Edit]) {
     // Last-to-first keeps every not-yet-applied edit's offsets valid.
     for edit in edits.iter().rev() {

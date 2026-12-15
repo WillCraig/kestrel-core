@@ -1,0 +1,1088 @@
+//! Frame production: viewport rows in, encoded display list out.
+//!
+//! [`Editor::frame`] is the display half of the keystroke-to-pixel path
+//! (the edit half is [`Editor::handle`](crate::view::Editor::handle)).
+//! Given a [`Viewport`] it lays out **only the visible rows** through
+//! the editor's [`LayoutCache`], then bridges the shaping types to the
+//! wire types: each [`Glyph`](kestrel_text::layout::Glyph) becomes one
+//! [`EncodedGlyph`], grouped into [`EncodedPrimitive::GlyphRun`]s split
+//! wherever the highlight colour changes. `kestrel-render` deliberately
+//! does not depend on `kestrel-text`; this pipeline is the bridge, so
+//! the two `Glyph` types never need to unify.
+//!
+//! Paint order: background, gutter background, current-line highlight,
+//! selection rectangles, glyph runs (text, then gutter line numbers),
+//! carets. Damage is always the full viewport rect (v1): the shell
+//! repaints the viewport every frame, which keeps the damage contract
+//! trivially correct; finer-grained damage is a future optimisation
+//! that does not change this module's inputs.
+//!
+//! Highlights ([`HighlightSpan`]) are consumed opportunistically:
+//! [`Editor::set_highlights`](crate::view::Editor::set_highlights)
+//! installs spans computed elsewhere (syntax highlighting on a
+//! snapshot, on a background thread) and [`Editor::frame`] colours
+//! glyphs by them. With no spans installed — or before the highlighter
+//! catches up — glyphs render in the theme foreground. Frame
+//! production never blocks on, or triggers, highlighting.
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_editor::{Editor, Viewport};
+//! use kestrel_render::encode::{decode, encode};
+//!
+//! let mut editor = Editor::from_text("fn main() {}\n");
+//! let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+//! let blob = encode(&frame).unwrap();
+//! assert_eq!(decode(&blob).unwrap(), frame);
+//! ```
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use kestrel_render::encode::{
+    DamageRect, EncodeError, EncodedFrame, EncodedGlyph, EncodedPrimitive,
+};
+use kestrel_text::layout::{FontKey, LaidOutLine, Shaper};
+use kestrel_text::wrap::Segment;
+use kestrel_theme::{parse_hex, Rgba, KESTREL_NIGHT};
+
+use crate::view::Editor;
+
+/// A rectangular window onto the document, in display rows.
+///
+/// `first_row` is a logical line index when soft wrap is off, or a
+/// display-row index (into the wrap map) when wrap is on — the editor
+/// owns that interpretation; the shell just feeds back the scroll
+/// offset it maintains. `row_count` is how many rows to produce.
+/// `width_points` is the full viewport width including the gutter.
+///
+/// All fields are sanitized by [`Editor::frame`]: a non-finite or
+/// non-positive width becomes 0 (an empty but encodable frame), and
+/// out-of-range rows clamp to the document. Nothing here can panic.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    /// Index of the first visible row.
+    pub first_row: usize,
+    /// Number of visible rows to produce.
+    pub row_count: usize,
+    /// Viewport width in points, gutter included.
+    pub width_points: f32,
+}
+
+impl Viewport {
+    /// Creates a viewport over rows `first_row..first_row + row_count`
+    /// at `width_points` points wide.
+    pub fn new(first_row: usize, row_count: usize, width_points: f32) -> Self {
+        Self {
+            first_row,
+            row_count,
+            width_points,
+        }
+    }
+}
+
+/// One syntax-highlight span in buffer char offsets, coloured `rgba`
+/// (`0xRRGGBBAA`). Installed via
+/// [`Editor::set_highlights`](crate::view::Editor::set_highlights);
+/// see the module docs. Spans are sorted by start on install; ranges
+/// are clamped to the buffer at paint time, and empty or out-of-range
+/// spans simply never match a glyph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightSpan {
+    /// Char range in the buffer (pre-edit coordinates of the snapshot
+    /// the highlighter saw; stale spans colour whatever glyphs now sit
+    /// under them until refreshed, which is the standard eventual-
+    /// consistency trade for never blocking a frame).
+    pub range: Range<usize>,
+    /// Fill colour packed `0xRRGGBBAA`.
+    pub rgba: u32,
+}
+
+impl HighlightSpan {
+    /// Creates a span over `range` in colour `rgba`.
+    pub fn new(range: Range<usize>, rgba: u32) -> Self {
+        Self { range, rgba }
+    }
+}
+
+fn pack(rgba: Rgba) -> u32 {
+    ((u32::from(rgba.0)) << 24)
+        | ((u32::from(rgba.1)) << 16)
+        | ((u32::from(rgba.2)) << 8)
+        | u32::from(rgba.3)
+}
+
+fn palette(name: &str, fallback: u32) -> u32 {
+    KESTREL_NIGHT
+        .iter()
+        .find(|(n, _)| *n == name)
+        .and_then(|(_, hex)| parse_hex(hex))
+        .map_or(fallback, pack)
+}
+
+/// Colours for one frame, packed `0xRRGGBBAA`. The default palette is
+/// the "Kestrel Night" theme from `kestrel-theme`, with three documented
+/// additions the palette itself does not name: the gutter background
+/// (a darker shade of the background), the selection fill (the theme
+/// purple at 40% alpha) and the caret (the theme foreground).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTheme {
+    /// Whole-viewport background.
+    pub background: u32,
+    /// Gutter (line-number column) background.
+    pub gutter_background: u32,
+    /// Row containing the primary cursor.
+    pub current_line: u32,
+    /// Selection rectangles (drawn under the glyphs).
+    pub selection: u32,
+    /// Default text colour.
+    pub foreground: u32,
+    /// Line-number colour.
+    pub gutter_foreground: u32,
+    /// Caret colour.
+    pub caret: u32,
+}
+
+impl Default for FrameTheme {
+    fn default() -> Self {
+        Self {
+            background: palette("background", 0x282a36ff),
+            gutter_background: 0x2122_2cff,
+            current_line: palette("current_line", 0x44475aff),
+            selection: 0xbd93_f966,
+            foreground: palette("foreground", 0xf8f8f2ff),
+            gutter_foreground: palette("comment", 0x6272a4ff),
+            caret: palette("foreground", 0xf8f8f2ff),
+        }
+    }
+}
+
+/// A visible row resolved against the buffer: which logical line and
+/// wrap segment it shows, and its laid-out line. Built for the
+/// viewport's rows only — this is what bounds shaping work per frame.
+struct VisibleRow {
+    /// Display-row index (viewport-relative order follows `row`).
+    row: usize,
+    logical_line: usize,
+    /// Wrap segment for this row, when wrapping is on.
+    segment: Option<Segment>,
+    laid: Arc<LaidOutLine>,
+    line_start_char: usize,
+}
+
+impl VisibleRow {
+    /// Char range of this row within its logical line.
+    fn char_range(&self) -> Range<usize> {
+        match &self.segment {
+            Some(seg) => {
+                let text = self.laid.text();
+                let start = text[..seg.byte_range.start.min(text.len())].chars().count();
+                let end = text[..seg.byte_range.end.min(text.len())].chars().count();
+                start..end
+            }
+            None => 0..self.laid.source_char_count(),
+        }
+    }
+
+    /// X offset (points, from the text origin) of this row's segment
+    /// start within the laid-out line, subtracted so segment glyphs
+    /// start at the continuation indent.
+    fn segment_origin_x(&self) -> f32 {
+        self.laid.x_for_column(self.char_range().start)
+    }
+
+    /// Continuation indent of this row in points (0 unwrapped).
+    fn indent_x(&self) -> f32 {
+        self.segment.as_ref().map_or(0.0, |s| s.indent_width as f32)
+    }
+
+    /// Whether this row is the first display row of its logical line
+    /// (where the gutter line number goes).
+    fn is_line_start(&self) -> bool {
+        self.segment
+            .as_ref()
+            .is_none_or(|s| s.byte_range.start == 0)
+    }
+}
+
+fn strip_terminator(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .or_else(|| line.strip_suffix('\r'))
+        .unwrap_or(line)
+}
+
+impl Editor {
+    /// Produces the encoded display list for `viewport`: background,
+    /// gutter, current-line and selection rectangles, glyph runs for
+    /// the visible rows only, gutter line numbers, and carets — in
+    /// paint order, ready for `kestrel_render::encode::encode`.
+    ///
+    /// Only visible logical lines are shaped (through the layout
+    /// cache; unchanged lines are hits). With soft wrap enabled, only
+    /// the visible rows' segments are emitted. Highlights installed via
+    /// [`Editor::set_highlights`] colour glyph runs when present and
+    /// are otherwise ignored — this method never blocks on syntax.
+    ///
+    /// The result always encodes successfully: every coordinate is
+    /// derived from sanitized viewport inputs and finite shaping
+    /// output, so [`encode_frame`](Editor::encode_frame) only fails on
+    /// contract violations by a custom shaper.
+    pub fn frame(&mut self, viewport: &Viewport) -> EncodedFrame {
+        self.frame_inner(viewport, &FrameTheme::default())
+    }
+
+    /// Like [`frame`](Editor::frame) but with an explicit
+    /// [`FrameTheme`] instead of the default palette.
+    pub fn frame_with_theme(&mut self, viewport: &Viewport, theme: &FrameTheme) -> EncodedFrame {
+        self.frame_inner(viewport, theme)
+    }
+
+    /// Produces the frame for `viewport` and encodes it into `out`
+    /// (replacing its contents, reusing its capacity). This is the
+    /// shell's per-frame entry point: keystroke → encoded blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] only if a coordinate were non-finite or
+    /// a size negative, which the pipeline's sanitization prevents for
+    /// the built-in shaper.
+    pub fn encode_frame(
+        &mut self,
+        viewport: &Viewport,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        let frame = self.frame(viewport);
+        kestrel_render::encode::encode_into(&frame, out)
+    }
+
+    /// Installs highlight spans (buffer char offsets) for subsequent
+    /// frames. Spans are sorted by start; overlapping spans resolve
+    /// last-wins per glyph. Installing spans never triggers shaping or
+    /// highlighting work — the next frame just paints with them.
+    pub fn set_highlights(&mut self, mut spans: Vec<HighlightSpan>) {
+        spans.sort_by_key(|s| (s.range.start, s.range.end));
+        self.highlights = spans;
+    }
+
+    /// Drops all installed highlights; subsequent frames paint in the
+    /// theme foreground.
+    pub fn clear_highlights(&mut self) {
+        self.highlights.clear();
+    }
+
+    /// The currently installed highlight spans.
+    pub fn highlights(&self) -> &[HighlightSpan] {
+        &self.highlights
+    }
+
+    /// Colour of the last installed span covering buffer char offset
+    /// `offset`, or `None` for the theme foreground. Binary search over
+    /// span starts (installed sorted), then a short reverse walk for
+    /// the covering span.
+    fn highlight_color_at(&self, offset: usize) -> Option<u32> {
+        let idx = self.highlights.partition_point(|s| s.range.start <= offset);
+        self.highlights[..idx]
+            .iter()
+            .rev()
+            .find(|s| offset < s.range.end)
+            .map(|s| s.rgba)
+    }
+
+    /// Gutter width in points for the current buffer/font: enough for
+    /// the largest line number plus one column of padding on each
+    /// side, or 0 when the gutter is hidden. Stable across scrolling
+    /// (based on the total line count, not the visible window), so text
+    /// does not jump sideways at powers of ten.
+    pub fn gutter_width(&self) -> f32 {
+        if !self.config().show_gutter {
+            return 0.0;
+        }
+        let digits = self.buffer().line_count().to_string().len().max(1);
+        (digits + 2) as f32 * self.char_advance()
+    }
+
+    fn char_advance(&self) -> f32 {
+        self.shaper().char_advance(self.font_size())
+    }
+
+    fn frame_inner(&mut self, viewport: &Viewport, theme: &FrameTheme) -> EncodedFrame {
+        let font = FontKey::monospace();
+        let font_size = self.font_size();
+        let metrics = self.shaper().font_metrics(&font, font_size);
+        let line_height = metrics.line_height();
+        let width = sanitize_width(viewport.width_points);
+        let gutter_w = self.gutter_width();
+        let text_width = (width - gutter_w).max(0.0);
+
+        self.ensure_wrap_map(text_width);
+
+        let rows = self.visible_rows(viewport, &font, font_size);
+        let row_count = viewport.row_count;
+        let frame_height = row_count as f32 * line_height;
+
+        let mut primitives = Vec::new();
+        primitives.push(EncodedPrimitive::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: width,
+            h: frame_height,
+            rgba: theme.background,
+        });
+        if gutter_w > 0.0 {
+            primitives.push(EncodedPrimitive::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: gutter_w,
+                h: frame_height,
+                rgba: theme.gutter_background,
+            });
+        }
+
+        // Current-line highlight under the text.
+        if let Some(cursor_line) = self.cursor_line() {
+            for (slot, row) in rows.iter().enumerate() {
+                if row.logical_line == cursor_line {
+                    primitives.push(EncodedPrimitive::Rect {
+                        x: gutter_w,
+                        y: slot as f32 * line_height,
+                        w: text_width,
+                        h: line_height,
+                        rgba: theme.current_line,
+                    });
+                }
+            }
+        }
+
+        // Selection rectangles, above the current-line highlight and
+        // below the glyphs.
+        for sel in self.selections().as_slice() {
+            if sel.start() == sel.end() {
+                continue;
+            }
+            for (slot, row) in rows.iter().enumerate() {
+                let line_range =
+                    row.line_start_char..row.line_start_char + row.laid.source_char_count();
+                // Intersect with this row's segment (the whole line
+                // when unwrapped), in global char offsets.
+                let seg = row.char_range();
+                let seg_global = (line_range.start + seg.start)..(line_range.start + seg.end);
+                let lo = sel.start().max(seg_global.start);
+                let hi = sel.end().min(seg_global.end);
+                if lo >= hi {
+                    continue;
+                }
+                let x1 = row.indent_x()
+                    + (row.laid.x_for_column(lo - line_range.start) - row.segment_origin_x());
+                let x2 = row.indent_x()
+                    + (row.laid.x_for_column(hi - line_range.start) - row.segment_origin_x());
+                if x2 > x1 {
+                    primitives.push(EncodedPrimitive::Rect {
+                        x: gutter_w + x1,
+                        y: slot as f32 * line_height,
+                        w: x2 - x1,
+                        h: line_height,
+                        rgba: theme.selection,
+                    });
+                }
+            }
+        }
+
+        // Glyph runs (the text::layout::Glyph → encode::EncodedGlyph
+        // bridge) and gutter numbers.
+        for (slot, row) in rows.iter().enumerate() {
+            let y = slot as f32 * line_height;
+            self.push_text_runs(&mut primitives, row, gutter_w, y + metrics.ascent, theme);
+            if gutter_w > 0.0 && row.is_line_start() {
+                self.push_line_number(&mut primitives, row, gutter_w, y + metrics.ascent, theme);
+            }
+        }
+
+        // Carets last, above everything: one per selection head.
+        primitives.extend(self.caret_primitives(&rows, gutter_w, line_height, theme.caret));
+
+        EncodedFrame {
+            damage: vec![DamageRect {
+                x: 0.0,
+                y: 0.0,
+                w: width,
+                h: frame_height,
+            }],
+            primitives,
+        }
+    }
+
+    /// Resolves the viewport to visible rows, shaping each one's
+    /// logical line through the cache. This is the only place shaping
+    /// happens, and it is bounded by `viewport.row_count`.
+    fn visible_rows(
+        &mut self,
+        viewport: &Viewport,
+        font: &FontKey,
+        font_size: f32,
+    ) -> Vec<VisibleRow> {
+        let first = viewport.first_row;
+        let want = viewport.row_count;
+        let mut rows = Vec::new();
+        if want == 0 {
+            return rows;
+        }
+        // (display row, logical line, segment) triples to materialize.
+        let mut specs: Vec<(usize, usize, Option<Segment>)> = Vec::new();
+        if let Some(map) = self.wrap_map() {
+            let end = first.saturating_add(want).min(map.row_count());
+            let mut row = first;
+            while row < end {
+                if let Some(line) = map.line_for_row(row) {
+                    specs.push((row, line, map.segment(row).cloned()));
+                }
+                row += 1;
+            }
+        } else {
+            let end = first.saturating_add(want).min(self.buffer().line_count());
+            let mut line = first;
+            while line < end {
+                specs.push((line, line, None));
+                line += 1;
+            }
+        }
+        for (row, logical_line, segment) in specs {
+            let raw = self.buffer().line(logical_line);
+            let stripped = strip_terminator(&raw).to_owned();
+            let laid = self.cache.layout(&stripped, font, font_size, &self.shaper);
+            rows.push(VisibleRow {
+                row,
+                logical_line,
+                segment,
+                line_start_char: self.buffer().line_start_char(logical_line),
+                laid,
+            });
+        }
+        rows
+    }
+
+    /// Emits the wrapped text glyphs of one visible row as glyph runs,
+    /// splitting runs at highlight-colour changes. Glyphs whose cluster
+    /// falls outside the row's wrap segment are skipped.
+    fn push_text_runs(
+        &self,
+        primitives: &mut Vec<EncodedPrimitive>,
+        row: &VisibleRow,
+        gutter_w: f32,
+        baseline_y: f32,
+        theme: &FrameTheme,
+    ) {
+        let seg_chars = row.char_range();
+        let origin_x = row.segment_origin_x();
+        let indent = row.indent_x();
+        // Group consecutive same-colour glyphs into (rgba, origin_x,
+        // glyphs) runs, then emit them.
+        let mut runs: Vec<(u32, f32, Vec<EncodedGlyph>)> = Vec::new();
+        for glyph in row.laid.glyphs() {
+            let Some(cluster) = row.laid.clusters().get(glyph.cluster_index as usize) else {
+                continue;
+            };
+            if cluster.char_range.end <= seg_chars.start
+                || cluster.char_range.start >= seg_chars.end
+            {
+                continue;
+            }
+            let global = row.line_start_char + cluster.char_range.start;
+            let rgba = self.highlight_color_at(global).unwrap_or(theme.foreground);
+            let dx_abs = indent + (glyph.x - origin_x);
+            match runs.last_mut() {
+                Some((current, origin, glyphs)) if *current == rgba => {
+                    glyphs.push(EncodedGlyph {
+                        glyph_id: glyph.glyph_id,
+                        dx: dx_abs - *origin,
+                        dy: 0.0,
+                    });
+                }
+                _ => runs.push((
+                    rgba,
+                    dx_abs,
+                    vec![EncodedGlyph {
+                        glyph_id: glyph.glyph_id,
+                        dx: 0.0,
+                        dy: 0.0,
+                    }],
+                )),
+            }
+        }
+        for (rgba, origin, glyphs) in runs {
+            if !glyphs.is_empty() {
+                primitives.push(EncodedPrimitive::GlyphRun {
+                    x: gutter_w + origin,
+                    y: baseline_y,
+                    rgba,
+                    glyphs,
+                });
+            }
+        }
+    }
+
+    /// Emits one gutter line number as a single glyph run, right-aligned
+    /// in the gutter.
+    fn push_line_number(
+        &mut self,
+        primitives: &mut Vec<EncodedPrimitive>,
+        row: &VisibleRow,
+        gutter_w: f32,
+        baseline_y: f32,
+        theme: &FrameTheme,
+    ) {
+        let font = FontKey::monospace();
+        let number = (row.logical_line + 1).to_string();
+        let font_size = self.font_size();
+        let laid = self.cache.layout(&number, &font, font_size, &self.shaper);
+        let pad = self.char_advance() * 0.5;
+        let x = (gutter_w - pad - laid.width()).max(0.0);
+        let glyphs: Vec<EncodedGlyph> = laid
+            .glyphs()
+            .iter()
+            .map(|g| EncodedGlyph {
+                glyph_id: g.glyph_id,
+                dx: g.x,
+                dy: 0.0,
+            })
+            .collect();
+        if !glyphs.is_empty() {
+            primitives.push(EncodedPrimitive::GlyphRun {
+                x,
+                y: baseline_y,
+                rgba: theme.gutter_foreground,
+                glyphs,
+            });
+        }
+    }
+
+    fn caret_primitives(
+        &self,
+        rows: &[VisibleRow],
+        gutter_w: f32,
+        line_height: f32,
+        rgba: u32,
+    ) -> Vec<EncodedPrimitive> {
+        let mut out = Vec::new();
+        for sel in self.selections().as_slice() {
+            let head = sel.head.min(self.buffer().len_chars());
+            let Some((row, laid, seg_start_char, indent)) = self.locate_head(rows, head) else {
+                continue;
+            };
+            let slot = rows.iter().position(|r| r.row == row).unwrap_or(0);
+            let col_in_line = head
+                - self.buffer().line_start_char(
+                    rows.iter()
+                        .find(|r| r.row == row)
+                        .map_or(0, |r| r.logical_line),
+                );
+            let origin_x = laid.x_for_column(seg_start_char);
+            let x = gutter_w + indent + (laid.x_for_column(col_in_line) - origin_x);
+            out.push(EncodedPrimitive::Caret {
+                x,
+                y: slot as f32 * line_height,
+                h: line_height,
+                rgba,
+            });
+        }
+        out
+    }
+
+    /// Finds the visible row (and its laid line / segment origin)
+    /// containing char offset `head`, if visible.
+    fn locate_head(
+        &self,
+        rows: &[VisibleRow],
+        head: usize,
+    ) -> Option<(usize, Arc<LaidOutLine>, usize, f32)> {
+        for row in rows {
+            let start = row.line_start_char;
+            let end = start + row.laid.source_char_count();
+            if head < start || head > end {
+                continue;
+            }
+            let seg = row.char_range();
+            let col = head - start;
+            // Wrapped: a head at a segment end belongs to that segment
+            // unless it is also the next segment's start (col == seg
+            // start of the following row) — char_range partition makes
+            // exactly one row match `seg.start <= col < seg.end`, plus
+            // the last row matching col == seg.end at line end.
+            let in_seg = (col >= seg.start && col < seg.end)
+                || (col == seg.end && col == row.laid.source_char_count());
+            if in_seg {
+                return Some((row.row, row.laid.clone(), seg.start, row.indent_x()));
+            }
+        }
+        None
+    }
+
+    fn cursor_line(&self) -> Option<usize> {
+        let head = self.selections().as_slice().last()?.head;
+        Some(
+            self.buffer()
+                .line_of_char(head.min(self.buffer().len_chars())),
+        )
+    }
+}
+
+fn sanitize_width(w: f32) -> f32 {
+    if w.is_finite() && w > 0.0 {
+        w
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::{Editor, EditorCommand};
+    use crate::{Selection, SelectionSet};
+    use kestrel_render::encode::{decode, encode};
+
+    fn caret_primitives(frame: &EncodedFrame) -> Vec<&EncodedPrimitive> {
+        frame
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, EncodedPrimitive::Caret { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn frame_contains_text_gutter_and_caret() {
+        let mut editor = Editor::from_text("fn main() {}\nsecond\n");
+        let frame = editor.frame(&Viewport::new(0, 2, 400.0));
+        let blob = encode(&frame).unwrap();
+        assert_eq!(decode(&blob).unwrap(), frame);
+
+        // Background + gutter backgrounds.
+        assert!(matches!(
+            frame.primitives.first(),
+            Some(EncodedPrimitive::Rect { rgba, .. }) if *rgba == FrameTheme::default().background
+        ));
+        // Glyph runs exist for both visible lines.
+        let runs = frame
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, EncodedPrimitive::GlyphRun { .. }))
+            .count();
+        assert!(runs >= 2, "text runs plus gutter numbers: {runs}");
+        // Line-number glyphs spell '1' and '2' through the bridge.
+        let number_ids: Vec<u32> = frame
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. }
+                    if *rgba == FrameTheme::default().gutter_foreground =>
+                {
+                    glyphs.first().map(|g| g.glyph_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(number_ids, vec![u32::from(b'1'), u32::from(b'2')]);
+
+        // Cursor at 0: caret at the text origin of row 0.
+        let carets = caret_primitives(&frame);
+        assert_eq!(carets.len(), 1);
+        match carets[0] {
+            EncodedPrimitive::Caret { x, y, .. } => {
+                assert!((*x - editor.gutter_width()).abs() < 1e-4, "caret x {x}");
+                assert_eq!(*y, 0.0);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn only_visible_lines_are_shaped_on_a_huge_file() {
+        let mut text = String::new();
+        for i in 0..100_000 {
+            text.push_str(&format!("    let value_{i} = compute(input, 42);\n"));
+        }
+        let mut editor = Editor::from_text(&text);
+        let before = editor.layout_cache_stats();
+        let frame = editor.frame(&Viewport::new(50_000, 60, 800.0));
+        let after = editor.layout_cache_stats();
+        let misses = after.misses - before.misses;
+        // 60 text lines + up to 60 line numbers — never the whole file.
+        assert!(misses <= 130, "cold shaping bounded by viewport: {misses}");
+        assert!(misses >= 60, "visible lines were shaped: {misses}");
+        assert!(!frame.primitives.is_empty());
+
+        // A second identical frame is all cache hits for text lines.
+        let misses2 = editor.layout_cache_stats().misses;
+        editor.frame(&Viewport::new(50_000, 60, 800.0));
+        assert_eq!(editor.layout_cache_stats().misses, misses2);
+    }
+
+    #[test]
+    fn selection_rect_and_multi_carets() {
+        let mut editor = Editor::from_text("hello world");
+        let mut set = SelectionSet::default();
+        set.add(Selection { anchor: 0, head: 5 });
+        set.add(Selection::cursor(11));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+        let theme = FrameTheme::default();
+        let selections: Vec<_> = frame
+            .primitives
+            .iter()
+            .filter(
+                |p| matches!(p, EncodedPrimitive::Rect { rgba, .. } if *rgba == theme.selection),
+            )
+            .collect();
+        assert_eq!(selections.len(), 1);
+        match selections[0] {
+            EncodedPrimitive::Rect { x, w, .. } => {
+                // "hello" starts at the text origin (5 columns wide).
+                assert!((*x - editor.gutter_width()).abs() < 1e-4);
+                assert!(*w > 0.0);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(caret_primitives(&frame).len(), 2);
+    }
+
+    #[test]
+    fn highlights_split_runs_and_never_block() {
+        let mut editor = Editor::from_text("let keyword = 1;");
+        // No highlights: the whole line paints in the foreground.
+        let plain = editor.frame(&Viewport::new(0, 1, 400.0));
+        let fg_glyphs: usize = plain
+            .primitives
+            .iter()
+            .map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. }
+                    if *rgba == FrameTheme::default().foreground =>
+                {
+                    glyphs.len()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(fg_glyphs, 16, "\"let keyword = 1;\" is 16 glyphs");
+
+        // Highlight "keyword" (chars 4..11) pink: the text run splits.
+        editor.set_highlights(vec![HighlightSpan::new(4..11, 0xff79c6ff)]);
+        assert_eq!(editor.highlights().len(), 1);
+        let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+        let pink_glyphs: usize = frame
+            .primitives
+            .iter()
+            .map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. } if *rgba == 0xff79c6ff => {
+                    glyphs.len()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(pink_glyphs, 7, "\"keyword\" is 7 glyphs");
+        // Still fully framed and encodable.
+        assert!(encode(&frame).is_ok());
+
+        editor.clear_highlights();
+        assert!(editor.highlights().is_empty());
+        let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+        let pink: usize = frame
+            .primitives
+            .iter()
+            .map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. } if *rgba == 0xff79c6ff => {
+                    glyphs.len()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(pink, 0);
+    }
+
+    #[test]
+    fn stale_and_out_of_range_highlights_are_ignored_safely() {
+        let mut editor = Editor::from_text("abc");
+        editor.set_highlights(vec![
+            HighlightSpan::new(100..200, 0xff0000ff),
+            HighlightSpan::new(2..2, 0x00ff00ff),
+            HighlightSpan::new(0..usize::MAX, 0x0000ffff),
+        ]);
+        let frame = editor.frame(&Viewport::new(0, 1, 300.0));
+        assert!(encode(&frame).is_ok());
+        // The whole-line span (clamped by glyph lookup) colours 'a'.
+        let blue: usize = frame
+            .primitives
+            .iter()
+            .map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. } if *rgba == 0x0000ffff => {
+                    glyphs.len()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(blue, 3);
+    }
+
+    #[test]
+    fn wrapped_rows_show_continuations_and_locate_caret() {
+        let config = crate::view::EditorConfig {
+            wrap_enabled: true,
+            ..Default::default()
+        };
+        let mut editor = Editor::with_config(
+            kestrel_buffer::Buffer::from_text("aaa bbb ccc ddd\ne"),
+            config,
+        );
+        // Narrow width: line 0 wraps. char advance = 14 * 0.6 = 8.4;
+        // text width ~60pt fits ~7 columns.
+        let frame = editor.frame(&Viewport::new(0, 3, 140.0));
+        assert!(encode(&frame).is_ok());
+        // Rows: line0 part1, line0 part2, line1.
+        let text_runs = frame
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, EncodedPrimitive::GlyphRun { rgba, .. } if *rgba == FrameTheme::default().foreground))
+            .count();
+        assert!(text_runs >= 3, "wrapped rows emit text runs: {text_runs}");
+
+        // Place the cursor in the wrapped continuation (“ddd” starts
+        // at char 12) and check the caret lands on the second row.
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(13));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let frame = editor.frame(&Viewport::new(0, 3, 140.0));
+        let carets = caret_primitives(&frame);
+        assert_eq!(carets.len(), 1);
+        match carets[0] {
+            EncodedPrimitive::Caret { y, .. } => {
+                assert!(*y > 0.0, "caret on continuation row, y={y}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn wrap_map_stays_in_sync_through_edits() {
+        // Build the wrap map via a first frame, then edit across lines
+        // (split, join, insert). After each edit the frame must match a
+        // freshly built editor over the same text and selections —
+        // proving the incremental splice never desyncs from the buffer.
+        let config = crate::view::EditorConfig {
+            wrap_enabled: true,
+            ..Default::default()
+        };
+        let mut editor = Editor::with_config(
+            kestrel_buffer::Buffer::from_text("aaa bbb ccc ddd\neee fff ggg\nh"),
+            config.clone(),
+        );
+        let viewport = Viewport::new(0, 6, 140.0);
+        let _ = editor.frame(&viewport); // builds the map
+
+        let commands = [
+            EditorCommand::SetSelections({
+                let mut set = SelectionSet::default();
+                set.add(Selection::cursor(4));
+                set
+            }),
+            EditorCommand::InsertText("xxxxxxxxxx ".to_owned()),
+            EditorCommand::InsertNewline,
+            EditorCommand::InsertText("mid line here".to_owned()),
+            EditorCommand::Backspace,
+            EditorCommand::Undo,
+            EditorCommand::Undo,
+        ];
+        for command in commands {
+            editor.handle(command).unwrap();
+            let frame = editor.frame(&viewport);
+            let mut fresh = Editor::with_config(
+                kestrel_buffer::Buffer::from_text(&editor.buffer().text()),
+                config.clone(),
+            );
+            fresh
+                .handle(EditorCommand::SetSelections(editor.selections().clone()))
+                .unwrap();
+            let expected = fresh.frame(&viewport);
+            assert_eq!(frame, expected, "wrap frame after edit diverged");
+            assert!(encode(&frame).is_ok());
+        }
+    }
+
+    #[test]
+    fn wrap_span_at_line_boundaries_stays_in_sync() {
+        // Regression: the wrap splice span must be command-exact at
+        // line boundaries. Inserting at a line end must not drop the
+        // next line from the map; deleting the newline (forward at
+        // content end, backspace at next line start) must join lines.
+        let config = crate::view::EditorConfig {
+            wrap_enabled: true,
+            ..Default::default()
+        };
+        let mut editor = Editor::with_config(
+            kestrel_buffer::Buffer::from_text("ab\ncd\nef"),
+            config.clone(),
+        );
+        let viewport = Viewport::new(0, 6, 120.0);
+        let _ = editor.frame(&viewport); // builds the map
+
+        let at = |pos: usize| {
+            let mut set = SelectionSet::default();
+            set.add(Selection::cursor(pos));
+            EditorCommand::SetSelections(set)
+        };
+        let commands = [
+            at(2), // content end of line 0
+            EditorCommand::InsertText("x".to_owned()),
+            at(3),                        // still content end of line 0 ("abx")
+            EditorCommand::DeleteForward, // deletes '\n', joins line 1
+            at(0),
+            EditorCommand::InsertText("y".to_owned()),
+            at(7),                    // start of last line in "yabxcd\nef"
+            EditorCommand::Backspace, // deletes the '\n', joining lines
+            EditorCommand::Undo,
+            EditorCommand::Undo,
+        ];
+        for command in commands {
+            editor.handle(command).unwrap();
+            let frame = editor.frame(&viewport);
+            let mut fresh = Editor::with_config(
+                kestrel_buffer::Buffer::from_text(&editor.buffer().text()),
+                config.clone(),
+            );
+            fresh
+                .handle(EditorCommand::SetSelections(editor.selections().clone()))
+                .unwrap();
+            assert_eq!(frame, fresh.frame(&viewport), "boundary edit desynced wrap");
+        }
+        assert_eq!(editor.buffer().text(), "abxcd\nef");
+    }
+
+    #[test]
+    fn degenerate_viewports_encode_without_panicking() {
+        let mut editor = Editor::from_text("abc\ndef");
+        for vp in [
+            Viewport::new(0, 0, 400.0),
+            Viewport::new(usize::MAX, 10, 400.0),
+            Viewport::new(0, usize::MAX, 400.0),
+            Viewport::new(0, 5, f32::NAN),
+            Viewport::new(0, 5, f32::INFINITY),
+            Viewport::new(0, 5, -10.0),
+            Viewport::new(0, 5, 0.0),
+        ] {
+            let frame = editor.frame(&vp);
+            assert!(encode(&frame).is_ok(), "viewport {vp:?}");
+            assert_eq!(decode(&encode(&frame).unwrap()).unwrap(), frame);
+        }
+        // Empty document.
+        let mut empty = Editor::from_text("");
+        let frame = empty.frame(&Viewport::new(0, 3, 200.0));
+        assert!(encode(&frame).is_ok());
+        assert_eq!(caret_primitives(&frame).len(), 1);
+    }
+
+    #[test]
+    fn keystroke_then_frame_shows_the_new_glyph() {
+        let mut editor = Editor::from_text("ac");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(1));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor
+            .handle(EditorCommand::InsertText("b".to_owned()))
+            .unwrap();
+        let frame = editor.frame(&Viewport::new(0, 1, 300.0));
+        let ids: Vec<u32> = frame
+            .primitives
+            .iter()
+            .flat_map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, .. } => {
+                    glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(
+            ids.contains(&(u32::from(b'b'))),
+            "typed glyph present: {ids:?}"
+        );
+        assert_eq!(editor.buffer().text(), "abc");
+    }
+
+    mod props {
+        use super::*;
+        use crate::view::EditorCommand;
+        use proptest::prelude::*;
+
+        const TOKENS: &[&str] = &["a", "let x = 1;", "\t", "中", "e\u{301}", "👍", " ", "word"];
+
+        fn doc_strategy() -> impl Strategy<Value = String> {
+            prop::collection::vec(prop::sample::select(TOKENS), 0..24)
+                .prop_map(|tokens| tokens.join(""))
+        }
+
+        fn docs_strategy() -> impl Strategy<Value = String> {
+            prop::collection::vec(doc_strategy(), 0..6).prop_map(|lines| lines.join("\n"))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            /// Any document + viewport (including absurd widths) frames,
+            /// encodes, and round-trips through the wire decoder.
+            #[test]
+            fn arbitrary_docs_and_viewports_round_trip(
+                doc in docs_strategy(),
+                first_row in 0..8usize,
+                row_count in 0..8usize,
+                width_bits in any::<u32>(),
+                wrap in any::<bool>(),
+            ) {
+                prop_assume!(row_count <= 8);
+                let config = crate::view::EditorConfig {
+                    wrap_enabled: wrap,
+                    ..Default::default()
+                };
+                let mut editor = Editor::with_config(
+                    kestrel_buffer::Buffer::from_text(&doc),
+                    config,
+                );
+                let width = f32::from_bits(width_bits);
+                let viewport = Viewport::new(first_row, row_count, width);
+                let frame = editor.frame(&viewport);
+                let blob = encode(&frame).expect("frame encodes");
+                prop_assert_eq!(decode(&blob).expect("frame decodes"), frame.clone());
+                // Glyph runs never carry non-finite offsets (encode
+                // already proved finiteness, but assert the run x too).
+                for p in &frame.primitives {
+                    if let EncodedPrimitive::GlyphRun { x, y, glyphs, .. } = p {
+                        prop_assert!(x.is_finite() && y.is_finite());
+                        for g in glyphs {
+                            prop_assert!(g.dx.is_finite() && g.dy.is_finite());
+                        }
+                    }
+                }
+            }
+
+            /// Insert-then-undo through handle() is an exact round trip
+            /// for arbitrary documents and cursor placements.
+            #[test]
+            fn handle_insert_undo_round_trip(
+                doc in docs_strategy(),
+                raw_pos in 0..40usize,
+            ) {
+                let len = doc.chars().count();
+                let pos = if len == 0 { 0 } else { raw_pos % (len + 1) };
+                let mut editor = Editor::from_text(&doc);
+                let mut set = SelectionSet::default();
+                set.add(Selection::cursor(pos));
+                editor.handle(EditorCommand::SetSelections(set)).unwrap();
+                editor.handle(EditorCommand::InsertText("z".to_owned())).unwrap();
+                prop_assert!(editor.buffer().len_chars() == len + 1);
+                editor.handle(EditorCommand::Undo).unwrap();
+                prop_assert_eq!(editor.buffer().text(), doc.clone());
+                prop_assert_eq!(
+                    editor.selections().as_slice().first().map(|s| s.head),
+                    Some(pos)
+                );
+            }
+        }
+    }
+}
