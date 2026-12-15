@@ -481,13 +481,20 @@ fn mini_ai_and_arg_text_objects() {
 }
 
 #[test]
-fn argument_text_object_is_always_available() {
-    // ia/aa are engine text objects since #182 (argtextobj landed on
-    // main), so they work without the argtextobj plugin option.
+fn argument_text_object_gated_on_argtextobj_option() {
+    // #462: `ia`/`aa` are gated on `set argtextobj` like the other
+    // bundled IdeaVim plugins (#351) — inert without the option
+    // (this supersedes the #182 always-available pin).
     let mut s = VimState::new("f(a, b)");
     s.set_cursor(3);
     s.feed("dia");
-    assert_eq!(s.text(), "f(, b)");
+    assert_eq!(s.text(), "f(a, b)", "ia inert by default");
+
+    let mut s = VimState::new("f(a, b)");
+    s.load_ideavimrc("set argtextobj\n");
+    s.set_cursor(3);
+    s.feed("dia");
+    assert_eq!(s.text(), "f(, b)", "ia live with set argtextobj");
 }
 
 #[test]

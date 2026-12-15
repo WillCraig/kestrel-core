@@ -44,6 +44,7 @@
 //! assert!(!frame.primitives.is_empty());
 //! ```
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use kestrel_syntax::indent::IndentOptions;
@@ -51,6 +52,7 @@ use kestrel_syntax::Language;
 use kestrel_text::layout::{sanitize_font_size, LayoutCache, MonospaceShaper};
 use kestrel_text::wrap::{MonospaceWidth, WrapConfig, WrapMap};
 
+use crate::dirty::{fingerprint_buffer, ExternalChange, SavedFingerprint};
 use crate::edit;
 use crate::find::{FindError, FindMatch, FindOptions};
 use crate::frame::HighlightSpan;
@@ -191,6 +193,15 @@ pub struct Editor {
     /// repeats — no edits between moves — reuse it; the first move
     /// after an edit re-materializes once.
     text_cache: Option<(u64, String)>,
+    /// Saved-state identity for dirty tracking (issue #450): the
+    /// serialized-content fingerprint and buffer version captured at
+    /// construction, [`Editor::mark_saved`], or [`Editor::reseed`].
+    /// See the [`crate::dirty`] module.
+    saved_fingerprint: SavedFingerprint,
+    /// Current-content fingerprint cache keyed by buffer version:
+    /// computing it is O(document), so a dirty verdict reuses it
+    /// until the next edit (issue #450).
+    current_fingerprint_cache: RefCell<Option<SavedFingerprint>>,
     goal_column: Option<usize>,
     moved_since_edit: bool,
     started: Instant,
@@ -210,6 +221,15 @@ impl Editor {
         selections.add(Selection::cursor(0));
         let shaper = MonospaceShaper::new().with_tab_width(config.tab_width);
         let cache = LayoutCache::with_capacity(config.layout_cache_capacity);
+        // A freshly constructed editor is clean by definition (it wraps
+        // the just-opened file text), so capture its fingerprint now —
+        // it cannot be recomputed after the first edit (#450).
+        let (hash, byte_len) = fingerprint_buffer(&buffer);
+        let saved_fingerprint = SavedFingerprint {
+            hash,
+            byte_len,
+            buffer_version: buffer.version(),
+        };
         Self {
             undo: UndoTree::with_config(selections.clone(), config.undo),
             buffer,
@@ -222,6 +242,8 @@ impl Editor {
             highlights: Vec::new(),
             indent_language: None,
             text_cache: None,
+            saved_fingerprint,
+            current_fingerprint_cache: RefCell::new(None),
             goal_column: None,
             moved_since_edit: false,
             started: Instant::now(),
@@ -338,6 +360,9 @@ impl Editor {
     pub fn reseed(&mut self, buffer: Buffer) -> bool {
         let changed = self.buffer.text() != buffer.text();
         self.buffer = buffer;
+        // The reseeded content *is* the on-disk content, so the editor
+        // is clean from here on (issue #450).
+        self.capture_saved_fingerprint();
         let existing = self.selections.clone();
         self.selections = self.clamped(existing);
         self.undo = UndoTree::with_config(self.selections.clone(), self.config.undo);
@@ -346,6 +371,100 @@ impl Editor {
         self.goal_column = None;
         self.moved_since_edit = true;
         changed
+    }
+
+    /// Records the current buffer content as the saved state
+    /// (issue #450): call after the shell has durably written
+    /// [`Buffer::to_bytes`] output (or after a successful
+    /// `kestrel_editor_save_to_path`, which calls it for you).
+    /// Afterwards [`Editor::is_dirty`] reports clean until the
+    /// content diverges again.
+    pub fn mark_saved(&mut self) {
+        self.capture_saved_fingerprint();
+    }
+
+    /// The fingerprint captured at the last save (or construction /
+    /// reseed): the identity [`Editor::is_dirty`] compares against.
+    pub fn saved_fingerprint(&self) -> SavedFingerprint {
+        self.saved_fingerprint
+    }
+
+    /// Fingerprints the live buffer content (issue #450).
+    ///
+    /// Fast path: at the saved buffer version the saved fingerprint
+    /// is returned as-is. Otherwise the content is hashed once per
+    /// buffer version and cached, so repeated calls between edits
+    /// do not re-hash the document.
+    pub fn current_fingerprint(&self) -> SavedFingerprint {
+        let version = self.buffer.version();
+        if version == self.saved_fingerprint.buffer_version {
+            return self.saved_fingerprint;
+        }
+        if let Some(cached) = *self.current_fingerprint_cache.borrow() {
+            if cached.buffer_version == version {
+                return cached;
+            }
+        }
+        let (hash, byte_len) = fingerprint_buffer(&self.buffer);
+        let fingerprint = SavedFingerprint {
+            hash,
+            byte_len,
+            buffer_version: version,
+        };
+        *self.current_fingerprint_cache.borrow_mut() = Some(fingerprint);
+        fingerprint
+    }
+
+    /// Whether the buffer content differs from the saved state
+    /// (issue #450): the tab's dirty dot, the close-without-saving
+    /// prompt, and the "including undo that lands back on the saved
+    /// content" case (clean again — see the [`crate::dirty`] module
+    /// for the version + hash model).
+    pub fn is_dirty(&self) -> bool {
+        if self.buffer.version() == self.saved_fingerprint.buffer_version {
+            return false;
+        }
+        !self
+            .current_fingerprint()
+            .matches_content(&self.saved_fingerprint)
+    }
+
+    /// Classifies the file on disk against the saved state and the
+    /// live buffer (issue #450): pass the current on-disk bytes, or
+    /// `None` when the file is missing/deleted. The shell acts on
+    /// the verdict (safe reload, plain save, or prompt on conflict);
+    /// core only classifies — there is deliberately no merge here.
+    pub fn check_external_change(&self, disk_bytes: Option<&[u8]>) -> ExternalChange {
+        let Some(disk_bytes) = disk_bytes else {
+            return ExternalChange::Deleted;
+        };
+        let disk = SavedFingerprint::from_disk_bytes(disk_bytes);
+        let current = self.current_fingerprint();
+        if disk.matches_content(&current) {
+            // Untouched, or both sides converged on the same content.
+            return ExternalChange::Unchanged;
+        }
+        let local_dirty = !current.matches_content(&self.saved_fingerprint);
+        match (disk.matches_content(&self.saved_fingerprint), local_dirty) {
+            (true, true) => ExternalChange::LocalOnly,
+            (false, false) => ExternalChange::ExternalOnly,
+            (false, true) => ExternalChange::Conflict,
+            // Unreachable given the checks above (disk == saved and a
+            // clean buffer imply disk == current), kept total.
+            (true, false) => ExternalChange::Unchanged,
+        }
+    }
+
+    /// Re-captures the saved fingerprint from the live buffer and
+    /// drops the current-content cache.
+    fn capture_saved_fingerprint(&mut self) {
+        let (hash, byte_len) = fingerprint_buffer(&self.buffer);
+        self.saved_fingerprint = SavedFingerprint {
+            hash,
+            byte_len,
+            buffer_version: self.buffer.version(),
+        };
+        *self.current_fingerprint_cache.borrow_mut() = None;
     }
 
     /// Applies one command: edits at all cursors as a single undoable

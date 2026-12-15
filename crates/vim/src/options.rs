@@ -62,15 +62,20 @@ pub struct VimOptions {
     /// gates dispatch, off by default (#351). Off: `iq`/`aq` do not
     /// exist and `ib`/`ab` are the classic paren-only objects.
     pub mini_ai: bool,
-    /// `argtextobj` — argument text object (`ia`/`aa`). Recorded
-    /// only: `ia`/`aa` are core engine text objects since #182 and
-    /// stay available regardless of this option.
+    /// `argtextobj` — argument text object (`ia`/`aa`); gates
+    /// dispatch, off by default (#462). Off: `ia`/`aa` do not
+    /// exist, like the other bundled IdeaVim plugins.
     pub argtextobj: bool,
     /// `NERDTree` — accepted; the file explorer is Kestrel's own.
     pub nerdtree: bool,
     /// `sneak` — two-character jump (`s{aa}`/`S{aa}`); engine in
     /// `VimState::set_sneak` (#209), synced from this option.
     pub sneak: bool,
+    /// `easymotion` — easymotion plugin surface (issue #460): the
+    /// `<Plug>(easymotion-…)` entry points resolve through the
+    /// sneak/find machinery. Accepted and stored; does not rebind
+    /// `s`/`S` (that stays `set sneak`'s job).
+    pub easymotion: bool,
     /// `which-key` — enable the pending-key hint popup model.
     pub which_key: bool,
     /// `highlightedyank` — flash the yanked text (#459): yanks emit
@@ -114,6 +119,7 @@ impl Default for VimOptions {
             argtextobj: false,
             nerdtree: false,
             sneak: false,
+            easymotion: false,
             which_key: false,
             highlightedyank: false,
             shiftwidth: 8,
@@ -147,6 +153,7 @@ fn bool_option(options: &VimOptions, name: &str) -> Option<bool> {
         "argtextobj" => options.argtextobj,
         "nerdtree" => options.nerdtree,
         "sneak" => options.sneak,
+        "easymotion" => options.easymotion,
         "which-key" => options.which_key,
         "highlightedyank" => options.highlightedyank,
         _ => return None,
@@ -440,6 +447,7 @@ impl VimOptions {
             "argtextobj" => self.argtextobj = on,
             "nerdtree" => self.nerdtree = on,
             "sneak" => self.sneak = on,
+            "easymotion" => self.easymotion = on,
             "which-key" => self.which_key = on,
             "highlightedyank" => self.highlightedyank = on,
             other => return Err(format!("E518: Unknown option: {other}")),

@@ -915,6 +915,20 @@ impl VimState {
     pub fn sneak_enabled(&self) -> bool {
         self.sneak_enabled
     }
+
+    /// Whether `set easymotion` is in force (#460). The option is
+    /// accepted and stored; `<Plug>(easymotion-…)` resolution is
+    /// not gated on it (see `enter_plug`).
+    pub fn easymotion_enabled(&self) -> bool {
+        self.options.easymotion
+    }
+
+    /// Whether a vim-surround operator (`ys`/`ds`/`cs`, #98) is
+    /// currently awaiting its delimiter — easymotion plugs must
+    /// not hijack that pending state (#460).
+    fn pending_operator_surround_active(&self) -> bool {
+        matches!(&self.pending_operator, Some(o) if o.surround.is_some())
+    }
     /// The current commentstring value.
     pub fn commentstring(&self) -> &str {
         &self.commentstring
@@ -1310,7 +1324,13 @@ impl VimState {
         }
     }
 
-    fn effective_timeout(&self) -> bool {
+    /// Whether pending mappings currently expire after
+    /// `timeoutlen`: the base `timeout` option, unless an
+    /// `InsertEnter`/`InsertLeave` autocmd override is in force for
+    /// the current mode (the shipped ideavimrc derives exactly
+    /// that switching, #461). The shell reads this rather than the
+    /// base option when driving expiry UI.
+    pub fn effective_timeout(&self) -> bool {
         match self.mode {
             crate::Mode::Insert | crate::Mode::Replace => {
                 self.insert_timeout.unwrap_or(self.options.timeout)
@@ -1488,6 +1508,50 @@ impl VimState {
             }
             "CSurround" => {
                 self.pending_surround = Some(SurroundPending::ChangeOld);
+            }
+            // Easymotion entry points (#460): resolve through the
+            // existing pending-sneak / pending-find machinery
+            // (first-match landing, like sneak; the label overlay
+            // is a separate open item). Unlike the surround plugs
+            // these are not gated on `set easymotion`: mapping a
+            // `<Plug>` is itself the opt-in, and the option is
+            // accepted/stored for configs that set it. A pending
+            // surround operator keeps its pending state instead.
+            "(easymotion-s)" => {
+                if self.pending_operator_surround_active() {
+                    self.effects.push(VimEffect::Message(
+                        "Unsupported <Plug> mapping: <Plug>(easymotion-s) during surround".into(),
+                    ));
+                } else {
+                    let op = self.pending_operator.take();
+                    let motion_count = self.count.take();
+                    self.pending_sneak = Some(PendingSneak {
+                        backward: false,
+                        buf: String::new(),
+                        op,
+                        motion_count,
+                    });
+                }
+            }
+            "(easymotion-f)" => {
+                if self.pending_operator_surround_active() {
+                    self.effects.push(VimEffect::Message(
+                        "Unsupported <Plug> mapping: <Plug>(easymotion-f) during surround".into(),
+                    ));
+                } else {
+                    let op = self.pending_operator.take();
+                    let motion_count = self.count.take();
+                    self.pending_find = Some(PendingFind {
+                        kind: FindOf::ToNext,
+                        op,
+                        motion_count,
+                    });
+                }
+            }
+            other if other.starts_with("(easymotion-") => {
+                self.effects.push(VimEffect::Message(format!(
+                    "Unsupported <Plug> mapping: <Plug>{other} (easymotion label jumps are not available yet; use <Plug>(easymotion-s) or f instead)"
+                )));
             }
             other => {
                 self.effects.push(VimEffect::Message(format!(
@@ -1993,11 +2057,17 @@ impl VimState {
         }
     }
 
-    fn resolve_ex_range(&self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
+    fn resolve_ex_range(&mut self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
         match range {
             Some(r) => {
                 let marks = self.mark_lines_vec();
-                crate::ex::resolve_range_lines(&r, &self.text, self.cursor, &marks)
+                crate::ex::resolve_range_lines(
+                    &r,
+                    &self.text,
+                    self.cursor,
+                    &marks,
+                    &mut self.search,
+                )
             }
             None => {
                 let li = line_of_char(&self.text, self.cursor);
@@ -2049,7 +2119,7 @@ impl VimState {
         match cmd {
             ExCommand::Normal { range, keys } => {
                 let keys = keys.clone();
-                match self.resolve_ex_range(*range) {
+                match self.resolve_ex_range(range.clone()) {
                     Ok((first, last)) => {
                         let mut delta: i64 = 0;
                         for li in first..=last {
@@ -2073,7 +2143,7 @@ impl VimState {
                 let inner = inner.clone();
                 let pattern = pattern.clone();
                 let invert = *invert;
-                let range = *range;
+                let range = range.clone();
                 self.run_global_lines(range, &pattern, invert, &inner);
             }
             _ => {}
@@ -3393,7 +3463,11 @@ impl VimState {
             });
             return;
         }
-        if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() {
+        // Repeat keys off `last_sneak` alone (#460): it is only set
+        // by a completed sneak/easymotion jump (and cleared when
+        // sneak is disabled or a find motion runs), so non-sneak
+        // users see no change.
+        if (c == ';' || c == ',') && self.last_sneak.is_some() {
             let motion_count = self.count.take();
             self.do_sneak_repeat(c == ',', None, motion_count);
             return;
@@ -3748,9 +3822,7 @@ impl VimState {
                     motion_count: self.count.take(),
                 });
             }
-            Key::Char(c)
-                if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() =>
-            {
+            Key::Char(c) if (c == ';' || c == ',') && self.last_sneak.is_some() => {
                 let op = self.pending_operator.take();
                 let motion_count = self.count.take();
                 self.do_sneak_repeat(c == ',', op, motion_count);
@@ -4055,7 +4127,7 @@ impl VimState {
                     motion_count: self.count.take(),
                 });
             }
-            ';' | ',' if self.sneak_enabled && self.last_sneak.is_some() => {
+            ';' | ',' if self.last_sneak.is_some() => {
                 let motion_count = self.count.take();
                 self.do_sneak_repeat(c == ',', None, motion_count);
             }
@@ -4581,14 +4653,16 @@ impl VimState {
         self.clamp_cursor();
     }
 
-    /// Resolves a text object under the `mini-ai` option (#351):
-    /// with the option off, `iq`/`aq` do not exist and `ib`/`ab`
-    /// fall back to the classic paren-only objects. Dot-repeat
-    /// bodies keep the as-typed spec, so replay re-applies the
-    /// gate under whatever the option then is.
+    /// Resolves a text object under the `mini-ai`/`argtextobj`
+    /// options (#351, #462): with `mini-ai` off, `iq`/`aq` do not
+    /// exist and `ib`/`ab` fall back to the classic paren-only
+    /// objects; with `argtextobj` off, `ia`/`aa` do not exist.
+    /// Dot-repeat bodies keep the as-typed spec, so replay
+    /// re-applies the gate under whatever the options then are.
     fn text_object_range(&self, spec: TextObjectSpec, count: usize) -> Option<OpRange> {
         let spec = match spec.kind {
             TextObjectKind::AnyQuote if !self.options.mini_ai => return None,
+            TextObjectKind::Argument if !self.options.argtextobj => return None,
             TextObjectKind::AnyBracket if !self.options.mini_ai => TextObjectSpec {
                 kind: TextObjectKind::Bracket('('),
                 outer: spec.outer,
@@ -7274,6 +7348,28 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, VimEffect::Message(m) if m == "E20: Mark not set")));
+    }
+
+    #[test]
+    fn pattern_address_in_ex_command() {
+        // `:/three/` goes to the next line matching `three` below
+        // the cursor line, first non-blank column (#421).
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":/three/<CR>");
+        assert_eq!(s.cursor(), 8);
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        // A range substitutes on the found line only; the same text
+        // on the cursor line is not part of the range.
+        let mut s = st("two\ntwo\ntwo");
+        s.feed(":/two/s/two/TWO/<CR>");
+        assert_eq!(s.text(), "two\nTWO\ntwo");
+        // No match at all surfaces E486 and changes nothing.
+        let mut s = st("aa\nbb");
+        let fx = s.feed(":/zzz/<CR>");
+        assert_eq!(s.text(), "aa\nbb");
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, VimEffect::Message(m) if m == "E486: Pattern not found: zzz")));
     }
 
     #[test]

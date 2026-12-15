@@ -21,6 +21,7 @@ include = [
     "KestrelStatus",
     "KestrelString",
     "KestrelCommand",
+    "KestrelExternalChange",
     "KestrelEventKind",
     "KestrelHighlightSpan",
     "KestrelFindOptions",

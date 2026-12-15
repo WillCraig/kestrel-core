@@ -244,6 +244,10 @@ name = "buffer/load_100k_lines"
 max_ns_per_iter = 50_000_000 # measured ~4.41 ms
 
 [[bench]]
+name = "buffer/to_bytes_utf16_1mb"
+max_ns_per_iter = 6_000_000 # measured ~1.17 ms after buffered encode (issue #454; was ~1.81 ms with one write_all per char on the same VM)
+
+[[bench]]
 name = "search/fuzzy_10k_paths"
 max_ns_per_iter = 10_000_000 # measured ~1.11 ms originally; ~1.33ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~1.70ms)
 
@@ -672,6 +676,15 @@ frame_path = true
 
 [[bench]]
 name = "vim/feed_ds"
+max_ns_per_iter = 50000
+frame_path = true
+
+# Issue #466: 16 repeated incsearch preview polls with the same
+# pattern reuse the compiled-regex cache (no Regex::new per poll).
+# Measured 2026-12-15 (criterion --quick, cloud VM): ~10.7µs.
+
+[[bench]]
+name = "vim/search_preview_repeated"
 max_ns_per_iter = 50000
 frame_path = true
 

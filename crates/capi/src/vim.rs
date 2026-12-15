@@ -54,12 +54,16 @@
 //! "incsearch_preview": [start,end]|null, "ex_input": string|null,
 //! "visual_selections": [[start,end]], "pending_mapping": notation
 //! string, "show_mode": bool, "show_cmd": bool, "sneak_enabled":
-//! bool, "wrap_width": number, "now_ms": number,
+//! bool, "easymotion_enabled": bool, "wrap_width": number,
+//! "now_ms": number,
 //! "which_key_delay_ms": number, "last_unconsumed_key":
 //! string|null, "options": {"number": bool,
 //! "relativenumber": bool, "wrap": bool, "scrolloff": number,
-//! "sidescrolloff": number, "timeout": bool, "timeoutlen": number,
+//! "sidescrolloff": number, "timeout": bool,
+//! "timeout_effective": bool, "timeoutlen": number,
 //! "which_key": bool}}` (the options object is additive, #349;
+//! `timeout_effective` is the InsertEnter/InsertLeave-derived
+//! value for the current mode, #461;
 //! the editor path exposes the same JSON via
 //! `kestrel_editor_vim_status`). Modes are
 //! `normal|insert|visual|visual_line|visual_block|select|
@@ -275,6 +279,7 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
         "show_mode": state.show_mode(),
         "show_cmd": state.show_cmd(),
         "sneak_enabled": state.sneak_enabled(),
+        "easymotion_enabled": state.easymotion_enabled(),
         "wrap_width": state.wrap_width(),
         "now_ms": state.now_ms(),
         "which_key_delay_ms": state.which_key_delay_ms(),
@@ -293,6 +298,10 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
             "scrolloff": state.options().scrolloff,
             "sidescrolloff": state.options().sidescrolloff,
             "timeout": state.options().timeout,
+            // InsertEnter/InsertLeave-effective value (#461): with
+            // the shipped config the base is `notimeout` while
+            // Insert mappings (jj) do expire.
+            "timeout_effective": state.effective_timeout(),
             "timeoutlen": state.options().timeoutlen,
             "which_key": state.options().which_key,
         },
@@ -1307,6 +1316,53 @@ mod tests {
             );
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
             assert_eq!(kestrel_vim_close(std::ptr::null_mut()), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn easymotion_config_plugs_resolve_and_unsupported_reports() {
+        let vim = unsafe { kestrel_vim_new(c"hello world hello".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            // The IdeaVim README shape (#460): `set easymotion` plus
+            // `<Plug>(easymotion-…)` mappings load with no E518 and
+            // no tokenise diagnostic.
+            let mut out = KestrelString::EMPTY;
+            let rc = CString::new(
+                "set easymotion\nlet mapleader = \" \"\n\
+                 map <leader>f <Plug>(easymotion-s)\n\
+                 map <leader>e <Plug>(easymotion-f)\n\
+                 nmap <leader>w <Plug>(easymotion-w)\n",
+            )
+            .unwrap();
+            assert_eq!(
+                kestrel_vim_load_ideavimrc(vim, rc.as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(json_of(&out), serde_json::json!([]));
+            assert_eq!(
+                status_json(vim)["easymotion_enabled"],
+                serde_json::json!(true)
+            );
+
+            // (easymotion-s) = two-char sneak jump; (easymotion-f) =
+            // one-char forward find. Neither emits effects.
+            assert_eq!(feed_json(vim, " flo"), serde_json::json!([]));
+            assert_eq!(status_json(vim)["cursor"], 3);
+            assert_eq!(feed_json(vim, " el"), serde_json::json!([]));
+            assert_eq!(status_json(vim)["cursor"], 9);
+
+            // Other easymotion plugs say so instead of silence.
+            let effects = feed_json(vim, " w");
+            assert_eq!(effects.as_array().unwrap().len(), 1);
+            let text = effects[0]["text"].as_str().unwrap_or("");
+            assert!(
+                text.contains("Unsupported <Plug> mapping: <Plug>(easymotion-w)"),
+                "{effects}"
+            );
+            assert_eq!(effects[0]["kind"], "message");
+
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }
 
