@@ -24,6 +24,8 @@ kestrel-lsp = { path = "../crates/lsp" }
 serde_json = "1"
 kestrel-git = { path = "../crates/git" }
 kestrel-vim = { path = "../crates/vim" }
+kestrel-commands = { path = "../crates/commands" }
+kestrel-capi = { path = "../crates/capi" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -100,12 +102,30 @@ name = "replace_preview"
 path = "fuzz_targets/replace_preview.rs"
 
 [[bin]]
+name = "pty_output"
+path = "fuzz_targets/pty_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "finder"
+path = "fuzz_targets/finder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "syntax_parse_highlight"
 path = "fuzz_targets/syntax_parse_highlight.rs"
 
 [[bin]]
 name = "syntax_incremental"
 path = "fuzz_targets/syntax_incremental.rs"
+
+[[bin]]
+name = "syntax_blood"
+path = "fuzz_targets/syntax_blood.rs"
 
 [[bin]]
 name = "lsp_framing"
@@ -130,5 +150,15 @@ doc = false
 [[bin]]
 name = "vim_state"
 path = "fuzz_targets/vim_state.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "keymap_json"
+path = "targets/keymap_json.rs"
+
+[[bin]]
+name = "capi_insert"
+path = "fuzz_targets/capi_insert.rs"
 test = false
 doc = false
