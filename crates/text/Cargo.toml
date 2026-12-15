@@ -8,11 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-unicode-segmentation = "1"
-unicode-width = "0.2"
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
 
 [dev-dependencies]
-proptest = "1"
+proptest = { workspace = true }
 
 [lints]
 workspace = true
