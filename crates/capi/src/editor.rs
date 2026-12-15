@@ -2579,7 +2579,11 @@ fn vim_feed_state(state: &mut EditorState, notation: &str) -> KestrelStatus {
         let unconsumed = bridge.last_unconsumed_key();
         (effects, unconsumed)
     };
-    state.vim_effects = effects;
+    // Append, never replace (#730): effects are drained with
+    // `kestrel_editor_vim_effects` take() semantics, so an
+    // undrained Write from an earlier feed must survive later
+    // feeds — exactly like `vim_poll_at` expiry effects.
+    state.vim_effects.extend(effects);
     if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
@@ -2914,7 +2918,9 @@ fn vim_feed_at_impl(ed: *mut KestrelEditor, notation: *const c_char, at_ms: u64)
     let effects = bridge.feed_at(&mut state.editor, &notation, at_ms);
     // Unconsumed-key signal (#352), as in `vim_feed_impl`.
     let unconsumed = bridge.last_unconsumed_key();
-    state.vim_effects = effects;
+    // Append like `vim_feed_state` (#730): never destroy effects
+    // an earlier feed retained but the shell has not drained yet.
+    state.vim_effects.extend(effects);
     if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
@@ -8158,6 +8164,63 @@ BUILD FAILED in 2s\n";
             // Drained: a second call is empty.
             assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
             assert_eq!(take_ffi_string(&out), "[]");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_feed_effects_survive_later_feeds_until_drained() {
+        // Issue #730: `kestrel_editor_vim_feed`/`..._feed_at` used
+        // to *replace* the retained effects, so feeding `:w<CR>`
+        // and then any other key before the shell drained
+        // destroyed the pending Write effect (the file silently
+        // never saved, e.g. one keystroke per frame with a
+        // next-frame drain). Effects now append across feeds,
+        // like `poll_at` expiry effects always did.
+        let ed = unsafe { kestrel_editor_open(c"class Day15 {}\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            let mut out = KestrelString::EMPTY;
+            let drain = |out: &mut KestrelString| -> String {
+                assert_eq!(kestrel_editor_vim_effects(ed, out), KestrelStatus::Ok);
+                take_ffi_string(out)
+            };
+            // Plain feed: :w, then an unrelated motion, then drain.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":w<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"j".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let drained = drain(&mut out);
+            assert!(drained.contains("\"kind\":\"write\""), "{drained}");
+            // feed_at: same shape through the timestamped path.
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c":w<CR>".as_ptr(), 1_000),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c"j".as_ptr(), 1_001),
+                KestrelStatus::Ok
+            );
+            let drained = drain(&mut out);
+            assert!(drained.contains("\"kind\":\"write\""), "{drained}");
+            // Mixed: feed, then poll_at with nothing expiring must
+            // not clear the pending effect either.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":w<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_poll_at(ed, 2_000), KestrelStatus::Ok);
+            let drained = drain(&mut out);
+            assert_eq!(
+                drained.matches("\"kind\":\"write\"").count(),
+                1,
+                "{drained}"
+            );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
