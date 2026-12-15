@@ -44,6 +44,8 @@ kestrel-settings = { path = "../settings" }
 # highlights in core via the builtin registry; Theme resolves scopes to
 # the Kestrel Night palette Editor::set_syntax_highlights paints with.
 kestrel-theme = { path = "../theme" }
+# Crash-recovery surface (issue #451): RecoveryStore over LocalFs.
+kestrel-project = { path = "../project" }
 # JSON payloads for panel-shaped results (status, branches, log, diff):
 # serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
 serde_json = { workspace = true }
