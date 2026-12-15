@@ -276,11 +276,16 @@ max_ns_per_iter = 2_000_000 # measured ~73 µs (russh 0.66)
 
 [[bench]]
 name = "search/fuzzy_top_k_100k_k10"
-max_ns_per_iter = 16_000_000
+# Resized from observed GitHub-runner maxima (9.0 ms on a slow runner vs
+# 4.4 ms on a fast one): the old 16 ms budget was only 1.8x the worst
+# unchanged-code observation, so runner variance alone could trip it.
+max_ns_per_iter = 25_000_000
 
 [[bench]]
 name = "search/fuzzy_top_k_100k_k100"
-max_ns_per_iter = 16_000_000
+# Same story, worse: 17.9 ms observed on an unchanged-code CI run
+# (budget was 16 ms and tripped OVER BUDGET). 45 ms ~= 2.5x that maximum.
+max_ns_per_iter = 45_000_000
 
 [[bench]]
 name = "search/fuzzy_match_src/main.rs"
