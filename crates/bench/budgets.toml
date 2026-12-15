@@ -84,7 +84,7 @@ max_ns_per_iter = 25000000 # measured 950µs
 
 [[bench]]
 name = "workloads/fuzzy_search_50k_paths"
-max_ns_per_iter = 100000000 # measured 9.37ms
+max_ns_per_iter = 100000000 # measured 9.37ms originally; ~22.9ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~25.2ms)
 
 [[bench]]
 name = "workloads/log_search_10mb"
@@ -229,7 +229,7 @@ max_ns_per_iter = 50_000_000 # measured ~4.41 ms
 
 [[bench]]
 name = "search/fuzzy_10k_paths"
-max_ns_per_iter = 10_000_000 # measured ~1.11 ms
+max_ns_per_iter = 10_000_000 # measured ~1.11 ms originally; ~1.33ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~1.70ms)
 
 # Remote SSH client (issue #16), measured 2026-12-15, criterion
 # sample-size 30, linux x86_64 workstation.
