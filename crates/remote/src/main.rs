@@ -39,7 +39,7 @@ use kestrel_remote::exec::ExecManager;
 use kestrel_remote::lsp::LspManager;
 use kestrel_remote::pty::PtyManager;
 use kestrel_remote::roots::RootSet;
-use kestrel_remote::{forbidden_response, handle_with_roots, DaemonFs, VERSION};
+use kestrel_remote::{handle_with_roots, DaemonFs, VERSION};
 use kestrel_remote_proto::{
     decode, encode, try_encode, Capabilities, Capability, ErrorCode, Request, Response,
 };
@@ -159,7 +159,14 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
     // Language-server sessions share the same bounded output channel
     // and forwarder thread: their frames multiplex by id exactly like
     // PTY frames.
-    let lsp_manager = LspManager::new(pty_tx.clone());
+    let lsp_manager = match &roots {
+        Some(set) => LspManager::with_config_and_roots(
+            pty_tx.clone(),
+            kestrel_remote::lsp::LspConfig::default(),
+            Arc::clone(set),
+        ),
+        None => LspManager::new(pty_tx.clone()),
+    };
     // Capabilities the Hello handshake negotiated for this session;
     // empty until a Pong is sent, so pre-Hello Fs/Search is refused.
     let mut negotiated = Capabilities::empty();
@@ -187,16 +194,12 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                             if manager.handle(&req) || exec.handle(&req) {
                                 continue;
                             }
-                            // #102 for LSP: the one cwd-bearing request
-                            // no manager constructor takes roots for.
-                            // A forbidden cwd must not reach LspManager.
-                            let root_forbidden = match &roots {
-                                Some(set) if matches!(req, Request::LspSpawn { .. }) => {
-                                    forbidden_response(&req, set)
-                                }
-                                _ => None,
-                            };
-                            if root_forbidden.is_none() && lsp_manager.handle(&req) {
+                            // LspSpawn cwd confinement is the
+                            // manager's own job (roots are a
+                            // constructor argument, like Exec/PTY):
+                            // it resolves the cwd and spawns in the
+                            // resolved path, so no gate is needed here.
+                            if lsp_manager.handle(&req) {
                                 continue;
                             }
                             // Fs/Search requests need their capability
@@ -214,22 +217,18 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                             });
                             let permitted = fs_capability
                                 .is_none_or(|capability| capability.enabled_in(&negotiated));
-                            if root_forbidden.is_none() && permitted && fs.handle(&req, &pty_tx) {
+                            if permitted && fs.handle(&req, &pty_tx) {
                                 continue;
                             }
-                            let replies = if let Some(resp) = root_forbidden {
-                                vec![resp]
-                            } else {
-                                match fs_capability {
-                                    Some(capability) if !permitted => vec![Response::Error {
-                                        id: req.id(),
-                                        code: ErrorCode::Forbidden,
-                                        message: format!(
-                                            "{capability:?} capability was not negotiated in the Hello handshake"
-                                        ),
-                                    }],
-                                    _ => handle_with_roots(&req, roots.as_deref()),
-                                }
+                            let replies = match fs_capability {
+                                Some(capability) if !permitted => vec![Response::Error {
+                                    id: req.id(),
+                                    code: ErrorCode::Forbidden,
+                                    message: format!(
+                                        "{capability:?} capability was not negotiated in the Hello handshake"
+                                    ),
+                                }],
+                                _ => handle_with_roots(&req, roots.as_deref()),
                             };
                             for resp in &replies {
                                 if let Response::Pong { capabilities, .. } = resp {

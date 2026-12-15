@@ -1043,6 +1043,27 @@ mod tests {
     }
 
     #[test]
+    fn apply_replace_range_with_multi_selection_restores_all_cursors() {
+        // Regression (#265): a multi-selection editor (block visual)
+        // used to trip execute's before/planned pairing assert.
+        let mut editor = Editor::from_text("aaaa\nbbbb");
+        let mut before = SelectionSet::default();
+        before.add(Selection::cursor(0));
+        before.add(Selection::cursor(5));
+        editor
+            .handle(EditorCommand::SetSelections(before.clone()))
+            .unwrap();
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(1));
+        let outcome = editor.apply_replace_range(0..1, "X", after, false).unwrap();
+        assert!(outcome.buffer_changed);
+        assert_eq!(editor.buffer().text(), "Xaaa\nbbbb");
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "aaaa\nbbbb");
+        assert_eq!(editor.selections(), &before);
+    }
+
+    #[test]
     fn apply_replace_range_groupable_typing_groups() {
         let mut editor = Editor::from_text("");
         for (i, ch) in ["a", "b", "c"].iter().enumerate() {

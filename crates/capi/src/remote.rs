@@ -382,10 +382,11 @@ fn parse_env_object(text: &str) -> Result<Vec<EnvEntry>, String> {
     Ok(entries)
 }
 
-/// Common builder prologue: validates `frame_out`, zeroes it, and
-/// resolves the handle. On `Err(status)` the caller returns it
-/// directly (with `state` when the handle was live, so the sticky
-/// error can be set by the caller).
+/// Common builder prologue: validates `frame_out`, zeroes it and
+/// `id_out` (when given), and resolves the handle. On
+/// `Err(status)` the caller returns it directly (with `state` when
+/// the handle was live, so the sticky error can be set by the
+/// caller).
 enum Prologue<'a> {
     Ready(&'a mut KestrelRemoteWorkspace),
     /// No live handle; status already final (outs zeroed).
@@ -393,17 +394,24 @@ enum Prologue<'a> {
 }
 
 /// # Safety
-/// `frame_out` writable or null (reported); `ws` a live handle or
-/// null (reported).
+/// `frame_out` writable or null (reported); `id_out` writable or
+/// null (zeroed when given, before any validation that can fail,
+/// mirroring the task runner's rerun/cancel exports); `ws` a live
+/// handle or null (reported).
 unsafe fn builder_prologue<'a>(
     ws: *mut KestrelRemoteWorkspace,
     frame_out: *mut KestrelString,
+    id_out: *mut u64,
 ) -> Prologue<'a> {
     if frame_out.is_null() {
         return Prologue::Done(KestrelStatus::InvalidArgument);
     }
     // SAFETY: caller guarantees `frame_out` writable.
     unsafe { zero_out(frame_out) };
+    if !id_out.is_null() {
+        // SAFETY: caller guarantees `id_out` writable when non-null.
+        unsafe { *id_out = 0 };
+    }
     match unsafe { state_mut(ws) } {
         Ok(state) => Prologue::Ready(state),
         Err(status) => Prologue::Done(status),
@@ -533,7 +541,7 @@ pub unsafe extern "C" fn kestrel_remote_hello(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -596,7 +604,7 @@ pub unsafe extern "C" fn kestrel_remote_fs_read(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -644,7 +652,7 @@ pub unsafe extern "C" fn kestrel_remote_fs_write(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -699,7 +707,7 @@ pub unsafe extern "C" fn kestrel_remote_fs_list(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -742,7 +750,7 @@ pub unsafe extern "C" fn kestrel_remote_fs_stat(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -777,7 +785,7 @@ pub unsafe extern "C" fn kestrel_remote_fs_watch(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -829,7 +837,7 @@ pub unsafe extern "C" fn kestrel_remote_search(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -905,7 +913,7 @@ pub unsafe extern "C" fn kestrel_remote_cancel(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -939,7 +947,7 @@ pub unsafe extern "C" fn kestrel_remote_lsp_spawn(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -1018,7 +1026,7 @@ pub unsafe extern "C" fn kestrel_remote_lsp_data(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, std::ptr::null_mut()) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -1068,7 +1076,7 @@ pub unsafe extern "C" fn kestrel_remote_lsp_close(
 ) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
-        let state = match unsafe { builder_prologue(ws, frame_out) } {
+        let state = match unsafe { builder_prologue(ws, frame_out, std::ptr::null_mut()) } {
             Prologue::Ready(state) => state,
             Prologue::Done(status) => return status,
         };
@@ -1813,6 +1821,72 @@ mod tests {
             unsafe { kestrel_remote_workspace_close(std::ptr::null_mut()) },
             KestrelStatus::Ok
         );
+    }
+
+    #[test]
+    fn builder_errors_zero_id_out() {
+        // Regression (#267): id_out must be zeroed on every error
+        // path, not left holding a stale (sentinel) request id.
+        let ws = new_ws();
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 4242u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_read(ws, c("/w/a").as_ptr(), -2, -1, &mut frame, &mut id) },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(id, 0);
+        assert_eq!(frame.len, 0);
+        free(&frame);
+
+        id = 4242;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_lsp_spawn(
+                    ws,
+                    c("").as_ptr(),
+                    c("[]").as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(id, 0);
+        free(&frame);
+
+        id = 4242;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_search(
+                    ws,
+                    c("/w").as_ptr(),
+                    c("x").as_ptr(),
+                    2,
+                    1,
+                    std::ptr::null(),
+                    -1,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(id, 0);
+        free(&frame);
+
+        // Null handle: id_out still zeroed.
+        id = 4242;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_stat(std::ptr::null_mut(), c("/w").as_ptr(), &mut frame, &mut id)
+            },
+            KestrelStatus::NullHandle
+        );
+        assert_eq!(id, 0);
+        free(&frame);
+        close_ws(ws);
     }
 
     #[test]
