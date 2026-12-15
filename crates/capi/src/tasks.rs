@@ -72,7 +72,14 @@
 //! "line_count":…,"problems":[…]}`.
 //! Problem: `{"severity":"error"|"warning"|"note","message":…,
 //! "file":…|null,"line":…|null,"col":…|null,"code":…|null,
-//! "kind":"rust"|…,"context":[…]}`.
+//! "kind":"rust"|…,"context":[…]}`. `line`/`col` are 1-based when
+//! present. The engine's conversion model treats `col` as a
+//! Unicode-scalar-char count from the line start (javac's
+//! caret-derived columns are char-counted as they are parsed;
+//! other toolchains' printed columns are taken at face value and
+//! converted the same way) — not bytes, not UTF-16 units. Place a
+//! caret from one with `kestrel_editor_set_selection_line_col` /
+//! `kestrel_editor_offset_utf16_for_line_col` (issue #512).
 //! Test results (one-shot parsers below): console →
 //! `{"results":[TestResult…],"total":n,"passed":n,"failed":n,
 //! "error":n,"skipped":n}`; JUnit XML → `{"suites":

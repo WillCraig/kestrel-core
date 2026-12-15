@@ -677,6 +677,14 @@ frame_path = true
 [[bench]]
 name = "vim/feed_ds"
 max_ns_per_iter = 50000
+
+# Issue #473: easymotion label computation over a 100k-line buffer.
+# Measured 2026-12-15 (criterion --quick, cloud VM): ~9.5ms; the
+# 50ms cap leaves CI-runner headroom (whole-text char collect, the
+# same cost model as the sneak scan it mirrors).
+[[bench]]
+name = "vim/easymotion_labels_100k_lines"
+max_ns_per_iter = 50_000_000
 frame_path = true
 
 # Issue #466: 16 repeated incsearch preview polls with the same
