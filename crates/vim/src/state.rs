@@ -635,6 +635,9 @@ pub struct VimState {
     change_list: Vec<usize>,
     change_index: Option<usize>,
     insert_session: Option<InsertSession>,
+    /// Cursor offset where the last Insert/Replace session ended
+    /// (`gi` target, issue #627); `None` until the first session.
+    last_insert_pos: Option<usize>,
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
     filename: Option<String>,
@@ -650,6 +653,8 @@ pub struct VimState {
     recording: Option<char>,
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
+    /// Last executed ex command, for `@:` (issue #628).
+    last_ex_command: Option<String>,
     macro_depth: usize,
     dot_depth: usize,
     /// Remaining macro/dot/mapping expansions for the current
@@ -819,6 +824,7 @@ impl VimState {
             change_list: Vec::new(),
             change_index: None,
             insert_session: None,
+            last_insert_pos: None,
             last_change: None,
             last_substitute: None,
             filename: None,
@@ -831,6 +837,7 @@ impl VimState {
             recording: None,
             macros: HashMap::new(),
             last_macro: None,
+            last_ex_command: None,
             macro_depth: 0,
             dot_depth: 0,
             expansion_budget: MAX_EXPANSIONS_PER_FEED,
@@ -2738,6 +2745,14 @@ impl VimState {
     }
 
     fn run_ex(&mut self, input: &str) {
+        // `@:` repeats the last executed ex command (issue #628);
+        // recorded even on parse failure, as in Vim's history.
+        // The `:g` loop below saves/restores this around its inner
+        // commands so `@:` repeats the whole `:g…`, not the inner.
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            self.last_ex_command = Some(trimmed.to_string());
+        }
         if self.run_ex_config_command(input) {
             return;
         }
@@ -3041,6 +3056,9 @@ impl VimState {
             }
             return;
         }
+        // Inner commands must not overwrite the recorded `@:`
+        // target (issue #628): it stays the whole `:g…` command.
+        let saved_ex_command = self.last_ex_command.clone();
         let mut delta: i64 = 0;
         for &li in &matched {
             let total = self.line_count_now();
@@ -3065,6 +3083,7 @@ impl VimState {
             self.effects.extend(tail);
             delta += self.line_count_now() as i64 - before;
         }
+        self.last_ex_command = saved_ex_command;
     }
 
     // -- config-layer commands (window keys, gs aliases) -----------------
@@ -4029,6 +4048,9 @@ impl VimState {
     }
 
     fn leave_insert(&mut self) {
+        // `gi` returns here (issue #627): remember where typing
+        // ended, before the normal-mode cursor clamp below.
+        self.last_insert_pos = Some(self.cursor);
         let Some(mut session) = self.insert_session.take() else {
             self.mode = crate::Mode::Normal;
             return;
@@ -4731,6 +4753,10 @@ impl VimState {
             'v' => {
                 self.count = None;
                 self.do_gv();
+            }
+            'i' => {
+                // `gi`: Insert at the last insert position (#627).
+                self.do_gi();
             }
             '*' => self.do_word_search(false, SearchDirection::Forward),
             '#' => self.do_word_search(false, SearchDirection::Backward),
@@ -7059,6 +7085,27 @@ impl VimState {
         self.complete_motion(spec);
     }
 
+    /// `gi` (issue #627): re-enter Insert at the position where
+    /// the last Insert/Replace session ended, clamped to that
+    /// line's end so edits since then cannot strand the cursor.
+    /// Unlike `i`, `gi` mints no dot change — `.` keeps repeating
+    /// the last real change, as in Vim.
+    fn do_gi(&mut self) {
+        if self.pending_operator.is_some() {
+            self.cancel_pending();
+            return;
+        }
+        let Some(pos) = self.last_insert_pos else {
+            return;
+        };
+        self.count = None;
+        let chars = to_chars(&self.text);
+        let pos = pos.min(chars.len());
+        self.cursor = pos.min(line_end(&chars, pos.min(chars.len().saturating_sub(1))));
+        let dot = None;
+        self.start_insert_session(dot, self.cursor, 1);
+    }
+
     fn do_gv(&mut self) {
         if let Some(last) = self.last_visual {
             let anchor = offset_of_line_col(&self.text, last.anchor);
@@ -7075,6 +7122,22 @@ impl VimState {
     }
 
     fn play_macro(&mut self, reg: char) {
+        if reg == ':' {
+            // `@:` repeats the last ex command (issue #628), a
+            // counted prefix (`2@:`) repeats it that many times.
+            // It does not clobber the `@@` target.
+            let times = self.count.take().unwrap_or(1);
+            if !self.take_expansion() {
+                self.expansion_exhausted("E223: recursive macro");
+                return;
+            }
+            if let Some(cmd) = self.last_ex_command.clone() {
+                for _ in 0..times {
+                    self.run_ex(&cmd);
+                }
+            }
+            return;
+        }
         let keys = match reg {
             '@' => self
                 .last_macro
