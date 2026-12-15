@@ -23,11 +23,11 @@
 
 [[bench]]
 name = "index/char_to_point_1m"
-max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+max_ns_per_iter = 1_400_000_000 # measured 346ms (~346ns/conversion) after the chunk-local conversion (was ~718ms); ~4x headroom
 
 [[bench]]
 name = "index/point_to_char_1m"
-max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+max_ns_per_iter = 1_500_000_000 # measured 371ms (~371ns/conversion) after the chunk-local conversion (was ~767ms); ~4x headroom
 
 [[bench]]
 name = "index/byte_to_char_1m"
