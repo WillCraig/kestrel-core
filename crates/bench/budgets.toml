@@ -503,3 +503,19 @@ max_ns_per_iter = 25000000
 [[bench]]
 name = "fs/localfs_read_64k"
 max_ns_per_iter = 5000000
+
+[[bench]]
+name = "text/column_mapping_mixed_line"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "text/display_columns_100k_mixed_lines"
+max_ns_per_iter = 500000000
+
+[[bench]]
+name = "render/decode_60_line_viewport"
+max_ns_per_iter = 500000
+frame_path = true
+
+# Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
+# Whole-file loads are not frame-path work.

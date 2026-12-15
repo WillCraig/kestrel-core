@@ -1,0 +1,256 @@
+name: Bench gate
+
+# Enforces the perf budgets in crates/bench/budgets.toml (ARCHITECTURE.md,
+# "Benchmark gate in CI"; issue #29):
+#   1. benches `main` (the PR base) and the PR head in the SAME job, so the
+#      comparison is runner-for-runner, and
+#   2. runs the bench-gate binary over both criterion outputs, failing on
+#      an absolute-budget breach (any bench) or a >5% noise-adjusted
+#      regression (frame-path benches), and
+#   3. writes the Markdown report to the job summary.
+#
+# One ubuntu-latest job on purpose: base and head must be measured on the
+# same class of runner, and macOS numbers must never be compared against
+# Linux ones. Reduced criterion sample sizes keep the job to a few
+# minutes; the noise adjustment (CI lower bound of the change over 5%
+# and over 5 us/iteration) stops smaller samples from flaking the gate.
+# Any bench that still fails is re-measured back-to-back (head then
+# base, seconds apart) and must trip again on the fresh pair to fail
+# the job — sequential whole-suite runs minutes apart drift too much
+# on shared runners to convict on a single comparison.
+#
+# Override: add the `bench-gate-override` label AND a
+# `bench-gate justification: <reason>` line to the PR body (maintainer
+# approval still required). Adding the label re-triggers this workflow.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/bench-gate"
+      - ".github/workflows/bench.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: bench-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  bench-gate:
+    # A `labeled` event for any other label should not burn a bench run.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'bench-gate-override'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out PR head
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-gate
+
+      # Prove the gate itself trips on a deliberately slowed bench before
+      # spending minutes measuring anything (fabricated fixtures, <1s).
+      - name: Bench-gate self-test
+        run: cargo run -q -p kestrel-bench --bin bench-gate -- --self-test
+
+      - name: Bench PR head
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/head-target
+        run: |
+          # Every file in crates/bench/benches/ is a bench target (harness = false);
+          # derive the list so new benches are gated without editing this workflow.
+          benches=$(for f in crates/bench/benches/*.rs; do printf -- '--bench %s ' "$(basename "$f" .rs)"; done)
+          cargo bench -p kestrel-bench $benches -- \
+            --sample-size 20 --measurement-time 3 --warm-up-time 1 \
+            --save-baseline gate-head
+          rm -rf head-criterion
+          cp -r "$CARGO_TARGET_DIR/criterion" head-criterion
+
+      - name: Check out PR base (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: base-src
+
+      - name: Bench PR base in the same job
+        working-directory: base-src
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/base-target
+        run: |
+          # Every file in crates/bench/benches/ is a bench target (harness = false);
+          # derive the list so new benches are gated without editing this workflow.
+          benches=$(for f in crates/bench/benches/*.rs; do printf -- '--bench %s ' "$(basename "$f" .rs)"; done)
+          cargo bench -p kestrel-bench $benches -- \
+            --sample-size 20 --measurement-time 3 --warm-up-time 1 \
+            --save-baseline gate-base
+          rm -rf "$GITHUB_WORKSPACE/base-criterion"
+          cp -r "$CARGO_TARGET_DIR/criterion" "$GITHUB_WORKSPACE/base-criterion"
+
+      # Override = label + justification line in the PR body. Both are
+      # required; with only the label the gate still fails a regression
+      # and the error below says why. Maintainer approval is enforced by
+      # branch protection, not here.
+      - name: Read bench-gate override (label + justification)
+        id: override
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          labels=$(gh pr view "$PR_NUMBER" --json labels --jq '[.labels[].name] | join(",")')
+          body=$(gh pr view "$PR_NUMBER" --json body --jq '.body // ""')
+          justification=$(printf '%s\n' "$body" \
+            | sed -n 's/^bench-gate justification:[[:space:]]*//p' \
+            | head -n 1 \
+            | sed 's/[[:space:]]*$//')
+          case ",$labels," in
+            *,bench-gate-override,*)
+              if [ -n "$justification" ]; then
+                echo "justification=$justification" >> "$GITHUB_OUTPUT"
+                echo "Bench-gate override: label present, justification supplied."
+              else
+                echo "::error::Label bench-gate-override is present but the PR body has no 'bench-gate justification: <reason>' line; the gate will not be overridden."
+              fi
+              ;;
+            *)
+              echo "No bench-gate override label."
+              ;;
+          esac
+
+      - name: Bench gate (first pass)
+        id: gate
+        env:
+          OVERRIDE_REASON: ${{ steps.override.outputs.justification }}
+        run: |
+          set +e
+          args=(--base base-criterion --head head-criterion
+                --budgets crates/bench/budgets.toml
+                --markdown bench-report.md)
+          if [ -n "$OVERRIDE_REASON" ]; then
+            args+=(--allow-regression "$OVERRIDE_REASON")
+          fi
+          cargo run -q -p kestrel-bench --bin bench-gate -- "${args[@]}"
+          code=$?
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          if [ -f bench-report.md ]; then
+            echo "### Bench gate — first pass (exit $code)" >> "$GITHUB_STEP_SUMMARY"
+            cat bench-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # Do not fail the job yet: failing benches get a back-to-back
+          # confirmation re-measure below, then a final gate run decides.
+
+      # Confirmation: for each failing bench, re-measure just that bench
+      # on head and base back-to-back (seconds apart, same runner state),
+      # replace their criterion results with the fresh pair, and re-run
+      # the gate. Two rounds with alternating order (head->base, then
+      # base->head) cancel both drift and cold/warm ordering bias (the
+      # suite always benches head first, base second). A bench must trip
+      # on the initial suite measurement AND both confirmation pairs to
+      # fail the PR; clearing any one measurement clears the bench.
+      - name: Confirm failing benches (back-to-back re-measure, alternating order)
+        if: steps.gate.outputs.exit == '1'
+        run: |
+          refresh() {
+            # $1 = fresh criterion root, $2 = destination criterion root, $3 = bench id
+            bench_json=$(grep -rlF "\"full_id\":\"$3\"" "$1" --include=benchmark.json | head -n 1 || true)
+            [ -n "$bench_json" ] || return 1
+            copy_dir=$(dirname "$(dirname "$bench_json")")
+            rel=$(realpath --relative-to="$1" "$copy_dir")
+            rm -rf "$2/$rel"
+            mkdir -p "$(dirname "$2/$rel")"
+            cp -r "$copy_dir" "$2/$rel"
+          }
+          run_side() {
+            # $1 = head|base, $2 = target, $3 = bench
+            if [ "$1" = head ]; then
+              CARGO_TARGET_DIR="$GITHUB_WORKSPACE/head-target" cargo bench -p kestrel-bench --bench "$2" -- "$3" \
+                --sample-size 20 --measurement-time 3 --warm-up-time 1 --save-baseline confirm-head
+            else
+              (cd base-src && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/base-target" cargo bench -p kestrel-bench --bench "$2" -- "$3" \
+                --sample-size 20 --measurement-time 3 --warm-up-time 1 --save-baseline confirm-base)
+            fi
+          }
+          failing_from_report() {
+            grep -E '\| (REGRESSION|OVER BUDGET) \|$' bench-report.md | sed -E 's/^\|[[:space:]]*([^ |]+).*/\1/' | sort -u || true
+          }
+          failing=$(failing_from_report)
+          for round in 1 2; do
+            [ -n "$failing" ] || break
+            echo "Confirmation round $round for: $failing"
+            for bench in $failing; do
+              target_file=$(grep -lF "\"$bench\"" crates/bench/benches/*.rs | head -n 1 || true)
+              if [ -z "$target_file" ]; then
+                echo "::warning::No bench target in head for $bench; keeping current result."
+                continue
+              fi
+              target=$(basename "$target_file" .rs)
+              if [ "$round" = 1 ]; then first=head; second=base; else first=base; second=head; fi
+              for side in $first $second; do
+                if [ "$side" = base ] && [ ! -f "base-src/crates/bench/benches/$target.rs" ]; then
+                  continue
+                fi
+                echo "== round $round $side: $bench ($target)"
+                if run_side "$side" "$target" "$bench"; then
+                  refresh "$GITHUB_WORKSPACE/$side-target/criterion" "$GITHUB_WORKSPACE/$side-criterion" "$bench" \
+                    || echo "::warning::No fresh $side result for $bench; keeping current result."
+                else
+                  echo "::warning::$side confirmation run failed for $bench; keeping current result."
+                fi
+              done
+            done
+            cargo run -q -p kestrel-bench --bin bench-gate -- --base base-criterion --head head-criterion \
+              --budgets crates/bench/budgets.toml --markdown bench-report.md || true
+            failing=$(failing_from_report)
+            echo "Failing after confirmation round $round: ${failing:-none}"
+          done
+
+      - name: Bench gate (final, after confirmation)
+        if: steps.gate.outputs.exit == '1'
+        env:
+          OVERRIDE_REASON: ${{ steps.override.outputs.justification }}
+        run: |
+          set +e
+          args=(--base base-criterion --head head-criterion
+                --budgets crates/bench/budgets.toml
+                --markdown bench-report.md)
+          if [ -n "$OVERRIDE_REASON" ]; then
+            args+=(--allow-regression "$OVERRIDE_REASON")
+          fi
+          cargo run -q -p kestrel-bench --bin bench-gate -- "${args[@]}"
+          code=$?
+          if [ -f bench-report.md ]; then
+            echo "### Bench gate — final (after back-to-back confirmation)" >> "$GITHUB_STEP_SUMMARY"
+            cat bench-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"
+
+      - name: Upload bench report + raw criterion results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-gate-${{ github.run_id }}
+          path: |
+            bench-report.md
+            head-criterion/**/estimates.json
+            head-criterion/**/benchmark.json
+            base-criterion/**/estimates.json
+            base-criterion/**/benchmark.json
+          if-no-files-found: warn
