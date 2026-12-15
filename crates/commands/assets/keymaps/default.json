@@ -1,0 +1,31 @@
+{
+  "bindings": [
+    { "keys": "cmd-shift-p", "command": "workbench.showCommands" },
+    { "keys": "cmd-p", "command": "finder.show" },
+    { "keys": "cmd-f", "command": "editor.find", "when": "editor" },
+    { "keys": "cmd-g", "command": "editor.findNext", "when": "editor" },
+    { "keys": "cmd-shift-g", "command": "editor.findPrevious", "when": "editor" },
+    { "keys": "cmd-alt-f", "command": "editor.replace", "when": "editor" },
+    { "keys": "ctrl-g", "command": "editor.goToLine", "when": "editor" },
+    { "keys": "cmd-z", "command": "editor.undo", "when": "editor" },
+    { "keys": "cmd-shift-z", "command": "editor.redo", "when": "editor" },
+    { "keys": "cmd-s", "command": "editor.save", "when": "editor" },
+    { "keys": "cmd-alt-s", "command": "editor.saveAll", "when": "editor" },
+    { "keys": "cmd-n", "command": "file.new", "when": "editor" },
+    { "keys": "cmd-a", "command": "editor.selectAll", "when": "editor" },
+    { "keys": "cmd-alt-arrowdown", "command": "editor.addCursorBelow", "when": "editor" },
+    { "keys": "cmd-alt-arrowup", "command": "editor.addCursorAbove", "when": "editor" },
+    { "keys": "cmd-shift-l", "command": "editor.selectAllOccurrences", "when": "editor" },
+    { "keys": "alt-shift-f", "command": "editor.formatDocument", "when": "editor" },
+    { "keys": "cmd-/", "command": "editor.toggleLineComment", "when": "editor" },
+    { "keys": "cmd-r", "command": "tasks.run", "when": "editor" },
+    { "keys": "cmd-w", "command": "workbench.closeTab", "when": "editor" },
+    { "keys": "cmd-alt-]", "command": "workbench.nextTab", "when": "editor" },
+    { "keys": "cmd-alt-[", "command": "workbench.previousTab", "when": "editor" },
+    { "keys": "cmd-,", "command": "workbench.showSettings" },
+    { "keys": "alt-z", "command": "workbench.toggleWordWrap", "when": "editor" },
+    { "keys": "cmd-`", "command": "workbench.toggleTerminal" },
+    { "keys": "cmd-k cmd-s", "command": "editor.openKeybindings" },
+    { "keys": "cmd-k cmd-v", "command": "vim.toggleMode", "when": "editor" }
+  ]
+}

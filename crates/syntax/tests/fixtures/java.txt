@@ -1,0 +1,59 @@
+package aoc.day01;
+
+import java.util.List;
+import static java.lang.Math.max;
+
+/** Day one. */
+@SuppressWarnings("unchecked")
+public final class Day01 extends Base implements Solver, Runnable {
+    private static final int LIMIT = 42;
+    private String name = "day\n01";
+    private char grade = 'A';
+    private boolean done = false;
+    private double ratio = 1.5e3;
+    private long hex = 0xFFL;
+    private List<Integer> values;
+
+    public Day01(String name, List<Integer> values) {
+        this.name = name;
+        this.values = values;
+    }
+
+    public static int solve(long input) {
+        var total = 0;
+        for (int i = 0; i < input; i++) {
+            if (i % 2 == 0 && i != LIMIT) {
+                total += max(i, 3);
+            } else {
+                continue;
+            }
+        }
+        while (total > 100) {
+            total--;
+        }
+        try {
+            Thread.sleep(1);
+        } catch (InterruptedException e) {
+            throw new IllegalStateException("bad", e);
+        } finally {
+            total = (int) input;
+        }
+        switch (total) {
+            case 1 -> total = 2;
+            default -> { }
+        }
+        String[] parts = new String[] {"a", "b"};
+        Object nil = null;
+        boolean ok = total instanceof Integer || true;
+        return total;
+    }
+
+    @Override
+    public void run() {
+        String s = """
+                text
+                """;
+        int[] xs = new int[3];
+        xs[0] = solve(7L);
+    }
+}

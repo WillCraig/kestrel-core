@@ -15,9 +15,10 @@
 //!   under, so [`crate::workspace_configuration_response`] can resolve
 //!   them from `kestrel-settings`.
 //!
-//! [`ServerRegistry::builtin`] covers all seven launch languages
+//! [`ServerRegistry::builtin`] covers all launch languages
 //! (TypeScript including its `Tsx` variant, which `kestrel-syntax`
-//! models as a separate [`Language`]). Blood
+//! models as a separate [`Language`], plus Java for Gradle projects).
+//! Blood
 //! is the reserved TBD slot: its compiler is not public yet, so its
 //! definition is [`ServerAvailability::AwaitingUpstream`] and building a
 //! launch plan for it returns `None`.
@@ -383,8 +384,8 @@ fn nearest_with_marker(
     None
 }
 
-/// The registry of language-server definitions for all seven launch
-/// languages.
+/// The registry of language-server definitions for every launch
+/// language in [`Language::ALL`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerRegistry {
     definitions: Vec<ServerDefinition>,
@@ -393,8 +394,8 @@ pub struct ServerRegistry {
 impl ServerRegistry {
     /// The builtin registry: sourcekit-lsp (Swift), rust-analyzer
     /// (Rust), clangd (C and C++), basedpyright/pyright (Python),
-    /// typescript-language-server (TypeScript), and the Blood TBD slot
-    /// (awaiting upstream).
+    /// typescript-language-server (TypeScript), jdtls (Java, Gradle
+    /// projects), and the Blood TBD slot (awaiting upstream).
     pub fn builtin() -> Self {
         Self {
             definitions: vec![
@@ -494,6 +495,28 @@ impl ServerRegistry {
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
                     initialization_options_json: "",
                     configuration_section: "typescript",
+                    availability: ServerAvailability::Ready,
+                },
+                // Java via Eclipse JDT LS on the remote host. The
+                // `jdtls` launcher script is the conventional entry
+                // point; projects that manage the server differently
+                // override `lsp.command` in settings. Root markers are
+                // the Gradle build files (issue #103).
+                ServerDefinition {
+                    id: "jdtls",
+                    language: Language::Java,
+                    language_ids: &["java"],
+                    command_candidates: &["jdtls"],
+                    default_args: &[],
+                    root_markers: &[
+                        "build.gradle",
+                        "build.gradle.kts",
+                        "settings.gradle",
+                        "settings.gradle.kts",
+                        "gradlew",
+                    ],
+                    initialization_options_json: "",
+                    configuration_section: "java",
                     availability: ServerAvailability::Ready,
                 },
             ],
@@ -824,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_covers_all_seven_languages_once() {
+    fn builtin_covers_all_languages_once() {
         let registry = ServerRegistry::builtin();
         assert_eq!(registry.definitions().len(), Language::ALL.len());
         for language in Language::ALL {
@@ -855,7 +878,7 @@ mod tests {
     #[test]
     fn default_commands_and_args_per_language() {
         let registry = ServerRegistry::builtin();
-        let cases: [(Language, &str, &[&str]); 7] = [
+        let cases: [(Language, &str, &[&str]); 8] = [
             (Language::Swift, "sourcekit-lsp", &[]),
             (Language::Rust, "rust-analyzer", &[]),
             (Language::Cpp, "clangd", &[]),
@@ -867,6 +890,7 @@ mod tests {
                 &["--stdio"],
             ),
             (Language::Tsx, "typescript-language-server", &["--stdio"]),
+            (Language::Java, "jdtls", &[]),
         ];
         for (language, command, args) in cases {
             let definition = registry.for_language(language).unwrap();
@@ -944,6 +968,23 @@ mod tests {
                 .unwrap()
                 .language,
             Language::Tsx
+        );
+        // Java resolves by extension and by LSP language id (issue #103).
+        let java = registry.for_language(Language::Java).unwrap();
+        assert_eq!(
+            java.language_id_for_path(Path::new("Day01.java")),
+            Some("java")
+        );
+        assert_eq!(
+            registry.for_language_id("java").unwrap().language,
+            Language::Java
+        );
+        assert_eq!(
+            registry
+                .for_path(Path::new("src/main/java/aoc/day01/Day01.java"))
+                .unwrap()
+                .language,
+            Language::Java
         );
     }
 
@@ -1170,13 +1211,18 @@ mod tests {
     #[test]
     fn root_detection_per_language_markers() {
         let registry = ServerRegistry::builtin();
-        let cases: [(Language, &str, &str); 6] = [
+        let cases: [(Language, &str, &str); 7] = [
             (Language::Swift, "/pkg/Package.swift", "/pkg/Sources/App"),
             (Language::Rust, "/ws/Cargo.toml", "/ws/src/bin"),
             (Language::Cpp, "/build/CMakeLists.txt", "/build/src"),
             (Language::C, "/proj/Makefile", "/proj/src"),
             (Language::Python, "/app/pyproject.toml", "/app/app/mod"),
             (Language::TypeScript, "/web/tsconfig.json", "/web/src/ui"),
+            (
+                Language::Java,
+                "/aoc/build.gradle.kts",
+                "/aoc/src/main/java/aoc/day01",
+            ),
         ];
         for (language, marker, start) in cases {
             let definition = registry.for_language(language).unwrap();

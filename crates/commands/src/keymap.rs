@@ -73,6 +73,30 @@ pub const CTX_TERMINAL: &str = "terminal";
 pub const CTX_VIM_NORMAL: &str = "vim-normal";
 /// Conventional name for the context active in Vim insert mode.
 pub const CTX_VIM_INSERT: &str = "vim-insert";
+/// Conventional name for the context active in Vim characterwise
+/// visual mode.
+pub const CTX_VIM_VISUAL: &str = "vim-visual";
+/// Conventional name for the context active in Vim linewise visual
+/// mode.
+pub const CTX_VIM_VISUAL_LINE: &str = "vim-visual-line";
+/// Conventional name for the context active in Vim blockwise visual
+/// mode.
+pub const CTX_VIM_VISUAL_BLOCK: &str = "vim-visual-block";
+/// Conventional name for the context active in Vim replace mode.
+pub const CTX_VIM_REPLACE: &str = "vim-replace";
+
+/// The shipped default keymap, embedded from
+/// `assets/keymaps/default.json` so the bindings the tests exercise
+/// are byte-for-byte the bindings that ship. Mac conventions for
+/// iPad hardware keyboards; see [`Keymap::with_defaults`].
+pub const DEFAULT_KEYMAP_JSON: &str = include_str!("../assets/keymaps/default.json");
+
+/// The shipped Vim-layer keymap, embedded from
+/// `assets/keymaps/vim.json`: only the mode-exit keys (`escape`,
+/// `ctrl-[`) bound under the `vim-*` contexts — plain Vim keys
+/// (motions, operators, counts) belong to the `kestrel-vim` engine,
+/// not to keymap bindings (see [`Keymap::with_defaults_and_vim`]).
+pub const VIM_KEYMAP_JSON: &str = include_str!("../assets/keymaps/vim.json");
 
 /// How long a partially-typed chord stays pending before it expires.
 /// The deadline slides forward on every stroke.
@@ -807,34 +831,52 @@ impl Keymap {
         Self::default()
     }
 
-    /// A keymap with Kestrel's built-in default bindings (matching
-    /// [`CommandRegistry::with_defaults`]).
+    /// A keymap with Kestrel's built-in default bindings, loaded from
+    /// the embedded [`DEFAULT_KEYMAP_JSON`] (Mac conventions for iPad
+    /// hardware keyboards) so the shipped defaults and the tested
+    /// defaults cannot drift. Covers every built-in command in
+    /// [`CommandRegistry::with_defaults`] except `vim.toNormalMode`,
+    /// which the Vim layer binds (see [`Keymap::with_defaults_and_vim`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the embedded asset fails to load, which the
+    /// test suite pins impossible.
     pub fn with_defaults() -> Self {
-        fn seq(s: &str) -> KeySequence {
-            KeySequence::parse(s).expect("built-in sequence parses")
-        }
         let mut keymap = Self::new();
-        let defaults: Vec<Binding> = vec![
-            Binding::new(seq("cmd-shift-p"), "workbench.showCommands"),
-            Binding::new(seq("cmd-p"), "finder.show"),
-            Binding::new(seq("cmd-f"), "editor.find")
-                .when(CTX_EDITOR)
-                .expect("built-in predicate parses"),
-            Binding::new(seq("cmd-z"), "editor.undo")
-                .when(CTX_EDITOR)
-                .expect("built-in predicate parses"),
-            Binding::new(seq("cmd-shift-z"), "editor.redo")
-                .when(CTX_EDITOR)
-                .expect("built-in predicate parses"),
-            Binding::new(seq("cmd-s"), "editor.save")
-                .when(CTX_EDITOR)
-                .expect("built-in predicate parses"),
-            Binding::new(seq("cmd-k cmd-s"), "editor.openKeybindings"),
-            Binding::new(seq("cmd-`"), "workbench.toggleTerminal"),
-        ];
-        for binding in defaults {
-            keymap.insert_binding(binding);
-        }
+        let report = keymap
+            .load_json(DEFAULT_KEYMAP_JSON, Layer::Default)
+            .expect("embedded default keymap is valid");
+        debug_assert!(report.is_clean(), "default keymap must not conflict");
+        keymap
+    }
+
+    /// The default keymap plus the Vim layer ([`VIM_KEYMAP_JSON`]),
+    /// for shells with Vim mode enabled.
+    ///
+    /// Layering contract: the Vim layer adds only the mode-exit keys
+    /// (`escape`, `ctrl-[` → `vim.toNormalMode` under the `vim-*`
+    /// contexts). Plain Vim keys — motions, operators, counts — are
+    /// owned by the `kestrel-vim` engine, not by keymap bindings;
+    /// binding them here would freeze counts and operator-pending
+    /// sequences into fixed chords. Command chords (`cmd-p`,
+    /// `cmd-z`, the `cmd-k` family, …) stay bound in every mode
+    /// because the shell reports `editor` alongside the active
+    /// `vim-*` context. When the shell routes a keystroke through
+    /// this dispatcher and gets `vim.toNormalMode`, it either feeds
+    /// Escape to the Vim engine or switches modes itself — both
+    /// arrive at the same state.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an embedded asset fails to load, which the
+    /// test suite pins impossible.
+    pub fn with_defaults_and_vim() -> Self {
+        let mut keymap = Self::with_defaults();
+        let report = keymap
+            .load_json(VIM_KEYMAP_JSON, Layer::Default)
+            .expect("embedded Vim keymap is valid");
+        debug_assert!(report.is_clean(), "Vim layer must not conflict");
         keymap
     }
 
@@ -845,10 +887,6 @@ impl Keymap {
     /// duplicate of an existing binding is a no-op and reports nothing.
     pub fn bind(&mut self, binding: Binding) -> Vec<Conflict> {
         self.insert_binding_inner(binding).1
-    }
-
-    fn insert_binding(&mut self, binding: Binding) {
-        self.insert_binding_inner(binding);
     }
 
     fn insert_binding_inner(&mut self, mut binding: Binding) -> (bool, Vec<Conflict>) {

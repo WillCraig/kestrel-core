@@ -5,10 +5,9 @@
 //! [`highlight`] compiles highlight queries and produces viewport-limited
 //! [`HighlightSpan`]s tagged with the stable [`Scope`] enum that
 //! `kestrel-theme` styles; [`incremental`] keeps trees and highlight
-//! caches current per keystroke with version-tagged background reparses.
-//! Rust is wired up end to end today (issue #10);
-//! the remaining launch languages register the same way as their grammars
-//! land. [`fold`] (tree-sitter fold queries, issue #36), [`indent`]
+//! caches current per keystroke with version-tagged background reparses. The launch languages plus Java (issue #103)
+//! are wired up end to end; Blood registers once its compiler ships.
+//! [`fold`] (tree-sitter fold queries, issue #36), [`indent`]
 //! (newline auto-indent) and [`brackets`] (pair matching + rainbow
 //! depth) build on the same parse trees and source text.
 
@@ -50,6 +49,10 @@ pub enum Language {
     /// and the TSX grammar rejects `<T>` type assertions, so TSX is
     /// its own registry entry rather than a query variant.
     Tsx,
+    /// Java (`.java`), e.g. Will's Gradle-based Advent of Code repo
+    /// (issue #103). Appended after the launch languages so existing
+    /// `ALL` indices stay stable.
+    Java,
 }
 
 /// Whether a grammar is wired up.
@@ -65,7 +68,7 @@ pub enum GrammarStatus {
 }
 
 impl Language {
-    pub const ALL: [Language; 8] = [
+    pub const ALL: [Language; 9] = [
         Language::Swift,
         Language::Blood,
         Language::Rust,
@@ -74,6 +77,7 @@ impl Language {
         Language::Python,
         Language::TypeScript,
         Language::Tsx,
+        Language::Java,
     ];
 
     /// Detects a language from a file extension (case-insensitive).
@@ -88,6 +92,7 @@ impl Language {
             "py" | "pyi" => Language::Python,
             "ts" | "mts" | "cts" => Language::TypeScript,
             "tsx" => Language::Tsx,
+            "java" => Language::Java,
             _ => return None,
         })
     }
@@ -109,6 +114,7 @@ impl Language {
             Language::Python => "Python",
             Language::TypeScript => "TypeScript",
             Language::Tsx => "TSX",
+            Language::Java => "Java",
         }
     }
 
@@ -120,7 +126,8 @@ impl Language {
             | Language::Cpp
             | Language::Python
             | Language::TypeScript
-            | Language::Tsx => GrammarStatus::Ready,
+            | Language::Tsx
+            | Language::Java => GrammarStatus::Ready,
             Language::Blood => GrammarStatus::AwaitingUpstream,
         }
     }
@@ -141,13 +148,17 @@ mod tests {
             ("a.py", Language::Python),
             ("a.ts", Language::TypeScript),
             ("a.TSX", Language::Tsx),
+            ("Day01.java", Language::Java),
+            ("src/main/java/aoc/day01/Day01.JAVA", Language::Java),
         ];
         for (p, l) in cases {
             assert_eq!(Language::from_path(Path::new(p)), Some(l), "{p}");
         }
         assert_eq!(Language::from_path(Path::new("README")), None);
-        // Seven launch languages plus TSX as its own registry entry.
-        assert_eq!(Language::ALL.len(), 8);
+        assert_eq!(Language::from_extension("java"), Some(Language::Java));
+        assert_eq!(Language::Java.name(), "Java");
+        // Seven launch languages plus TSX and Java as their own entries.
+        assert_eq!(Language::ALL.len(), 9);
     }
 
     #[test]

@@ -70,9 +70,16 @@ unused-allowed-license = "allow"
 # `reason` field, so put the justification in a comment above the entry and
 # in the PR); the exact version pin keeps the exception from silently
 # widening when the crate releases a new version.
-exceptions = []
-
-# [[licenses.exceptions]]
+exceptions = [
+    # notify (the daemon's filesystem watcher, issue #49): CC0-1.0 is a
+    # public-domain dedication, strictly more permissive than the MIT
+    # terms this workspace otherwise requires -- no copyleft, no
+    # attribution or source-disclosure obligation can attach to it. The
+    # version is pinned so a future notify release is re-reviewed here
+    # rather than silently inheriting the exception. Its dependency
+    # notify-types is MIT OR Apache-2.0 and needs no exception.
+    { name = "notify", version = "=8.2.2", allow = ["CC0-1.0"] },
+]
 # name = "example-crate"
 # version = "=0.1.0"
 # allow = ["MPL-2.0"]
