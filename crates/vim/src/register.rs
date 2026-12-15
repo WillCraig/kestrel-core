@@ -241,6 +241,14 @@ impl Registers {
         self.clipboard = clipboard;
     }
 
+    /// Takes the clipboard backend out, leaving an in-memory one in
+    /// its place. The bridge moves the backend into a reseeded
+    /// state so an installed shell-pasteboard bridge survives an
+    /// external-edit reseed (#350).
+    pub fn take_clipboard(&mut self) -> Box<dyn Clipboard> {
+        std::mem::replace(&mut self.clipboard, Box::new(InMemoryClipboard::new()))
+    }
+
     /// Sets `clipboard=unnamedplus`: the unnamed register mirrors the
     /// system clipboard in both directions.
     pub fn set_unnamedplus(&mut self, on: bool) {

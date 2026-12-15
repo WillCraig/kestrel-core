@@ -360,6 +360,22 @@ typedef struct KestrelHighlightSpan {
 } KestrelHighlightSpan;
 
 /**
+ * Clipboard read callback: return non-zero and fill `out` with a
+ * core-owned string (`kestrel_string_clone`) to supply the current
+ * pasteboard text (kind is always charwise on read), or 0 for
+ * "empty/unavailable".
+ */
+typedef int32_t (*KestrelVimClipboardGetCallback)(void*, struct KestrelString*);
+
+/**
+ * Clipboard write callback: receives the register text as a
+ * NUL-terminated string (text containing interior NULs is skipped,
+ * never truncated) plus its kind code (0 charwise, 1 linewise,
+ * 2 blockwise) and block width in chars (0 unless blockwise).
+ */
+typedef void (*KestrelVimClipboardSetCallback)(void*, const char*, int32_t, size_t);
+
+/**
  * Supplies HTTPS credentials. Called on the fetch/pull/push thread
  * when the remote asks for authentication: return non-zero and fill
  * `username_out` / `password_out` with core-owned strings (allocate
@@ -431,22 +447,6 @@ typedef void (*KestrelRemoteEventCallback)(void*, const uint8_t*, size_t);
 typedef void (*KestrelTaskEventCallback)(void*, const uint8_t*, size_t);
 
 /**
- * Clipboard read callback: return non-zero and fill `out` with a
- * core-owned string (`kestrel_string_clone`) to supply the current
- * pasteboard text (kind is always charwise on read), or 0 for
- * "empty/unavailable".
- */
-typedef int32_t (*KestrelVimClipboardGetCallback)(void*, struct KestrelString*);
-
-/**
- * Clipboard write callback: receives the register text as a
- * NUL-terminated string (text containing interior NULs is skipped,
- * never truncated) plus its kind code (0 charwise, 1 linewise,
- * 2 blockwise) and block width in chars (0 unless blockwise).
- */
-typedef void (*KestrelVimClipboardSetCallback)(void*, const char*, int32_t, size_t);
-
-/**
  * Returns the core version as a static NUL-terminated string.
  *
  * The pointer is owned by the core, must not be freed, and stays valid for
@@ -488,6 +488,31 @@ enum KestrelStatus kestrel_buffer_free(struct KestrelBuffer *buf);
 enum KestrelStatus kestrel_buffer_insert(struct KestrelBuffer *buf,
                                          size_t char_idx,
                                          const char *text);
+
+/**
+ * Inserts the `len` UTF-8 bytes at `data` at `char_idx` (issue
+ * #347): the length-prefixed counterpart of
+ * [`kestrel_buffer_insert`], for text that may contain interior
+ * NULs (a C string would truncate at the first one).
+ *
+ * Returns [`KestrelStatus::Ok`] on success;
+ * [`KestrelStatus::NullHandle`] for a null `buf`;
+ * [`KestrelStatus::InvalidArgument`] for a null `data` with
+ * non-zero `len` (null with `len == 0` inserts nothing);
+ * [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes;
+ * [`KestrelStatus::OutOfRange`] for `char_idx` past the end; and
+ * [`KestrelStatus::Panic`] if core code panicked. On any error the
+ * buffer is unchanged.
+ *
+ * # Safety
+ * `buf` must be a live handle from `kestrel_buffer_new` (or null,
+ * reported), and `data` must point at `len` readable bytes (or be
+ * null with `len == 0`).
+ */
+enum KestrelStatus kestrel_buffer_insert_bytes(struct KestrelBuffer *buf,
+                                               size_t char_idx,
+                                               const uint8_t *data,
+                                               size_t len);
 
 /**
  * Number of chars (Unicode scalar values) in the buffer, or 0 for a null
@@ -601,6 +626,42 @@ enum KestrelStatus kestrel_editor_handle_command(struct KestrelEditor *ed,
  * NUL-terminated string (or null, likewise reported).
  */
 enum KestrelStatus kestrel_editor_insert_text(struct KestrelEditor *ed, const char *text);
+
+/**
+ * Replaces every selection with the `len` UTF-8 bytes at `data`
+ * (issue #347): the length-prefixed counterpart of
+ * [`kestrel_editor_insert_text`], for text that may contain
+ * interior NULs (a C string would truncate at the first one).
+ * Queueing and composition rules match `kestrel_editor_insert_text`.
+ * A null `data` with non-zero `len` reports
+ * [`KestrelStatus::InvalidArgument`]; null with `len == 0` inserts
+ * the empty text. Invalid UTF-8 reports
+ * [`KestrelStatus::InvalidUtf8`]; on any error the editor is
+ * untouched.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`).
+ */
+enum KestrelStatus kestrel_editor_insert_text_bytes(struct KestrelEditor *ed,
+                                                    const uint8_t *data,
+                                                    size_t len);
+
+/**
+ * Pastes the `len` UTF-8 bytes at `data` (issue #347): the
+ * length-prefixed counterpart of the `Paste` command, for
+ * clipboard text that may contain interior NULs. Semantics match
+ * `Paste` through [`kestrel_editor_handle_command`] (line
+ * distribution across matching multi-cursors, own undo step);
+ * error rules match [`kestrel_editor_insert_text_bytes`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`).
+ */
+enum KestrelStatus kestrel_editor_paste_bytes(struct KestrelEditor *ed,
+                                              const uint8_t *data,
+                                              size_t len);
 
 /**
  * Sets or replaces IME marked (composing) text, mirroring
@@ -983,6 +1044,66 @@ enum KestrelStatus kestrel_editor_vim_load_ideavimrc(struct KestrelEditor *ed,
 enum KestrelStatus kestrel_editor_vim_effects(struct KestrelEditor *ed, struct KestrelString *out);
 
 /**
+ * Writes the Vim status JSON for the status line — the same shape
+ * as [`crate::vim::kestrel_vim_status`] (mode, cursor, modified,
+ * pending operator/count, search input + incsearch preview, ex
+ * input, visual selections, pending mapping, show-mode/cmd,
+ * sneak/wrap/clock fields, which-key delay, and the additive
+ * `options` object with number/relativenumber/wrap/scrolloff/
+ * sidescrolloff/timeout/timeoutlen/which_key). Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
+ * or `out` is null (#349).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must
+ * be writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_status(struct KestrelEditor *ed, struct KestrelString *out);
+
+/**
+ * Writes which-key hints for the currently buffered mapping
+ * prefix (leader-level hints when nothing is buffered) as a JSON
+ * array — the same shape as
+ * [`crate::vim::kestrel_vim_which_key_hints`]: `[{"name",
+ * "keys_display", "description", "hidden": bool, "is_group":
+ * bool, "next_key": string}]`. Empty when `which-key` is off or
+ * no config declared hints. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
+ * or `out` is null (#349).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must
+ * be writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_which_key_hints(struct KestrelEditor *ed,
+                                                      struct KestrelString *out);
+
+/**
+ * Installs pasteboard callbacks for `clipboard=unnamedplus`
+ * routing on the editor's Vim engine (null callbacks restore
+ * the engine's in-memory clipboard). Same callback contracts
+ * as [`crate::vim::kestrel_vim_set_clipboard_callbacks`]:
+ * user-data pointers must stay valid while Vim mode is
+ * enabled on this editor (disabling Vim drops the bridge and
+ * its callbacks), callbacks run on the feeding thread, and
+ * without `unnamedplus` in force they are dormant. The
+ * installed backend survives bridge reseeds from external
+ * edits (#350). Reports [`KestrelStatus::InvalidArgument`]
+ * when Vim mode is disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported); callbacks
+ * must be valid C callbacks (or null) honouring the
+ * [`crate::vim::KestrelVimClipboardGetCallback`] /
+ * [`crate::vim::KestrelVimClipboardSetCallback`] contracts.
+ */
+enum KestrelStatus kestrel_editor_vim_set_clipboard_callbacks(struct KestrelEditor *ed,
+                                                              KestrelVimClipboardGetCallback get,
+                                                              void *get_user_data,
+                                                              KestrelVimClipboardSetCallback set,
+                                                              void *set_user_data);
+
+/**
  * Like [`kestrel_editor_vim_feed`], but sets the Vim engine clock
  * to `at_ms` (the shell's monotonic input timestamp) first, so
  * mapping timeouts (`timeoutlen`) apply (#307). Pair with
@@ -1017,6 +1138,58 @@ enum KestrelStatus kestrel_editor_vim_poll_at(struct KestrelEditor *ed, uint64_t
  * be a valid NUL-terminated string (or null, reported).
  */
 enum KestrelStatus kestrel_editor_vim_set_filename(struct KestrelEditor *ed, const char *name);
+
+/**
+ * Sets the full-page line count for `<C-f>`/`<C-b>` (half-page
+ * `<C-d>`/`<C-u>` use half of it), from the shell's viewport
+ * height. The engine clamps to at least 2. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ * Call after enabling Vim (and after any ideavimrc load); the
+ * value survives bridge reseeds (#348).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_page_lines(struct KestrelEditor *ed, size_t lines);
+
+/**
+ * Sets the soft-wrap width in columns used by `gj`/`gk` (and the
+ * shipped `<expr>` `j`/`k` mappings when `wrap` is on), from the
+ * shell's viewport width. 0 (the default) means lines are not
+ * wrapped. Reports [`KestrelStatus::InvalidArgument`] when Vim
+ * mode is disabled (#348).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_wrap_width(struct KestrelEditor *ed, size_t columns);
+
+/**
+ * Sets the `>`/`<` shift width in columns (the engine clamps to
+ * 1..=1024), e.g. from the editor's indent settings. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ * Note `load_ideavimrc` re-syncs shiftwidth from its `shiftwidth`
+ * option (default 8), so call this after loading a config (#348).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_shiftwidth(struct KestrelEditor *ed, size_t columns);
+
+/**
+ * Sets the commentstring used by commentary `gcc`/`gc{motion}`/
+ * Visual `gc`, e.g. `"// %s"` or `"/* %s */"`. An explicit value
+ * wins over the filename-derived one from
+ * [`kestrel_editor_vim_set_filename`]. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled;
+ * null `value` reports [`KestrelStatus::NullString`] (#348).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `value`
+ * must be a valid NUL-terminated string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_commentstring(struct KestrelEditor *ed,
+                                                        const char *value);
 
 /**
  * Opens the repository at `path` (a worktree root or `.git`
@@ -1817,8 +1990,10 @@ enum KestrelStatus kestrel_remote_status(const struct KestrelRemoteWorkspace *ws
  * args, root_path|null, initialization_options, configuration,
  * language_ids}`, or JSON `null` when no server serves the path's
  * extension. `root` (nullable) overrides root detection; null
- * uses the file's parent directory (see the module docs for why no
- * marker probe is possible here). Pure defaults: no settings
+ * probes the local filesystem from the file's directory when
+ * `path` is absolute (strong `settings.gradle` markers first,
+ * issue #361), falling back to the file's parent directory when
+ * no marker is found. Pure defaults: no settings
  * layer is consulted. `language` is the engine's
  * `Language::name` spelling (e.g. `Rust`, `C++`, `Swift`).
  *

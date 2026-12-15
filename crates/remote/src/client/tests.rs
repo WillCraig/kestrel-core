@@ -552,6 +552,54 @@ async fn ensure_daemon_uploads_missing_binary_then_handshakes() {
 }
 
 #[tokio::test]
+async fn oversize_request_errors_and_channel_stays_usable() {
+    // Regression (#321): DaemonChannel::send framed requests with the
+    // panicking encode(), so a >16 MiB FsWrite killed the client
+    // process (“protocol message exceeds MAX_FRAME…”, exit 101). The
+    // send must fail with the typed Error::Encode(TooLarge) — the
+    // daemon side already enforces the same bound via try_encode —
+    // and the channel must stay usable for the next request. (The
+    // framing half is unit-tested in channel.rs; this pins it at the
+    // framed-channel level against the fake SSH server.)
+    let (addr, _state, host_pub) = start_fake_server(test_state()).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+    let binaries = [linux_binary()];
+    let mut daemon = ensure_daemon(&conn, &binaries, &BootstrapConfig::default())
+        .await
+        .unwrap();
+
+    let big = Request::FsWrite {
+        id: 90,
+        path: "big.txt".to_string(),
+        data: "x".repeat(17 << 20),
+        atomic: false,
+    };
+    match daemon.channel.send(&big).await {
+        Err(Error::Encode(kestrel_remote_proto::EncodeError::TooLarge(_))) => {}
+        other => panic!("expected Encode(TooLarge) from send, got {other:?}"),
+    }
+    match daemon.channel.call(&big).await {
+        Err(Error::Encode(kestrel_remote_proto::EncodeError::TooLarge(_))) => {}
+        other => panic!("expected Encode(TooLarge) from call, got {other:?}"),
+    }
+
+    // The oversize failures never reached the wire, so the same
+    // channel still completes a valid round-trip.
+    let (protocol, version, _caps) = daemon.channel.hello(91, Default::default()).await.unwrap();
+    assert_eq!(protocol, PROTOCOL_VERSION);
+    assert_eq!(version, "0.2.0");
+
+    daemon.channel.close().await;
+    conn.disconnect().await;
+}
+
+#[tokio::test]
 async fn ensure_daemon_passes_roots_to_daemon_start_command() {
     let (addr, state, host_pub) = start_fake_server(test_state()).await;
     let conn = SshConnection::connect(&config_for(

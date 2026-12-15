@@ -61,10 +61,13 @@
 //! a daemon-side file path it returns the builtin registry's launch
 //! plan (server, command, args, root, `initializationOptions`,
 //! `workspace/configuration` document, language ids) as JSON, or
-//! JSON null for unknown extensions. Root detection needs a
-//! filesystem probe on the daemon host, which this process cannot
-//! do for remote paths — pass the workspace `root` explicitly, or
-//! null to use the file's parent directory.
+//! JSON null for unknown extensions. Pass the workspace `root`
+//! explicitly to override root detection; with a null root and an
+//! absolute `path`, the launch-plan helpers probe the local
+//! filesystem from the file's directory (strong markers such as
+//! Gradle's `settings.gradle` first — issue #361), falling back to
+//! the file's parent directory when no marker is found, which is
+//! also what daemon-side paths (absent locally) always get.
 //! [`kestrel_lsp_launch_plan_with_settings`] is the settings-aware
 //! sibling: it additionally honors `languages.<language>.lsp`
 //! (enabled flag, configured command/args) from a settings document.
@@ -1334,7 +1337,8 @@ fn launch_plan_value(plan: &LaunchPlan) -> Value {
 /// Shared launch-plan computation behind [`kestrel_lsp_launch_plan`],
 /// [`kestrel_lsp_launch_plan_with_settings`] and
 /// [`kestrel_lsp_launch_plan_with_probe`]: registry lookup by
-/// path, `root` override or the file's parent directory, the
+/// path, `root` override or a null-root probe (local filesystem
+/// for absolute paths, parent directory otherwise — issue #361), the
 /// per-language effective settings when `settings` is given
 /// (enabled flag, configured command/args), and — when
 /// `probe_output` is given — the availability constraint parsed
@@ -1354,10 +1358,24 @@ fn launch_plan_json_value(
     };
     let root_path = match root {
         Some(root) => root.to_string(),
-        None => path_ref
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        // Null root (issue #361): for an absolute path, probe the
+        // local filesystem with the definition's own root walk
+        // (strong markers such as Gradle's `settings.gradle` first,
+        // then weak markers / `.git`). When nothing is found —
+        // daemon-side paths do not exist locally, so every probe
+        // misses — the walk falls back to the parent directory,
+        // which is exactly the previous null-root behaviour.
+        // Relative paths keep the parent behaviour: their ancestor
+        // chain ends at the empty path, so probing could only ever
+        // manufacture a CWD-relative root.
+        None => match path_ref.parent() {
+            Some(parent) if path_ref.is_absolute() => definition
+                .detect_root(parent, &|p: &Path| p.exists())
+                .to_string_lossy()
+                .into_owned(),
+            Some(parent) => parent.to_string_lossy().into_owned(),
+            None => String::new(),
+        },
     };
     let root_ref = Path::new(&root_path);
     let effective = settings.map(|s| s.for_language(definition.language.name()));
@@ -1457,8 +1475,10 @@ fn write_launch_plan(
 /// args, root_path|null, initialization_options, configuration,
 /// language_ids}`, or JSON `null` when no server serves the path's
 /// extension. `root` (nullable) overrides root detection; null
-/// uses the file's parent directory (see the module docs for why no
-/// marker probe is possible here). Pure defaults: no settings
+/// probes the local filesystem from the file's directory when
+/// `path` is absolute (strong `settings.gradle` markers first,
+/// issue #361), falling back to the file's parent directory when
+/// no marker is found. Pure defaults: no settings
 /// layer is consulted. `language` is the engine's
 /// `Language::name` spelling (e.g. `Rust`, `C++`, `Swift`).
 ///
@@ -2583,6 +2603,89 @@ mod tests {
         );
         assert_eq!(out.len, 0);
         free(&out);
+    }
+
+    #[test]
+    fn lsp_launch_plan_null_root_probes_local_strong_root() {
+        // Issue #361: a local Gradle layout — `settings.gradle` at
+        // the project root, the file buried under `src/main/java`,
+        // a nearer subproject `build.gradle.kts` — must resolve to
+        // the strong-marker root (with jdtls `-data` storage under
+        // it), not the file's parent directory.
+        let root = temp_root("lsp-null-root-java");
+        let root_str = root.to_string_lossy().into_owned();
+        std::fs::write(root.join("settings.gradle"), "").unwrap();
+        let sub = root.join("sub");
+        let java_dir = sub.join("src/main/java/aoc/day01");
+        std::fs::create_dir_all(&java_dir).unwrap();
+        std::fs::write(sub.join("build.gradle.kts"), "").unwrap();
+        let java_file = java_dir.join("Day01.java");
+        std::fs::write(&java_file, "").unwrap();
+        let java_str = java_file.to_string_lossy().into_owned();
+
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_lsp_launch_plan(c(&java_str).as_ptr(), std::ptr::null(), &mut out) },
+            KestrelStatus::Ok
+        );
+        let plan = read_json(&out);
+        free(&out);
+        assert_eq!(plan["server_id"], "jdtls");
+        assert_eq!(plan["root_path"], root_str);
+        let args = plan["args"].as_array().unwrap();
+        assert!(
+            args.iter()
+                .any(|a| a == &json!(format!("{root_str}/.gradle/jdtls-workspace"))),
+            "expected jdtls -data under the settings root, got {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Weak markers resolve through the same probe (a Rust
+        // `Cargo.toml` ancestor).
+        let rust_root = temp_root("lsp-null-root-rust");
+        let rust_root_str = rust_root.to_string_lossy().into_owned();
+        std::fs::write(rust_root.join("Cargo.toml"), "").unwrap();
+        let src = rust_root.join("crates/app/src");
+        std::fs::create_dir_all(&src).unwrap();
+        let main_rs = src.join("main.rs");
+        std::fs::write(&main_rs, "").unwrap();
+        let main_str = main_rs.to_string_lossy().into_owned();
+
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_lsp_launch_plan(c(&main_str).as_ptr(), std::ptr::null(), &mut out) },
+            KestrelStatus::Ok
+        );
+        let plan = read_json(&out);
+        free(&out);
+        assert_eq!(plan["server_id"], "rust-analyzer");
+        assert_eq!(plan["root_path"], rust_root_str);
+        let _ = std::fs::remove_dir_all(&rust_root);
+    }
+
+    #[test]
+    fn lsp_launch_plan_null_root_missing_local_path_keeps_parent() {
+        // Issue #361 fallback: a path that does not exist locally
+        // (the daemon-side case) finds no marker, so the root stays
+        // the file's parent directory — the previous behaviour.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan(
+                    c("/definitely/no/kestrel-361/src/main/java/Day01.java").as_ptr(),
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let plan = read_json(&out);
+        free(&out);
+        assert_eq!(plan["server_id"], "jdtls");
+        assert_eq!(
+            plan["root_path"],
+            "/definitely/no/kestrel-361/src/main/java"
+        );
     }
 
     #[test]

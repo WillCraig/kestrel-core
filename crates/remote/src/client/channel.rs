@@ -238,7 +238,9 @@ impl DaemonChannel {
     /// [`Error::Closed`] if the daemon closes the channel first
     /// (or [`Error::RemoteCommand`] carrying its exit status and
     /// stderr when it reported either),
-    /// [`Error::Protocol`] on a malformed frame.
+    /// [`Error::Protocol`] on a malformed frame,
+    /// [`Error::Encode`] if the request cannot be framed (its
+    /// encoding exceeds the protocol frame limit).
     pub async fn call(&mut self, req: &Request) -> Result<Response> {
         self.send(req).await?;
         match self.recv().await? {
