@@ -688,13 +688,21 @@ fn operators_51_live() {
     );
     let unexpected: Vec<&String> = failures
         .iter()
-        .filter(|f| !KNOWN_ENGINE_GAPS.iter().any(|id| f.starts_with(&format!("{id}:"))))
+        .filter(|f| {
+            !KNOWN_ENGINE_GAPS
+                .iter()
+                .any(|id| f.starts_with(&format!("{id}:")))
+        })
         .collect();
     assert!(
         unexpected.is_empty(),
         "#51 replay mismatches ({}):\n{}",
         unexpected.len(),
-        unexpected.iter().map(|f| f.as_str()).collect::<Vec<_>>().join("\n")
+        unexpected
+            .iter()
+            .map(|f| f.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     let fixed: Vec<&&str> = KNOWN_ENGINE_GAPS
         .iter()

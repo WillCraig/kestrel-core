@@ -461,21 +461,6 @@ fn word_range(
     Some((start, end))
 }
 
-fn is_word_start_at(chars: &[char], pos: usize, big: bool) -> bool {
-    if pos >= chars.len() {
-        return false;
-    }
-    let cls = class_of(chars[pos], big);
-    if cls == CharClass::Blank {
-        return false;
-    }
-    if pos == 0 {
-        return true;
-    }
-    let prev = class_of(chars[pos - 1], big);
-    prev == CharClass::Blank || (!big && prev != cls)
-}
-
 fn quote_range(
     chars: &[char],
     cursor: usize,
