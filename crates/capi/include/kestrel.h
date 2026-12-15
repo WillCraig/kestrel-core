@@ -1990,8 +1990,10 @@ enum KestrelStatus kestrel_remote_status(const struct KestrelRemoteWorkspace *ws
  * args, root_path|null, initialization_options, configuration,
  * language_ids}`, or JSON `null` when no server serves the path's
  * extension. `root` (nullable) overrides root detection; null
- * uses the file's parent directory (see the module docs for why no
- * marker probe is possible here). Pure defaults: no settings
+ * probes the local filesystem from the file's directory when
+ * `path` is absolute (strong `settings.gradle` markers first,
+ * issue #361), falling back to the file's parent directory when
+ * no marker is found. Pure defaults: no settings
  * layer is consulted. `language` is the engine's
  * `Language::name` spelling (e.g. `Rust`, `C++`, `Swift`).
  *
