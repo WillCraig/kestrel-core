@@ -971,6 +971,19 @@ fn commands_benches(c: &mut Criterion) {
     c.bench_function("commands/parse_sequence", |b| {
         b.iter(|| black_box(KeySequence::parse(black_box("cmd-k cmd-s"))))
     });
+
+    // Palette query over the shipped registry (issue #53): one
+    // keystroke of palette typing re-ranks ~28 commands × 4 fields.
+    use kestrel_commands::{CommandId, CommandPalette, CommandRegistry, PaletteConfig};
+    let registry = CommandRegistry::with_defaults();
+    let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+    palette.record_use_at(&CommandId::new("tasks.run"), 1_000_000);
+    palette.record_use_at(&CommandId::new("workbench.toggleTerminal"), 1_000_500);
+    c.bench_function("commands/palette_query", |b| {
+        b.iter(|| {
+            black_box(palette.query_at(black_box("toggle"), black_box(10), black_box(1_000_000)))
+        })
+    });
 }
 
 fn capi_benches(c: &mut Criterion) {

@@ -212,6 +212,37 @@ file leaves the old settings in place, reporting the effective keys that changed
 `Settings::json_schema()` emits the JSON Schema editors use to complete a
 settings file.
 
+### Command palette and default keymaps (`kestrel-commands`)
+
+The shipped keymaps are data, not code: `assets/keymaps/default.json` (Mac
+conventions for iPad hardware keyboards) and `assets/keymaps/vim.json` are
+embedded with `include_str!` and loaded by `Keymap::with_defaults` /
+`with_defaults_and_vim`, so the bindings the tests exercise are byte-for-byte
+the bindings that ship. The default keymap covers every built-in command in
+`CommandRegistry::with_defaults` with no conflicts (pinned by
+`crates/commands/tests/default_keymaps.rs`); user keymaps layer on top via
+the existing `Layer::User` / negative-entry machinery. Raw text input
+(typing, cut/copy/paste) intentionally has no keymap command — UIKit and the
+Vim engine own those keys.
+
+The Vim layer binds only the mode-exit keys (`escape`, `ctrl-[` →
+`vim.toNormalMode`) under the `vim-*` contexts (`vim-normal`,
+`vim-insert`, `vim-visual`, `vim-visual-line`, `vim-visual-block`,
+`vim-replace`). Plain Vim keys stay with the `kestrel-vim` engine because
+counts and operator-pending sequences cannot be expressed as fixed chords.
+Command chords remain live in every mode because the shell reports `editor`
+alongside the active `vim-*` context; `vim.toggleMode` (`cmd-k cmd-v`) is
+bound in the default layer so Vim can be switched on and off the same way.
+
+`CommandPalette` ranks by `fuzzy_score + boost`: the shared `kestrel-search`
+matcher over title/id/category/description (smart-case, with highlight
+indices into the winning field), plus a recency bonus decaying with last-use
+age and a capped per-use frequency bonus. Usage history round-trips through
+serde `UsageRecord`s for persistence across launches.
+`discoverability_entries` exports every registered command's effective
+binding (category/title sorted, Mac glyphs via `display_sequence`) for the
+shell's Cmd-hold overlay.
+
 ### Text layout contract (`kestrel-text::layout`)
 
 - `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.

@@ -1255,6 +1255,7 @@ dependencies = [
 name = "kestrel-commands"
 version = "0.1.0"
 dependencies = [
+ "kestrel-search",
  "proptest",
  "serde",
  "serde_json",
