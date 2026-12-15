@@ -723,6 +723,68 @@ enum KestrelStatus kestrel_editor_selection_utf16(const struct KestrelEditor *ed
 enum KestrelStatus kestrel_editor_text(const struct KestrelEditor *ed, struct KestrelString *out);
 
 /**
+ * Opens an editor over raw file `bytes` (issue #342), decoding
+ * through `Buffer::load`: a BOM is stripped from the text and
+ * remembered, UTF-16 LE/BE (BOM or heuristic) is detected, line
+ * endings are preserved verbatim and classified, and invalid bytes
+ * become U+FFFD — content is never an error. `len == 0` (including
+ * a null `data`) opens an empty document. Returns null for a null
+ * `data` with non-zero `len`, or on panic. Free with
+ * [`kestrel_editor_close`].
+ *
+ * Prefer this over [`kestrel_editor_open`] for file contents: the
+ * C-string open truncates at the first interior NUL and folds a BOM
+ * into the editable text.
+ *
+ * # Safety
+ * `data` must point at `len` readable bytes, or be null with
+ * `len == 0`.
+ */
+struct KestrelEditor *kestrel_editor_open_bytes(const uint8_t *data, size_t len);
+
+/**
+ * Writes the editor's contents as encoded file bytes to `out`
+ * (issue #342, the save/save-as path): the encoding and BOM the
+ * buffer was loaded (or last reseeded) with, and line endings
+ * verbatim. Same ownership and error rules as
+ * [`kestrel_editor_text`]: on entry `*out` is zeroed; on success the
+ * caller owns the bytes and frees them once with
+ * [`kestrel_string_free`]. The bytes are binary (UTF-16 included),
+ * not valid UTF-8 in general.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_save_bytes(const struct KestrelEditor *ed,
+                                             struct KestrelString *out);
+
+/**
+ * Reseeds the editor from raw file `bytes` after the file changed
+ * on disk while open (issue #342; external edit, formatter,
+ * `git checkout`). Decoding matches [`kestrel_editor_open_bytes`].
+ * Selections carry over clamped into the new text, any IME
+ * composition ends, undo history resets, and a
+ * [`KestrelEventKind::BufferChanged`] event is queued iff the text
+ * changed (an encoding-only change with identical text still swaps
+ * the load metadata, so a later save uses the new encoding, but
+ * queues nothing). The indent language and Vim enablement survive;
+ * an enabled Vim bridge reseeds its snapshot on its next feed.
+ *
+ * Reports [`KestrelStatus::InvalidArgument`] for a null `data` with
+ * non-zero `len` (editor unchanged), [`KestrelStatus::NullHandle`]
+ * for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`, which
+ * reseeds to an empty document).
+ */
+enum KestrelStatus kestrel_editor_replace_bytes(struct KestrelEditor *ed,
+                                                const uint8_t *data,
+                                                size_t len);
+
+/**
  * Total UTF-16 code units in the document (`UITextInput` document
  * length), or 0 for a null handle / on panic.
  *
@@ -790,6 +852,41 @@ enum KestrelStatus kestrel_editor_vim_feed(struct KestrelEditor *ed, const char 
  * writable for one `i32` (or null, reported).
  */
 enum KestrelStatus kestrel_editor_vim_mode(const struct KestrelEditor *ed, int32_t *out);
+
+/**
+ * Sets the language whose auto-indent [`KestrelCommand::InsertNewline`]
+ * follows (issue #343): newline then indents one level after an
+ * opener-ended line and dedents before a closer, using the
+ * language's default indent unit (see
+ * `kestrel_syntax::indent::IndentOptions::for_language`).
+ *
+ * `language_code` is a stable ABI discriminant: `-1` clears the
+ * language (plain copy-the-line's-indent behaviour, the default);
+ * otherwise `0` Swift, `1` Blood, `2` Rust, `3` C++, `4` C,
+ * `5` Python, `6` TypeScript, `7` TSX, `8` Java. Any other code
+ * reports [`KestrelStatus::InvalidArgument`] and changes nothing.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_indent_language(struct KestrelEditor *ed,
+                                                      int32_t language_code);
+
+/**
+ * Like [`kestrel_editor_set_indent_language`], with explicit indent
+ * units from the shell's tab settings: `use_tabs != 0` indents with
+ * one tab per level, `use_tabs == 0` uses the language default.
+ * `language_code == -1` clears the language (`use_tabs` ignored);
+ * unknown codes report [`KestrelStatus::InvalidArgument`] and change
+ * nothing. When the file's own indent style disagrees with the unit,
+ * the file's style wins for the added/removed level (issue #344).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_indent_options(struct KestrelEditor *ed,
+                                                     int32_t language_code,
+                                                     int32_t use_tabs);
 
 /**
  * Installs syntax highlighting for the editor's document (issue
