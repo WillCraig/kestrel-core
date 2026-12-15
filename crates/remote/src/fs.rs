@@ -3087,10 +3087,23 @@ mod tests {
             root.0.join("link.txt")
         );
 
-        // The client refuses the read as well, and the decoy
-        // sibling is never served or touched.
+        // The client refuses read and write through the link as
+        // well, and the decoy sibling is never served or touched.
         let remote_fs = remote(&root);
-        assert!(block_on(remote_fs.read(Path::new("link.txt/../secret.txt"))).is_err());
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("link.txt/../secret.txt")))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            block_on(remote_fs.write_atomic(Path::new("link.txt/../evil.txt"), b"pwned"))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.0.join("evil.txt").exists());
+        assert!(!root.0.join("sub/evil.txt").exists());
         assert_eq!(
             std::fs::read(root.0.join("secret.txt")).unwrap(),
             b"ROOT-SECRET"
