@@ -17,6 +17,19 @@
 //! trivially correct; finer-grained damage is a future optimisation
 //! that does not change this module's inputs.
 //!
+//! Glyph encoding is clipped to the viewport text width plus one
+//! column of margin (issue #409): a visible row can be a 38 KiB line
+//! in a 900 pt viewport that shows ~120 columns, and encoding every
+//! glyph of every visible line produced a ~27 MB blob at 20–40 ms a
+//! frame. Shaping still lays out the full line through the cache
+//! (caret/selection x must stay exact), but only glyphs starting
+//! before the clip edge are encoded, and selection rectangles are
+//! clipped to the text width. The core frame API has no horizontal
+//! scroll offset yet, so anything past the clip edge is invisible by
+//! construction; if horizontal scrolling lands it should arrive as
+//! an explicit [`Viewport`] field, not a return to full-line
+//! encoding.
+//!
 //! Highlights ([`HighlightSpan`]) are consumed opportunistically:
 //! [`Editor::set_highlights`](crate::view::Editor::set_highlights)
 //! installs spans computed elsewhere (syntax highlighting on a
@@ -71,7 +84,9 @@ pub struct Viewport {
     pub first_row: usize,
     /// Number of visible rows to produce.
     pub row_count: usize,
-    /// Viewport width in points, gutter included.
+    /// Viewport width in points, gutter included. Glyphs starting at
+    /// or past the text width plus one column of margin are not
+    /// encoded (issue #409); there is no horizontal scroll offset.
     pub width_points: f32,
 }
 
@@ -283,6 +298,19 @@ impl VisibleRow {
             .as_ref()
             .is_none_or(|s| s.byte_range.start == 0)
     }
+}
+
+/// Paint geometry for one row's text runs: where the row sits in
+/// the frame and where glyph encoding clips (#409).
+#[derive(Debug, Clone, Copy)]
+struct TextPaint {
+    /// Gutter width in points (text x offset).
+    gutter_w: f32,
+    /// Glyphs starting at/past this x (from the text origin) are
+    /// not encoded.
+    clip_x: f32,
+    /// Baseline y of the row.
+    baseline_y: f32,
 }
 
 fn strip_terminator(line: &str) -> &str {
@@ -503,11 +531,16 @@ impl Editor {
                     + (row.laid.x_for_column(lo - line_range.start) - row.segment_origin_x());
                 let x2 = row.indent_x()
                     + (row.laid.x_for_column(hi - line_range.start) - row.segment_origin_x());
-                if x2 > x1 {
+                // Clip to the visible text width (#409): a selection
+                // spanning a 38 KiB line otherwise emits a rect
+                // hundreds of thousands of points wide.
+                let vx1 = x1.clamp(0.0, text_width);
+                let vx2 = x2.clamp(0.0, text_width);
+                if vx2 > vx1 {
                     primitives.push(EncodedPrimitive::Rect {
-                        x: gutter_w + x1,
+                        x: gutter_w + vx1,
                         y: slot as f32 * line_height,
-                        w: x2 - x1,
+                        w: vx2 - vx1,
                         h: line_height,
                         rgba: theme.selection,
                     });
@@ -526,14 +559,22 @@ impl Editor {
             )
         });
         let mut sweep = self.highlight_sweep(frame_start, frame_end);
+        // Glyphs starting at/past the text width plus one column of
+        // margin are off-screen in this API (no horizontal scroll
+        // offset yet); encoding them made long-line frames O(line
+        // length) instead of O(viewport) (#409).
+        let clip_x = text_width + self.char_advance();
         for (slot, row) in rows.iter().enumerate() {
             let y = slot as f32 * line_height;
             self.push_text_runs(
                 &mut primitives,
                 row,
                 &mut sweep,
-                gutter_w,
-                y + metrics.ascent,
+                TextPaint {
+                    gutter_w,
+                    clip_x,
+                    baseline_y: y + metrics.ascent,
+                },
                 theme,
             );
             if gutter_w > 0.0 && row.is_line_start() {
@@ -634,16 +675,18 @@ impl Editor {
 
     /// Emits the wrapped text glyphs of one visible row as glyph runs,
     /// splitting runs at highlight-colour changes. Glyphs whose cluster
-    /// falls outside the row's wrap segment are skipped.
+    /// falls outside the row's wrap segment are skipped, as are glyphs
+    /// starting at or past the clip edge (text width + one-column
+    /// margin, issue #409).
     fn push_text_runs(
         &self,
         primitives: &mut Vec<EncodedPrimitive>,
         row: &VisibleRow,
         sweep: &mut HighlightSweep,
-        gutter_w: f32,
-        baseline_y: f32,
+        paint: TextPaint,
         theme: &FrameTheme,
     ) {
+        let clip_x = paint.clip_x;
         let seg_chars = row.char_range();
         let origin_x = row.segment_origin_x();
         let indent = row.indent_x();
@@ -651,6 +694,14 @@ impl Editor {
         // glyphs) runs, then emit them.
         let mut runs: Vec<(u32, f32, Vec<EncodedGlyph>)> = Vec::new();
         for glyph in row.laid.glyphs() {
+            let dx_abs = indent + (glyph.x - origin_x);
+            if dx_abs >= clip_x {
+                // Glyphs are stored in visual (increasing-x) order by
+                // the Shaper contract, so nothing later in this row
+                // re-enters the viewport. (Glyphs before a wrapped
+                // segment have dx_abs < 0 and never trip this.)
+                break;
+            }
             let Some(cluster) = row.laid.clusters().get(glyph.cluster_index as usize) else {
                 continue;
             };
@@ -661,7 +712,6 @@ impl Editor {
             }
             let global = row.line_start_char + cluster.char_range.start;
             let rgba = sweep.color_at(global).unwrap_or(theme.foreground);
-            let dx_abs = indent + (glyph.x - origin_x);
             match runs.last_mut() {
                 Some((current, origin, glyphs)) if *current == rgba => {
                     glyphs.push(EncodedGlyph {
@@ -684,8 +734,8 @@ impl Editor {
         for (rgba, origin, glyphs) in runs {
             if !glyphs.is_empty() {
                 primitives.push(EncodedPrimitive::GlyphRun {
-                    x: gutter_w + origin,
-                    y: baseline_y,
+                    x: paint.gutter_w + origin,
+                    y: paint.baseline_y,
                     rgba,
                     glyphs,
                 });
@@ -980,7 +1030,10 @@ mod tests {
             HighlightSpan::new(10..20, 0x00ff00ff),
             HighlightSpan::new(30..40, 0x0000ffff),
         ]);
-        let frame = editor.frame(&Viewport::new(0, 1, 900.0));
+        // 120 columns at 8.4pt ≈ 1,008pt + gutter: the viewport must
+        // fit the line or glyphs past the clip edge are not encoded
+        // (#409).
+        let frame = editor.frame(&Viewport::new(0, 1, 1_400.0));
         let count = |rgba: u32| {
             frame
                 .primitives
@@ -1235,6 +1288,108 @@ mod tests {
             assert_eq!(frame, fresh.frame(&viewport), "boundary edit desynced wrap");
         }
         assert_eq!(editor.buffer().text(), "abxcd\nef");
+    }
+
+    #[test]
+    fn long_lines_clip_glyphs_to_the_viewport() {
+        // #409: a 5,000-char line in a 400pt viewport encodes only
+        // the columns that fit (+ one margin column), so the blob
+        // is O(viewport), not O(line length).
+        let text = format!("{}\nshort", "x".repeat(5_000));
+        let mut editor = Editor::from_text(&text);
+        let frame = editor.frame(&Viewport::new(0, 2, 400.0));
+        let fg = FrameTheme::default().foreground;
+        let text_glyphs: usize = frame
+            .primitives
+            .iter()
+            .map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. } if *rgba == fg => glyphs.len(),
+                _ => 0,
+            })
+            .sum();
+        let advance = editor.char_advance();
+        let text_width = 400.0 - editor.gutter_width();
+        let max_line_glyphs = (text_width / advance) as usize + 2;
+        assert!(
+            text_glyphs <= max_line_glyphs + 5,
+            "clipped line + \"short\": {text_glyphs} glyphs, fit ~= {max_line_glyphs}"
+        );
+        // The visible prefix is intact: glyphs are the line's first
+        // chars (monospace shaper ids are the scalars).
+        let first_ids: Vec<u32> = frame
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. } if *rgba == fg => {
+                    glyphs.first().map(|g| g.glyph_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(first_ids.first(), Some(&u32::from(b'x')));
+        let blob = encode(&frame).unwrap();
+        assert!(
+            blob.len() < 4_000,
+            "blob must be O(viewport), got {} bytes",
+            blob.len()
+        );
+        assert_eq!(decode(&blob).unwrap(), frame);
+    }
+
+    #[test]
+    fn selection_rects_clip_to_the_viewport() {
+        // #409: selecting a whole 5,000-char line emits a rect
+        // clipped to the text width, not one ~42,000pt wide.
+        let text = "x".repeat(5_000);
+        let mut editor = Editor::from_text(&text);
+        let mut set = SelectionSet::default();
+        set.add(Selection {
+            anchor: 0,
+            head: 5_000,
+        });
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+        let theme = FrameTheme::default();
+        let text_width = 400.0 - editor.gutter_width();
+        let rects: Vec<_> = frame
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                EncodedPrimitive::Rect { x, w, rgba, .. } if *rgba == theme.selection => {
+                    Some((*x, *w))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 1, "{rects:?}");
+        assert!((rects[0].0 - editor.gutter_width()).abs() < 1e-4);
+        assert!(
+            rects[0].1 <= text_width + 1e-4,
+            "selection width {} clipped to text width {text_width}",
+            rects[0].1
+        );
+    }
+
+    #[test]
+    fn caret_past_the_clip_edge_is_still_emitted() {
+        // #409 decision: carets are single 16-byte primitives, so a
+        // caret past the clip edge is kept (the shell clips it
+        // against the viewport when compositing) rather than the
+        // frame silently dropping the insertion point.
+        let text = "x".repeat(5_000);
+        let mut editor = Editor::from_text(&text);
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(4_999));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+        let carets = caret_primitives(&frame);
+        assert_eq!(carets.len(), 1);
+        match carets[0] {
+            EncodedPrimitive::Caret { x, .. } => {
+                assert!(*x > 400.0, "caret x stays exact off-screen: {x}");
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]

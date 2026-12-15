@@ -322,7 +322,12 @@ SelectionSet>`, layout cache, shaper and optional `WrapMap<MonospaceWidth>`.
 step; consecutive typing may group further), and `Editor::frame(viewport)` /
 `encode_frame(viewport, out)` produce the encoded display list for the
 visible rows only: background, gutter line numbers, current-line and
-selection rects, glyph runs, carets. Shaping is bridged here
+selection rects, glyph runs, carets. Glyph encoding clips at the
+viewport text width plus one column of margin (issue #409), so a
+60-row frame over 38 KiB lines is O(viewport) — shaping still lays
+out the full line through the cache so caret/selection x stays
+exact, and there is no horizontal scroll offset in the frame API
+yet. Shaping is bridged here
 (`text::layout::Glyph` → `render::encode::EncodedGlyph`, runs split at
 highlight boundaries) so `kestrel-render` stays free of `kestrel-text`.
 Highlights installed via `set_highlights` (computed on a `Buffer::snapshot`
