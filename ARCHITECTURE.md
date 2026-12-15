@@ -93,7 +93,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | Crate | Role | Depends on |
 |---|---|---|
 | `kestrel-buffer` | Rope storage, edits, anchors, snapshots, line/UTF-16 indexing | ropey |
-| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions | buffer |
+| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions, frame pipeline (`view`/`frame`) | buffer, syntax, text, render, theme |
 | `kestrel-text` | Display columns, shaping interface, soft wrap, line layout cache | — |
 | `kestrel-syntax` | Language registry, tree-sitter parse/highlight/fold/indent | buffer |
 | `kestrel-lsp` | LSP client: framing, lifecycle, completion, diagnostics, navigation | lsp-types |
@@ -101,19 +101,33 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-remote-proto` | Remote wire protocol types and framing | serde |
 | `kestrel-remote` | Daemon binary + client transport (SSH via russh, or stdio) | remote-proto |
 | `kestrel-project` | Worktrees, file tree, ignore rules, file watching, local/remote fs trait | — |
-| `kestrel-search` | Fuzzy matcher, file finder index, project text search | — |
+| `kestrel-search` | Fuzzy matcher, file finder index, project text search | project (finder builds on the scanner's `FileTree`) |
 | `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
 | `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
 | `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
 | `kestrel-theme` | Theme model (UI colors + scope→style JSON in `assets/themes/`) and built-ins: "Kestrel Night", its WCAG-AA high-contrast variant, and light "Kestrel Day" | serde |
 | `kestrel-render` | GPU-agnostic display list: rects, glyph runs, carets, quads | text, theme |
 | `kestrel-tasks` | Run/build task definitions and execution (local stub, remote real) | remote-proto |
-| `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | — |
+| `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | vte |
 | `kestrel-capi` | C ABI for the Swift shell (`include/kestrel.h`) | everything above |
 | `kestrel-bench` | Criterion benches and the perf harness fixtures | — |
 
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
+
+### Filesystem abstraction (`kestrel-project::fs`)
+
+One rooted async `Fs` trait fronts local storage, security-scoped folders and
+remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
+`rename`, `remove`, `watch`. Paths resolve under the backend root; `..` or
+symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
+byte-exact (line endings never normalised; existing permissions preserved).
+`LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
+snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
+API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+watch events) so every behaviour is testable without touching disk. The trait
+uses boxed futures and needs no async runtime; `block_on` drives it from
+synchronous callers.
 
 ### Project search (`kestrel-search::project`)
 
@@ -147,6 +161,28 @@ searches `.git` internals):
   generated tree) with entries in `crates/bench/budgets.toml`. Fuzz targets in
   `fuzz/` cover untrusted contents/patterns and the preview builder.
 
+### File finder (`kestrel-search::finder`)
+
+The Cmd-P list (issue #56): a `FinderIndex` fed by the worktree scanner's
+file entries (`from_file_tree`), kept current by watcher events
+(`apply`/`add`/`remove`/`rename`, directory events via
+`remove_under`/`rename_under`) and by `sync_with_file_tree` after each
+incremental rescan. Ranking is the fuzzy score plus a flat open-buffer
+boost and an exponentially decaying recency boost (24 h default
+half-life, `FinderConfig`); an empty query therefore lists files
+most-recently-used first, and every hit carries the fuzzy match's
+character indices for highlighting. Touch records for paths outside the
+index live in a bounded history, so a file touched before its scan
+finished, or deleted and recreated by an atomic save, re-enters with
+its recency intact; renames move the touch state with the entry.
+Updates are O(1) (dense entries + path map, swap-remove); a
+per-keystroke query scores every path with the fuzzy matcher's batch
+scorer (`fuzzy_batch_scores`, parallel over scoped threads) and keeps
+the top-k under the combined ranking — budgeted at 16 ms over 100k
+paths (`search/finder_query_*` in `crates/bench/budgets.toml`, ~5.1 ms
+measured). Results are deterministic for a given index state:
+combined score, then latest access, then display path.
+
 ### Settings contract (`kestrel-settings`)
 
 Settings files are JSONC (comments and trailing commas; `crates/settings/src/jsonc.rs`
@@ -166,7 +202,9 @@ settings file.
 - `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
   CoreText implements it on iOS; `MonospaceShaper` is the test/bench fallback
   (extended graphemes via `unicode-segmentation`, column widths via
-  `unicode-width`, tabs to stops). Sizes are sanitized, never panic.
+  `width::grapheme_width` — the single width model also used by the wrap
+  providers (`MonospaceWidth`, `ColumnWidth`, per-scalar via
+  `width::char_grapheme_width`), tabs to stops). Sizes are sanitized, never panic.
 - `LayoutCache` is a bounded intrusive LRU (default 512 lines) keyed by
   (content hash, font, size), returning shared `Arc<LaidOutLine>`s, with
   hit/miss/eviction stats. Hash hits are verified against the stored text
@@ -177,6 +215,56 @@ settings file.
   (ties downstream) and clamps out-of-range input. Lines are shaped without
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
+
+Terminal contract (`kestrel-terminal`): streamed PTY/exec bytes are parsed by the
+`vte` state machine into a styled cell grid (SGR 16/256/truecolor, cursor motion,
+erasure, scroll regions, alternate screen) with capped scrollback. Rows track
+soft-wrap, so resize reflows logical lines and re-maps the cursor. LF defaults to
+CRLF (captured exec output uses bare `\n`); strict LF is available via mode 20/IND.
+Build panes query `file:line:col` references from grid rows for click-to-open.
+
+### Frame pipeline (`kestrel-editor::view` + `::frame`, issue #54)
+
+`Editor` owns the buffer, selections, undo tree `UndoTree<edit::Transaction,
+SelectionSet>`, layout cache, shaper and optional `WrapMap<MonospaceWidth>`.
+`Editor::handle(command)` applies text commands as one multi-cursor
+`edit::Transaction` recorded in the undo tree (one handle edit = one undo
+step; consecutive typing may group further), and `Editor::frame(viewport)` /
+`encode_frame(viewport, out)` produce the encoded display list for the
+visible rows only: background, gutter line numbers, current-line and
+selection rects, glyph runs, carets. Shaping is bridged here
+(`text::layout::Glyph` → `render::encode::EncodedGlyph`, runs split at
+highlight boundaries) so `kestrel-render` stays free of `kestrel-text`.
+Highlights installed via `set_highlights` (computed on a `Buffer::snapshot`
+in the background) colour glyphs when present and never block a frame;
+spans straight from `kestrel-syntax` go through `set_syntax_highlights`,
+which converts byte ranges to buffer chars and resolves scopes through
+`kestrel-theme`.
+Soft wrap, when enabled, is built once per viewport width and spliced
+incrementally per edit. Damage in v1 is always the full viewport rect.
+Measured keystroke → encoded frame for a 60-row viewport mid-100k-line
+file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
+`crates/bench`, budgets in `budgets.toml` at the issue's < 2 ms CI bar).
+
+### Find/replace contract (`kestrel-editor::find`)
+
+- Search scans the rope in bounded windows (32K chars pulled via
+  `Buffer::slice`), never copying the whole buffer, so find-all memory is
+  one window plus the matches on files of any size (100 MB find-all
+  budgets ~184 ms locally; see `crates/bench/budgets.toml`). Windows
+  overlap — exactly needle-length for literals (provably equivalent to a
+  whole-buffer scan), a fixed 4K-char bound for regex, whose matches
+  touching a window end rescan with a doubled window.
+- All offsets are char offsets. Case-insensitive literal search folds
+  with Unicode lowercase and maps folded offsets back to exact original
+  ranges. Regex uses the linear-time `regex` crate (`^`/`$` are line
+  anchors); zero-length matches mirror `Regex::find_iter`, including
+  suppression of an empty match right after a non-empty one.
+- Replace-one/replace-all build a single multi-cursor `Transaction`
+  (one undo step); select-all/add-next occurrences produce
+  `SelectionSet`s for the same multi-cursor edit path. Regex replacement
+  expansion (`$1`, `${name}`, `$$`) re-matches with one char of context
+  per side so boundary-sensitive patterns expand correctly.
 
 ## Threading model
 
@@ -192,11 +280,14 @@ settings file.
 
 ## FFI contract (core ↔ Swift)
 
-- Plain C ABI in `kestrel-capi`; header at `crates/capi/include/kestrel.h` (cbindgen generation is
-  tracked in the backlog). UniFFI may be layered on later for ergonomic, non-hot APIs.
+- Plain C ABI in `kestrel-capi`; header at `crates/capi/include/kestrel.h`, generated by cbindgen
+  (pinned 0.28.0, config in `cbindgen.toml`) from `crates/capi/src/lib.rs` — CI fails if it is stale.
+  UniFFI may be layered on later for ergonomic, non-hot APIs.
 - All handles are opaque pointers created and freed by the core (`kestrel_*_new` / `kestrel_*_free`).
-- Strings cross as NUL-terminated UTF-8 in, and core-owned `(ptr, len)` slices out, valid until the next
-  call on the same handle unless documented.
+- Strings cross as NUL-terminated UTF-8 in, and core-owned `(ptr, len)` slices out (`KestrelString`),
+  valid until released with the explicit `kestrel_string_free` — they are copies, not views into a
+  handle, so later calls on the handle do not invalidate them. Out-strings are not NUL-terminated
+  and may contain interior NULs.
 - Positions cross the boundary as **UTF-16 offsets** for UIKit text input (UITextInput) and as
   **char offsets** internally; the buffer keeps both indexes. `kestrel-buffer`'s index module is the
   single implementation of every conversion between char, byte, UTF-16 and `Point { line, col }`
@@ -204,7 +295,9 @@ settings file.
   input instead of panicking, snap mid-character offsets down to the owning char, and run in O(log n)
   rope seeks. Line breaks are exactly LF, CRLF and CR (ropey's `cr_lines` feature — never
   `unicode_lines`, whose extra breaks would diverge from LSP positions).
-- No panics cross the boundary: every exported function catches unwinds and returns an error code.
+- No panics cross the boundary: every exported function catches unwinds and returns a `KestrelStatus`
+  error code (`Ok`/`NullHandle`/`NullString`/`InvalidUtf8`/`OutOfRange`/`Panic`/`InvalidArgument`,
+  frozen discriminants). On any error an out-parameter is zeroed and the target is left unmutated.
 - Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
   with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
 - Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
@@ -244,6 +337,16 @@ a host running **`kestrel-remote`** (macOS or Linux).
   and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   restricts `Fs` to configured roots.
+- **PTY sessions (`crates/remote/src/pty.rs`):** `PtyOpen` allocates a real PTY (portable-pty, MIT)
+  and spawns the command — the user's shell when `command` is `None` — with the request's `cwd`/`env`
+  layered over the inherited environment (`TERM=xterm-256color` when unset). Output is decoded with an
+  incremental lossy UTF-8 decoder (split characters held across reads; concatenated frames always equal
+  one-shot `String::from_utf8_lossy`) and batched into frames of up to 16 KiB with a 2 ms coalescing
+  window. Every queue between the child and the wire is bounded, so a slow client backpressures the
+  child itself instead of growing daemon memory; input is a bounded per-session queue that fails fast
+  rather than blocking the control loop (v1 has no input-credit message). `PtyClose`/daemon shutdown
+  terminate the child (SIGHUP, then SIGKILL) and still end the stream with `Exit`; `Cancel` ends it
+  with `Error { code: cancelled }`. Signal-killed children report `128 + signo`.
 
 ### SSH client and daemon bootstrap (`kestrel-remote`, `client` module)
 
@@ -263,16 +366,31 @@ a host running **`kestrel-remote`** (macOS or Linux).
 
 | Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |
 |---|---|---|---|
-| Swift | tree-sitter-swift (alex-pinkus, MIT) | sourcekit-lsp | `swift build` / `swift run` / xcodebuild |
-| Blood | *none yet* — slot reserved, compiler not public | TBD (blood-lang.org) | TBD |
+| Swift | tree-sitter-swift 0.7 (alex-pinkus, MIT) — wired, hand-written query | sourcekit-lsp | `swift build` / `swift run` / xcodebuild |
+| Blood | *none yet* — compiler not public; lexer fallback highlighter wired (`docs/blood.md`) | TBD (blood-lang.org) | TBD |
 | Rust | tree-sitter-rust (MIT) | rust-analyzer | `cargo build/run/test` |
-| C++ | tree-sitter-cpp (MIT) | clangd | CMake / make / custom |
-| C | tree-sitter-c (MIT) | clangd | make / custom |
-| Python | tree-sitter-python (MIT) | pyright or basedpyright / pylsp | `python` / `pytest` |
-| TypeScript | tree-sitter-typescript (MIT) | typescript-language-server | `node` / `bun` / `npm run` |
+| C++ | tree-sitter-cpp 0.23 (MIT) — wired, hand-written query | clangd | CMake / make / custom |
+| C | tree-sitter-c 0.24 (MIT) — wired, hand-written query | clangd | make / custom |
+| Python | tree-sitter-python 0.25 (MIT) — wired, hand-written query | pyright or basedpyright / pylsp | `python` / `pytest` |
+| TypeScript | tree-sitter-typescript 0.23 (MIT) — wired for `.ts` and TSX (`.tsx`) with hand-written queries | typescript-language-server | `node` / `bun` / `npm run` |
 
 Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
 an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
+
+### Language-server registry (`kestrel-lsp::registry`)
+
+`ServerRegistry::builtin()` is the single source of truth for launching servers remotely: one
+definition per launch language (C and C++ share `clangd`; Python prefers `basedpyright-langserver`,
+falling back to `pyright-langserver`; Blood is an unavailable TBD slot whose launch plan is `None`).
+A definition carries command candidates, default args (`--stdio` where the server needs it), root
+markers, `initializationOptions`, and its `workspace/configuration` section. Root detection walks
+from the file's directory to the nearest marker ancestor, then the nearest `.git` ancestor, then
+the starting directory (single-file mode); the existence probe is injected so the same walk runs
+against the remote filesystem. Launch plans take `kestrel-settings` per-language overrides: a
+configured command takes its configured args verbatim, extra configured args append to the
+defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
+intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
+60s window and then give up, and a run stable for 60s resets the budget.
 
 ## Large files
 
@@ -297,6 +415,14 @@ loads live in `crates/bench`.
 - Property tests (proptest) for rope, selections and undo invariants.
 - cargo-fuzz targets for the rope, LSP framing and remote framing.
 - Criterion benches for anything on the frame path; CI runs a bench smoke (`cargo test --benches`).
+- Vim conformance corpus (`tests/vim-corpus`, issue #97): 592 data-driven
+  key-sequence → buffer/cursor/mode cases pinning Will's IdeaVim/LazyVim config
+  (motions, operators, text objects, registers, dot-repeat, visual, search incl.
+  smartcase and the LazyVim `n`/`N` rule, `jj`, surround/commentary/mini-ai/
+  argtextobj, `<`/`>` reselect). Live replay covers mode transitions
+  (`kestrel-vim::transition`) and basic motions (`kestrel-editor::movement`);
+  everything else is `#[ignore]`d per owning issue (#22/#51/#52/#21/#98) and
+  lights up as the engine lands. See `tests/vim-corpus/README.md`.
 
 ## Diff gutter engine (`kestrel-git::diff`)
 

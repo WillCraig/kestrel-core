@@ -1,4 +1,19 @@
 //! Vim mode: modes, motions, operators, registers and dot-repeat.
+//!
+//! Layering (each module is independently testable over `&str` + char
+//! offsets, like [`motion`]):
+//!
+//! * [`motion`] — motions as pure functions (issue #22).
+//! * [`register`] — registers, clipboard routing, `put`.
+//! * [`operator`] — operators over motions/text objects.
+//! * [`visual`] — visual selections; blockwise selections are the
+//!   per-line ranges the editor maps onto multi-cursor selections.
+
+pub mod motion;
+pub mod operator;
+pub mod register;
+pub mod text;
+pub mod visual;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -6,6 +21,7 @@ pub enum Mode {
     Insert,
     Visual,
     VisualLine,
+    VisualBlock,
     Replace,
 }
 
@@ -15,6 +31,9 @@ pub fn transition(mode: Mode, key: &str) -> Mode {
         (Mode::Normal, "i" | "a" | "o" | "O" | "I" | "A") => Mode::Insert,
         (Mode::Normal, "v") => Mode::Visual,
         (Mode::Normal, "V") => Mode::VisualLine,
+        (Mode::Normal, "<C-V>") => Mode::VisualBlock,
+        (Mode::Visual, "<C-V>") => Mode::VisualBlock,
+        (Mode::VisualBlock, "<C-V>") => Mode::Visual,
         (Mode::Normal, "R") => Mode::Replace,
         (_, "escape") => Mode::Normal,
         (m, _) => m,

@@ -1,0 +1,42 @@
+import { readFileSync } from "fs";
+
+// Day 1: total lengths of non-empty lines
+const LIMIT: number = 42;
+
+interface Counter {
+  value: number;
+  label: string;
+}
+
+enum Mode {
+  Fast,
+  Slow = 9,
+}
+
+function tally(lines: string[], counter: Counter): number {
+  let total: number = 0;
+  for (const line of lines) {
+    if (!line || line.length > LIMIT) {
+      continue;
+    }
+    counter.value += line.length;
+    total += line.length;
+  }
+  const message = `total=${total}\n`;
+  console.log(message, true, null);
+  return total !== 0 ? total : -1;
+}
+
+class Solver {
+  private seed: number = 42;
+  readonly mode: Mode = Mode.Fast;
+
+  run(lines: string[]): number {
+    const counter: Counter = { value: this.seed, label: "day1" };
+    const answer: number | undefined = tally(lines, counter);
+    return answer ?? counter.value;
+  }
+}
+
+const data: string = readFileSync("input.txt", "utf8");
+const done: boolean = data.length > 0;
