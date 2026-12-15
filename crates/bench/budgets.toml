@@ -92,7 +92,7 @@ max_ns_per_iter = 50000000 # measured 2.00ms
 
 [[bench]]
 name = "text/layout_viewport_60_cold"
-max_ns_per_iter = 2000000
+max_ns_per_iter = 250000 # measured ~33µs after the ASCII shaper fast path (was ~80µs); ~7x headroom
 
 [[bench]]
 name = "text/layout_viewport_60_warm"
@@ -100,7 +100,11 @@ max_ns_per_iter = 250000
 
 [[bench]]
 name = "text/layout_viewport_60_cold_no_cache"
-max_ns_per_iter = 2000000
+max_ns_per_iter = 250000 # measured ~23µs after the ASCII shaper fast path (was ~62µs); ~10x headroom
+
+[[bench]]
+name = "text/column_mapping_ascii_line"
+max_ns_per_iter = 50000 # measured ~3.4µs after the ASCII column-mapping fast paths (was ~21.7µs)
 
 [[bench]]
 name = "text/hit_test_column_for_x"

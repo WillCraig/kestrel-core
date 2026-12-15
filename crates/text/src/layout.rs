@@ -106,7 +106,9 @@ fn hash_content(content: &str) -> u64 {
 /// is a different cache entry from the upright face.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FontKey {
-    family: String,
+    // Arc so cloning a FontKey into a cache entry (once per layout
+    // miss) is a refcount bump instead of a fresh String allocation.
+    family: Arc<str>,
     weight: u16,
     italic: bool,
 }
@@ -122,7 +124,7 @@ impl FontKey {
     /// A key for `family` at CSS-ish weight 400, upright.
     pub fn new(family: impl Into<String>) -> Self {
         Self {
-            family: family.into(),
+            family: Arc::from(family.into().into_boxed_str()),
             weight: 400,
             italic: false,
         }
@@ -540,6 +542,114 @@ impl MonospaceShaper {
     pub fn tab_width(&self) -> usize {
         self.tab_width
     }
+
+    /// ASCII fast path for [`Shaper::shape`]: one cluster per byte,
+    /// with the same terminator/tab/zero-width handling as the
+    /// grapheme path. Most source lines are ASCII, and skipping
+    /// grapheme segmentation plus per-grapheme width lookups is
+    /// several times cheaper than the generic path.
+    fn shape_ascii(&self, line: &str, size: f32) -> LaidOutLine {
+        let char_advance = self.char_advance(size);
+        let bytes = line.as_bytes();
+        // One cluster per byte is the upper bound.
+        let mut clusters: Vec<Cluster> = Vec::with_capacity(bytes.len());
+        let mut glyphs: Vec<Glyph> = Vec::with_capacity(bytes.len());
+        let mut x = 0.0f32;
+        let mut columns = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\r' || b == b'\n' {
+                // Terminator: left unshaped (a CRLF pair is one
+                // grapheme, so both bytes are skipped together).
+                i += if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            if b == b'\t' {
+                let tab_cols = self.tab_width - columns % self.tab_width;
+                let advance = tab_cols as f32 * char_advance;
+                push_cluster(
+                    &mut clusters,
+                    &mut glyphs,
+                    i..i + 1,
+                    i..i + 1,
+                    x,
+                    advance,
+                    b as u32,
+                );
+                x += advance;
+                columns += tab_cols;
+                i += 1;
+                continue;
+            }
+            if (0x20..0x7e).contains(&b) {
+                push_cluster(
+                    &mut clusters,
+                    &mut glyphs,
+                    i..i + 1,
+                    i..i + 1,
+                    x,
+                    char_advance,
+                    b as u32,
+                );
+                x += char_advance;
+                columns += 1;
+                i += 1;
+                continue;
+            }
+            // Remaining ASCII controls (including DEL): ask
+            // unicode-width exactly like the generic path does for
+            // their single-byte grapheme, then fold zero-width
+            // clusters into the previous one like the generic path.
+            let w = UnicodeWidthStr::width(&line[i..i + 1]);
+            if w == 0 {
+                if let Some(last) = clusters.last_mut() {
+                    last.char_range.end = i + 1;
+                    last.byte_range.end = i + 1;
+                } else {
+                    push_cluster(
+                        &mut clusters,
+                        &mut glyphs,
+                        i..i + 1,
+                        i..i + 1,
+                        x,
+                        0.0,
+                        b as u32,
+                    );
+                }
+            } else {
+                let advance = w as f32 * char_advance;
+                push_cluster(
+                    &mut clusters,
+                    &mut glyphs,
+                    i..i + 1,
+                    i..i + 1,
+                    x,
+                    advance,
+                    b as u32,
+                );
+                x += advance;
+                columns += w;
+            }
+            i += 1;
+        }
+
+        let runs = match clusters.last() {
+            None => Vec::new(),
+            Some(last) => vec![GlyphRun {
+                char_range: 0..last.char_range.end,
+                byte_range: 0..last.byte_range.end,
+                glyph_range: 0..glyphs.len(),
+                cluster_range: 0..clusters.len(),
+                direction: Direction::Ltr,
+            }],
+        };
+        LaidOutLine::from_parts(Arc::from(line), runs, glyphs, clusters)
+    }
 }
 
 fn push_cluster(
@@ -568,6 +678,9 @@ fn push_cluster(
 
 impl Shaper for MonospaceShaper {
     fn shape(&self, line: &str, _font: &FontKey, size: f32) -> LaidOutLine {
+        if line.is_ascii() {
+            return self.shape_ascii(line, size);
+        }
         let char_advance = self.char_advance(size);
         let mut clusters: Vec<Cluster> = Vec::new();
         let mut glyphs: Vec<Glyph> = Vec::new();

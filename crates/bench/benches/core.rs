@@ -314,6 +314,17 @@ fn text_benches(c: &mut Criterion) {
             column_to_char_offset(black_box(&long_line), col, 4)
         })
     });
+
+    // Same probe on a long ASCII line (~2k chars of code-like text):
+    // the overwhelmingly common caret-mapping case.
+    let ascii_line = sample_text(40).replace('\n', " ");
+    let ascii_probe = ascii_line.chars().count() * 9 / 10;
+    c.bench_function("text/column_mapping_ascii_line", |b| {
+        b.iter(|| {
+            let col = char_offset_to_column(black_box(&ascii_line), ascii_probe, 4);
+            column_to_char_offset(black_box(&ascii_line), col, 4)
+        })
+    });
 }
 
 fn layout_benches(c: &mut Criterion) {
