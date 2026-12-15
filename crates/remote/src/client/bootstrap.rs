@@ -11,6 +11,9 @@
 //!        └─ exec "<bin> --stdio" + Hello  → DaemonChannel + Pong check
 //! ```
 
+use std::future::Future;
+use std::time::Duration;
+
 use kestrel_remote_proto::{Capabilities, PROTOCOL_VERSION};
 
 use super::channel::DaemonChannel;
@@ -20,8 +23,26 @@ use super::host::{
 };
 use super::transport::SshConnection;
 
+/// Default per-step deadline for [`ensure_daemon`] (see
+/// [`BootstrapConfig::command_timeout`]).
+pub const DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Runs one bootstrap step under its deadline: `Error::Timeout` when
+/// the host accepts the connection but stalls (sleeping Mac, wedged
+/// sshd), instead of hanging the connect forever. A zero timeout
+/// disables the deadline, matching the connect-timeout convention.
+async fn step<T>(timeout: Duration, fut: impl Future<Output = T>) -> Result<T> {
+    if timeout.is_zero() {
+        return Ok(fut.await);
+    }
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(value) => Ok(value),
+        Err(_) => Err(Error::Timeout),
+    }
+}
+
 /// Where the daemon binary lives on the host.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BootstrapConfig {
     /// Absolute remote directory holding `bin/kestrel-remote`.
     /// `None` resolves `$HOME/.kestrel` over SSH.
@@ -33,6 +54,25 @@ pub struct BootstrapConfig {
     /// (a leading `~/` expands there). Empty — the default — starts
     /// the daemon unrestricted, exactly as before.
     pub roots: Vec<String>,
+    /// Deadline applied to each bootstrap step in [`ensure_daemon`]
+    /// (host detection, `$HOME`/version probes, the binary upload,
+    /// session start and the `Hello` exchange). The connect timeout
+    /// covers only TCP + handshake + auth, so without this a host
+    /// that accepts the connection but stalls hangs bootstrap
+    /// forever. Expiry fails with [`Error::Timeout`].
+    /// `Duration::ZERO` disables the deadline. Defaults to
+    /// [`DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT`].
+    pub command_timeout: Duration,
+}
+
+impl Default for BootstrapConfig {
+    fn default() -> Self {
+        BootstrapConfig {
+            remote_dir: None,
+            roots: Vec::new(),
+            command_timeout: DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT,
+        }
+    }
 }
 
 /// Result of a successful [`ensure_daemon`]: the framed daemon channel plus
@@ -131,32 +171,35 @@ async fn installed_version(conn: &SshConnection, path: &str) -> Option<String> {
 /// [`Error::UnsupportedHost`], [`Error::NoMatchingDaemon`],
 /// [`Error::RemoteCommand`] (upload/version steps),
 /// [`Error::ProtocolMismatch`] if the daemon speaks another protocol,
-/// [`Error::Closed`] if the daemon exits immediately.
+/// [`Error::Closed`] if the daemon exits immediately,
+/// [`Error::Timeout`] if any step exceeds
+/// [`BootstrapConfig::command_timeout`].
 pub async fn ensure_daemon(
     conn: &SshConnection,
     binaries: &[DaemonBinary<'_>],
     config: &BootstrapConfig,
 ) -> Result<BootstrappedDaemon> {
-    let host_info = detect_host(conn).await?;
+    let timeout = config.command_timeout;
+    let host_info = step(timeout, detect_host(conn)).await??;
     let binary = select_daemon_binary(&host_info, binaries)?;
-    let path = daemon_path(conn, config).await?;
+    let path = step(timeout, daemon_path(conn, config)).await??;
 
-    let installed = installed_version(conn, &path).await;
+    let installed = step(timeout, installed_version(conn, &path)).await?;
     if needs_upgrade(installed.as_deref(), binary.version) {
-        conn.upload(&path, binary.bytes).await?;
+        step(timeout, conn.upload(&path, binary.bytes)).await??;
     }
 
-    let session = conn.open_session().await?;
+    let session = step(timeout, conn.open_session()).await??;
     let start_cmd = daemon_start_command(&path, &config.roots);
-    session
-        .exec(false, start_cmd.as_bytes())
-        .await
+    step(timeout, session.exec(false, start_cmd.as_bytes()))
+        .await?
         .map_err(Error::Russh)?;
     let mut channel = DaemonChannel::new(session);
     // Advertise every capability: the daemon enables only what the
     // client asks for (the Pong carries the intersection), so an empty
     // set would leave Fs/Search permanently Forbidden on this channel.
-    let (protocol, daemon_version, capabilities) = channel.hello(1, Capabilities::all()).await?;
+    let (protocol, daemon_version, capabilities) =
+        step(timeout, channel.hello(1, Capabilities::all())).await??;
     if protocol != PROTOCOL_VERSION {
         return Err(Error::ProtocolMismatch {
             expected: PROTOCOL_VERSION,

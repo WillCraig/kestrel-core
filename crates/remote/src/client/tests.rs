@@ -40,6 +40,9 @@ struct FakeState {
     installed_version: Option<String>,
     protocol: u32,
     daemon_version: String,
+    /// When true, `uname -sm` is accepted but never answered, like a
+    /// wedged host that completes auth then stalls.
+    hang_uname: bool,
     /// When set, the `--stdio` channel immediately reports this
     /// (stderr, exit status) and closes, like a daemon that failed
     /// startup validation (e.g. a bad `--root`).
@@ -56,6 +59,7 @@ fn test_state() -> FakeState {
         installed_version: None,
         protocol: PROTOCOL_VERSION,
         daemon_version: "0.2.0".to_string(),
+        hang_uname: false,
         daemon_startup_failure: None,
         uploaded: Arc::new(Mutex::new(Vec::new())),
         commands: Arc::new(Mutex::new(Vec::new())),
@@ -133,7 +137,10 @@ impl server::Handler for FakeHandler {
         let cmd = String::from_utf8_lossy(data).into_owned();
         self.state.commands.lock().unwrap().push(cmd.clone());
         let _ = session.channel_success(channel);
-        if cmd.contains("uname -sm") {
+        if cmd.contains("uname -sm") && self.state.hang_uname {
+            // Accept the channel, then stall forever: the client must
+            // stop waiting via its bootstrap command timeout.
+        } else if cmd.contains("uname -sm") {
             reply_and_close(session, channel, Some(self.state.uname.clone()), 0);
         } else if cmd.contains("printf %s") {
             reply_and_close(session, channel, Some(self.state.home.clone()), 0);
@@ -652,6 +659,41 @@ async fn ensure_daemon_rejects_protocol_mismatch() {
         Err(e) => panic!("expected ProtocolMismatch, got {e:?}"),
         Ok(_) => panic!("expected ProtocolMismatch, bootstrapped"),
     }
+    conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn ensure_daemon_times_out_when_host_stalls() {
+    // Host completes auth, accepts the uname channel, then never
+    // answers. The connect timeout does not cover this step, so the
+    // bootstrap command timeout must turn it into Error::Timeout.
+    let mut state = test_state();
+    state.hang_uname = true;
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let binaries = [linux_binary()];
+    let config = BootstrapConfig {
+        command_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    match ensure_daemon(&conn, &binaries, &config).await {
+        Err(Error::Timeout) => {}
+        Err(e) => panic!("expected Timeout, got {e:?}"),
+        Ok(_) => panic!("expected Timeout, bootstrapped"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bootstrap hung past its command timeout: {:?}",
+        started.elapsed()
+    );
     conn.disconnect().await;
 }
 
