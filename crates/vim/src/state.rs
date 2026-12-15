@@ -4903,6 +4903,8 @@ impl VimState {
                     }
                     'n' => self.do_gn(false),
                     'N' => self.do_gn(true),
+                    // Visual `gJ` joins without inserted spaces (#625).
+                    'J' => self.do_visual_join(true),
                     'u' => self.do_visual_operator(Operator::Lowercase),
                     'U' => self.do_visual_operator(Operator::Uppercase),
                     '~' => self.do_visual_operator(Operator::ToggleCase),
@@ -5044,6 +5046,8 @@ impl VimState {
             'u' => self.do_visual_operator(Operator::Lowercase),
             'U' => self.do_visual_operator(Operator::Uppercase),
             '~' => self.do_visual_operator(Operator::ToggleCase),
+            // Visual `J` joins the selected lines (#625).
+            'J' => self.do_visual_join(false),
             'g' => {
                 self.pending_g = true;
             }
@@ -6317,6 +6321,15 @@ impl VimState {
         if last == first {
             return;
         }
+        self.join_lines(first, last, no_space, count);
+    }
+
+    /// Join lines `first..=last`, parking the cursor at the last
+    /// join point. Shared by Normal `J`/`gJ` and Visual `J`/`gJ`
+    /// (issue #625).
+    fn join_lines(&mut self, first: usize, last: usize, no_space: bool, count: usize) {
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
         self.push_undo();
         let mut joined: Vec<char> = Vec::new();
         // Join-point cursor (relative to `joined`), updated at every
@@ -6380,6 +6393,30 @@ impl VimState {
             insert: String::new(),
             enter_insert: false,
         });
+    }
+
+    /// Visual `J`/`gJ` (issue #625): join every line the selection
+    /// spans and return to Normal at the (last) join point. A
+    /// single-line selection is a no-op in Vim and stays Visual.
+    fn do_visual_join(&mut self, no_space: bool) {
+        let ranges_sel = self.visual_selections();
+        let (Some(first_seg), Some(last_seg)) = (ranges_sel.first(), ranges_sel.last()) else {
+            return;
+        };
+        let chars = to_chars(&self.text);
+        let first = line_of(&chars, first_seg.start);
+        let last_char = last_seg
+            .end
+            .saturating_sub(1)
+            .max(first_seg.start)
+            .min(chars.len().saturating_sub(1));
+        let last = line_of(&chars, last_char);
+        if last <= first {
+            return;
+        }
+        let count = last - first + 1;
+        self.exit_visual();
+        self.join_lines(first, last, no_space, count);
     }
 
     /// `<C-a>`/`<C-x>` (issue #517): add/subtract `count` to the
