@@ -1364,3 +1364,73 @@ fn ctrl_w_o_equalize_and_friends() {
         assert!(specs.iter().any(|sp| sp.id == id && !sp.stub), "{id}");
     }
 }
+
+#[test]
+fn tag_text_objects_through_state() {
+    // Issue #524: `it`/`at` did not exist — `dit` was a no-op and
+    // `vit` selected only the cursor character.
+    let text = "<div><p>hello</p><p>bye</p></div>";
+    let hello = text.find("hello").unwrap();
+
+    // Inner: contents of the innermost enclosing pair.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("dit");
+    assert_eq!(s.text(), "<div><p></p><p>bye</p></div>");
+
+    // Outer: the pair including its tags.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("dat");
+    assert_eq!(s.text(), "<div><p>bye</p></div>");
+
+    // Visual inner selection.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("vit");
+    assert_eq!(s.visual_selections(), vec![hello..hello + 5]);
+
+    // Same-name nesting: count expands to the outer pair.
+    let nested = "<div><div>x</div></div>";
+    let mut s = shipped(nested);
+    s.set_cursor(nested.find('x').unwrap());
+    s.feed("d2it");
+    assert_eq!(s.text(), "<div></div>");
+    let mut s = shipped(nested);
+    s.set_cursor(nested.find('x').unwrap());
+    s.feed("cit");
+    s.feed("y<Esc>");
+    assert_eq!(s.text(), "<div><div>y</div></div>");
+
+    // Cursor on the open tag itself still selects its contents.
+    let mut s = shipped(text);
+    s.set_cursor(6); // inside the first `<p>`
+    s.feed("dit");
+    assert_eq!(s.text(), "<div><p></p><p>bye</p></div>");
+
+    // Attributes (including `>` inside quotes) and self-closing
+    // tags do not confuse the pairing.
+    let attr = "<a href=\"x>y\">text</a>";
+    let mut s = shipped(attr);
+    s.set_cursor(attr.find("text").unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<a href=\"x>y\"></a>");
+    // `<br/>` never pairs: from `x` the innermost pair is the div,
+    // whose inner content includes the self-closing tag.
+    let selfclose = "<div><br/>x</div>";
+    let mut s = shipped(selfclose);
+    s.set_cursor(selfclose.find('x').unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<div></div>");
+
+    // Multiline pair, and no-tag failure leaves the buffer alone.
+    let multi = "<div>\n  <p>hi</p>\n</div>";
+    let mut s = shipped(multi);
+    s.set_cursor(multi.find("hi").unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<div>\n  <p></p>\n</div>");
+    let mut s = shipped("plain text");
+    s.set_cursor(2);
+    s.feed("dit");
+    assert_eq!(s.text(), "plain text");
+}
