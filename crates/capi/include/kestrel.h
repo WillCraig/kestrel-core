@@ -248,6 +248,14 @@ typedef struct KestrelEditor KestrelEditor;
 typedef struct KestrelGit KestrelGit;
 
 /**
+ * Opaque remote-workspace handle. Created by
+ * [`kestrel_remote_workspace_new`], released by
+ * [`kestrel_remote_workspace_close`]; never construct or inspect one
+ * directly.
+ */
+typedef struct KestrelRemoteWorkspace KestrelRemoteWorkspace;
+
+/**
  * Opaque task-runner handle. Created by [`kestrel_task_runner_new`],
  * released by [`kestrel_task_runner_close`]; never construct or
  * inspect one directly.
@@ -370,6 +378,15 @@ typedef int32_t (*KestrelGitSshHostKeyCallback)(void*,
  * thread. `current` / `maximum` are -1 when unknown.
  */
 typedef void (*KestrelGitProgressCallback)(void*, const char*, int64_t, int64_t);
+
+/**
+ * Receives one queued event's JSON bytes synchronously on the
+ * thread calling [`kestrel_remote_feed_frame`], before that call
+ * writes its effects JSON. Bytes are valid only for the call
+ * duration. Must not call back into the same workspace handle.
+ * Polling [`kestrel_remote_next_event`] sees the same events.
+ */
+typedef void (*KestrelRemoteEventCallback)(void*, const uint8_t*, size_t);
 
 /**
  * Receives one queued event's JSON bytes (one `Value` serialized)
@@ -1062,6 +1079,276 @@ enum KestrelStatus kestrel_git_push(struct KestrelGit *git,
  * `transport_out` must be writable for one `u32` (or null, reported).
  */
 enum KestrelStatus kestrel_git_transport_for_url(const char *url, uint32_t *transport_out);
+
+/**
+ * Creates a remote-workspace handle (no requests pending).
+ *
+ * # Safety
+ * No pointer arguments; the returned handle must be released with
+ * [`kestrel_remote_workspace_close`].
+ */
+struct KestrelRemoteWorkspace *kestrel_remote_workspace_new(void);
+
+/**
+ * Frees a remote-workspace handle, dropping pending state and
+ * queued events. Null is a no-op returning `Ok`. (Pending daemon
+ * operations are abandoned; the connection close ends them.)
+ *
+ * # Safety
+ * `ws` must come from [`kestrel_remote_workspace_new`] and must not
+ * be used afterwards.
+ */
+enum KestrelStatus kestrel_remote_workspace_close(struct KestrelRemoteWorkspace *ws);
+
+/**
+ * Writes the handle's last error message (empty after success) to
+ * `out`.
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported), and `out`
+ * writable for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_remote_workspace_last_error(const struct KestrelRemoteWorkspace *ws,
+                                                       struct KestrelString *out);
+
+/**
+ * Registers (or, with a null callback, clears) the synchronous
+ * event callback. `user_data` is caller-owned and must stay valid
+ * while the callback is registered.
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported). `user_data` must
+ * be valid for the callback's duration of use (the core never
+ * dereferences it).
+ */
+enum KestrelStatus kestrel_remote_set_event_callback(struct KestrelRemoteWorkspace *ws,
+                                                     KestrelRemoteEventCallback callback,
+                                                     void *user_data);
+
+/**
+ * Builds the session-opening `Hello` frame. `version` is the
+ * client implementation string (for daemon logs). `capabilities`
+ * is a JSON object (`exec`, `pty`, `lsp`, `fs_read`, `fs_write`,
+ * `fs_watch`, `search`; missing/non-bool fields are false) or null
+ * for this surface's set: exec, lsp, fs_read, fs_write, fs_watch,
+ * search (pty is owned by the terminal surface, not advertised).
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported); string arguments
+ * must be valid NUL-terminated UTF-8 or null (`capabilities`
+ * only); `frame_out` must be writable (or null, reported);
+ * `id_out` must be writable or null.
+ */
+enum KestrelStatus kestrel_remote_hello(struct KestrelRemoteWorkspace *ws,
+                                        const char *version,
+                                        const char *capabilities,
+                                        struct KestrelString *frame_out,
+                                        uint64_t *id_out);
+
+/**
+ * Builds an `FsRead` frame for `path` (daemon-side). `offset` and
+ * `max_bytes` are `-1` for "from start" / "to end", otherwise ≥ 0.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_read(struct KestrelRemoteWorkspace *ws,
+                                          const char *path,
+                                          int64_t offset,
+                                          int64_t max_bytes,
+                                          struct KestrelString *frame_out,
+                                          uint64_t *id_out);
+
+/**
+ * Builds an `FsWrite` frame replacing `path` with `data` (text;
+ * the protocol carries strings). `atomic` (0/1) asks the daemon
+ * for temp-file+rename.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_write(struct KestrelRemoteWorkspace *ws,
+                                           const char *path,
+                                           const char *data,
+                                           int32_t atomic,
+                                           struct KestrelString *frame_out,
+                                           uint64_t *id_out);
+
+/**
+ * Builds an `FsList` frame for directory `path`. `include_hidden`
+ * is 0/1.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_list(struct KestrelRemoteWorkspace *ws,
+                                          const char *path,
+                                          int32_t include_hidden,
+                                          struct KestrelString *frame_out,
+                                          uint64_t *id_out);
+
+/**
+ * Builds an `FsStat` frame for `path` (symlinks not followed).
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_stat(struct KestrelRemoteWorkspace *ws,
+                                          const char *path,
+                                          struct KestrelString *frame_out,
+                                          uint64_t *id_out);
+
+/**
+ * Builds an `FsWatch` subscription frame for `path`; its id is the
+ * subscription id echoed by every `fs_watch` event until cancelled
+ * or the daemon ends it with `exit`/`error`. `recursive` is 0/1.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_watch(struct KestrelRemoteWorkspace *ws,
+                                           const char *path,
+                                           int32_t recursive,
+                                           struct KestrelString *frame_out,
+                                           uint64_t *id_out);
+
+/**
+ * Builds a host-side `Search` frame under `root` for `pattern`.
+ * `regex`/`case_sensitive` are 0/1; `glob` is nullable;
+ * `max_results` is `-1` for unbounded, otherwise ≥ 0. Hits stream
+ * as `search_hit` events until `exit`/`error`.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_search(struct KestrelRemoteWorkspace *ws,
+                                         const char *root,
+                                         const char *pattern,
+                                         int32_t regex,
+                                         int32_t case_sensitive,
+                                         const char *glob,
+                                         int64_t max_results,
+                                         struct KestrelString *frame_out,
+                                         uint64_t *id_out);
+
+/**
+ * Builds a `Cancel` frame targeting `target_id` (a watch, search,
+ * LSP session, or any in-flight op). The cancel carries its own
+ * fresh id (written to `id_out`, answered by an `ack` event); the
+ * target's stream ends with `error` code `cancelled` unless it
+ * already finished.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_cancel(struct KestrelRemoteWorkspace *ws,
+                                         uint64_t target_id,
+                                         struct KestrelString *frame_out,
+                                         uint64_t *id_out);
+
+/**
+ * Builds an `LspSpawn` frame. `args_json` is a JSON array of
+ * strings; `env_json` is a nullable JSON object of string→string;
+ * `cwd` is nullable. The allocated id (written to `id_out`) is the
+ * LSP session id for [`kestrel_remote_lsp_data`] /
+ * [`kestrel_remote_lsp_close`] and the `lsp_data` events. An empty
+ * (or whitespace) `program` is `InvalidArgument`.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_lsp_spawn(struct KestrelRemoteWorkspace *ws,
+                                            const char *program,
+                                            const char *args_json,
+                                            const char *cwd,
+                                            const char *env_json,
+                                            struct KestrelString *frame_out,
+                                            uint64_t *id_out);
+
+/**
+ * Builds an `LspData` frame writing `data` to the server session's
+ * stdin. `session_id` must be a pending LSP session (from
+ * [`kestrel_remote_lsp_spawn`]); unknown ids are `InvalidArgument`.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_lsp_data(struct KestrelRemoteWorkspace *ws,
+                                           uint64_t session_id,
+                                           const char *data,
+                                           struct KestrelString *frame_out);
+
+/**
+ * Builds an `LspClose` frame ending the session. The session
+ * leaves the pending set when its terminal `exit`/`error` frame is
+ * fed back.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_lsp_close(struct KestrelRemoteWorkspace *ws,
+                                            uint64_t session_id,
+                                            struct KestrelString *frame_out);
+
+/**
+ * Feeds exactly one daemon frame (`bytes`/`len` = one
+ * `kestrel-remote-proto` frame, prefix included) and writes the
+ * effects JSON `{"outcome":"consumed"|"ignored","id":…}` to
+ * `effects_out`. Consumed frames queue their typed event (see the
+ * module docs) and update pending state; frames for unknown ids
+ * are `ignored`. Malformed input is `InvalidArgument` with the
+ * handle untouched.
+ *
+ * # Safety
+ * `ws` must be a live handle (or null, reported); `bytes` must
+ * point to `len` readable bytes; `effects_out` must be writable
+ * (or null, reported — validated before the frame is consumed).
+ */
+enum KestrelStatus kestrel_remote_feed_frame(struct KestrelRemoteWorkspace *ws,
+                                             const uint8_t *bytes,
+                                             size_t len,
+                                             struct KestrelString *effects_out);
+
+/**
+ * Pops the oldest queued event as JSON to `out`. Returns `NoEvent`
+ * (with `out` zeroed) when the queue is drained.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_remote_workspace_last_error`].
+ */
+enum KestrelStatus kestrel_remote_next_event(struct KestrelRemoteWorkspace *ws,
+                                             struct KestrelString *out);
+
+/**
+ * Writes pending-request status JSON to `out`:
+ * `{"pending_count":…,"next_id":…,"watch_ids":[…],
+ * "search_ids":[…],"lsp_ids":[…],"queued_events":…}`
+ * (id arrays sorted ascending).
+ *
+ * # Safety
+ * Same out contract as [`kestrel_remote_workspace_last_error`].
+ */
+enum KestrelStatus kestrel_remote_status(const struct KestrelRemoteWorkspace *ws,
+                                         struct KestrelString *out);
+
+/**
+ * Writes the builtin registry's launch plan for the daemon-side
+ * file at `path` as JSON to `out`: `{server_id, language, command,
+ * args, root_path|null, initialization_options, configuration,
+ * language_ids}`, or JSON `null` when no server serves the path's
+ * extension. `root` (nullable) overrides root detection; null
+ * uses the file's parent directory (see the module docs for why no
+ * marker probe is possible here). Pure defaults: no settings
+ * layer is consulted. `language` is the engine's
+ * `Language::name` spelling (e.g. `Rust`, `C++`, `Swift`).
+ *
+ * # Safety
+ * `path`/`root` must be valid NUL-terminated UTF-8 or null
+ * (`root` only); `out` must be writable (or null, reported).
+ */
+enum KestrelStatus kestrel_lsp_launch_plan(const char *path,
+                                           const char *root,
+                                           struct KestrelString *out);
 
 /**
  * Creates a task runner (no run in flight, nothing run yet).
