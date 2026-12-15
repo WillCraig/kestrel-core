@@ -912,7 +912,12 @@ enum KestrelStatus kestrel_editor_set_selection_line_col(struct KestrelEditor *e
  * char-column fallback. Drain with
  * [`kestrel_editor_next_event`]. Malformed JSON (not an array, a
  * bad severity/coordinate) is `InvalidArgument` and queues
- * nothing.
+ * nothing. Bare-filename problems (JVM stack frames such as
+ * `Day15.java:23`, JUnit console frames) cannot resolve against
+ * the workspace with this export alone — they queue with an
+ * empty path; use
+ * [`kestrel_editor_push_problems_json_known`] with the shell's
+ * known file list to resolve them (issue #594).
  *
  * # Safety
  * `ed` must be a live handle (or null, reported); the strings
@@ -921,6 +926,28 @@ enum KestrelStatus kestrel_editor_set_selection_line_col(struct KestrelEditor *e
 enum KestrelStatus kestrel_editor_push_problems_json(struct KestrelEditor *ed,
                                                      const char *problems_json,
                                                      const char *root);
+
+/**
+ * Like [`kestrel_editor_push_problems_json`], but `known_paths_json`
+ * (nullable) supplies the workspace files bare-filename problems
+ * resolve against: a JSON array of path strings (absolute paths are
+ * stripped against `root`; relative ones are workspace-relative as
+ * written — the same shapes `kestrel_tasks_run_plan_json` accepts).
+ * This is the live Day-15 shape: JVM runtime stack traces and
+ * Gradle JUnit console frames carry bare filenames
+ * (`Day15.java:23`, `Day15Test.java:8`) that only a known-files
+ * match can place (issue #594). Malformed known-paths JSON (not an
+ * array of strings) is `InvalidArgument` and queues nothing.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported); the strings
+ * must be valid NUL-terminated UTF-8 (or null, likewise reported;
+ * `known_paths_json` may be null for no known files).
+ */
+enum KestrelStatus kestrel_editor_push_problems_json_known(struct KestrelEditor *ed,
+                                                           const char *problems_json,
+                                                           const char *root,
+                                                           const char *known_paths_json);
 
 /**
  * Writes the editor's full text as a core-owned [`KestrelString`] to
