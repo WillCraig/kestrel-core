@@ -708,7 +708,10 @@ A definition carries command candidates, default args (`--stdio` where the serve
 markers, `initializationOptions`, and its `workspace/configuration` section. Root detection walks
 from the file's directory to the nearest marker ancestor, then the nearest `.git` ancestor, then
 the starting directory (single-file mode); the existence probe is injected so the same walk runs
-against the remote filesystem. Launch plans take `kestrel-settings` per-language overrides: a
+against the remote filesystem. A definition may carry strong root markers searched over the whole
+chain first (Java's `settings.gradle(.kts)`, issue #256): the nearest strong-marker ancestor wins
+even over a nearer weak marker, so a subproject `build.gradle.kts` never shadows the Gradle
+settings root jdtls must import. Launch plans take `kestrel-settings` per-language overrides: a
 configured command takes its configured args verbatim, extra configured args append to the
 defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
