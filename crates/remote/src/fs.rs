@@ -504,6 +504,17 @@ impl DaemonFs {
                 format!("path is a directory: {raw_path}"),
             );
         }
+        if !metadata.is_file() {
+            // Refuse before `File::open` (issue #653): opening a
+            // FIFO blocks until a writer appears, wedging this
+            // handler thread; `LocalFs::read` refuses the same way
+            // (issue #651).
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!("path is not a regular file: {raw_path}"),
+            );
+        }
         // Serve only the requested slice (seek + read_exact) rather
         // than loading the whole file to slice it — and check the
         // slice bound BEFORE allocating. Edges are then moved to
@@ -601,6 +612,17 @@ impl DaemonFs {
                     id,
                     ErrorCode::InvalidInput,
                     format!("path is a directory: {raw_path}"),
+                );
+            }
+            if !metadata.is_file() {
+                // Refuse FIFO/socket/device targets for both write
+                // flavours (issue #653): the atomic path would
+                // rename-replace the node, the plain `fs::write`
+                // path would block opening it.
+                return error_response(
+                    id,
+                    ErrorCode::InvalidInput,
+                    format!("path is not a regular file: {raw_path}"),
                 );
             }
         }
@@ -1402,17 +1424,36 @@ fn refuse_if_readonly(resolved: &Path) -> io::Result<()> {
 }
 
 /// How many candidate temp names one daemon atomic write tries
+<<<<<<< ours
 /// before giving up (issue #637, parity with `LocalFs`/git #586): a
 /// stale temp from a crashed daemon process with a reused pid
 /// collides with the replayed counter sequence, and the write skips
 /// to the next free name instead of failing — and never deletes the
 /// stale file it collided with.
+=======
+/// before giving up (issue #653, mirroring `LocalFs` issue #586):
+/// a stale temp from a previous daemon process with the same pid —
+/// left behind when the daemon was killed mid-save — collides with
+/// the replayed counter sequence; the write skips to the next free
+/// name instead of failing, and never deletes the stale file.
+>>>>>>> theirs
 const MAX_TEMP_ATTEMPTS: usize = 4096;
 
 /// Writes `data` to `resolved` through a sibling temp file + rename,
 /// preserving an existing file's permissions exactly like `LocalFs`.
 fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     refuse_if_readonly(resolved)?;
+    // Refuse non-regular targets untouched (issue #653, mirroring
+    // `LocalFs` issue #590): temp+rename would silently replace a
+    // FIFO/socket/device node with a regular file.
+    if let Ok(md) = std::fs::metadata(resolved) {
+        if !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+    }
     let parent = resolved
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -1421,8 +1462,11 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     let file_name = resolved
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
+<<<<<<< ours
     // Create the temp file, skipping names a crashed earlier daemon
     // left behind (issue #637).
+=======
+>>>>>>> theirs
     let mut created: Option<(PathBuf, std::fs::File)> = None;
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let candidate = parent.join(atomic_temp_name(&file_name));
@@ -1435,14 +1479,23 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
                 created = Some((candidate, file));
                 break;
             }
+<<<<<<< ours
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
+=======
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+>>>>>>> theirs
         }
     }
     let Some((temp, mut file)) = created else {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
+<<<<<<< ours
             "no free atomic-save temp name",
+=======
+            "no free atomic temp name",
+>>>>>>> theirs
         ));
     };
     let write_result: io::Result<()> = (|| {
@@ -2578,6 +2631,94 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["ro.txt"], "no temp litter from the refused save");
+    }
+
+    #[test]
+    fn write_atomic_skips_stale_temp_names_from_crashed_daemon() {
+        // Regression (issue #653, mirroring #586): a temp left by a
+        // daemon that died mid-write collides with the replayed
+        // counter sequence after a pid-reusing restart. The write
+        // must skip to a free name instead of failing AlreadyExists,
+        // and must not delete the stale file it collided with.
+        let root = TempRoot::new();
+        let file = root.write("f.txt", b"old");
+        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        let mut planted = Vec::new();
+        for c in next..next + 8 {
+            let name = format!(
+                "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
+                std::process::id(),
+                c,
+                "f.txt"
+            );
+            std::fs::write(root.0.join(&name), b"stale").unwrap();
+            planted.push(name);
+        }
+        write_atomic(&file, b"new content").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new content");
+        for name in &planted {
+            assert_eq!(
+                std::fs::read(root.0.join(name)).unwrap(),
+                b"stale",
+                "stale temp {name} must be left untouched"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_read_and_write_refuse_fifo_paths() {
+        // Regression (issue #653, mirroring #590/#651): an FsRead on
+        // a FIFO blocked the handler in `open(2)`, an atomic FsWrite
+        // rename-replaced the node, and a plain FsWrite blocked
+        // opening it. All three must refuse promptly with
+        // InvalidInput and leave the FIFO intact.
+        use std::os::unix::fs::FileTypeExt;
+        let root = TempRoot::new();
+        let fifo = root.0.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let err = write_atomic(&fifo, b"data").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let fs = daemon(&root);
+        let (tx, rx) = collector();
+        let base = root.path_string();
+        let pipe = format!("{base}/pipe");
+        for request in [
+            Request::FsRead {
+                id: 1,
+                path: pipe.clone(),
+                offset: None,
+                max_bytes: None,
+            },
+            Request::FsWrite {
+                id: 2,
+                path: pipe.clone(),
+                data: "data".to_string(),
+                atomic: true,
+            },
+            Request::FsWrite {
+                id: 3,
+                path: pipe,
+                data: "data".to_string(),
+                atomic: false,
+            },
+        ] {
+            assert!(fs.handle(&request, &tx));
+            let (code, message) = error_parts(&next_response(&rx));
+            assert_eq!(code, ErrorCode::InvalidInput, "{message}");
+        }
+        let md = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(md.file_type().is_fifo(), "the FIFO must survive");
+        let names: Vec<String> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["pipe"], "no temp litter from refused writes");
     }
 
     fn daemon(root: &TempRoot) -> Arc<DaemonFs> {
