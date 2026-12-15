@@ -4443,16 +4443,21 @@ impl VimState {
             self.cancel_pending();
             return;
         };
-        // Operator `g~`/`gu`/`gU`/`gq` when no operator is pending
-        // (`gq` formats via `lsp.format`, #529).
-        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U' | 'q') {
+        // Operator `g~`/`gu`/`gU`/`gq`/`gw` when no operator is pending
+        // (`gq`/`gw` format via `lsp.format`, #529/#621).
+        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U' | 'q' | 'w') {
             let op = match c {
                 '~' => Operator::ToggleCase,
                 'u' => Operator::Lowercase,
-                'q' => Operator::Format,
+                'q' | 'w' => Operator::Format,
                 _ => Operator::Uppercase,
             };
             self.begin_operator(op);
+            return;
+        }
+        // `gn`/`gN`: select the next/previous search match (#620).
+        if matches!(c, 'n' | 'N') {
+            self.do_gn(c == 'N');
             return;
         }
         match c {
@@ -4890,12 +4895,17 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
-                    'q' => {
-                        // Visual `gq`: format the selection (#529).
+                    'q' | 'w' => {
+                        // Visual `gq`/`gw`: format the selection (#529, #621).
                         self.exit_visual();
                         self.count = None;
                         self.effects.push(VimEffect::Command("lsp.format".into()));
                     }
+                    'n' => self.do_gn(false),
+                    'N' => self.do_gn(true),
+                    'u' => self.do_visual_operator(Operator::Lowercase),
+                    'U' => self.do_visual_operator(Operator::Uppercase),
+                    '~' => self.do_visual_operator(Operator::ToggleCase),
                     'f' | 'F' => {
                         // Visual `gf`: leave Visual and open the
                         // file under the cursor (#531, like `gq`).
@@ -6598,6 +6608,130 @@ impl VimState {
         }
     }
 
+    /// `gn`/`gN` (#620): select the next/previous match of the last
+    /// search pattern in Visual mode, or operate on it when an
+    /// operator is pending (`dgn`, `cgn`). Counts multiply like
+    /// other operator+motion pairs; in Visual mode a selection that
+    /// is exactly a match steps to the following one, so repeated
+    /// `gn` walks matches. A failed search cancels the pending
+    /// operator/counts (Vim beeps).
+    fn do_gn(&mut self, backward: bool) {
+        let op_ctx = self.pending_operator.take();
+        let count = multiply_counts(op_ctx.as_ref().and_then(|c| c.op_count), self.count.take())
+            .unwrap_or(1);
+        let Some(m) = self.gn_target(backward, count) else {
+            self.cancel_pending_counts();
+            let pat = self.search.pattern().to_string();
+            if !pat.is_empty() {
+                self.effects.push(VimEffect::Message(format!(
+                    "E486: Pattern not found: {pat}"
+                )));
+            }
+            return;
+        };
+        self.record_jump(self.cursor);
+        self.set_context_mark();
+        if let Some(op_ctx) = op_ctx {
+            let range = OpRange {
+                start: m.0,
+                end: m.1.max(m.0),
+                kind: RangeKind::Charwise,
+            };
+            let body = format!("{}g{}", op_ctx.op.keys(), if backward { 'N' } else { 'n' });
+            self.execute_operator(
+                op_ctx.op,
+                range,
+                op_ctx.register,
+                DotParts {
+                    prefix: op_ctx.prefix_keys,
+                    count: op_ctx.op_count,
+                    body_after: body,
+                },
+            );
+            return;
+        }
+        self.visual = Some(VisualState::new(VisualKind::Char, m.0));
+        self.mode = crate::Mode::Visual;
+        self.cursor = clamp_normal_cursor_str(&self.text, m.1.saturating_sub(1).max(m.0));
+        self.sync_goal();
+    }
+
+    /// The match `gn` (forward) / `gN` (backward) lands on after
+    /// `count` steps from the current position/selection.
+    fn gn_target(&self, backward: bool, count: usize) -> Option<(usize, usize)> {
+        let pattern = self.search.pattern();
+        if pattern.is_empty() {
+            return None;
+        }
+        // A current charwise Visual selection that is exactly a
+        // match steps strictly beyond it on repeat.
+        let current_match = if self.mode == crate::Mode::Visual {
+            let v = self.visual?;
+            if v.kind == VisualKind::Char {
+                let sel = v.selection(&self.text, self.cursor);
+                if sel.ranges.len() == 1 {
+                    let (s, e) = (sel.ranges[0].start, sel.ranges[0].end);
+                    if self
+                        .search
+                        .incsearch_match(&self.text, s, pattern, SearchDirection::Forward)
+                        == Some((s, e))
+                    {
+                        Some((s, e))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut result: Option<(usize, usize)> = None;
+        for _ in 0..count.clamp(1, 100_000) {
+            let m = if let Some(cur) = result.or(current_match) {
+                if backward {
+                    self.search
+                        .next_dir(&self.text, cur.0, SearchDirection::Backward, 1)
+                } else {
+                    self.search
+                        .next_dir(&self.text, cur.0, SearchDirection::Forward, 1)
+                }
+            } else if backward {
+                // Last match starting at or before the cursor (the
+                // enclosing match when the cursor is inside one).
+                self.search.incsearch_match(
+                    &self.text,
+                    self.cursor,
+                    pattern,
+                    SearchDirection::Backward,
+                )
+            } else {
+                // The enclosing match when the cursor is inside one,
+                // else the first match starting at or after it.
+                match self
+                    .search
+                    .next_dir(&self.text, self.cursor, SearchDirection::Backward, 1)
+                {
+                    Some(prev) if prev.0 < self.cursor && prev.1 > self.cursor => Some(prev),
+                    _ => self.search.incsearch_match(
+                        &self.text,
+                        self.cursor,
+                        pattern,
+                        SearchDirection::Forward,
+                    ),
+                }
+            };
+            result = m;
+            if result.is_none() {
+                break;
+            }
+        }
+        result
+    }
+
     fn do_operator_search(&mut self, reverse: bool) {
         let Some(op_ctx) = self.pending_operator.take() else {
             return;
@@ -7599,6 +7733,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Lowercase, 'u')
             | (Operator::ToggleCase, '~')
             | (Operator::Format, 'q')
+            | (Operator::Format, 'w')
     )
 }
 

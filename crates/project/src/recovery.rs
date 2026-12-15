@@ -529,9 +529,9 @@ impl RecoveryStore {
     }
 
     /// Reads and parses every entry file in the recovery directory,
-    /// oldest first. Unparseable files are skipped (see
-    /// [`RecoveryStore::list`]); I/O failures other than a missing
-    /// directory are errors.
+    /// oldest first. Unparseable or unreadable files are skipped
+    /// (see [`RecoveryStore::list`]); only a failure to list the
+    /// directory itself (other than it not existing yet) is an error.
     fn scan(&self) -> Result<Vec<ParsedEntry>, RecoveryError> {
         let dir_entries = match block_on(self.fs.read_dir(&self.dir)) {
             Ok(entries) => entries,
@@ -554,8 +554,13 @@ impl RecoveryStore {
             }
             let bytes = match block_on(self.fs.read(&entry.path)) {
                 Ok(bytes) => bytes,
-                Err(e) if e.kind() == FsErrorKind::NotFound => continue,
-                Err(e) => return Err(RecoveryError::Io(e)),
+                // Unreadable siblings are skipped like corrupt ones
+                // (issue #602): one bad entry file (permissions,
+                // EIO, a symlink to a directory) must not hide the
+                // recoverable entries — or fail a save whose
+                // post-write pruning scan hits it after the entry
+                // was durably written. restore() reports by id.
+                Err(_) => continue,
             };
             // Corrupt siblings never fail a scan; restore() reports them.
             if let Ok(entry) = parse_entry(&bytes, &entry.path) {
@@ -1010,5 +1015,32 @@ mod tests {
             .map(|e| e.name.to_string_lossy().into_owned())
             .collect();
         assert!(names.is_empty(), "leftovers: {names:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scan_skips_unreadable_sibling_entries() {
+        // Regression (#602): one unreadable entry file must not
+        // brick list() — or save(), whose post-write pruning runs
+        // the same scan and used to report failure for an entry
+        // it had durably written. A symlink-to-directory named
+        // like an entry fails to read (IsDirectory) for every
+        // user, root included.
+        let temp = TempDir::new();
+        let fs: Arc<dyn Fs> = Arc::new(LocalFs::new(temp.path()).unwrap());
+        let store = RecoveryStore::new(Arc::clone(&fs), "recovery");
+        let id = store.save("k1", "a.rs", b"one", None).unwrap();
+        block_on(fs.create_dir_all(Path::new("recovery/subdir"))).unwrap();
+        std::os::unix::fs::symlink(
+            temp.path().join("recovery/subdir"),
+            temp.path()
+                .join("recovery/0123456789abcdef.kestrel-recovery"),
+        )
+        .unwrap();
+        let entries = store.list().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, id);
+        store.save("k2", "b.rs", b"two", None).unwrap();
+        assert_eq!(store.restore(&id).unwrap(), b"one");
     }
 }
