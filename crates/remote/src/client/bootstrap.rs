@@ -11,7 +11,7 @@
 //!        └─ exec "<bin> --stdio" + Hello  → DaemonChannel + Pong check
 //! ```
 
-use kestrel_remote_proto::PROTOCOL_VERSION;
+use kestrel_remote_proto::{Capabilities, PROTOCOL_VERSION};
 
 use super::channel::DaemonChannel;
 use super::error::{Error, Result};
@@ -42,6 +42,10 @@ pub struct BootstrappedDaemon {
     pub host_info: HostInfo,
     /// Version string reported by the daemon in its `Pong`.
     pub daemon_version: String,
+    /// Capabilities negotiated with the daemon for this session (the
+    /// intersection echoed in its `Pong`). Only these features may be
+    /// used on `channel`; the daemon refuses the rest with `Forbidden`.
+    pub capabilities: Capabilities,
     /// Framed duplex channel to the running daemon.
     pub channel: DaemonChannel,
 }
@@ -149,9 +153,10 @@ pub async fn ensure_daemon(
         .await
         .map_err(Error::Russh)?;
     let mut channel = DaemonChannel::new(session);
-    let (protocol, daemon_version, _capabilities) = channel
-        .hello(1, kestrel_remote_proto::Capabilities::default())
-        .await?;
+    // Advertise every capability: the daemon enables only what the
+    // client asks for (the Pong carries the intersection), so an empty
+    // set would leave Fs/Search permanently Forbidden on this channel.
+    let (protocol, daemon_version, capabilities) = channel.hello(1, Capabilities::all()).await?;
     if protocol != PROTOCOL_VERSION {
         return Err(Error::ProtocolMismatch {
             expected: PROTOCOL_VERSION,
@@ -161,6 +166,7 @@ pub async fn ensure_daemon(
     Ok(BootstrappedDaemon {
         host_info,
         daemon_version,
+        capabilities,
         channel,
     })
 }
