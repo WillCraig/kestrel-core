@@ -303,3 +303,27 @@ max_ns_per_iter = 2_000_000
 [[bench]]
 name = "editor/undo_multi_cursor_100"
 max_ns_per_iter = 500_000
+[[bench]]
+name = "syntax/parse_10k_lines"
+max_ns_per_iter = 1000000000
+
+[[bench]]
+name = "syntax/parse_highlight_10k_lines"
+max_ns_per_iter = 2000000000
+
+[[bench]]
+name = "syntax/highlight_viewport_50_lines"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "git/diff_texts_100k_lines_100_edits"
+max_ns_per_iter = 20_000_000 # measured ~4.3ms
+
+[[bench]]
+name = "git/diff_lines_100k_lines_100_edits"
+max_ns_per_iter = 5_000_000 # measured ~0.41ms
+
+[[bench]]
+name = "git/rediff_window_100k_lines_1_edit"
+max_ns_per_iter = 1_000_000 # measured ~0.75us
+
