@@ -70,7 +70,11 @@
 //! `clipboard=unnamedplus` to the shell pasteboard (#350).
 //! Cursor/visual selections are readable through the ordinary
 //! selection exports. While Vim is enabled, undo goes through Vim
-//! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
+//! (`u`) — including [`KestrelCommand::Undo`] / `Redo` via
+//! `kestrel_editor_handle_command`, which route to the bridge as
+//! `u` / `<C-r>` so the Vim undo/redo stacks are never discarded by
+//! an editor-tree undo + reseed (issue #467); see
+//! `kestrel-vim::bridge` for the reconciliation rules.
 //!
 //! # Files (bytes, issue #342)
 //!
@@ -96,6 +100,18 @@
 //! on-disk bytes against both (null `disk_bytes` = file deleted) so
 //! the shell can reload safely, save plainly, or prompt on conflict.
 //! Comparison is over serialized bytes — encoding/BOM agnostic.
+//!
+//! # Atomic save + load info (issue #452)
+//!
+//! [`kestrel_editor_save_to_path`] writes `Buffer::to_bytes` through
+//! `LocalFs::write_atomic` (temp + fsync + rename, permissions
+//! preserved) and marks the editor saved, so a crash cannot tear the
+//! user's file the way a shell-side non-atomic write could; failures
+//! report [`KestrelStatus::IoError`] and leave the dirty state alone.
+//! [`kestrel_editor_load_info`] exports the load metadata as JSON
+//! (encoding, BOM, replacement count, low-confidence flag, line
+//! endings, source size, large-file flag) so the shell can warn
+//! before a save bakes in lossy decoding.
 //!
 //! # Syntax highlighting (issue #329)
 //!
@@ -156,12 +172,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kestrel_buffer::{Buffer, Point};
+use kestrel_buffer::{Buffer, Encoding, LineEnding, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{
     Editor, EditorCommand, ExternalChange, HighlightSpan as EditorHighlightSpan, Selection,
     SelectionSet, Viewport,
 };
+use kestrel_project::fs::{block_on, Fs, LocalFs};
 use kestrel_remote_proto::{Response, Stream};
 use kestrel_syntax::indent::IndentOptions;
 use kestrel_syntax::{
@@ -1639,6 +1656,23 @@ fn handle_command_impl(
         // Movement/edit commands ignore the text argument entirely.
         String::new()
     };
+    // While Vim is enabled, undo/redo belong to the Vim engine
+    // (issue #467): bridge-applied transactions also land in the
+    // editor undo tree, so an editor-tree Undo would restore the
+    // text but the next Vim feed would reseed the bridge snapshot
+    // and silently discard Vim's undo/redo stacks. Route through
+    // the bridge like `kestrel_editor_vim_feed` instead.
+    if state.vim.is_some() {
+        let notation = match command {
+            KestrelCommand::Undo => Some("u"),
+            KestrelCommand::Redo => Some("<C-r>"),
+            _ => None,
+        };
+        if let Some(notation) = notation {
+            let _ = vim_feed_state(state, notation);
+            return KestrelStatus::Ok;
+        }
+    }
     apply_command(state, command.to_editor_command(owned_text))
 }
 
@@ -1946,6 +1980,99 @@ fn check_external_impl(
     KestrelStatus::Ok
 }
 
+fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `path` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(path) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let text = valid.to_owned();
+    if text.is_empty() {
+        return KestrelStatus::InvalidArgument;
+    }
+    let path = Path::new(&text);
+    let Some(file_name) = path.file_name() else {
+        // "/", "..", or a trailing-slash directory path: no file to write.
+        return KestrelStatus::InvalidArgument;
+    };
+    // Root the atomic writer at the parent directory (#452): a bare
+    // filename's parent is "" (the process cwd); otherwise the parent
+    // as given (absolute, or relative to the process cwd).
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let root = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(fs) = LocalFs::new(root) else {
+        // Missing parent, parent is a file, or not canonicalizable:
+        // nothing was written and the editor stays dirty.
+        return KestrelStatus::IoError;
+    };
+    let bytes = state.editor.buffer().to_bytes();
+    if block_on(fs.write_atomic(Path::new(file_name), &bytes)).is_err() {
+        return KestrelStatus::IoError;
+    }
+    state.editor.mark_saved();
+    KestrelStatus::Ok
+}
+
+/// Stable JSON spelling of a detected [`Encoding`] for
+/// [`kestrel_editor_load_info`].
+fn encoding_name(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::Utf8 => "utf8",
+        Encoding::Utf16Le => "utf16le",
+        Encoding::Utf16Be => "utf16be",
+    }
+}
+
+/// Stable JSON spelling of the live [`LineEnding`] classification.
+fn line_ending_name(ending: LineEnding) -> &'static str {
+    match ending {
+        LineEnding::Lf => "lf",
+        LineEnding::Crlf => "crlf",
+        LineEnding::Cr => "cr",
+        LineEnding::Mixed => "mixed",
+        LineEnding::None => "none",
+    }
+}
+
+fn load_info_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let meta = state.editor.buffer().load_metadata();
+    // Issue #452: surface what loading decoded so the shell can warn
+    // that saving will bake in U+FFFD replacements, or that a BOM-less
+    // UTF-16 heuristic guess was low-confidence. `line_ending`
+    // describes the *current* text (load metadata tracks edits);
+    // everything else is a load-time fact about the source bytes.
+    let value = serde_json::json!({
+        "encoding": encoding_name(meta.encoding),
+        "had_bom": meta.had_bom,
+        "replacement_count": meta.replacement_count,
+        "encoding_low_confidence": meta.encoding_low_confidence,
+        "line_ending": line_ending_name(meta.line_ending()),
+        "source_bytes": meta.source_bytes,
+        "is_large_file": meta.is_large_file,
+    });
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { json_out(out, &value) }
+}
+
 fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -1984,6 +2111,17 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     if state.vim.is_none() {
         return KestrelStatus::InvalidArgument;
     }
+    vim_feed_state(state, &notation)
+}
+
+/// Runs one notation feed through the attached bridge: ends any IME
+/// composition (the composed text stays), retains the effects for
+/// `kestrel_editor_vim_effects`, and queues `BufferChanged` iff the
+/// editor buffer version moved. Shared by `kestrel_editor_vim_feed`
+/// and the Undo/Redo command routing (issue #467). Caller guarantees
+/// a bridge is attached. Returns `Unconsumed` when the feed's last
+/// key was not consumed by the engine (#352).
+fn vim_feed_state(state: &mut EditorState, notation: &str) -> KestrelStatus {
     // A Vim feed is an explicit command: it ends any IME composition
     // the same way apply_command does (the composed text stays).
     state.marked = None;
@@ -2000,9 +2138,9 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     // (`finder.show`, `editor.saveAll`, …), stub messages and ex
     // file effects the shell must act on.
     let (effects, unconsumed) = {
-        // Checked above; this cannot be None.
+        // Caller checked a bridge is attached; this cannot be None.
         let bridge = state.vim.as_mut().unwrap();
-        let effects = bridge.feed(&mut state.editor, &notation);
+        let effects = bridge.feed(&mut state.editor, notation);
         let unconsumed = bridge.last_unconsumed_key();
         (effects, unconsumed)
     };
@@ -2418,6 +2556,8 @@ pub unsafe extern "C" fn kestrel_editor_close(ed: *mut KestrelEditor) -> Kestrel
 /// and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
 /// event is queued iff the command changed the text. Any explicit
 /// command ends an IME composition (the composed text stays).
+/// While Vim is enabled, Undo/Redo route through the Vim bridge
+/// (`u` / `<C-r>`, issue #467) instead of the editor undo tree.
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported); `text` must be a
@@ -2818,6 +2958,57 @@ pub unsafe extern "C" fn kestrel_editor_check_external(
     guard_status(|| check_external_impl(ed, disk_bytes, len, out))
 }
 
+/// Atomically saves the editor to `path` (issue #452): serializes via
+/// `Buffer::to_bytes` (original encoding/BOM/line endings), writes it
+/// through `LocalFs::write_atomic` rooted at the path's parent
+/// (sibling temp file + fsync + rename; existing permissions
+/// preserved; a symlink at `path` is replaced itself, never written
+/// through), then marks the editor saved
+/// ([`kestrel_editor_is_dirty`] reads clean). Relative paths resolve
+/// against the process's current directory. A failed save changes
+/// nothing: no file is left torn and the dirty state is unchanged.
+///
+/// Reports [`KestrelStatus::IoError`] when the parent directory does
+/// not exist, the target is a directory, or the write fails;
+/// [`KestrelStatus::InvalidArgument`] for an empty path or one with
+/// no file name (`"/"`, `".."`, trailing slash);
+/// [`KestrelStatus::NullString`] / [`KestrelStatus::InvalidUtf8`] for a
+/// null / non-UTF-8 `path`; [`KestrelStatus::NullHandle`] for a null
+/// editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `path` a
+/// valid NUL-terminated UTF-8 string (or null, likewise reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_save_to_path(
+    ed: *mut KestrelEditor,
+    path: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| save_to_path_impl(ed, path))
+}
+
+/// Writes the buffer's load metadata as a JSON object to `out`
+/// (issue #452; caller frees with [`kestrel_string_free`], errors
+/// zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"`),
+/// `had_bom`, `replacement_count` (U+FFFD substitutions made while
+/// loading — warn before saving bakes them in),
+/// `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
+/// evidence), `line_ending` of the *current* text (`"lf"` / `"crlf"`
+/// / `"cr"` / `"mixed"` / `"none"`), `source_bytes`, and
+/// `is_large_file`. Reports [`KestrelStatus::InvalidArgument`] for a
+/// null `out`, [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `KestrelString` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_load_info(
+    ed: *const KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| load_info_impl(ed, out))
+}
+
 /// Total UTF-16 code units in the document (`UITextInput` document
 /// length), or 0 for a null handle / on panic.
 ///
@@ -3108,7 +3299,9 @@ pub unsafe extern "C" fn kestrel_editor_vim_effects(
 /// input, visual selections, pending mapping, show-mode/cmd,
 /// sneak/wrap/clock fields, which-key delay, and the additive
 /// `options` object with number/relativenumber/wrap/scrolloff/
-/// sidescrolloff/timeout/timeoutlen/which_key). Reports
+/// sidescrolloff/timeout/timeout_effective/timeoutlen/which_key;
+/// `timeout_effective` is the InsertEnter-derived value, #461).
+/// Reports
 /// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
 /// or `out` is null (#349).
 ///
@@ -3884,6 +4077,252 @@ mod tests {
         assert_eq!(KestrelExternalChange::from_i32(999), None);
     }
 
+    fn save_test_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-capi-save-test-{}-{label}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn save_to_path_is_atomic_byte_exact_and_marks_clean() {
+        // Issue #452: UTF-16LE+BOM CRLF round-trips byte-exact, an
+        // existing file keeps its mode, no temp litter, editor clean.
+        let dir = save_test_dir("roundtrip");
+        let target = dir.join("main.kt");
+        std::fs::write(&target, b"stale contents, longer than the save").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let source = utf16_fixture("a\r\nb\r\n", false);
+        let ed = unsafe { kestrel_editor_open_bytes(source.as_ptr(), source.len()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let mut dirty: i32 = 0;
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1);
+            let expected = ffi_save_bytes(ed);
+            assert_eq!(expected, utf16_fixture("!a\r\nb\r\n", false));
+
+            let cpath = CString::new(target.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                expected,
+                "saved bytes are byte-exact (no stale trailing bytes)"
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0, "successful save-to-path marks clean");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o750, "existing permissions preserved");
+            }
+            let litter: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains("kestrel-tmp"))
+                .collect();
+            assert!(litter.is_empty(), "no temp-file litter: {litter:?}");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_path_errors_leave_dirty_state_unchanged() {
+        // Issue #452: missing parent / directory target → IoError,
+        // dirty unchanged; argument errors map to their statuses.
+        let dir = save_test_dir("errors");
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let mut dirty: i32 = 0;
+
+            let missing = dir.join("nope").join("f.txt");
+            let cpath = CString::new(missing.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::IoError
+            );
+            assert!(!missing.exists());
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "failed save leaves the editor dirty");
+
+            let subdir = dir.join("subdir");
+            std::fs::create_dir_all(&subdir).unwrap();
+            let cpath = CString::new(subdir.to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::IoError,
+                "target is a directory"
+            );
+
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, c"".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, c"/".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            let bad_utf8 = CString::new(vec![0xFFu8]).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, bad_utf8.as_ptr()),
+                KestrelStatus::InvalidUtf8
+            );
+            let good = CString::new(dir.join("ok.txt").to_str().unwrap()).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(std::ptr::null_mut(), good.as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "no error path above marked the editor saved");
+
+            // A good save-as still works afterwards and cleans.
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, good.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                std::fs::read(dir.join("ok.txt")).unwrap(),
+                ffi_save_bytes(ed)
+            );
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_info_reports_encoding_bom_replacements_and_size() {
+        // Issue #452: JSON load metadata for BOM / invalid /
+        // low-confidence / large sources, plus error paths.
+        fn load_info_value(ed: *mut KestrelEditor) -> serde_json::Value {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe { kestrel_editor_load_info(ed, &mut out) },
+                KestrelStatus::Ok
+            );
+            let bytes = if out.len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }.to_vec()
+            };
+            assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        unsafe {
+            // UTF-8 BOM + CRLF.
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice(b"a\r\nb\r\n");
+            let ed = kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len());
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value.as_object().unwrap().len(), 7);
+            assert_eq!(value["encoding"], "utf8");
+            assert_eq!(value["had_bom"], true);
+            assert_eq!(value["replacement_count"], 0);
+            assert_eq!(value["encoding_low_confidence"], false);
+            assert_eq!(value["line_ending"], "crlf");
+            assert_eq!(value["source_bytes"], bytes.len() as u64);
+            assert_eq!(value["is_large_file"], false);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Invalid bytes are replaced and counted.
+            let ed = kestrel_editor_open_bytes(b"\xff\xffabc\n".as_ptr(), 7);
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["encoding"], "utf8");
+            assert_eq!(value["replacement_count"], 2);
+            assert_eq!(value["line_ending"], "lf");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // BOM-less short UTF-16 heuristic: low confidence.
+            let heuristic_bytes = [b'a', 0, b'b', 0];
+            let ed = kestrel_editor_open_bytes(heuristic_bytes.as_ptr(), 4);
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["encoding"], "utf16le");
+            assert_eq!(value["had_bom"], false);
+            assert_eq!(value["encoding_low_confidence"], true);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // UTF-16BE with BOM.
+            let bytes = utf16_fixture("x\n", true);
+            let ed = kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len());
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["encoding"], "utf16be");
+            assert_eq!(value["had_bom"], true);
+            assert_eq!(value["encoding_low_confidence"], false);
+            assert_eq!(value["line_ending"], "lf");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Line ending reflects live edits (LF file, CRLF typed in).
+            let ed = kestrel_editor_open_bytes(b"a\n".as_ptr(), 2);
+            assert!(!ed.is_null());
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"b\r\n".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let value = load_info_value(ed);
+            assert_eq!(value["line_ending"], "mixed");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Large file classification (> 8 MiB default threshold).
+            let big = vec![b'a'; (8 * 1024 * 1024) + 1];
+            let ed = kestrel_editor_open_bytes(big.as_ptr(), big.len());
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["is_large_file"], true);
+            assert_eq!(value["source_bytes"], big.len() as u64);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Error paths zero the out-param.
+            let sentinel = KestrelString {
+                ptr: b"stale!".as_ptr().cast(),
+                len: 99,
+            };
+            let mut out = sentinel;
+            assert_eq!(
+                kestrel_editor_load_info(std::ptr::null(), &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+            assert_eq!(
+                kestrel_editor_load_info(std::ptr::null(), std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+        }
+    }
+
     #[test]
     fn handle_command_moves_edits_and_reports_errors() {
         let ed = unsafe { kestrel_editor_open(c"one two".as_ptr()) };
@@ -4545,6 +4984,69 @@ BUILD FAILED in 2s\n";
                 kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
                 KestrelStatus::InvalidArgument
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    /// Issue #467: while Vim is enabled, the Undo/Redo *commands*
+    /// route through the bridge (`u` / `<C-r>`), so Vim's redo stack
+    /// survives a command undo. (Pre-fix: editor-tree undo restored
+    /// the text, the next feed reseeded the bridge, and `<C-r>` was
+    /// lost.) With Vim disabled the commands keep editor-tree
+    /// semantics (covered by `handle_command_moves_edits...`).
+    #[test]
+    fn undo_redo_commands_route_through_vim_bridge() {
+        let ed = unsafe { kestrel_editor_open(c"one two three\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "two three\n");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "three\n");
+
+            // Command Undo goes through Vim: text restored AND the
+            // redo stack intact.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "two three\n");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-r>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                ffi_editor_text(ed),
+                "three\n",
+                "Vim redo survives command undo"
+            );
+
+            // Command Redo likewise routes through the bridge.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Redo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "three\n");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "one two three\n");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

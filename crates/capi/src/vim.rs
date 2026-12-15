@@ -58,8 +58,11 @@
 //! "which_key_delay_ms": number, "last_unconsumed_key":
 //! string|null, "options": {"number": bool,
 //! "relativenumber": bool, "wrap": bool, "scrolloff": number,
-//! "sidescrolloff": number, "timeout": bool, "timeoutlen": number,
+//! "sidescrolloff": number, "timeout": bool,
+//! "timeout_effective": bool, "timeoutlen": number,
 //! "which_key": bool}}` (the options object is additive, #349;
+//! `timeout_effective` is the InsertEnter/InsertLeave-derived
+//! value for the current mode, #461;
 //! the editor path exposes the same JSON via
 //! `kestrel_editor_vim_status`). Modes are
 //! `normal|insert|visual|visual_line|visual_block|select|
@@ -293,6 +296,10 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
             "scrolloff": state.options().scrolloff,
             "sidescrolloff": state.options().sidescrolloff,
             "timeout": state.options().timeout,
+            // InsertEnter/InsertLeave-effective value (#461): with
+            // the shipped config the base is `notimeout` while
+            // Insert mappings (jj) do expire.
+            "timeout_effective": state.effective_timeout(),
             "timeoutlen": state.options().timeoutlen,
             "which_key": state.options().which_key,
         },

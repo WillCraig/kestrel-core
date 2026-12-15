@@ -268,6 +268,14 @@ typedef enum KestrelStatus {
    * unchanged.
    */
   Corrupt = 11,
+  /**
+   * The underlying filesystem operation failed (issue #452,
+   * `kestrel_editor_save_to_path`): missing parent directory,
+   * read-only location, or the target is a directory. The editor
+   * is left unmutated (in particular still dirty). Appended here;
+   * discriminants 0–11 are unchanged.
+   */
+  IoError = 12,
 } KestrelStatus;
 
 /**
@@ -652,6 +660,8 @@ enum KestrelStatus kestrel_editor_close(struct KestrelEditor *ed);
  * and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
  * event is queued iff the command changed the text. Any explicit
  * command ends an IME composition (the composed text stays).
+ * While Vim is enabled, Undo/Redo route through the Vim bridge
+ * (`u` / `<C-r>`, issue #467) instead of the editor undo tree.
  *
  * # Safety
  * `ed` must be a live handle (or null, reported); `text` must be a
@@ -942,6 +952,50 @@ enum KestrelStatus kestrel_editor_check_external(const struct KestrelEditor *ed,
                                                  enum KestrelExternalChange *out);
 
 /**
+ * Atomically saves the editor to `path` (issue #452): serializes via
+ * `Buffer::to_bytes` (original encoding/BOM/line endings), writes it
+ * through `LocalFs::write_atomic` rooted at the path's parent
+ * (sibling temp file + fsync + rename; existing permissions
+ * preserved; a symlink at `path` is replaced itself, never written
+ * through), then marks the editor saved
+ * ([`kestrel_editor_is_dirty`] reads clean). Relative paths resolve
+ * against the process's current directory. A failed save changes
+ * nothing: no file is left torn and the dirty state is unchanged.
+ *
+ * Reports [`KestrelStatus::IoError`] when the parent directory does
+ * not exist, the target is a directory, or the write fails;
+ * [`KestrelStatus::InvalidArgument`] for an empty path or one with
+ * no file name (`"/"`, `".."`, trailing slash);
+ * [`KestrelStatus::NullString`] / [`KestrelStatus::InvalidUtf8`] for a
+ * null / non-UTF-8 `path`; [`KestrelStatus::NullHandle`] for a null
+ * editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `path` a
+ * valid NUL-terminated UTF-8 string (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_save_to_path(struct KestrelEditor *ed, const char *path);
+
+/**
+ * Writes the buffer's load metadata as a JSON object to `out`
+ * (issue #452; caller frees with [`kestrel_string_free`], errors
+ * zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"`),
+ * `had_bom`, `replacement_count` (U+FFFD substitutions made while
+ * loading — warn before saving bakes them in),
+ * `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
+ * evidence), `line_ending` of the *current* text (`"lf"` / `"crlf"`
+ * / `"cr"` / `"mixed"` / `"none"`), `source_bytes`, and
+ * `is_large_file`. Reports [`KestrelStatus::InvalidArgument`] for a
+ * null `out`, [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_load_info(const struct KestrelEditor *ed,
+                                            struct KestrelString *out);
+
+/**
  * Total UTF-16 code units in the document (`UITextInput` document
  * length), or 0 for a null handle / on panic.
  *
@@ -1187,7 +1241,9 @@ enum KestrelStatus kestrel_editor_vim_effects(struct KestrelEditor *ed, struct K
  * input, visual selections, pending mapping, show-mode/cmd,
  * sneak/wrap/clock fields, which-key delay, and the additive
  * `options` object with number/relativenumber/wrap/scrolloff/
- * sidescrolloff/timeout/timeoutlen/which_key). Reports
+ * sidescrolloff/timeout/timeout_effective/timeoutlen/which_key;
+ * `timeout_effective` is the InsertEnter-derived value, #461).
+ * Reports
  * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled
  * or `out` is null (#349).
  *

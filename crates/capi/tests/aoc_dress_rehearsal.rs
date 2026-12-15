@@ -923,15 +923,14 @@ fn aoc_day15_dress_rehearsal() {
     let _ = std::fs::remove_dir_all(&fx.root);
 }
 
-/// Pinned current behaviour (issue #448): while Vim is enabled,
-/// `KestrelCommand::Undo` still applies to the editor undo tree. The
-/// text undoes correctly, but the next Vim feed reseeds the bridge
-/// snapshot from the editor, discarding Vim's own undo/redo stacks —
-/// so a following Vim `<C-r>` no longer redoes. The shell must send
-/// `u` via `kestrel_editor_vim_feed` while Vim is enabled; routing
-/// the command through the bridge is tracked as a follow-up fix.
+/// Undo/Redo commands while Vim is enabled (issue #467, fixed by
+/// the stacked follow-up): `KestrelCommand::Undo` routes through
+/// the bridge as `u`, so the text restores *and* Vim's redo stack
+/// survives for a following `<C-r>`. Pre-fix this pinned the
+/// divergence (editor-tree undo + bridge reseed silently discarded
+/// the redo stack).
 #[test]
-fn aoc_editor_vim_undo_command_divergence_pinned() {
+fn aoc_editor_vim_undo_command_routes_through_bridge() {
     unsafe {
         let ed = kestrel_editor_open(c"one two three\n".as_ptr());
         assert!(!ed.is_null());
@@ -942,24 +941,28 @@ fn aoc_editor_vim_undo_command_divergence_pinned() {
         ed_vim_feed(ed, "dw");
         assert_eq!(ed_text(ed), "three\n");
 
-        // Editor-tree undo while Vim is enabled.
+        // Command Undo while Vim is enabled routes through the
+        // bridge as `u` (issue #467).
         assert_eq!(
             kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
             KestrelStatus::Ok
         );
-        eprintln!("[aoc-dress] after command Undo: {:?}", ed_text(ed));
-        assert_eq!(ed_text(ed), "two three\n", "editor undo restores text");
+        assert_eq!(ed_text(ed), "two three\n", "command undo restores text");
 
-        // The next Vim feed reseeds from the editor: text is stable
-        // (no resurrection), but Vim redo of the second `dw` is gone.
-        ed_vim_feed(ed, "l");
-        assert_eq!(ed_text(ed), "two three\n");
+        // The Vim redo stack survived: `<C-r>` redoes the second `dw`.
         ed_vim_feed(ed, "<C-r>");
+        assert_eq!(ed_text(ed), "three\n", "Vim redo survives command undo");
+
+        // And command Redo routes through the bridge as `<C-r>`.
         assert_eq!(
-            ed_text(ed),
-            "two three\n",
-            "pinned: Vim redo stack was discarded by the reseed"
+            kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+            KestrelStatus::Ok
         );
+        assert_eq!(
+            kestrel_editor_handle_command(ed, KestrelCommand::Redo.as_i32(), std::ptr::null()),
+            KestrelStatus::Ok
+        );
+        assert_eq!(ed_text(ed), "three\n");
 
         assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
     }

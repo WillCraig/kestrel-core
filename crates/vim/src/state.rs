@@ -1310,7 +1310,13 @@ impl VimState {
         }
     }
 
-    fn effective_timeout(&self) -> bool {
+    /// Whether pending mappings currently expire after
+    /// `timeoutlen`: the base `timeout` option, unless an
+    /// `InsertEnter`/`InsertLeave` autocmd override is in force for
+    /// the current mode (the shipped ideavimrc derives exactly
+    /// that switching, #461). The shell reads this rather than the
+    /// base option when driving expiry UI.
+    pub fn effective_timeout(&self) -> bool {
         match self.mode {
             crate::Mode::Insert | crate::Mode::Replace => {
                 self.insert_timeout.unwrap_or(self.options.timeout)
