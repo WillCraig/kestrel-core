@@ -333,12 +333,14 @@ dependencies = [
  "kestrel-buffer",
  "kestrel-editor",
  "kestrel-search",
+ "kestrel-text",
 ]
 
 [[package]]
 name = "kestrel-buffer"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "ropey",
 ]
 
@@ -423,6 +425,11 @@ version = "0.1.0"
 [[package]]
 name = "kestrel-text"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "unicode-segmentation",
+ "unicode-width",
+]
 
 [[package]]
 name = "kestrel-theme"
@@ -775,6 +782,12 @@ name = "unicode-segmentation"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "wait-timeout"

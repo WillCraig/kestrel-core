@@ -14,9 +14,14 @@ kestrel-buffer = { path = "../buffer" }
 criterion = { workspace = true }
 kestrel-editor = { path = "../editor" }
 kestrel-search = { path = "../search" }
+kestrel-text = { path = "../text" }
 
 [[bench]]
 name = "core"
+harness = false
+
+[[bench]]
+name = "wrap"
 harness = false
 
 [[bench]]
