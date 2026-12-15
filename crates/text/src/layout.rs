@@ -91,8 +91,31 @@ fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
 /// cannot alias shorter strings. Collision-safe by verification: the cache
 /// compares the stored text before trusting a hash hit.
 fn hash_content(content: &str) -> u64 {
-    let mut h = hash_bytes(FNV_OFFSET_BASIS, &(content.len() as u64).to_le_bytes());
-    h = hash_bytes(h, content.as_bytes());
+    let bytes = content.as_bytes();
+    let mut h = hash_bytes(FNV_OFFSET_BASIS, &(bytes.len() as u64).to_le_bytes());
+    // Eight bytes at a time (#409): the layout cache rehashes every
+    // visible line on every frame, and a byte-at-a-time FNV chain
+    // pays one multiply latency per byte (~2 ms for a 60-row
+    // viewport of 38 KiB lines). One FNV-prime multiply per u64
+    // chunk keeps similar distribution at ~8x the scan speed;
+    // verification on hits makes collisions a reshape, never wrong
+    // glyphs.
+    let mut chunk_start = 0usize;
+    while chunk_start + 8 <= bytes.len() {
+        let chunk: [u8; 8] = bytes[chunk_start..chunk_start + 8]
+            .try_into()
+            .expect("8-byte chunk");
+        h ^= u64::from_le_bytes(chunk);
+        h = h.wrapping_mul(FNV_PRIME);
+        chunk_start += 8;
+    }
+    let tail = &bytes[chunk_start..];
+    if !tail.is_empty() {
+        let mut last = [0u8; 8];
+        last[..tail.len()].copy_from_slice(tail);
+        h ^= u64::from_le_bytes(last) ^ ((tail.len() as u64) << 56);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
     // Final avalanche so similar lines land in different buckets.
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);

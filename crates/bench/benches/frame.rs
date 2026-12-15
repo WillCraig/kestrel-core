@@ -178,6 +178,26 @@ fn frame_benches(c: &mut Criterion) {
         );
     });
 
+    // Very long lines (#409): 60 visible rows of ~38 KiB lines at a
+    // 900pt viewport. Encoding must be O(viewport), not O(line
+    // length): before the clip this produced a ~27 MB blob and took
+    // tens of ms per frame. Warm layout cache (one untimed frame
+    // first); the output buffer is reused across iterations.
+    c.bench_function("editor/frame_long_lines_60row_38kib", |b| {
+        let line = "x".repeat(38 * 1024);
+        let text = format!("{line}\n").repeat(100);
+        let mut editor = Editor::from_text(&text);
+        let viewport = Viewport::new(0, VIEWPORT_ROWS, VIEWPORT_WIDTH);
+        let mut blob: Vec<u8> = Vec::new();
+        let _ = editor.encode_frame(&viewport, &mut blob); // warm
+        b.iter(|| {
+            editor
+                .encode_frame(black_box(&viewport), &mut blob)
+                .expect("frame encodes");
+            black_box(blob.len())
+        });
+    });
+
     // Multi-cursor edit + undo through Editor::handle: inserting at 100
     // cursors and reverting is two transaction applications total.
     c.bench_function("editor/undo_multi_cursor_100", |b| {

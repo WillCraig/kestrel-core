@@ -27,7 +27,12 @@
 //! watches, searches, and LSP sessions stay pending until their
 //! `Exit`/`Error`. [`kestrel_remote_status`] lists what is pending.
 //! [`kestrel_remote_cancel`] takes any target id; cancelling an
-//! unknown id is not an error (the daemon ignores it too).
+//! unknown id is not an error (the daemon ignores it too). The
+//! pending set is capped at 1024 entries: past the cap builders
+//! fail with `InvalidArgument` (except `Cancel`, so the table can
+//! always be drained) instead of growing without bound behind a
+//! daemon that never replies; reporting a lost connection clears
+//! the set wholesale.
 //! When the connection itself dies (the shell owns the socket, so
 //! only the shell sees the drop — iPad sleep, Wi-Fi loss, daemon
 //! exit), call [`kestrel_remote_connection_lost`]: it terminates
@@ -183,6 +188,17 @@ pub type KestrelRemoteEventCallback = Option<unsafe extern "C" fn(*mut c_void, *
 /// mirroring the editor/task queues.
 const MAX_QUEUED_EVENTS: usize = 1024;
 
+/// Cap on pending (unanswered) requests. A builder normally runs
+/// only after the previous terminal frame was fed back, so this is
+/// far above legitimate use; it exists so a wedged daemon that
+/// never replies cannot grow the pending map without bound while
+/// the shell retries. New builders fail with `InvalidArgument`
+/// (outs zeroed) at the cap — except `Cancel`, which stays
+/// available so a full table can always be drained. Reporting a
+/// lost connection clears the whole set (see
+/// [`kestrel_remote_connection_lost`]).
+const MAX_PENDING_REQUESTS: usize = 1024;
+
 // ---------------------------------------------------------------------------
 // Inner helpers.
 // ---------------------------------------------------------------------------
@@ -238,6 +254,9 @@ fn bool_arg(value: i32) -> Option<bool> {
 
 /// Writes a builder's frame (and id) out, recording the request as
 /// pending on success. `kind` is the pending classification.
+/// At [`MAX_PENDING_REQUESTS`] the builder fails first (outs stay
+/// zeroed by the caller's prologue); `allow_when_full` exempts
+/// `Cancel` so a full table can always be drained.
 fn build_frame(
     state: &mut KestrelRemoteWorkspace,
     request: Request,
@@ -245,6 +264,27 @@ fn build_frame(
     frame_out: *mut KestrelString,
     id_out: *mut u64,
 ) -> KestrelStatus {
+    build_frame_capped(state, request, kind, frame_out, id_out, false)
+}
+
+fn build_frame_capped(
+    state: &mut KestrelRemoteWorkspace,
+    request: Request,
+    kind: PendingKind,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+    allow_when_full: bool,
+) -> KestrelStatus {
+    if !allow_when_full && state.pending.len() >= MAX_PENDING_REQUESTS {
+        return fail(
+            state,
+            KestrelStatus::InvalidArgument,
+            format!(
+                "too many pending remote requests ({MAX_PENDING_REQUESTS}); \
+                 feed terminal frames or cancel outstanding requests first"
+            ),
+        );
+    }
     match kestrel_remote_proto::try_encode(&request) {
         Ok(frame) => {
             let id = request.id();
@@ -944,7 +984,9 @@ pub unsafe extern "C" fn kestrel_remote_cancel(
             id,
             target: target_id,
         };
-        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+        // Exempt from the pending cap: cancelling is how a full
+        // pending table gets drained.
+        build_frame_capped(state, request, PendingKind::Unary, frame_out, id_out, true)
     })
 }
 
@@ -2392,6 +2434,88 @@ mod tests {
             KestrelStatus::NullHandle
         );
         assert_eq!(id, 0);
+        free(&frame);
+        close_ws(ws);
+    }
+
+    #[test]
+    fn pending_cap_rejects_builders_until_terminal_frame_frees_slot() {
+        // Issue #442: pending entries are only removed by a
+        // terminal daemon frame, so a daemon that never replies
+        // must not let the map grow without bound while the shell
+        // retries. Past the cap builders fail cleanly (outs
+        // zeroed) — except Cancel, and a fed terminal frame frees
+        // a slot again.
+        let ws = new_ws();
+        let mut first_id = 0u64;
+        for i in 0..MAX_PENDING_REQUESTS {
+            let mut frame = KestrelString::EMPTY;
+            let mut id = 0u64;
+            assert_eq!(
+                unsafe {
+                    kestrel_remote_fs_stat(ws, c("/w/main.rs").as_ptr(), &mut frame, &mut id)
+                },
+                KestrelStatus::Ok,
+                "builder {i} should succeed below the cap"
+            );
+            if i == 0 {
+                first_id = id;
+            }
+            free(&frame);
+        }
+
+        // At the cap the next builder is refused with outs zeroed
+        // and a clear sticky error.
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 4242u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_stat(ws, c("/w/main.rs").as_ptr(), &mut frame, &mut id) },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(id, 0);
+        assert_eq!(frame.len, 0);
+        free(&frame);
+        let mut err = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_workspace_last_error(ws, &mut err) },
+            KestrelStatus::Ok
+        );
+        assert!(read(&err).contains("too many pending"), "{}", read(&err));
+        free(&err);
+
+        // Cancel stays available at the cap so the table can drain.
+        let mut frame = KestrelString::EMPTY;
+        let mut cancel_id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_remote_cancel(ws, first_id, &mut frame, &mut cancel_id) },
+            KestrelStatus::Ok
+        );
+        assert_ne!(cancel_id, 0);
+        free(&frame);
+
+        // A terminal frame for a pending id frees a slot and
+        // builders succeed again.
+        let (status, effects) = feed(
+            ws,
+            &Response::Error {
+                id: first_id,
+                code: ErrorCode::Io,
+                message: "gone".into(),
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "consumed");
+        // The exempt Cancel took a slot of its own; its Ack frees
+        // it, leaving the table below the cap again.
+        let (status, effects) = feed(ws, &Response::Ack { id: cancel_id });
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "consumed");
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_stat(ws, c("/w/main.rs").as_ptr(), &mut frame, &mut id) },
+            KestrelStatus::Ok
+        );
         free(&frame);
         close_ws(ws);
     }

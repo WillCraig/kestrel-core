@@ -457,6 +457,13 @@ max_ns_per_iter = 2_000_000
 name = "editor/frame_cold_60line_100k"
 max_ns_per_iter = 2_000_000
 
+# Issue #409: 60 rows of ~38 KiB lines at 900pt must encode
+# O(viewport) glyphs, not O(line length). Measured 1.83ms warm
+# after the clip (20.3ms / ~27MB blob before); ~4x headroom.
+[[bench]]
+name = "editor/frame_long_lines_60row_38kib"
+max_ns_per_iter = 8_000_000
+
 [[bench]]
 name = "editor/undo_multi_cursor_100"
 max_ns_per_iter = 500_000
