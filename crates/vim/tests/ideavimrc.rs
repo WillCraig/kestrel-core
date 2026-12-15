@@ -891,6 +891,68 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn zz_zq_write_quit_effects() {
+    // Issue #624: `ZZ`/`ZQ` were silent no-ops. Vim: `ZZ` writes
+    // (only when modified) and quits like `:x`; `ZQ` quits like
+    // `:q!`, discarding changes.
+    let mut s = shipped("abc");
+    s.feed("x");
+    let fx = s.feed("ZZ");
+    assert_eq!(
+        fx,
+        vec![VimEffect::WriteQuit {
+            only_if_modified: true,
+            force: false,
+            path: None,
+        }],
+        "ZZ mirrors :x"
+    );
+    assert_eq!(s.text(), "bc", "ZZ itself edits nothing");
+
+    let mut s = shipped("abc");
+    let fx = s.feed("ZZ");
+    assert_eq!(
+        fx,
+        vec![VimEffect::WriteQuit {
+            only_if_modified: true,
+            force: false,
+            path: None,
+        }],
+        "ZZ on a clean buffer still quits (shell skips the write)"
+    );
+
+    let mut s = shipped("abc");
+    s.feed("x");
+    let fx = s.feed("ZQ");
+    assert_eq!(
+        fx,
+        vec![VimEffect::Quit],
+        "ZQ mirrors :q! even when modified"
+    );
+
+    // A lone Z waits; another key cancels the prefix and is
+    // consumed by it (Vim beeps; the key is not re-executed).
+    let mut s = shipped("one two");
+    let fx = s.feed("Z");
+    assert!(fx.is_empty(), "{fx:?}");
+    let fx = s.feed("x");
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(
+        s.text(),
+        "one two",
+        "x was consumed cancelling the Z prefix"
+    );
+    s.feed("x");
+    assert_eq!(s.text(), "ne two", "the next x deletes normally");
+
+    // Escape cancels too.
+    let mut s = shipped("abc");
+    s.feed("Z<Esc>Z");
+    let fx = s.feed("Q");
+    assert_eq!(fx, vec![VimEffect::Quit], "fresh ZQ after Escape works");
+}
+
+#[test]
 fn highlightedyank_emits_yank_ranges_when_set() {
     // Issue #459: operator, visual, and line yanks emit
     // YankHighlight char ranges only under `set highlightedyank`.

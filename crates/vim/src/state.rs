@@ -677,6 +677,8 @@ pub struct VimState {
     pending_ctrl_w: bool,
     /// `z` typed, awaiting the fold-command char (consumed, no-op).
     pending_z: bool,
+    /// `Z` typed, awaiting `Z` (write + quit) or `Q` (quit) (#624).
+    pending_zz: bool,
     /// `gs` typed (built-in fallback), awaiting `a`/`d`/`r`.
     pending_gs: bool,
     /// Pending commentary `gc` operator.
@@ -833,6 +835,7 @@ impl VimState {
             normal_timeout: None,
             pending_ctrl_w: false,
             pending_z: false,
+            pending_zz: false,
             pending_gs: false,
             pending_plugin_op: None,
             pending_surround: None,
@@ -1060,6 +1063,7 @@ impl VimState {
         self.pending_register_name = false;
         self.pending_ctrl_w = false;
         self.pending_z = false;
+        self.pending_zz = false;
         self.insert_session = None;
         self.mapping_buffer.clear();
         self.count = None;
@@ -2209,6 +2213,23 @@ impl VimState {
                 }
             }
             self.pending_z = false;
+            return;
+        }
+        if self.pending_zz {
+            // `ZZ` write-if-modified + quit (like `:x`), `ZQ` quit
+            // discarding changes (like `:q!`) (#624). Anything else
+            // cancels the prefix silently (Vim beeps).
+            self.pending_zz = false;
+            self.count = None;
+            match key {
+                Key::Char('Z') => self.effects.push(VimEffect::WriteQuit {
+                    only_if_modified: true,
+                    force: false,
+                    path: None,
+                }),
+                Key::Char('Q') => self.effects.push(VimEffect::Quit),
+                _ => {}
+            }
             return;
         }
         if self.pending_gs {
@@ -4369,6 +4390,9 @@ impl VimState {
             'z' => {
                 self.pending_z = true;
             }
+            'Z' => {
+                self.pending_zz = true;
+            }
             '[' | ']' => {
                 self.pending_bracket = Some(c);
             }
@@ -5066,6 +5090,9 @@ impl VimState {
             }
             'z' => {
                 self.pending_z = true;
+            }
+            'Z' => {
+                self.pending_zz = true;
             }
             'I' | 'A' => {
                 self.do_visual_block_insert(c == 'A');
@@ -7189,6 +7216,7 @@ impl VimState {
         self.pending_surround = None;
         self.pending_gs = false;
         self.pending_ctrl_w = false;
+        self.pending_zz = false;
     }
 
     fn cancel_visual_pending(&mut self) {
