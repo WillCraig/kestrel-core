@@ -145,7 +145,12 @@ sibling file (issue #587); paths that merely end at a dangling symlink keep
 the #507/#567 behaviour.
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
-API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+API). Namespace operations (`create_dir_all`, `remove`, `rename`, and the
+daemon's `FsCopy`/`FsRename`/`FsCreateDir`/`FsRemove`) fsync the affected
+parent directories after succeeding, so the directory entries themselves are
+crash-durable — a removed entry cannot resurrect after power loss (issue #648;
+sync errors are ignored, matching `write_atomic`, since the operation has
+already succeeded). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
 watch events) so every behaviour is testable without touching disk. The trait
 uses boxed futures and needs no async runtime; `block_on` drives it from
 synchronous callers.
