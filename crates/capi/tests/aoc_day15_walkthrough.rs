@@ -641,6 +641,163 @@ fn walkthrough_large_input_over_remote_frames() {
     let _ = std::fs::remove_dir_all(&fx.root);
 }
 
+/// The template-export creation path (#682): ask the core for
+/// today's paths + skeleton, write both files, open/edit in Vim,
+/// and run the Gradle plan to green — the Day-1 shape the
+/// copy-yesterday walkthrough above cannot cover.
+#[test]
+fn walkthrough_create_day_from_template_export() {
+    let fx = fixture();
+    let sh = Shuttle::new(&fx.root);
+    sh.hello();
+
+    unsafe {
+        // --- ask the core for today ---
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            kestrel_tasks_aoc_day_json(cs(&fx.root_str).as_ptr(), 15, &mut out),
+            KestrelStatus::Ok
+        );
+        let day: serde_json::Value = serde_json::from_str(&take(&out)).unwrap();
+        assert_eq!(day["day"], 15);
+        let source_path = day["source_path"].as_str().unwrap().to_string();
+        let input_path = day["input_path"].as_str().unwrap().to_string();
+        let template = day["template"].as_str().unwrap().to_string();
+        assert_eq!(source_path, fx.day15_abs);
+        assert_eq!(input_path, fx.input15_abs);
+        assert!(
+            template.contains("public final class Day15 {"),
+            "{template}"
+        );
+
+        // --- create both files over the wire ---
+        let ev = sh.fs_write(&source_path, &template);
+        assert!(
+            ev.iter().any(|e| e["kind"] == "ack"),
+            "create Day15: {ev:?}"
+        );
+        let ev = sh.fs_write(&input_path, "5 5\n");
+        assert!(
+            ev.iter().any(|e| e["kind"] == "ack"),
+            "create input: {ev:?}"
+        );
+
+        // --- open in the editor, Vim on, first real edit ---
+        let ed = kestrel_editor_open_bytes(template.as_ptr(), template.len());
+        assert!(!ed.is_null());
+        assert_eq!(
+            kestrel_editor_set_language(ed, cs(&source_path).as_ptr()),
+            KestrelStatus::Ok
+        );
+        assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+        let mut rc_out = KestrelString::EMPTY;
+        assert_eq!(
+            kestrel_editor_vim_load_shipped_ideavimrc(ed, &mut rc_out),
+            KestrelStatus::Ok
+        );
+        let _ = take(&rc_out);
+        assert_eq!(
+            kestrel_editor_vim_set_filename(ed, cs(&source_path).as_ptr()),
+            KestrelStatus::Ok
+        );
+        // Both stubs return the input length ("5 5\n" = 4) so the run
+        // below proves the edited template, not the skeleton, ran.
+        ed_vim_feed(ed, ":%s/return 0;/return data.length();/<CR>");
+        let effects = ed_vim_feed(ed, ":w<CR>");
+        assert!(effects.contains("\"write\""), "{effects}");
+        let saved = ed_save_bytes(ed);
+        let ev = sh.fs_write(&source_path, std::str::from_utf8(&saved).unwrap());
+        assert!(ev.iter().any(|e| e["kind"] == "ack"), "save edit: {ev:?}");
+
+        // --- Cmd-R: Gradle plan for the template file, fed the
+        // stub daemon's green frames by hand ---
+        let mut plan_out = KestrelString::EMPTY;
+        assert_eq!(
+            kestrel_tasks_run_plan_json(
+                cs(&fx.root_str).as_ptr(),
+                cs("src/main/java/Day15.java").as_ptr(),
+                -1,
+                2,
+                std::ptr::null(),
+                cs(r#"["gradlew","build.gradle"]"#).as_ptr(),
+                &mut plan_out,
+            ),
+            KestrelStatus::Ok
+        );
+        let plan_json = take(&plan_out);
+        let plan: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(plan["run"]["program"], "./gradlew", "{plan_json}");
+        assert_eq!(plan["run"]["args"], serde_json::json!(["run", "-Pday=15"]));
+
+        let runner = kestrel_task_runner_new();
+        assert!(!runner.is_null());
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 0u64;
+        assert_eq!(
+            kestrel_task_runner_start_plan(
+                runner,
+                cs(&plan_json).as_ptr(),
+                std::ptr::null(),
+                60_000,
+                &mut frame,
+                &mut id,
+            ),
+            KestrelStatus::Ok
+        );
+        let (req, _): (Request, usize) = decode(&take_bytes(&frame)).unwrap().unwrap();
+        let frames = [
+            Response::Output {
+                id: req.id(),
+                stream: kestrel_remote_proto::Stream::Stdout,
+                data: "part 1: 4\npart 2: 4\n".into(),
+            },
+            Response::Exit {
+                id: req.id(),
+                code: 0,
+            },
+        ];
+        for resp in &frames {
+            let enc = encode(resp);
+            let mut fout = KestrelString::EMPTY;
+            let mut eff = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_task_runner_feed_frame(
+                    runner,
+                    enc.as_ptr(),
+                    enc.len(),
+                    60_100,
+                    &mut fout,
+                    &mut eff
+                ),
+                KestrelStatus::Ok
+            );
+            let _ = take_bytes(&fout);
+            let _ = take(&eff);
+        }
+        let mut summary_out = KestrelString::EMPTY;
+        assert_eq!(
+            kestrel_task_runner_last_summary(runner, &mut summary_out),
+            KestrelStatus::Ok
+        );
+        let summary: serde_json::Value = serde_json::from_str(&take(&summary_out)).unwrap();
+        assert_eq!(summary["succeeded"], true, "{summary:?}");
+        let mut output_out = KestrelString::EMPTY;
+        assert_eq!(
+            kestrel_task_runner_output_text(runner, &mut output_out),
+            KestrelStatus::Ok
+        );
+        let output: serde_json::Value = serde_json::from_str(&take(&output_out)).unwrap();
+        assert!(
+            output["stdout"].as_str().unwrap().contains("part 1: 4"),
+            "{output:?}"
+        );
+
+        kestrel_task_runner_close(runner);
+        assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+    }
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
 /// Exploratory probes for shapes the walkthrough above does not pin.
 /// Findings are printed (run with --nocapture); soft asserts only
 /// catch crashes/hangs.

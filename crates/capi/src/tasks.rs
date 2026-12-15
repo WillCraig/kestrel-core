@@ -152,7 +152,9 @@ use std::path::{Path, PathBuf};
 use kestrel_remote_proto::{decode, try_encode, Request, Response, Stream};
 use kestrel_tasks::problems::{parse_problems, strip_ansi, Problem};
 use kestrel_tasks::run::{ApplyOutcome, RunSummary, RunnerError, TaskRunner};
-use kestrel_tasks::run_config::{project_plan, run_plan, InputMode, RunContext, RunPlan};
+use kestrel_tasks::run_config::{
+    day_paths, java_day_template, project_plan, run_plan, InputMode, RunContext, RunPlan,
+};
 use kestrel_tasks::spec::{parse_tasks_file, TaskContext, TaskSpec, MAX_TASKS_FILE_BYTES};
 use kestrel_tasks::test_results::{
     parse_gradle_console_tests, parse_junit_xml, TestFailure, TestOutcome, TestResult,
@@ -1315,6 +1317,55 @@ pub unsafe extern "C" fn kestrel_tasks_run_plan_json(
     })
 }
 
+/// Names today's files and starting source for a new AoC day
+/// (issue #682): writes `{"day":N,"source_path":…,"input_path":…,
+/// "template":…}` to `out`, where the paths are the conventional
+/// `<root>/src/main/java/DayNN.java` and `<root>/inputs/dayNN.txt`
+/// (zero-padded, `NN` = `day`) and `template` is the matching
+/// `DayNN.java` skeleton (public class `DayNN`, reads
+/// `inputs/dayNN.txt` by default, `part1`/`part2` stubs) — the
+/// "create today's file" step, previously shell-side string work.
+/// `root` may be empty for root-relative paths. `day` must be
+/// 1..=9999 (`InvalidArgument` otherwise, `out` zeroed).
+///
+/// # Safety
+/// `root` must be valid NUL-terminated UTF-8; `out` must be
+/// writable (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_tasks_aoc_day_json(
+    root: *const c_char,
+    day: i32,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(root) = (unsafe { required_string(root) }) else {
+            return if root.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        if !(1..=9999).contains(&day) {
+            return KestrelStatus::InvalidArgument;
+        }
+        let (source_path, input_path) = day_paths(std::path::Path::new(&root), day as u32);
+        let value = serde_json::json!({
+            "day": day,
+            "source_path": source_path.to_string_lossy(),
+            "input_path": input_path.to_string_lossy(),
+            "template": java_day_template(day as u32),
+        });
+        // SAFETY: `out` checked non-null above.
+        unsafe { json_out(out, &value) }
+    })
+}
+
 /// Parses a `.kestrel/tasks.json` document (`text`) and writes the
 /// normalized `{"version":1,"tasks":[{…spec…}]}` JSON to `out`.
 /// Malformed or oversized input is `InvalidArgument` with `out`
@@ -2423,6 +2474,66 @@ mod tests {
         assert_eq!(st, KestrelStatus::Ok);
         assert_eq!(plan["run"]["program"], "./gradlew");
         assert_eq!(plan["run"]["args"], json!(["run", "-Pday=15"]));
+    }
+
+    fn aoc_day_json(root: &str, day: i32) -> (KestrelStatus, Value, KestrelString) {
+        let mut out = KestrelString::EMPTY;
+        let st = unsafe { kestrel_tasks_aoc_day_json(c(root).as_ptr(), day, &mut out) };
+        let value = if out.len == 0 {
+            Value::Null
+        } else {
+            read_json(&out)
+        };
+        (st, value, out)
+    }
+
+    #[test]
+    fn aoc_day_json_names_today_and_validates() {
+        // Issue #682: one call names the new day's source/input
+        // paths and carries the Day15 skeleton for fs_write.
+        let (st, day, out) = aoc_day_json("/aoc", 15);
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(day["day"], 15);
+        assert_eq!(day["source_path"], "/aoc/src/main/java/Day15.java");
+        assert_eq!(day["input_path"], "/aoc/inputs/day15.txt");
+        let template = day["template"].as_str().expect("template string");
+        assert!(
+            template.contains("public final class Day15 {"),
+            "{template}"
+        );
+        assert!(
+            template.contains("Path.of(\"inputs/day15.txt\")"),
+            "{template}"
+        );
+        free(&out);
+
+        // Zero-padded single-digit days and a relative root.
+        let (st, day, out) = aoc_day_json("", 1);
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(day["source_path"], "src/main/java/Day01.java");
+        assert_eq!(day["input_path"], "inputs/day01.txt");
+        assert!(day["template"]
+            .as_str()
+            .unwrap()
+            .contains("public final class Day01 {"));
+        free(&out);
+
+        // Out-of-range days and a null root report and zero `out`.
+        for bad_day in [0, -1, 10_000] {
+            let (st, value, out) = aoc_day_json("/aoc", bad_day);
+            assert_eq!(st, KestrelStatus::InvalidArgument, "day {bad_day}");
+            assert_eq!(value, Value::Null);
+            assert_eq!(out.len, 0, "day {bad_day}: out zeroed on error");
+            free(&out);
+        }
+        let mut out = KestrelString::EMPTY;
+        let st = unsafe { kestrel_tasks_aoc_day_json(std::ptr::null(), 15, &mut out) };
+        assert_eq!(st, KestrelStatus::NullString);
+        assert_eq!(out.len, 0);
+        free(&out);
+        let st =
+            unsafe { kestrel_tasks_aoc_day_json(c("/aoc").as_ptr(), 15, std::ptr::null_mut()) };
+        assert_eq!(st, KestrelStatus::InvalidArgument);
     }
 
     #[test]

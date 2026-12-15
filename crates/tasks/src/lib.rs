@@ -25,9 +25,9 @@ pub use run::{
     ApplyOutcome, RunSummary, RunnerError, TaskRunner,
 };
 pub use run_config::{
-    compiled_output_path, day_number, from_task_spec, input_candidates, project_plan,
-    resolve_input, run_plan, single_file_plan, InputMode, RunConfig, RunContext, RunPlan,
-    DEFAULT_TIMEOUT_MS,
+    compiled_output_path, day_number, day_paths, from_task_spec, input_candidates,
+    java_day_template, project_plan, resolve_input, run_plan, single_file_plan, InputMode,
+    RunConfig, RunContext, RunPlan, DEFAULT_TIMEOUT_MS,
 };
 pub use run_on_save::{RunOnSave, RunRequest, SaveAction, DEFAULT_DEBOUNCE_MS};
 pub use run_session::{format_elapsed, RunCapture, RunOutcome, DEFAULT_MAX_LINES};

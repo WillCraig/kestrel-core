@@ -679,7 +679,12 @@ a host running **`kestrel-remote`** (macOS or Linux).
   AoC tree — else the single-file plan, with `inputs/dayNN.txt` resolution;
   existence comes from shell-supplied known paths for remote trees, or a real
   filesystem probe when none are given) and `kestrel_task_runner_start_plan`
-  starts it with the puzzle-input stdin the shell read.
+  starts it with the puzzle-input stdin the shell read. New-day creation is
+  exported too (issue #682): `kestrel_tasks_aoc_day_json(root, day)` returns
+  the conventional `src/main/java/DayNN.java` + `inputs/dayNN.txt` paths
+  (`day_paths`) and the matching `DayNN.java` skeleton (`java_day_template`:
+  reads `inputs/dayNN.txt` by default, `part1`/`part2` stubs), so the shell
+  writes both files instead of re-deriving the layout.
 - **`ProblemParser` turns streamed output into `Problem`s** (`file:line:col`,
   severity, rustc/tsc/clang codes, context lines) with auto-detecting matchers
   for cargo/rustc (incl. `panicked at` test failures; `could not compile`

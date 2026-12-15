@@ -3158,6 +3158,26 @@ enum KestrelStatus kestrel_tasks_run_plan_json(const char *root,
                                                struct KestrelString *out);
 
 /**
+ * Names today's files and starting source for a new AoC day
+ * (issue #682): writes `{"day":N,"source_path":…,"input_path":…,
+ * "template":…}` to `out`, where the paths are the conventional
+ * `<root>/src/main/java/DayNN.java` and `<root>/inputs/dayNN.txt`
+ * (zero-padded, `NN` = `day`) and `template` is the matching
+ * `DayNN.java` skeleton (public class `DayNN`, reads
+ * `inputs/dayNN.txt` by default, `part1`/`part2` stubs) — the
+ * "create today's file" step, previously shell-side string work.
+ * `root` may be empty for root-relative paths. `day` must be
+ * 1..=9999 (`InvalidArgument` otherwise, `out` zeroed).
+ *
+ * # Safety
+ * `root` must be valid NUL-terminated UTF-8; `out` must be
+ * writable (or null, reported).
+ */
+enum KestrelStatus kestrel_tasks_aoc_day_json(const char *root,
+                                              int32_t day,
+                                              struct KestrelString *out);
+
+/**
  * Parses a `.kestrel/tasks.json` document (`text`) and writes the
  * normalized `{"version":1,"tasks":[{…spec…}]}` JSON to `out`.
  * Malformed or oversized input is `InvalidArgument` with `out`

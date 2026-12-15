@@ -228,6 +228,54 @@ pub fn resolve_input(root: &Path, file: &Path, exists: &dyn Fn(&Path) -> bool) -
         .find(|candidate| exists(candidate))
 }
 
+/// The conventional source and puzzle-input paths for `day` under a
+/// workspace `root`: `<root>/src/main/java/DayNN.java` and
+/// `<root>/inputs/dayNN.txt`, with `NN` zero-padded to two digits
+/// (`Day01`…`Day25`; wider day numbers keep their full width). This
+/// is the layout [`project_plan`]'s Gradle run and
+/// [`input_candidates`] already assume, named once here so a shell
+/// creating a new day's files does not re-derive it (#682). An empty
+/// `root` yields root-relative paths.
+pub fn day_paths(root: &Path, day: u32) -> (PathBuf, PathBuf) {
+    (
+        root.join("src/main/java").join(format!("Day{day:02}.java")),
+        root.join("inputs").join(format!("day{day:02}.txt")),
+    )
+}
+
+/// The starting `DayNN.java` for a new AoC day (#682): a `public
+/// final class DayNN` (matching [`day_paths`]' file stem, as Java
+/// requires) whose `main` reads `inputs/dayNN.txt` by default — the
+/// Gradle project plan attaches no stdin, so the program locates
+/// its input itself — or the path given as the first argument, and
+/// prints `part1`/`part2` stubs to fill in. An empty `data` splits
+/// to nothing, so the stubs are safe to run before any solving.
+pub fn java_day_template(day: u32) -> String {
+    let class_name = format!("Day{day:02}");
+    let input_name = format!("day{day:02}.txt");
+    let mut out = String::with_capacity(640);
+    out.push_str("import java.io.IOException;\n");
+    out.push_str("import java.nio.file.Files;\n");
+    out.push_str("import java.nio.file.Path;\n\n");
+    out.push_str(&format!("public final class {class_name} {{\n"));
+    out.push_str("    public static void main(String[] args) throws IOException {\n");
+    out.push_str(&format!(
+        "        Path input = args.length > 0 ? Path.of(args[0]) : Path.of(\"inputs/{input_name}\");\n"
+    ));
+    out.push_str("        String data = Files.readString(input);\n");
+    out.push_str("        System.out.println(\"part 1: \" + part1(data));\n");
+    out.push_str("        System.out.println(\"part 2: \" + part2(data));\n");
+    out.push_str("    }\n\n");
+    out.push_str("    static long part1(String data) {\n");
+    out.push_str("        // TODO: solve part 1.\n");
+    out.push_str("        return 0;\n    }\n\n");
+    out.push_str("    static long part2(String data) {\n");
+    out.push_str("        // TODO: solve part 2.\n");
+    out.push_str("        return 0;\n    }\n");
+    out.push_str("}\n");
+    out
+}
+
 /// Deterministic sibling binary path for a compiled single file,
 /// e.g. `day01.cpp` → `day01.cpp.kestrel-run`. Keeping the source
 /// extension in the name stops `day01.cpp` and `day01.rs` in one AoC
@@ -603,6 +651,96 @@ mod tests {
         // No day number: only the generic candidates survive.
         let generic = input_candidates(Path::new("/w"), Path::new("/w/sol.py"));
         assert_eq!(generic, vec![PathBuf::from("/w/input.txt")]);
+    }
+
+    #[test]
+    fn day_paths_use_the_aoc_layout() {
+        // The layout project_plan/input_candidates assume (#682):
+        // zero-padded DayNN source under src/main/java, dayNN input
+        // under inputs/, at any root including an empty (relative) one.
+        assert_eq!(
+            day_paths(Path::new("/w"), 15),
+            (
+                PathBuf::from("/w/src/main/java/Day15.java"),
+                PathBuf::from("/w/inputs/day15.txt")
+            )
+        );
+        assert_eq!(
+            day_paths(Path::new("/w"), 1),
+            (
+                PathBuf::from("/w/src/main/java/Day01.java"),
+                PathBuf::from("/w/inputs/day01.txt")
+            )
+        );
+        assert_eq!(
+            day_paths(Path::new(""), 9),
+            (
+                PathBuf::from("src/main/java/Day09.java"),
+                PathBuf::from("inputs/day09.txt")
+            )
+        );
+        // Wider day numbers keep their full width, and the input
+        // path is the first candidate resolve_input would pick.
+        let (source, input) = day_paths(Path::new("/w"), 100);
+        assert_eq!(source, PathBuf::from("/w/src/main/java/Day100.java"));
+        let exists = exists_in(&["/w/inputs/day100.txt"]);
+        assert_eq!(
+            resolve_input(Path::new("/w"), &source, &exists),
+            Some(input)
+        );
+        assert_eq!(day_number(&source), Some(100));
+    }
+
+    #[test]
+    fn java_day_template_matches_its_file_and_layout() {
+        for day in [1_u32, 9, 15, 25, 100] {
+            let template = java_day_template(day);
+            let (source, _) = day_paths(Path::new("/w"), day);
+            let stem = source.file_stem().unwrap().to_str().unwrap();
+            // Java requires the public class to match the file stem.
+            assert!(
+                template.contains(&format!("public final class {stem} {{")),
+                "day {day}: template names {stem}:\n{template}"
+            );
+            // The Gradle plan attaches no stdin: the program finds
+            // its own input under inputs/ (or argv[0]).
+            let input_name = format!("day{day:02}.txt");
+            assert!(
+                template.contains(&format!("\"inputs/{input_name}\"")),
+                "day {day}: reads inputs/{input_name}:\n{template}"
+            );
+            assert!(template.contains("part1(data)"), "day {day}:\n{template}");
+            assert!(template.contains("part2(data)"), "day {day}:\n{template}");
+            assert!(template.ends_with("}\n"), "day {day}:\n{template}");
+        }
+        // The day-15 skeleton verbatim (the walkthrough shape).
+        let expected = [
+            "import java.io.IOException;",
+            "import java.nio.file.Files;",
+            "import java.nio.file.Path;",
+            "",
+            "public final class Day15 {",
+            "    public static void main(String[] args) throws IOException {",
+            "        Path input = args.length > 0 ? Path.of(args[0]) : Path.of(\"inputs/day15.txt\");",
+            "        String data = Files.readString(input);",
+            "        System.out.println(\"part 1: \" + part1(data));",
+            "        System.out.println(\"part 2: \" + part2(data));",
+            "    }",
+            "",
+            "    static long part1(String data) {",
+            "        // TODO: solve part 1.",
+            "        return 0;",
+            "    }",
+            "",
+            "    static long part2(String data) {",
+            "        // TODO: solve part 2.",
+            "        return 0;",
+            "    }",
+            "}",
+        ]
+        .join("\n")
+            + "\n";
+        assert_eq!(java_day_template(15), expected);
     }
 
     #[test]
