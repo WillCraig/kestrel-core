@@ -2350,18 +2350,6 @@ BUILD FAILED in 2s\n";
         }
     }
 
-    /// Takes (reads + frees) a core-owned out-string.
-    /// # Safety-caller: `out` must hold a live core string.
-    unsafe fn take_ffi_string(out: &KestrelString) -> String {
-        let bytes = if out.len == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }.to_vec()
-        };
-        assert_eq!(unsafe { kestrel_string_free(out) }, KestrelStatus::Ok);
-        String::from_utf8(bytes).unwrap()
-    }
-
     #[test]
     fn vim_feed_effects_drain_through_c_abi() {
         // #306: command/message/ex effects of a feed must reach the
