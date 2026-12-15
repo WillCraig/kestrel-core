@@ -36,6 +36,7 @@ pub mod options;
 pub mod plugins;
 pub mod register;
 pub mod search;
+pub mod sneak;
 pub mod state;
 pub mod surround;
 pub mod text;
