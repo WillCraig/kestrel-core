@@ -417,6 +417,65 @@ fn yank_and_delete_cursor_positions() {
 }
 
 #[test]
+fn cc_gtilde_replace_and_join_cursor() {
+    // `cc` retains the deleted line's indent and enters Insert after
+    // it (autoindent; Vim 9.1).
+    let mut s = st("def f():\n    indented\n    more\nend");
+    s.set_cursor(13);
+    s.feed("cc");
+    assert_eq!(s.text(), "def f():\n    \n    more\nend");
+    assert_eq!(s.cursor(), 13);
+    assert_eq!(s.mode(), Mode::Insert);
+
+    // `g~~` toggles the whole line (doubled `g~` operator).
+    let mut s = st("one\ntwo\nthree\nfour\nfive");
+    s.feed("g~~");
+    assert_eq!(s.text(), "ONE\ntwo\nthree\nfour\nfive");
+    assert_eq!(s.cursor(), 0);
+
+    // `3rx` lands on the last replaced char; a count running past
+    // end-of-line fails with no change (Vim).
+    let mut s = st("abcd");
+    s.feed("3rx");
+    assert_eq!(s.text(), "xxxd");
+    assert_eq!(s.cursor(), 2);
+    let mut s = st("ab");
+    s.feed("3rx");
+    assert_eq!(s.text(), "ab");
+    assert_eq!(s.cursor(), 0);
+
+    // `J` lands on the join point (the inserted space); a counted
+    // join lands on the last join point.
+    let mut s = st("one\ntwo\nthree");
+    s.set_cursor(2);
+    s.feed("J");
+    assert_eq!(s.text(), "one two\nthree");
+    assert_eq!(s.cursor(), 3);
+    let mut s = st("one\ntwo\nthree\nfour");
+    s.set_cursor(1);
+    s.feed("3J");
+    assert_eq!(s.text(), "one two three\nfour");
+    assert_eq!(s.cursor(), 7);
+}
+
+#[test]
+fn dot_repeats_put() {
+    // `.` repeats `p` (and re-reads the register at repeat time).
+    let mut s = st("l1\nl2\nl3");
+    s.feed("yyp.");
+    assert_eq!(s.text(), "l1\nl1\nl1\nl2\nl3");
+    assert_eq!(s.cursor(), 6);
+
+    // The put count repeats; a count before `.` replaces it (Vim).
+    let mut s = st("one\ntwo");
+    s.feed("yy2p.");
+    assert_eq!(s.text(), "one\none\none\none\none\ntwo");
+    let mut s = st("one\ntwo");
+    s.feed("yy2p3.");
+    assert_eq!(s.text(), "one\none\none\none\none\none\ntwo");
+}
+
+#[test]
 fn joins_and_toggles() {
     let mut s = st("one two\nthree four");
     s.feed("J");

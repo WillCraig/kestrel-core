@@ -643,6 +643,16 @@ frame_path = true
 name = "remote/stream_output_1mib"
 max_ns_per_iter = 6000000
 
+# Problem matchers (issue #50): parse/feed 256 KiB of recorded
+# cargo/rustc output. Measured ~2.3ms one-shot / ~2.0ms streaming
+# (criterion --quick, cloud VM); budgets leave ~4x headroom.
+[[bench]]
+name = "tasks/parse_problems_recorded_256kib"
+max_ns_per_iter = 10000000
+
+[[bench]]
+name = "tasks/feed_problems_streaming_256kib"
+max_ns_per_iter = 10000000
 [[bench]]
 name = "vim/feed_dia"
 max_ns_per_iter = 50000

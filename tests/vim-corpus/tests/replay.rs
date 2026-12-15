@@ -653,13 +653,7 @@ fn motions_needs_22() {
 /// here so the replay stays a regression gate: the test fails if an
 /// unlisted case regresses *or* a listed case starts passing (delete it
 /// from this list then).
-const KNOWN_ENGINE_GAPS: &[&str] = &[
-    "op-cc-004",        // cc on an empty line keeps autoindent
-    "op-case-line-003", // g~~ toggles the whole line
-    "op-misc-007",      // 3rx cursor lands on the last replaced char
-    "op-misc-012",      // J cursor on the join point
-    "dot-yyp-001",      // . repeats p
-];
+const KNOWN_ENGINE_GAPS: &[&str] = &[];
 
 /// Live replay of every `needs: "51"` case (operators, text objects,
 /// registers, insert entries, dot-repeat) against `VimState` (#51).

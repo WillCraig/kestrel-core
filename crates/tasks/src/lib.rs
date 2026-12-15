@@ -4,17 +4,25 @@
 //! Projects define tasks in `.kestrel/tasks.json` (format, parsing, and
 //! `$FILE`/`$ROOT`/`$LINE` expansion live in [`spec`]); Kestrel also ships
 //! built-in defaults per project kind, detected from workspace marker
-//! files (see [`defaults`]). This crate owns the format and expansion
-//! only — actually running a task (locally or over `kestrel-remote`) is
-//! the executor's job.
+//! files (see [`defaults`]). [`run`] executes a task/plan over the
+//! remote `Exec` protocol (streaming output into a [`RunCapture`],
+//! with cancel and rerun-last), and [`problems`] turns that output
+//! into structured diagnostics linked to `file:line:col` locations.
 
 pub mod defaults;
+pub mod problems;
+pub mod run;
 pub mod run_config;
 pub mod run_on_save;
 pub mod run_session;
 pub mod spec;
 
 pub use defaults::{default_tasks_for, detect_in_dir, detect_kinds, tasks_file_for, ProjectKind};
+pub use problems::{parse_problems, strip_ansi, MatcherKind, Problem, ProblemParser, Severity};
+pub use run::{
+    cancel_request, env_entries, exec_request_for_config, exec_request_for_task, resolve_cwd,
+    ApplyOutcome, RunSummary, RunnerError, TaskRunner,
+};
 pub use run_config::{
     compiled_output_path, day_number, from_task_spec, input_candidates, project_plan,
     resolve_input, run_plan, single_file_plan, InputMode, RunConfig, RunContext, RunPlan,
