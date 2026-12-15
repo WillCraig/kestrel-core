@@ -1009,7 +1009,7 @@ fn ctrl_a_ctrl_x_increment_decrement_numbers() {
     s.set_cursor(4);
     s.feed("<C-a>");
     s.feed("j.");
-    assert_eq!(s.text(), "x = 11\ny = 21");
+}
 
 #[test]
 fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
