@@ -891,6 +891,108 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn gn_gn_select_next_and_previous_matches() {
+    // Issue #620: `gn`/`gN` were silent no-ops. Vim: select the
+    // next/previous match of the last search (Visual), or operate
+    // on it with a pending operator (`dgn`/`cgn`).
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    assert_eq!(s.cursor(), 4);
+    let fx = s.feed("gn");
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(s.mode(), Mode::Visual);
+    assert_eq!(
+        s.visual_selections(),
+        vec![4..7],
+        "cursor on match selects it"
+    );
+    assert_eq!(s.cursor(), 6, "head on the match's last char");
+
+    // Repeat walks to the following match, gN back.
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![12..15]);
+    s.feed("gN");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Corpus shape (smartcase-insensitive `foo`): after `/foo<CR>`
+    // the cursor sits on `Foo`; gn selects it, gn again the next.
+    let mut s = shipped("start Foo middle foo FOO end foo");
+    s.feed("/foo<CR>");
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![6..9]);
+    assert_eq!(s.cursor(), 8);
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![17..20]);
+    assert_eq!(s.cursor(), 19);
+
+    // Cursor inside a match selects the enclosing match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.set_cursor(5);
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Counts step multiple matches; wrapscan wraps to the first.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("2gn");
+    assert_eq!(s.visual_selections(), vec![12..15]);
+
+    let mut s = shipped("one two one two three");
+    s.feed("/two<CR>n");
+    assert_eq!(s.cursor(), 12);
+    s.set_cursor(16); // past the last match
+    s.feed("gn");
+    assert_eq!(
+        s.visual_selections(),
+        vec![4..7],
+        "gn wraps to the first match"
+    );
+
+    // gN from Normal selects the enclosing/previous match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>n");
+    s.feed("gN");
+    assert_eq!(
+        s.visual_selections(),
+        vec![12..15],
+        "cursor on match: gN selects it"
+    );
+    s.feed("gN");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Operators over the match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("dgn");
+    assert_eq!(s.text(), "one  one two");
+    assert_eq!(s.cursor(), 4);
+    assert_eq!(
+        s.registers()
+            .get(kestrel_vim::register::RegisterName::Unnamed)
+            .unwrap()
+            .text,
+        "two"
+    );
+
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("cgn");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("2<Esc>");
+    assert_eq!(s.text(), "one 2 one two", "cgn changes the match");
+
+    // No pattern: no-op, and a pending operator cancels (the `w`
+    // after `dgn` is a motion, not a delete).
+    let mut s = shipped("one two three");
+    s.feed("dgn");
+    assert_eq!(s.text(), "one two three");
+    s.feed("w");
+    assert_eq!(s.cursor(), 4, "operator was cancelled, w moved");
+    assert_eq!(s.text(), "one two three");
+}
+
+#[test]
 fn highlightedyank_emits_yank_ranges_when_set() {
     // Issue #459: operator, visual, and line yanks emit
     // YankHighlight char ranges only under `set highlightedyank`.
