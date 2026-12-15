@@ -2,15 +2,30 @@
 //!
 //! Backed by ropey today. ARCHITECTURE.md describes the plan to evaluate a
 //! custom SumTree rope with anchors and snapshots.
+//!
+//! Every edit is recorded in an edit log (see the [`anchor`] module) so that
+//! [`Anchor`] positions captured earlier keep resolving to the right place
+//! after any sequence of insertions and deletions.
+//! [`mod@index`] provides the offset conversions every other crate builds
+//! on: char <-> byte <-> UTF-16 <-> [`Point`], all O(log n) and clamping
+//! instead of panicking.
 
+pub mod anchor;
+
+use anchor::{Edit, EditLog};
 use ropey::Rope;
 use std::ops::Range;
+
+pub use anchor::{Anchor, Bias};
+pub mod index;
+pub use index::Point;
 
 /// A mutable text buffer.
 #[derive(Debug, Clone, Default)]
 pub struct Buffer {
     rope: Rope,
     version: u64,
+    log: EditLog,
 }
 
 impl Buffer {
@@ -24,6 +39,7 @@ impl Buffer {
         Self {
             rope: Rope::from_str(text),
             version: 0,
+            log: EditLog::new(),
         }
     }
 
@@ -48,15 +64,77 @@ impl Buffer {
     }
 
     /// Inserts "text" at "char_idx". Panics if "char_idx" is past the end.
+    ///
+    /// Records the edit in the log (after the rope accepts it, so a panicking
+    /// insert leaves version and log consistent) and bumps [`version`](Self::version)
+    /// by one — including for empty text, keeping one log entry per version.
     pub fn insert(&mut self, char_idx: usize, text: &str) {
+        let len = text.chars().count();
         self.rope.insert(char_idx, text);
+        self.log.record(Edit::Insert { at: char_idx, len });
         self.version += 1;
     }
 
     /// Deletes the chars in "range".
+    ///
+    /// Records the edit in the log and bumps [`version`](Self::version) by
+    /// one — including for an empty range, keeping one log entry per version.
     pub fn delete(&mut self, range: Range<usize>) {
+        let edit = Edit::Delete {
+            start: range.start,
+            end: range.end,
+        };
         self.rope.remove(range);
+        self.log.record(edit);
         self.version += 1;
+    }
+
+    /// Creates an [`Anchor`] at char offset `offset` in the current version
+    /// of this buffer, with the given [`Bias`].
+    ///
+    /// `offset` clamps to [`len_chars`](Self::len_chars), so anchoring at or
+    /// past the end (the common "caret at EOF" case) is always safe. The
+    /// anchor keeps resolving correctly after later edits; see
+    /// [`Anchor::resolve`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use kestrel_buffer::{Bias, Buffer};
+    /// let mut buffer = Buffer::from_text("hello world");
+    /// let anchor = buffer.anchor_at(6, Bias::Left);
+    /// buffer.insert(0, "say: ");
+    /// assert_eq!(anchor.resolve(&buffer), 11);
+    /// ```
+    pub fn anchor_at(&self, offset: usize, bias: Bias) -> Anchor {
+        Anchor::at_version(offset.min(self.len_chars()), bias, self.version)
+    }
+
+    /// Drops edit-log history that only anchors older than `before_version`
+    /// could still need, bounding memory growth on long-lived buffers.
+    pub fn prune_edit_log(&mut self, before_version: u64) {
+        self.log.prune(before_version, self.version);
+    }
+
+    /// Number of edits currently retained in the log (the replay window
+    /// size behind [`Anchor::resolve`]).
+    ///
+    /// Invariant: `version() - edit_log_base_version() == edit_log_len()`.
+    pub fn edit_log_len(&self) -> usize {
+        self.log.len()
+    }
+
+    /// The oldest buffer version from which anchors still resolve exactly.
+    /// Anchors created before this version resolve approximately (their
+    /// pre-horizon edits are skipped, then clamped); see
+    /// [`prune_edit_log`](Self::prune_edit_log).
+    pub fn edit_log_base_version(&self) -> u64 {
+        self.log.base_version()
+    }
+
+    /// The retained edit history, for `Anchor::resolve` within this crate.
+    pub(crate) fn edit_log(&self) -> &EditLog {
+        &self.log
     }
 
     /// Returns line "idx" including its trailing newline, if any.
