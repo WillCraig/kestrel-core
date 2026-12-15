@@ -389,6 +389,16 @@ pub struct LoadMetadata {
     pub large_file_threshold_bytes: u64,
     /// Whether the source met the large-file threshold at load time.
     pub is_large_file: bool,
+    /// Whether the source looks like binary data rather than text
+    /// (issue #508): a NUL byte anywhere in the raw stream, git's
+    /// rule. UTF-16 sources are exempt — their NULs are structural —
+    /// so a UTF-16 file is never flagged here however many NUL
+    /// *characters* it contains. Latin-1/Windows-1252 text has no
+    /// NULs and is *not* flagged; it surfaces via
+    /// `replacement_count` instead. The shell should warn (or
+    /// refuse) before an edit+save bakes lossy U+FFFD replacements
+    /// into a binary file.
+    pub is_binary: bool,
 }
 
 impl Default for LoadMetadata {
@@ -402,6 +412,7 @@ impl Default for LoadMetadata {
             source_bytes: 0,
             large_file_threshold_bytes: DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
             is_large_file: false,
+            is_binary: false,
         }
     }
 }
@@ -413,6 +424,9 @@ impl LoadMetadata {
         meta.line_ending_counts = count_line_endings(text);
         meta.source_bytes = text.len() as u64;
         meta.is_large_file = meta.source_bytes >= meta.large_file_threshold_bytes;
+        // Same git rule as the streaming loader (issue #508): for
+        // UTF-8 text a NUL byte is a NUL character.
+        meta.is_binary = text.as_bytes().contains(&0);
         meta
     }
 
@@ -795,11 +809,22 @@ impl Buffer {
 
         let mut counter = LineCounter::default();
         let mut replacements = 0usize;
+        // Binary detection (issue #508), git's rule: a NUL byte
+        // anywhere in the stream. Only UTF-8 sources are scanned —
+        // in UTF-16 encodings NULs are structural, and a decoded
+        // '\0' char there is legitimate text content. Scanning the
+        // decoded text (not just the sample) catches NULs past the
+        // detection window; for UTF-8 a raw NUL byte decodes to
+        // exactly one '\0' char.
+        let mut saw_nul = false;
         let mut text = String::new();
         let mut bytes_read = 0u64;
 
         // Phase 2: decode the sample (minus BOM), then stream the rest.
         decoder.decode(&sample[bom_len..], &mut text, &mut replacements, eof);
+        if encoding == Encoding::Utf8 && text.contains('\0') {
+            saw_nul = true;
+        }
         bytes_read += sample.len() as u64;
         append_decoded(&mut buffer, &text, &mut counter);
         on_progress(
@@ -815,6 +840,9 @@ impl Buffer {
             if n == 0 {
                 text.clear();
                 decoder.decode(&[], &mut text, &mut replacements, true);
+                if encoding == Encoding::Utf8 && text.contains('\0') {
+                    saw_nul = true;
+                }
                 let before = buffer.len_chars();
                 append_decoded(&mut buffer, &text, &mut counter);
                 if buffer.len_chars() != before {
@@ -830,6 +858,9 @@ impl Buffer {
             } else {
                 text.clear();
                 decoder.decode(&scratch[..n], &mut text, &mut replacements, false);
+                if encoding == Encoding::Utf8 && text.contains('\0') {
+                    saw_nul = true;
+                }
                 bytes_read += n as u64;
                 append_decoded(&mut buffer, &text, &mut counter);
                 on_progress(
@@ -844,6 +875,7 @@ impl Buffer {
 
         buffer.meta.line_ending_counts = counter.finish();
         buffer.meta.replacement_count = replacements;
+        buffer.meta.is_binary = saw_nul;
         buffer.meta.source_bytes = bytes_read;
         buffer.meta.large_file_threshold_bytes = options.large_file_mode.threshold_bytes;
         buffer.meta.is_large_file = options.large_file_mode.is_large(bytes_read);
@@ -1054,6 +1086,48 @@ mod tests {
         let ok = load_bytes("a\u{FFFD}b".as_bytes());
         assert!(!ok.load_metadata().had_invalid_bytes());
         assert_eq!(ok.text(), "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn binary_detection_flags_nul_bytes_in_utf8() {
+        // PNG-ish blob: NULs inside → binary (issue #508).
+        let mut bin = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bin.extend_from_slice(b"IHDR\0\0\0\x0d");
+        let b = load_bytes(&bin);
+        assert!(b.load_metadata().is_binary);
+
+        // Plain text and empty input are not binary.
+        assert!(!load_bytes(b"hello\nworld\n").load_metadata().is_binary);
+        assert!(!load_bytes(b"").load_metadata().is_binary);
+
+        // A NUL past the 2 KiB encoding sample is still caught: the
+        // scan covers the whole stream, not just the sample.
+        let mut late = vec![b'a'; SAMPLE_SIZE + 128];
+        late.push(0);
+        late.extend_from_slice(b"tail");
+        assert!(load_bytes(&late).load_metadata().is_binary);
+
+        // Invalid bytes without NULs (Latin-1 text) are lossy but
+        // not "binary" by the git rule — replacement_count is the
+        // signal there, so the two flags stay distinct.
+        let latin1: &[u8] = b"caf\xe9 au lait\n";
+        let b = load_bytes(latin1);
+        assert!(!b.load_metadata().is_binary);
+        assert!(b.load_metadata().had_invalid_bytes());
+    }
+
+    #[test]
+    fn binary_detection_exempts_utf16_and_covers_from_text() {
+        // UTF-16LE+BOM is full of structural NUL bytes — never binary.
+        let bytes = utf16_bytes("héllo\r\n😀\n", false, true);
+        assert!(bytes.contains(&0), "fixture must contain NULs");
+        assert!(!load_bytes(&bytes).load_metadata().is_binary);
+        let bytes_be = utf16_bytes("héllo\r\n😀\n", true, true);
+        assert!(!load_bytes(&bytes_be).load_metadata().is_binary);
+
+        // from_text applies the same rule over the text.
+        assert!(Buffer::from_text("a\0b").load_metadata().is_binary);
+        assert!(!Buffer::from_text("plain\n").load_metadata().is_binary);
     }
 
     #[test]
