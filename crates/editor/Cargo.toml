@@ -10,5 +10,9 @@ publish = false
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
 
+[dev-dependencies]
+# Property tests for multi-cursor edit invariants (MIT/Apache-2.0).
+proptest = "1.5"
+
 [lints]
 workspace = true
