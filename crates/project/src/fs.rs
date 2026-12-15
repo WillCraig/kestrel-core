@@ -1446,6 +1446,18 @@ impl LocalFs {
                     "path is a directory",
                 ));
             }
+            Ok(md) if !md.is_file() => {
+                // A FIFO/socket/device at the target refuses the
+                // save untouched (issue #590): temp+rename would
+                // silently replace the node itself with a regular
+                // file, destroying the pipe and whatever peer is
+                // attached to it.
+                return Err(FsError::new(
+                    FsErrorKind::InvalidPath,
+                    path,
+                    "path is not a regular file",
+                ));
+            }
             Ok(md) => {
                 let mode = mode_of(&md);
                 // A read-only file refuses the save untouched
@@ -2458,6 +2470,39 @@ mod tests {
             err_kind(block_on(fs.read(Path::new("missing.txt"))), "read missing"),
             FsErrorKind::NotFound
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_save_to_fifo_refuses_and_preserves_it() {
+        // Regression (issue #590): saving onto a FIFO used to
+        // replace the node itself with a regular file via
+        // temp+rename, destroying the pipe. Non-regular targets
+        // (FIFO/socket/device) must refuse untouched, like
+        // directories and dangling symlinks.
+        use std::os::unix::fs::FileTypeExt;
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let fifo = temp.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("pipe"), b"data")),
+                "save onto fifo"
+            ),
+            FsErrorKind::InvalidPath
+        );
+        let md = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(
+            md.file_type().is_fifo(),
+            "the FIFO must survive the refused save"
+        );
+        // No temp litter from the refused save.
+        assert_eq!(entry_names(&fs, Path::new(".")), ["pipe"]);
     }
 
     #[cfg(unix)]
