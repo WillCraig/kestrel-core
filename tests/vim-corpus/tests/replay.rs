@@ -8,13 +8,16 @@
 //!   `kestrel-editor::movement` (`live_motions_replay`),
 //! - engine motion replay for `needs: "22"` cases against
 //!   `kestrel-vim::motion` (`vim_engine_motions_replay`; the `{n}|`
-//!   column cases remain ignored).
+//!   column cases remain ignored),
+//! - full-engine replay for `needs: "51"` cases against
+//!   `kestrel-vim::state::VimState` (`operators_51_live`: buffer,
+//!   cursor, mode, selection anchor and register contents).
 //!
-//! Everything else sits behind one `#[ignore = "needs #N"]` test per
-//! issue (#21 keymap layer, #22 motions, #51 operators/text-objects/
-//! registers, #52 visual/search/ex, #98 surround/commentary/mini-ai/
-//! argtextobj). As each issue lands, delete its ignore and wire
-//! `replay_full` to the real `kestrel-vim` engine; see README.md.
+//! The rest sits behind one `#[ignore = "needs #N"]` test per issue
+//! (#21 keymap layer, #52 visual/search/ex, #98
+//! surround/commentary/mini-ai/argtextobj). As each issue lands,
+//! delete its ignore and wire `replay_full` to the real
+//! `kestrel-vim` engine; see README.md.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,7 +27,10 @@ use kestrel_editor::movement::{
     prev_word_start, WordKind,
 };
 use kestrel_vim::motion::{apply_motion, parse_motion, GoalColumn, MotionContext, MotionSpec};
-use kestrel_vim::transition;
+use kestrel_vim::register::{RegisterKind, RegisterName};
+use kestrel_vim::search::SearchOptions;
+use kestrel_vim::state::VimState;
+use kestrel_vim::{transition, Mode};
 use kestrel_vim_corpus::{
     char_to_lc, load_corpus, mode_of, valid_insert_cursor, valid_on_char_cursor, Case, Corpus,
     CATEGORY_ALLOWED_NEEDS, CATEGORY_MINIMUMS, MIN_TOTAL_CASES,
@@ -512,6 +518,102 @@ fn vim_engine_motions_replay() {
     );
 }
 
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Normal => "normal",
+        Mode::Insert => "insert",
+        Mode::Visual => "visual",
+        Mode::VisualLine => "visual_line",
+        Mode::VisualBlock => "visual_block",
+        Mode::Replace => "replace",
+    }
+}
+
+/// Corpus register values use Vim's text form: linewise contents end
+/// with `'\n'`. The engine stores linewise rows without a trailing
+/// break, so normalize before comparing.
+fn corpus_register_text(content: &kestrel_vim::register::RegisterContent) -> String {
+    match content.kind {
+        RegisterKind::Linewise if !content.text.is_empty() => format!("{}\n", content.text),
+        _ => content.text.clone(),
+    }
+}
+
+/// Replays one `needs: "51"` case against `VimState` and returns the
+/// first mismatch found (empty string when the case passes).
+/// Options mirror the corpus assumptions (README): `shiftwidth=4`,
+/// `autoindent`, and the pointer-style unnamed register
+/// (`clipboard=unnamedplus` is Will's config default in the engine;
+/// the corpus asserts pointer-model register contents).
+fn replay_case_51(case: &Case) -> String {
+    let mut vim = VimState::with_options(
+        &case.buffer,
+        SearchOptions {
+            ignorecase: false,
+            smartcase: false,
+            wrapscan: true,
+            hlsearch: false,
+            incsearch: false,
+        },
+    );
+    vim.registers_mut().set_unnamedplus(false);
+    vim.set_shiftwidth(4);
+    vim.set_cursor(case.cursor);
+    for token in &case.keys {
+        vim.feed(token);
+    }
+    if vim.text() != case.expect_buffer {
+        return format!(
+            "buffer {:?}, expected {:?} (keys {:?})",
+            vim.text(),
+            case.expect_buffer,
+            case.keys
+        );
+    }
+    if vim.cursor() != case.expect_cursor {
+        return format!(
+            "cursor {}, expected {} (keys {:?})",
+            vim.cursor(),
+            case.expect_cursor,
+            case.keys
+        );
+    }
+    if mode_name(vim.mode()) != case.expect_mode {
+        return format!(
+            "mode {}, expected {} (keys {:?})",
+            mode_name(vim.mode()),
+            case.expect_mode,
+            case.keys
+        );
+    }
+    if let Some(registers) = &case.registers {
+        for (name, expect) in registers {
+            let reg = name.chars().next().expect("one-char register name");
+            let got = RegisterName::from_char(reg).and_then(|n| vim.registers().get(n));
+            let got_text = got.as_ref().map(corpus_register_text).unwrap_or_default();
+            match expect {
+                None => {
+                    if !got_text.is_empty() {
+                        return format!(
+                            "register {name:?} = {got_text:?}, expected untouched (keys {:?})",
+                            case.keys
+                        );
+                    }
+                }
+                Some(want) => {
+                    if got_text != *want {
+                        return format!(
+                            "register {name:?} = {got_text:?}, expected {want:?} (keys {:?})",
+                            case.keys
+                        );
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// Full replay against the `kestrel-vim` engine. Wired up per issue as
 /// the engine lands; until then it fails loudly if an ignore is lifted
 /// early, instead of passing vacuously.
@@ -545,10 +647,71 @@ fn motions_needs_22() {
     }
 }
 
+/// Corpus cases the merged `kestrel-vim` engine does not satisfy yet. Each
+/// is a real divergence from Vim (see the case's `notes`/README), pinned
+/// here so the replay stays a regression gate: the test fails if an
+/// unlisted case regresses *or* a listed case starts passing (delete it
+/// from this list then).
+const KNOWN_ENGINE_GAPS: &[&str] = &[
+    "op-dw-eol-001",    // cursor after dw at end of line
+    "obj-quote-009",    // cursor after yi" (should land on first inner char)
+    "obj-para-003",     // cursor after dip
+    "op-cc-004",        // cc on an empty line keeps autoindent
+    "op-yy-001",        // yy keeps the cursor column
+    "op-yy-002",        // 2yy keeps the cursor column
+    "op-case-line-003", // g~~ toggles the whole line
+    "op-misc-007",      // 3rx cursor lands on the last replaced char
+    "op-misc-012",      // J cursor on the join point
+    "dot-yyp-001",      // . repeats p
+];
+
+/// Live replay of every `needs: "51"` case (operators, text objects,
+/// registers, insert entries, dot-repeat) against `VimState` (#51).
 #[test]
-#[ignore = "needs #51"]
-fn operators_needs_51() {
-    replay_needs(51);
+fn operators_51_live() {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    let mut failures: Vec<String> = Vec::new();
+    for case in &corpus.cases {
+        if case.needs_issue() != Some(51) {
+            continue;
+        }
+        checked += 1;
+        let problem = replay_case_51(case);
+        if !problem.is_empty() {
+            failures.push(format!("{}: {problem}", case.id));
+        }
+    }
+    assert!(
+        checked > 200,
+        "expected the #51 families to replay live, checked {checked}"
+    );
+    let unexpected: Vec<&String> = failures
+        .iter()
+        .filter(|f| {
+            !KNOWN_ENGINE_GAPS
+                .iter()
+                .any(|id| f.starts_with(&format!("{id}:")))
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "#51 replay mismatches ({}):\n{}",
+        unexpected.len(),
+        unexpected
+            .iter()
+            .map(|f| f.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let fixed: Vec<&&str> = KNOWN_ENGINE_GAPS
+        .iter()
+        .filter(|id| !failures.iter().any(|f| f.starts_with(&format!("{id}:"))))
+        .collect();
+    assert!(
+        fixed.is_empty(),
+        "these cases now pass; remove them from KNOWN_ENGINE_GAPS: {fixed:?}"
+    );
 }
 
 #[test]

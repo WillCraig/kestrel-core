@@ -226,6 +226,19 @@ pub enum SyntaxError {
     /// parse was cancelled). With a successfully constructed [`Parser`]
     /// this does not happen for ordinary input.
     ParseFailed,
+    /// A fold query failed to compile against its grammar (issue #36).
+    FoldQuery {
+        /// Zero-based query row containing the error.
+        row: usize,
+        /// Zero-based query column containing the error.
+        column: usize,
+        /// tree-sitter's error kind (`NodeType`, `Field`, `Capture`, ...).
+        kind: String,
+    },
+    /// No fold query is registered for this language (Blood today:
+    /// folding falls back to lexical bracket pairs, see
+    /// `crate::fold::fold_ranges_best_effort`).
+    NoFoldQuery(Language),
 }
 
 impl fmt::Display for SyntaxError {
@@ -241,6 +254,12 @@ impl fmt::Display for SyntaxError {
                 write!(f, "highlight query error ({kind}) at {row}:{column}")
             }
             SyntaxError::ParseFailed => write!(f, "tree-sitter produced no tree"),
+            SyntaxError::FoldQuery { row, column, kind } => {
+                write!(f, "fold query error ({kind}) at {row}:{column}")
+            }
+            SyntaxError::NoFoldQuery(language) => {
+                write!(f, "no fold query for {}", language.name())
+            }
         }
     }
 }

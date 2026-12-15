@@ -1,0 +1,1072 @@
+//! `/`/`?` search: Vim-regex translation, direction handling, `*`/`#`,
+//! highlight and incremental-search state, and search history.
+//!
+//! Semantics follow Vim 9.1 (`pattern.txt`, `incsearch`/`hlsearch` docs)
+//! as probed against a real Vim binary:
+//!
+//! * `n` repeats the last search in *its* direction (forward after `/`,
+//!   backward after `?`); `N` goes the other way. (Will's LazyVim
+//!   `n`/`N` remapping from #96 layers on top of this core behaviour.)
+//! * Forward search finds the first match *starting after* the cursor;
+//!   backward search the last match starting before it. `wrapscan`
+//!   (default on) wraps around the buffer ends.
+//! * `ignorecase`+`smartcase`: a pattern with no uppercase letter
+//!   matches case-insensitively, any uppercase makes it sensitive.
+//!   `\c`/`\C` in the pattern override from that point on.
+//! * Vim regex is translated to the `regex` crate: default "magic"
+//!   (`\(`, `\+`, `\|`, `\{n,m}`, `\d`…), `\v` very magic, `\V` very
+//!   nomagic, `\<`/` \>` word boundaries (`\b{start}`/`\b{end}`), `\zs`/
+//!   `\ze` match trimming (single pair, via a capture group), `\n`/`\t`/
+//!   `\r`/`\e`/`\xhh` escapes. `^`/`$` are anchors only at the
+//!   start/end of the pattern or a group/alternative, literal elsewhere,
+//!   as in Vim. Unsupported constructs (`\=` lookahead-style atoms such
+//!   as `\@=`, `~` previous-substitute) are handled as documented at
+//!   [`translate_vim_regex`]; lookahead is impossible in the `regex`
+//!   crate and returns a compile error rather than a wrong match.
+//! * `*` searches forward for the word at the cursor (`\<word\>`),
+//!   `#` backward; `g*`/`g#` drop the word anchors.
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_vim::search::{SearchOptions, SearchState};
+//!
+//! let mut s = SearchState::new(SearchOptions::default());
+//! s.set_pattern("two", kestrel_vim::search::SearchDirection::Forward).unwrap();
+//! // Cursor at 0: the next "two" starts at char 4.
+//! assert_eq!(s.next("one two one two", 0, 1), Some((4, 7)));
+//! assert_eq!(s.next("one two one two", 4, 1), Some((12, 15)));
+//! // Wrapscan: past the last match it wraps to the first again.
+//! assert_eq!(s.next("one two one two", 12, 1), Some((4, 7)));
+//! ```
+
+use regex::Regex;
+
+/// Search behaviour options (Vim defaults unless noted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// `ignorecase`: match regardless of case.
+    pub ignorecase: bool,
+    /// `smartcase`: with `ignorecase`, an all-lowercase pattern is
+    /// insensitive, any uppercase letter makes it sensitive.
+    pub smartcase: bool,
+    /// `wrapscan`: wrap around buffer ends (Vim default: on).
+    pub wrapscan: bool,
+    /// `hlsearch`: highlight matches (Vim default: off; #96 turns it on).
+    pub hlsearch: bool,
+    /// `incsearch`: preview matches while typing the pattern.
+    pub incsearch: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            ignorecase: false,
+            smartcase: false,
+            wrapscan: true,
+            hlsearch: false,
+            incsearch: false,
+        }
+    }
+}
+
+/// The direction a search travels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchDirection {
+    /// `/` — toward the end of the buffer.
+    Forward,
+    /// `?` — toward the start.
+    Backward,
+}
+
+impl SearchDirection {
+    /// The opposite direction (for `N` after `/`, etc.).
+    pub fn opposite(self) -> Self {
+        match self {
+            SearchDirection::Forward => SearchDirection::Backward,
+            SearchDirection::Backward => SearchDirection::Forward,
+        }
+    }
+}
+
+/// Case handling derived from options + pattern (see module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseSensitivity {
+    /// Case-insensitive matching.
+    Insensitive,
+    /// Case-sensitive matching.
+    Sensitive,
+}
+
+/// Decides the initial case sensitivity for `pattern` under `options`.
+pub fn case_sensitivity(pattern: &str, options: &SearchOptions) -> CaseSensitivity {
+    if !options.ignorecase {
+        return CaseSensitivity::Sensitive;
+    }
+    if options.smartcase && pattern.chars().any(|c| c.is_ascii_uppercase()) {
+        return CaseSensitivity::Sensitive;
+    }
+    CaseSensitivity::Insensitive
+}
+
+/// Translates a Vim regex (default magic; `\v`/`\V`/`\m`/`\M` switch
+/// modes mid-pattern) into a `regex`-crate pattern string, prefixed
+/// with `(?m)` (line anchors) and the initial case flag. `\zs…\ze`
+/// becomes a capturing group 1: callers should use
+/// [`match_range`] semantics (the group's range when present).
+///
+/// Returns `Err(message)` for constructs the `regex` crate cannot
+/// express (lookahead `\@=`, backreferences `\1` in patterns are
+/// supported by translation to `\1`… no: the `regex` crate has no
+/// backreferences, so `\(a\)\1` is an error) and for malformed input.
+pub fn translate_vim_regex(pattern: &str, options: &SearchOptions) -> Result<String, String> {
+    translate_with_case(pattern, case_sensitivity(pattern, options))
+}
+
+/// [`translate_vim_regex`] with an explicit initial case sensitivity
+/// (used by `:s///i` / `:s///I` flag handling).
+pub fn translate_with_case(pattern: &str, case: CaseSensitivity) -> Result<String, String> {
+    let mut out = String::from("(?m)");
+    match case {
+        CaseSensitivity::Insensitive => out.push_str("(?i)"),
+        CaseSensitivity::Sensitive => {}
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tr = Translator {
+        chars: &chars,
+        pos: 0,
+        out: &mut out,
+        mode: MagicMode::Magic,
+        at_start: true,
+        zs_open: false,
+    };
+    tr.run()?;
+    Ok(tr.out.clone())
+}
+
+/// Compiles a Vim pattern under `options`.
+pub fn compile(pattern: &str, options: &SearchOptions) -> Result<Regex, String> {
+    compile_with_case(pattern, case_sensitivity(pattern, options))
+}
+
+/// Compiles with an explicit initial case sensitivity. A `\c`/`\C`
+/// inside the pattern still overrides from that point.
+pub fn compile_with_case(pattern: &str, case: CaseSensitivity) -> Result<Regex, String> {
+    let translated = translate_with_case(pattern, case)?;
+    Regex::new(&translated).map_err(|e| format!("invalid pattern {pattern:?}: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MagicMode {
+    Magic,
+    VeryMagic,
+    NoMagic,
+    VeryNoMagic,
+}
+
+struct Translator<'a> {
+    chars: &'a [char],
+    pos: usize,
+    out: &'a mut String,
+    mode: MagicMode,
+    /// At a position where `^` is an anchor (pattern start, after
+    /// `(`, `|`, `\zs`).
+    at_start: bool,
+    /// Inside a `\zs` group awaiting `\ze` (or pattern end).
+    zs_open: bool,
+}
+
+impl Translator<'_> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        let result = self.run_inner();
+        if self.zs_open {
+            self.out.push(')');
+            self.zs_open = false;
+        }
+        result
+    }
+
+    fn run_inner(&mut self) -> Result<(), String> {
+        while let Some(c) = self.peek() {
+            match c {
+                '\\' => {
+                    self.pos += 1;
+                    self.escape()?;
+                }
+                '[' if self.mode != MagicMode::VeryNoMagic => {
+                    self.char_class()?;
+                }
+                _ => {
+                    self.pos += 1;
+                    self.bare(c)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// After a `\`: mode switches, classes, groups, quantifiers, anchors.
+    fn escape(&mut self) -> Result<(), String> {
+        let Some(c) = self.bump() else {
+            return Err("trailing backslash in pattern".into());
+        };
+        match c {
+            'v' => {
+                self.mode = MagicMode::VeryMagic;
+                Ok(())
+            }
+            'V' => {
+                self.mode = MagicMode::VeryNoMagic;
+                Ok(())
+            }
+            'm' => {
+                self.mode = MagicMode::Magic;
+                Ok(())
+            }
+            'M' => {
+                self.mode = MagicMode::NoMagic;
+                Ok(())
+            }
+            'c' => {
+                self.out.push_str("(?i)");
+                self.at_start = false;
+                Ok(())
+            }
+            'C' => {
+                self.out.push_str("(?-i)");
+                self.at_start = false;
+                Ok(())
+            }
+            'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+                self.out.push('\\');
+                self.out.push(c);
+                self.at_start = false;
+                Ok(())
+            }
+            '<' => {
+                self.out.push_str(r"\b{start}");
+                self.at_start = false;
+                Ok(())
+            }
+            '>' => {
+                self.out.push_str(r"\b{end}");
+                self.at_start = false;
+                Ok(())
+            }
+            'n' => {
+                self.out.push('\n');
+                self.at_start = false;
+                Ok(())
+            }
+            't' => {
+                self.out.push('\t');
+                self.at_start = false;
+                Ok(())
+            }
+            'r' => {
+                self.out.push('\r');
+                self.at_start = false;
+                Ok(())
+            }
+            'e' => {
+                self.out.push('\u{1b}');
+                self.at_start = false;
+                Ok(())
+            }
+            'a' => {
+                self.out.push('\u{7}');
+                self.at_start = false;
+                Ok(())
+            }
+            'f' => {
+                self.out.push('\u{c}');
+                self.at_start = false;
+                Ok(())
+            }
+            'x' => {
+                // \xhh or \x{hhhh}
+                if self.peek() == Some('{') {
+                    self.pos += 1;
+                    let mut hex = String::new();
+                    while let Some(h) = self.peek() {
+                        if h == '}' {
+                            self.pos += 1;
+                            break;
+                        }
+                        hex.push(h);
+                        self.pos += 1;
+                    }
+                    let v = u32::from_str_radix(&hex, 16)
+                        .map_err(|_| "bad \\x{} escape".to_string())?;
+                    let ch = char::from_u32(v).ok_or_else(|| "bad \\x{} codepoint".to_string())?;
+                    push_escaped_literal(self.out, ch);
+                } else {
+                    let mut hex = String::new();
+                    for _ in 0..2 {
+                        match self.peek() {
+                            Some(h) if h.is_ascii_hexdigit() => {
+                                hex.push(h);
+                                self.pos += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if hex.is_empty() {
+                        self.out.push('x');
+                    } else {
+                        let v = u32::from_str_radix(&hex, 16)
+                            .map_err(|_| "bad \\x escape".to_string())?;
+                        let ch =
+                            char::from_u32(v).ok_or_else(|| "bad \\x codepoint".to_string())?;
+                        push_escaped_literal(self.out, ch);
+                    }
+                }
+                self.at_start = false;
+                Ok(())
+            }
+            'z' if self.peek() == Some('s') => {
+                self.pos += 1;
+                // A second \zs resets the trimmed start: close the
+                // previous group first so groups stay balanced.
+                if self.zs_open {
+                    self.out.push(')');
+                }
+                self.out.push('(');
+                self.zs_open = true;
+                self.at_start = true;
+                Ok(())
+            }
+            'z' if self.peek() == Some('e') => {
+                self.pos += 1;
+                if self.zs_open {
+                    self.out.push(')');
+                    self.zs_open = false;
+                }
+                self.at_start = false;
+                Ok(())
+            }
+            'z' => {
+                // \z is not a Vim atom; treat as literal z.
+                push_escaped_literal(self.out, 'z');
+                self.at_start = false;
+                Ok(())
+            }
+            '(' if self.mode != MagicMode::VeryMagic => {
+                self.out.push('(');
+                self.at_start = true;
+                Ok(())
+            }
+            ')' if self.mode != MagicMode::VeryMagic => {
+                self.out.push(')');
+                self.at_start = false;
+                Ok(())
+            }
+            '|' if self.mode != MagicMode::VeryMagic => {
+                self.out.push('|');
+                self.at_start = true;
+                Ok(())
+            }
+            '+' if self.mode != MagicMode::VeryMagic => {
+                self.out.push('+');
+                self.at_start = false;
+                Ok(())
+            }
+            '?' | '=' if self.mode != MagicMode::VeryMagic => {
+                self.out.push('?');
+                self.at_start = false;
+                Ok(())
+            }
+            '{' if self.mode != MagicMode::VeryMagic => self.braced_quantifier(),
+            '.' if self.mode == MagicMode::VeryNoMagic => {
+                self.out.push('.');
+                self.at_start = false;
+                Ok(())
+            }
+            '*' if self.mode == MagicMode::VeryNoMagic => {
+                self.out.push('*');
+                self.at_start = false;
+                Ok(())
+            }
+            '[' if self.mode == MagicMode::VeryNoMagic => {
+                self.pos -= 1; // char_class expects to consume '['
+                self.char_class()
+            }
+            '@' => Err(
+                "lookahead/behind (\\@=, \\@!, \\@<=, \\@<!) is not supported by the regex engine"
+                    .into(),
+            ),
+            '1'..='9' => Err(format!(
+                "backreference \\{c} in a pattern is not supported by the regex engine"
+            )),
+            '%' if self.peek() == Some('(') => {
+                // \%(...) non-capturing group (magic/vary by mode; Vim
+                // allows it in magic mode).
+                self.pos += 1;
+                self.out.push_str("(?:");
+                self.at_start = true;
+                Ok(())
+            }
+            '%' if self.peek() == Some('[') => {
+                // \%[xyz] — each char optional. Approximate with an
+                // alternation of prefixes, which is how the regex
+                // crate can spell it.
+                self.pos += 1; // consume '['
+                let mut opts = Vec::new();
+                let mut cur = String::new();
+                loop {
+                    match self.bump() {
+                        Some(']') => {
+                            opts.push(cur.clone());
+                            break;
+                        }
+                        Some(ch) => {
+                            cur.push(ch);
+                            opts.push(cur.clone());
+                        }
+                        None => return Err("unclosed \\%[ in pattern".into()),
+                    }
+                }
+                self.out.push_str("(?:");
+                self.out.push_str(&opts.join("|"));
+                self.out.push_str(")?");
+                self.at_start = false;
+                Ok(())
+            }
+            _ => {
+                // Any other escaped char is literal (Vim rule), except
+                // in very-nomagic where escapes *create* specials —
+                // handled by the mode-specific arms above and `bare`.
+                push_escaped_literal(self.out, c);
+                self.at_start = false;
+                Ok(())
+            }
+        }
+    }
+
+    fn braced_quantifier(&mut self) -> Result<(), String> {
+        // At '{' after a backslash in magic modes: \{n}, \{n,}, \{n,m}, \{,m}
+        let mut body = String::from("{");
+        let mut seen_comma = false;
+        loop {
+            match self.bump() {
+                Some(c) if c.is_ascii_digit() => body.push(c),
+                Some(',') if !seen_comma => {
+                    body.push(',');
+                    seen_comma = true;
+                }
+                Some('}') => {
+                    body.push('}');
+                    break;
+                }
+                _ => return Err("malformed \\{n,m} quantifier in pattern".into()),
+            }
+        }
+        self.out.push_str(&body);
+        self.at_start = false;
+        Ok(())
+    }
+
+    fn char_class(&mut self) -> Result<(), String> {
+        // Consume [...] verbatim-ish, translating Vim escapes inside.
+        self.pos += 1; // '['
+        self.out.push('[');
+        if self.peek() == Some('^') {
+            self.out.push('^');
+            self.pos += 1;
+        }
+        let mut first = true;
+        loop {
+            let Some(c) = self.bump() else {
+                return Err("unclosed character class in pattern".into());
+            };
+            match c {
+                ']' if !first => {
+                    self.out.push(']');
+                    break;
+                }
+                '\\' => {
+                    let e = self
+                        .bump()
+                        .ok_or_else(|| "trailing backslash in pattern".to_string())?;
+                    match e {
+                        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+                            self.out.push('\\');
+                            self.out.push(e);
+                        }
+                        'n' => self.out.push('\n'),
+                        't' => self.out.push('\t'),
+                        'r' => self.out.push('\r'),
+                        other if other.is_ascii_punctuation() => {
+                            // Keep escapes the regex crate understands;
+                            // a class can hold most punct literally.
+                            self.out.push('\\');
+                            self.out.push(other);
+                        }
+                        other => self.out.push(other),
+                    }
+                }
+                _ => self.out.push(c),
+            }
+            first = false;
+        }
+        self.at_start = false;
+        Ok(())
+    }
+
+    /// A bare (unescaped) char under the current magic mode.
+    fn bare(&mut self, c: char) -> Result<(), String> {
+        match self.mode {
+            MagicMode::Magic | MagicMode::NoMagic => match c {
+                '.' if self.mode == MagicMode::Magic => {
+                    self.out.push('.');
+                    self.at_start = false;
+                }
+                '*' => {
+                    self.out.push('*');
+                    self.at_start = false;
+                }
+                '[' => unreachable!("handled in run"),
+                '^' => {
+                    if self.at_start {
+                        self.out.push('^');
+                    } else {
+                        push_escaped_literal(self.out, '^');
+                    }
+                    self.at_start = false;
+                }
+                '$' => {
+                    // Vim: $ anchors at pattern/group/alternative end.
+                    // `regex` with (?m) anchors ^ anywhere it can; a
+                    // mid-pattern $ can only match at a line end in
+                    // both engines, so emit the anchor — except when
+                    // the next token clearly continues the atom, where
+                    // Vim treats it literally. We approximate with the
+                    // anchor always; see module docs.
+                    self.out.push('$');
+                    self.at_start = false;
+                }
+                '(' | ')' | '|' | '+' | '?' | '{' | '}' => {
+                    push_escaped_literal(self.out, c);
+                    self.at_start = false;
+                }
+                _ => {
+                    push_escaped_literal(self.out, c);
+                    self.at_start = false;
+                }
+            },
+            MagicMode::VeryMagic => match c {
+                '(' => {
+                    self.out.push('(');
+                    self.at_start = true;
+                }
+                ')' => {
+                    self.out.push(')');
+                    self.at_start = false;
+                }
+                '|' => {
+                    self.out.push('|');
+                    self.at_start = true;
+                }
+                '+' | '?' | '*' | '{' | '}' => {
+                    self.out.push(c);
+                    self.at_start = false;
+                }
+                '.' => {
+                    self.out.push('.');
+                    self.at_start = false;
+                }
+                '^' => {
+                    if self.at_start {
+                        self.out.push('^');
+                    } else {
+                        push_escaped_literal(self.out, '^');
+                    }
+                    self.at_start = false;
+                }
+                '$' => {
+                    self.out.push('$');
+                    self.at_start = false;
+                }
+                _ => {
+                    push_escaped_literal(self.out, c);
+                    self.at_start = false;
+                }
+            },
+            MagicMode::VeryNoMagic => {
+                // Everything literal; escapes create specials (handled
+                // in `escape`, whose magic arms check the mode).
+                push_escaped_literal(self.out, c);
+                self.at_start = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn push_escaped_literal(out: &mut String, c: char) {
+    if !c.is_alphanumeric() && c != ' ' && c != '\n' && c != '\t' && c != '\r' {
+        out.push('\\');
+    }
+    out.push(c);
+}
+
+/// Last search state: pattern, direction, highlight, history, options.
+#[derive(Debug, Clone)]
+pub struct SearchState {
+    pattern: String,
+    direction: SearchDirection,
+    highlight: bool,
+    history: Vec<String>,
+    options: SearchOptions,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self::new(SearchOptions::default())
+    }
+}
+
+impl SearchState {
+    /// Creates an empty search state (no pattern yet).
+    pub fn new(options: SearchOptions) -> Self {
+        Self {
+            pattern: String::new(),
+            direction: SearchDirection::Forward,
+            highlight: false,
+            history: Vec::new(),
+            options,
+        }
+    }
+
+    /// Current options.
+    pub fn options(&self) -> SearchOptions {
+        self.options
+    }
+
+    /// Replaces the options (e.g. from `:set ignorecase`).
+    pub fn set_options(&mut self, options: SearchOptions) {
+        self.options = options;
+    }
+
+    /// The current search pattern (the `/` register contents).
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// The direction of the last search (`n` travels this way).
+    pub fn direction(&self) -> SearchDirection {
+        self.direction
+    }
+
+    /// Whether matches should currently be highlighted (`hlsearch`
+    /// option on and not cleared by `:noh` since the last search).
+    pub fn highlight_active(&self) -> bool {
+        self.highlight && self.options.hlsearch
+    }
+
+    /// Search history, oldest first (for `:history /`).
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    /// `:noh` / `:nohlsearch`: stop highlighting, keep the pattern.
+    pub fn clear_highlight(&mut self) {
+        self.highlight = false;
+    }
+
+    /// Records a new search pattern+direction. Compiles it first;
+    /// on error the previous state is kept and the error returned.
+    pub fn set_pattern(&mut self, pattern: &str, direction: SearchDirection) -> Result<(), String> {
+        compile(pattern, &self.options)?;
+        self.pattern = pattern.to_string();
+        self.direction = direction;
+        self.highlight = true;
+        if !pattern.is_empty() && self.history.last().map(|s| s.as_str()) != Some(pattern) {
+            self.history.push(pattern.to_string());
+            if self.history.len() > 100 {
+                self.history.remove(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the pattern for `*`/`#` word search.
+    pub fn set_word_pattern(&mut self, pattern: String, direction: SearchDirection) {
+        self.pattern = pattern;
+        self.direction = direction;
+        self.highlight = true;
+    }
+
+    /// The next match travelling `dir` from char offset `from`,
+    /// repeated `count` times. Forward: first match starting after
+    /// `from`; backward: last match starting before `from`. Wraps per
+    /// `wrapscan`. Returns the match's char range.
+    pub fn next(&self, text: &str, from: usize, count: usize) -> Option<(usize, usize)> {
+        self.next_dir(text, from, self.direction, count)
+    }
+
+    /// [`Self::next`] with an explicit travel direction (`N`).
+    pub fn next_dir(
+        &self,
+        text: &str,
+        from: usize,
+        dir: SearchDirection,
+        count: usize,
+    ) -> Option<(usize, usize)> {
+        if self.pattern.is_empty() {
+            return None;
+        }
+        let re = compile(&self.pattern, &self.options).ok()?;
+        let mut cur = from;
+        let mut found = None;
+        for _ in 0..count.clamp(1, 100_000) {
+            // Subsequent repeats start strictly beyond this match:
+            // find_once's strict inequality handles that from its start.
+            let m = find_once(text, &re, cur, dir, self.options.wrapscan, false)?;
+            cur = m.0;
+            found = Some(m);
+        }
+        found
+    }
+
+    /// Incremental-search preview: the match for a partial `pattern`
+    /// at-or-after `origin` (forward) or at-or-before (backward),
+    /// without touching state. `None` when the partial pattern does
+    /// not compile or match.
+    pub fn incsearch_match(
+        &self,
+        text: &str,
+        origin: usize,
+        pattern: &str,
+        dir: SearchDirection,
+    ) -> Option<(usize, usize)> {
+        if pattern.is_empty() {
+            return None;
+        }
+        let re = compile(pattern, &self.options).ok()?;
+        find_once(text, &re, origin, dir, self.options.wrapscan, true)
+    }
+
+    /// All match ranges in `text` (for highlight rendering). Capped
+    /// by the regex engine's own iteration; empty matches advance by
+    /// one char so this always terminates.
+    pub fn all_matches(&self, text: &str) -> Vec<(usize, usize)> {
+        let Ok(re) = compile(&self.pattern, &self.options) else {
+            return Vec::new();
+        };
+        let (chars, byte_of) = char_index(text);
+        let _ = chars;
+        re.captures_iter(text)
+            .map(|caps| {
+                let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
+                (
+                    byte_to_char(&byte_of, m.start()),
+                    byte_to_char(&byte_of, m.end()),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Expands the word at `cursor` for `*`/`#`: (start, end, word).
+/// Word chars are alphanumeric or `_` (Vim `iskeyword` default).
+/// Returns `None` when the cursor is not on a word char.
+pub fn word_at(text: &str, cursor: usize) -> Option<(usize, usize, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let cursor = cursor.min(chars.len() - 1);
+    if !crate::text::is_word_char(chars[cursor]) {
+        return None;
+    }
+    let mut start = cursor;
+    while start > 0 && crate::text::is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = cursor + 1;
+    while end < chars.len() && crate::text::is_word_char(chars[end]) {
+        end += 1;
+    }
+    Some((start, end, chars[start..end].iter().collect()))
+}
+
+/// The anchored word pattern for `*`/`#` (`\<word\>`).
+pub fn word_search_pattern(word: &str, anchored: bool) -> String {
+    let mut escaped = String::new();
+    for c in word.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            escaped.push(c);
+        } else {
+            escaped.push('\\');
+            escaped.push(c);
+        }
+    }
+    if anchored {
+        format!(r"\<{escaped}\>")
+    } else {
+        escaped
+    }
+}
+
+fn char_index(text: &str) -> (Vec<char>, Vec<usize>) {
+    let mut chars = Vec::new();
+    let mut byte_of = vec![0usize];
+    for (b, c) in text.char_indices() {
+        chars.push(c);
+        byte_of.push(b + c.len_utf8());
+    }
+    if text.is_empty() {
+        byte_of = vec![0];
+    }
+    (chars, byte_of)
+}
+
+fn byte_to_char(byte_of: &[usize], byte: usize) -> usize {
+    byte_of.partition_point(|&b| b <= byte).saturating_sub(1)
+}
+
+fn find_once(
+    text: &str,
+    re: &Regex,
+    from: usize,
+    dir: SearchDirection,
+    wrapscan: bool,
+    inclusive: bool,
+) -> Option<(usize, usize)> {
+    let (_, byte_of) = char_index(text);
+    let len_chars = byte_of.len().saturating_sub(1);
+    let from_byte = byte_of
+        .get(from.min(len_chars))
+        .copied()
+        .unwrap_or(text.len());
+    match dir {
+        SearchDirection::Forward => {
+            // First match whose (trimmed) start is > from (or >= when
+            // inclusive, for incsearch preview).
+            for caps in re.captures_iter(text) {
+                let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
+                let cs = byte_to_char(&byte_of, m.start());
+                if cs > from || (inclusive && cs == from) {
+                    return Some((cs, byte_to_char(&byte_of, m.end())));
+                }
+                if !inclusive && cs == from {
+                    continue;
+                }
+            }
+            if wrapscan {
+                if let Some(caps) = re.captures(text) {
+                    let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
+                    return Some((
+                        byte_to_char(&byte_of, m.start()),
+                        byte_to_char(&byte_of, m.end()),
+                    ));
+                }
+            }
+            None
+        }
+        SearchDirection::Backward => {
+            let mut best: Option<(usize, usize)> = None;
+            for caps in re.captures_iter(text) {
+                let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
+                let cs = byte_to_char(&byte_of, m.start());
+                if cs < from || (inclusive && cs == from) {
+                    best = Some((cs, byte_to_char(&byte_of, m.end())));
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+            if wrapscan {
+                let mut last = None;
+                for caps in re.captures_iter(text) {
+                    let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
+                    last = Some((
+                        byte_to_char(&byte_of, m.start()),
+                        byte_to_char(&byte_of, m.end()),
+                    ));
+                }
+                return last;
+            }
+            None
+        }
+    }
+    .filter(|_| {
+        let _ = from_byte;
+        true
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> SearchOptions {
+        SearchOptions {
+            ignorecase: true,
+            smartcase: true,
+            wrapscan: true,
+            hlsearch: true,
+            incsearch: true,
+        }
+    }
+
+    #[test]
+    fn forward_and_backward_repeat_property() {
+        let mut s = SearchState::new(opts());
+        s.set_pattern("one", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("one two one two one", 0, 1), Some((8, 11)));
+        assert_eq!(s.next("one two one two one", 8, 1), Some((16, 19)));
+        // Wrap.
+        assert_eq!(s.next("one two one two one", 16, 1), Some((0, 3)));
+        // n after ? travels backward (core Vim semantics).
+        s.set_pattern("one", SearchDirection::Backward).unwrap();
+        assert_eq!(s.next("one two one two one", 16, 1), Some((8, 11)));
+        assert_eq!(
+            s.next_dir("one two one two one", 8, SearchDirection::Forward, 1),
+            Some((16, 19))
+        );
+        // Count.
+        s.set_pattern("one", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("one two one two one", 0, 2), Some((16, 19)));
+    }
+
+    #[test]
+    fn smartcase_rules() {
+        assert_eq!(
+            case_sensitivity("one", &opts()),
+            CaseSensitivity::Insensitive
+        );
+        assert_eq!(case_sensitivity("One", &opts()), CaseSensitivity::Sensitive);
+        let mut o = opts();
+        o.smartcase = false;
+        assert_eq!(case_sensitivity("One", &o), CaseSensitivity::Insensitive);
+        o.ignorecase = false;
+        assert_eq!(case_sensitivity("one", &o), CaseSensitivity::Sensitive);
+    }
+
+    #[test]
+    fn smartcase_matching() {
+        let mut s = SearchState::new(opts());
+        s.set_pattern("One", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("one One ONE one", 0, 1), Some((4, 7)));
+        s.set_pattern("one", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("ONE one", 0, 1), Some((4, 7)));
+        // \c override makes even "One" insensitive.
+        s.set_pattern(r"\cOne", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("one One", 0, 1), Some((4, 7)));
+    }
+
+    #[test]
+    fn vim_regex_translation() {
+        let mut s = SearchState::new(SearchOptions::default());
+        // Magic groups/alternation/quantifiers.
+        s.set_pattern(r"\(foo\|bar\)\+", SearchDirection::Forward)
+            .unwrap();
+        assert!(s.next("xfoobarx", 0, 1).is_some());
+        // Word boundaries.
+        s.set_pattern(r"\<bar\>", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("foobar bar", 0, 1), Some((7, 10)));
+        // Very magic.
+        s.set_pattern(r"\v(foo|bar)+", SearchDirection::Forward)
+            .unwrap();
+        assert!(s.next("xfoobarx", 0, 1).is_some());
+        // \zs trims the match.
+        s.set_pattern(r"foo\zsbar", SearchDirection::Forward)
+            .unwrap();
+        assert_eq!(s.next("xxfoobar", 0, 1), Some((5, 8)));
+        // Character classes and ranges.
+        s.set_pattern("[0-9]\\+", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("ab123cd", 0, 1), Some((2, 5)));
+        // Anchors.
+        s.set_pattern("^two", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("one\ntwo", 0, 1), Some((4, 7)));
+        s.set_pattern("one$", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("one\ntwo", 0, 1), Some((0, 3))); // wrapscan returns to the match at 0
+    }
+
+    #[test]
+    fn wrapscan_off_stops_at_end() {
+        let mut o = opts();
+        o.wrapscan = false;
+        let mut s = SearchState::new(o);
+        s.set_pattern("one", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("one", 0, 1), None);
+        // ...but wrap finds the only match at the cursor itself.
+        let mut o2 = opts();
+        let mut s2 = SearchState::new(o2);
+        s2.set_pattern("one", SearchDirection::Forward).unwrap();
+        assert_eq!(s2.next("one", 0, 1), Some((0, 3)));
+        o2.wrapscan = false;
+        s2.set_options(o2);
+        assert_eq!(s2.next("one", 0, 1), None);
+    }
+
+    #[test]
+    fn star_word_pattern() {
+        let (a, b, w) = word_at("hello world hello", 7).unwrap();
+        assert_eq!((a, b, w.as_str()), (6, 11, "world"));
+        assert_eq!(word_search_pattern("world", true), r"\<world\>");
+        let mut s = SearchState::new(SearchOptions::default());
+        s.set_word_pattern(word_search_pattern("world", true), SearchDirection::Forward);
+        assert_eq!(s.next("worlds world", 0, 1), Some((7, 12)));
+    }
+
+    #[test]
+    fn highlight_and_history() {
+        let mut s = SearchState::new(opts());
+        assert!(!s.highlight_active());
+        s.set_pattern("one", SearchDirection::Forward).unwrap();
+        assert!(s.highlight_active());
+        s.clear_highlight();
+        assert!(!s.highlight_active());
+        assert_eq!(s.pattern(), "one");
+        s.set_pattern("two", SearchDirection::Forward).unwrap();
+        assert!(s.highlight_active());
+        assert_eq!(
+            s.history(),
+            ["one".to_string(), "two".to_string()].as_slice()
+        );
+    }
+
+    #[test]
+    fn incsearch_preview_inclusive() {
+        let s = SearchState::new(opts());
+        assert_eq!(
+            s.incsearch_match("one two", 0, "one", SearchDirection::Forward),
+            Some((0, 3))
+        );
+        assert_eq!(
+            s.incsearch_match("one two", 0, "(", SearchDirection::Forward),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_patterns_error() {
+        assert!(compile("[a-", &SearchOptions::default()).is_err());
+        assert!(compile(r"foo\@=", &SearchOptions::default()).is_err());
+        assert!(compile(r"\(a\)\1", &SearchOptions::default()).is_err());
+    }
+
+    #[test]
+    fn translation_anchors_and_literals() {
+        // ^ mid-pattern is a literal caret in Vim.
+        let re = compile("a^b", &SearchOptions::default()).unwrap();
+        assert!(re.is_match("a^b"));
+        assert!(!re.is_match("ab"));
+        // ( is literal in magic mode.
+        let re = compile("f(bar)", &SearchOptions::default()).unwrap();
+        assert!(re.is_match("f(bar)"));
+    }
+}

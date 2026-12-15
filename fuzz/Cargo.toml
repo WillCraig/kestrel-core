@@ -132,8 +132,19 @@ name = "syntax_blood"
 path = "fuzz_targets/syntax_blood.rs"
 
 [[bin]]
+name = "syntax_structure"
+path = "fuzz_targets/syntax_structure.rs"
+
+[[bin]]
 name = "lsp_framing"
 path = "fuzz_targets/lsp_framing.rs"
+
+[[bin]]
+name = "snippet_parse"
+path = "fuzz_targets/snippet_parse.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "diff_lines"
@@ -211,6 +222,12 @@ path = "fuzz_targets/motion.rs"
 [[bin]]
 name = "vim_visual"
 path = "fuzz_targets/vim_visual.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vim_state"
+path = "fuzz_targets/vim_state.rs"
 test = false
 doc = false
 

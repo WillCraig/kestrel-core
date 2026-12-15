@@ -100,7 +100,13 @@ data stays honest while the engine catches up.
   language-neutral; a filetype-aware implementation will need per-language
   comment tokens — these cases pin the `//` behaviour).
 * `o`/`O` copy the current line's indent; `cc` retains the deleted line's
-  indent (flagged `verify:`).
+  indent (probed against Vim 9.1 with `autoindent`, which is the Kestrel
+  default).
+* Yank leaves the cursor on the first yanked character closest to the
+  start of the buffer (motion "linewise yanks keep the column on the
+  first yanked line); `<Esc>` from Insert/Replace steps the cursor back
+  one even when nothing was typed (both probed against Vim 9.1; several
+  #51 expectations were corrected to match — see the `notes` fields).
 * Search excludes a match starting at the cursor (standard Vim `n`
   behaviour); `wrapscan` is on.
 * LazyVim direction rule: after a `?` search, `n` still goes **forward**

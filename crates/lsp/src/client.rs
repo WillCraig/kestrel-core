@@ -21,18 +21,19 @@ use std::time::Duration;
 
 use lsp_types::{
     ChangeAnnotationWorkspaceEditClientCapabilities, ClientCapabilities, ClientInfo,
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentFilter, DocumentSymbolClientCapabilities,
-    GeneralClientCapabilities, GotoCapability, HoverClientCapabilities, InitializeParams,
-    InitializeResult, MarkupKind, ParameterInformationSettings, PositionEncodingKind,
-    PrepareSupportDefaultBehavior, PublishDiagnosticsClientCapabilities,
-    ReferenceClientCapabilities, RenameClientCapabilities, ResourceOperationKind,
-    ServerCapabilities, ServerInfo, SignatureHelpClientCapabilities, SignatureInformationSettings,
-    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentSyncCapability, TextDocumentSyncClientCapabilities, TextDocumentSyncKind,
-    TextDocumentSyncSaveOptions, Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities,
-    WorkDoneProgressParams, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
-    WorkspaceFolder, WorkspaceSymbolClientCapabilities,
+    CompletionClientCapabilities, CompletionItemCapability, CompletionItemCapabilityResolveSupport,
+    CompletionItemKind, CompletionItemKindCapability, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentFilter, DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
+    HoverClientCapabilities, InitializeParams, InitializeResult, MarkupKind,
+    ParameterInformationSettings, PositionEncodingKind, PrepareSupportDefaultBehavior,
+    PublishDiagnosticsClientCapabilities, ReferenceClientCapabilities, RenameClientCapabilities,
+    ResourceOperationKind, ServerCapabilities, ServerInfo, SignatureHelpClientCapabilities,
+    SignatureInformationSettings, TextDocumentContentChangeEvent, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
+    TextDocumentSyncKind, TextDocumentSyncSaveOptions, Uri, VersionedTextDocumentIdentifier,
+    WindowClientCapabilities, WorkDoneProgressParams, WorkspaceClientCapabilities,
+    WorkspaceEditClientCapabilities, WorkspaceFolder, WorkspaceSymbolClientCapabilities,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -1237,6 +1238,57 @@ pub fn default_client_capabilities() -> ClientCapabilities {
             }),
             publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                 related_information: Some(true),
+                ..Default::default()
+            }),
+            // Completion (issue #38): context (trigger kind/character),
+            // snippets, commit characters, preselect/deprecated, label
+            // details, insert/replace edits, and lazy resolve of
+            // documentation/detail. Servers only send snippet insert
+            // text and resolve data to clients that advertise these.
+            completion: Some(CompletionClientCapabilities {
+                context_support: Some(true),
+                completion_item: Some(CompletionItemCapability {
+                    snippet_support: Some(true),
+                    commit_characters_support: Some(true),
+                    documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+                    deprecated_support: Some(true),
+                    preselect_support: Some(true),
+                    insert_replace_support: Some(true),
+                    label_details_support: Some(true),
+                    resolve_support: Some(CompletionItemCapabilityResolveSupport {
+                        properties: vec!["documentation".to_string(), "detail".to_string()],
+                    }),
+                    ..Default::default()
+                }),
+                completion_item_kind: Some(CompletionItemKindCapability {
+                    value_set: Some(vec![
+                        CompletionItemKind::TEXT,
+                        CompletionItemKind::METHOD,
+                        CompletionItemKind::FUNCTION,
+                        CompletionItemKind::CONSTRUCTOR,
+                        CompletionItemKind::FIELD,
+                        CompletionItemKind::VARIABLE,
+                        CompletionItemKind::CLASS,
+                        CompletionItemKind::INTERFACE,
+                        CompletionItemKind::MODULE,
+                        CompletionItemKind::PROPERTY,
+                        CompletionItemKind::UNIT,
+                        CompletionItemKind::VALUE,
+                        CompletionItemKind::ENUM,
+                        CompletionItemKind::KEYWORD,
+                        CompletionItemKind::SNIPPET,
+                        CompletionItemKind::COLOR,
+                        CompletionItemKind::FILE,
+                        CompletionItemKind::REFERENCE,
+                        CompletionItemKind::FOLDER,
+                        CompletionItemKind::ENUM_MEMBER,
+                        CompletionItemKind::CONSTANT,
+                        CompletionItemKind::STRUCT,
+                        CompletionItemKind::EVENT,
+                        CompletionItemKind::OPERATOR,
+                        CompletionItemKind::TYPE_PARAMETER,
+                    ]),
+                }),
                 ..Default::default()
             }),
             ..Default::default()

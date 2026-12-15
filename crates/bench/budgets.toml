@@ -63,6 +63,10 @@ name = "buffer/anchor_resolve_10k_after_1k_edits"
 max_ns_per_iter = 100000000
 
 [[bench]]
+name = "buffer/anchor_resolve_batch_10k_after_1k_edits"
+max_ns_per_iter = 3100000 # measured ~0.78ms after batch sweep (issue #126; was ~11.7ms per-anchor); ~4x headroom
+
+[[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
 max_ns_per_iter = 5000000
 
@@ -435,6 +439,38 @@ max_ns_per_iter = 2_000_000
 name = "editor/undo_multi_cursor_100"
 max_ns_per_iter = 500_000
 
+# Syntax structure benches (issue #36): bracket index build + lookup,
+# newline indent suggestion and fold ranges over a ~1,000-line Rust
+# source. Values are generous ceilings for shared CI runners over
+# the numbers measured when added (see the PR).
+
+[[bench]]
+name = "syntax/brackets/build_1k_lines"
+max_ns_per_iter = 3_000_000 # measured 171µs
+
+[[bench]]
+name = "syntax/brackets/lookup_1k_lines"
+max_ns_per_iter = 1_000_000 # measured 51µs (all pairs in the sample)
+
+[[bench]]
+name = "syntax/indent/suggest_1k_lines"
+max_ns_per_iter = 3_000_000 # measured 139µs (one suggestion per line end)
+
+[[bench]]
+name = "syntax/fold/ranges_1k_lines"
+max_ns_per_iter = 100_000_000 # measured 6.2ms (fresh parse + fold query)
+
+# Completion (issue #38): local re-filter of 5,000 server items per
+# keystroke. Measured ~828us (criterion, sample-size 30, cloud VM);
+# the acceptance budget is < 2 ms, this entry leaves CI headroom.
+[[bench]]
+name = "lsp/completion_refilter_5k"
+max_ns_per_iter = 4_000_000 # measured ~828µs; acceptance < 2ms
+
+[[bench]]
+name = "lsp/snippet_expand"
+max_ns_per_iter = 50_000 # measured ~1.35µs
+
 [[bench]]
 name = "vim/operator_delete_word"
 max_ns_per_iter = 50000
@@ -442,6 +478,10 @@ max_ns_per_iter = 50000
 [[bench]]
 name = "vim/visual_block_delete"
 max_ns_per_iter = 100000
+
+[[bench]]
+name = "vim/keystroke_to_edit"
+max_ns_per_iter = 50000
 
 [[bench]]
 name = "commands/dispatch_bound"
@@ -523,3 +563,29 @@ frame_path = true
 [[bench]]
 name = "git/status_10k_files"
 max_ns_per_iter = 600000000
+# Vim key-sequence engine (issues #51/#52): one iteration is a fresh
+# VimState over a small snippet plus a multi-key gesture. Measured
+# 2026-12-15 (criterion --quick): feed_dw ~1.6µs, feed_ciw_insert ~4.5µs,
+# feed_dot_repeat ~2.7µs, feed_macro_play ~3.0µs. The 50µs cap keeps every
+# gesture far under the <50µs-per-keystroke target (#96) with ~10x
+# headroom for shared CI runners.
+
+[[bench]]
+name = "vim/feed_dw"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_ciw_insert"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_dot_repeat"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_macro_play"
+max_ns_per_iter = 50000
+frame_path = true
