@@ -17,6 +17,7 @@ pub mod highlight;
 pub mod incremental;
 pub mod indent;
 pub mod languages;
+pub mod outline;
 pub mod parser;
 
 pub use brackets::{BracketIndex, BracketKind, BracketPair};
@@ -26,6 +27,7 @@ pub use incremental::{
     ByteEdit, CancellationToken, CommitOutcome, HighlightCache, IncrementalSession, ReparseJob,
     ReparseResult,
 };
+pub use outline::{OutlineKind, OutlineSymbol, Outliner};
 pub use parser::{
     LanguageDefinition, LanguageRegistry, Parser, SyntaxError, SyntaxTree, TreeSitterLanguageFn,
 };
