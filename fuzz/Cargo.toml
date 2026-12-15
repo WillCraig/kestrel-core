@@ -1,0 +1,22 @@
+# Separate workspace so cargo-fuzz targets never enter the main workspace
+# build; run with `cargo fuzz run decode_frame` (nightly toolchain).
+[workspace]
+
+[package]
+name = "kestrel-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+kestrel-render = { path = "../crates/render" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false

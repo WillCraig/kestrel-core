@@ -139,6 +139,16 @@ nothing in core depends on UIKit, Metal or Swift.
 - No panics cross the boundary: every exported function catches unwinds and returns an error code.
 - Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
   with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
+- Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
+  packed little-endian layout the shell walks with zero parsing allocations. A 24-byte header
+  (`KDL1` magic, version `u16`, flags, primitive/damage/glyph counts, total length) is followed by
+  the damage rects (`x, y, w, h` as `f32` — empty means full redraw) for partial redraw, then the
+  primitives in paint order, each a 1-byte tag plus payload: rect (20 bytes), glyph run (origin,
+  colour, count, then per glyph `glyph_id u32` + `dx, dy f32` relative to the run origin — ids and
+  positions, never text), and caret (16 bytes). Colours pack `0xRRGGBBAA` in a little-endian `u32`.
+  Payloads are unaligned by design; readers use unaligned loads. A Rust decoder exists for tests
+  and rejects any non-canonical blob. Encoding a 60-line viewport frame budgets < 0.5 ms
+  (`crates/bench/budgets.toml`).
 - Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
   event queue once per frame — no Swift closures called from background Rust threads.
 
