@@ -1115,8 +1115,18 @@ enum KestrelStatus kestrel_editor_set_indent_options(struct KestrelEditor *ed,
  * extension with or without the leading dot (`"java"`, `".rs"`), or
  * a display name (`"Java"`, `"C++"`, `"TypeScript"`). Every language
  * in the builtin registry is supported (Java, Rust, Swift, C, C++,
- * Python, TypeScript, TSX); designators with no grammar — unknown
- * names, `"blood"`, `"json"`, `"markdown"` — report
+ * Python, TypeScript, TSX).
+ *
+ * Clearing to plain text (issue #469): an explicit no-language
+ * designator — `""` (empty or whitespace-only), `"none"`, `"text"`,
+ * `"plain-text"` (also `"plaintext"` / `"plain_text"` / `"txt"`),
+ * case-insensitive — or a path/dotted file designator with no
+ * grammar (`"inputs/day15.txt"`, `"data.json"`, `".txt"`) clears
+ * any installed language and highlights (manual spans included)
+ * and disables language-aware indent, reporting
+ * [`KestrelStatus::Ok`], so the shell can call this unconditionally
+ * on open-file. Bare designators with no grammar — unknown names,
+ * `"blood"`, `"json"`, `"markdown"` — report
  * [`KestrelStatus::InvalidArgument`] and leave any previously
  * installed highlights untouched. Null `language` reports
  * [`KestrelStatus::NullString`], non-UTF-8 bytes
