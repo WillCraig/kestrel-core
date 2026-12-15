@@ -891,6 +891,105 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn at_colon_repeats_last_ex_command() {
+    // Issue #628: `@:` was a no-op (register `:` is always empty).
+    // It repeats the last executed ex command; a count repeats
+    // it that many times.
+    let mut s = shipped("one two one two");
+    s.feed(":s/one/1/<CR>");
+    assert_eq!(s.text(), "1 two one two");
+    s.feed("@:");
+    assert_eq!(s.text(), "1 two 1 two", "@: repeats the :s");
+
+    // (Cumulative command so each repeat is observable; a
+    // pattern-based one would re-match its own replacement
+    // under `smartcase`.)
+    let mut s = shipped("ab");
+    s.feed(":s/$/x/<CR>");
+    assert_eq!(s.text(), "abx");
+    s.feed("2@:");
+    assert_eq!(s.text(), "abxxx", "counted @: repeats twice");
+
+    // No ex command yet: no-op.
+    let mut s = shipped("one");
+    s.feed("@:");
+    assert_eq!(s.text(), "one");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // After `:g…`, `@:` repeats the whole `:g` command, not its
+    // inner command.
+    let mut s = shipped("one\ntwo\none");
+    s.feed(":g/one/s/one/1/<CR>");
+    assert_eq!(s.text(), "1\ntwo\n1");
+    s.feed("@:"); // :g/one/s/one/1/ again: no matches left
+    assert_eq!(s.text(), "1\ntwo\n1");
+}
+
+#[test]
+fn gi_reenters_insert_at_last_insert_position() {
+    // Issue #627: `gi` was a silent no-op. It re-enters Insert
+    // where the last Insert session ended.
+    let mut s = shipped("one two");
+    s.feed("aXX<Esc>");
+    assert_eq!(s.text(), "oXXne two");
+    assert_eq!(s.mode(), Mode::Normal);
+    s.feed("gg");
+    assert_eq!(s.cursor(), 0);
+    s.feed("gi");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert_eq!(s.cursor(), 3, "back where typing ended, after `XX`");
+    s.feed("Y<Esc>");
+    assert_eq!(s.text(), "oXXYne two");
+
+    // No insert session yet: no-op.
+    let mut s = shipped("one");
+    s.feed("gi");
+    assert_eq!(s.mode(), Mode::Normal);
+    assert_eq!(s.text(), "one");
+
+    // A remembered position past the (now shorter) text clamps
+    // to the line end instead of stranding the cursor.
+    let mut s = shipped("one two three");
+    s.feed("A!<Esc>0d$");
+    assert_eq!(s.text(), "");
+    s.feed("gi");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert_eq!(s.cursor(), 0);
+    s.feed("x<Esc>");
+    assert_eq!(s.text(), "x");
+}
+
+#[test]
+fn visual_j_joins_selected_lines() {
+    // Issue #625: Visual `J` was a silent no-op (the key leaked
+    // through). It joins every line the selection spans, returns
+    // to Normal, and (under Will's `set ideajoin`) strips the
+    // trailing blank of the first line like IDEA's join.
+    let mut s = shipped("one \ntwo\nthree");
+    s.feed("VjJ");
+    assert_eq!(s.text(), "one two\nthree");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // Charwise selection spanning lines joins the same way.
+    let mut s = shipped("one\ntwo\nthree");
+    s.feed("vjJ");
+    assert_eq!(s.text(), "one two\nthree");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // `gJ` inserts no space at the join.
+    let mut s = shipped("one\ntwo\nthree");
+    s.feed("VjgJ");
+    assert_eq!(s.text(), "onetwo\nthree");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // Single-line selection: Vim no-ops and stays Visual.
+    let mut s = shipped("one two");
+    s.feed("vjJ");
+    assert_eq!(s.text(), "one two");
+    assert_eq!(s.mode(), Mode::Visual);
+}
+
+#[test]
 fn cmdline_editing_keys_and_history_recall() {
     // Issue #623: search/ex prompts ignored `<C-U>`, `<C-W>` and
     // `<Up>`/`<Down>` history. Vim cmdline editing: `<C-U>` deletes

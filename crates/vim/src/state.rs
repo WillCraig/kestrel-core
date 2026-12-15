@@ -55,7 +55,6 @@
 //! assert_eq!(s.cursor(), 4);
 //! ```
 
-use crate::bridge::{common_prefix_len, common_suffix_len};
 use crate::commentary::{toggle_comment, CommentString};
 use crate::config::{Diagnostic, VimConfig};
 use crate::easymotion::{
@@ -636,6 +635,9 @@ pub struct VimState {
     change_list: Vec<usize>,
     change_index: Option<usize>,
     insert_session: Option<InsertSession>,
+    /// Cursor offset where the last Insert/Replace session ended
+    /// (`gi` target, issue #627); `None` until the first session.
+    last_insert_pos: Option<usize>,
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
     filename: Option<String>,
@@ -651,6 +653,8 @@ pub struct VimState {
     recording: Option<char>,
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
+    /// Last executed ex command, for `@:` (issue #628).
+    last_ex_command: Option<String>,
     macro_depth: usize,
     dot_depth: usize,
     /// Remaining macro/dot/mapping expansions for the current
@@ -820,6 +824,7 @@ impl VimState {
             change_list: Vec::new(),
             change_index: None,
             insert_session: None,
+            last_insert_pos: None,
             last_change: None,
             last_substitute: None,
             filename: None,
@@ -832,6 +837,7 @@ impl VimState {
             recording: None,
             macros: HashMap::new(),
             last_macro: None,
+            last_ex_command: None,
             macro_depth: 0,
             dot_depth: 0,
             expansion_budget: MAX_EXPANSIONS_PER_FEED,
@@ -888,23 +894,28 @@ impl VimState {
     /// Assigns new text, first adjusting every mark from the old
     /// text's coordinates to the new text's (#575: marks track the
     /// text they were set on, as in Vim — they used to be stale
-    /// `(line, col)` snapshots). The adjustment diffs old vs new
-    /// by common byte prefix/suffix rounded down to char
-    /// boundaries, the same mapping the bridge applies to editor
-    /// text. Callers keep their existing `bump_text_version`
-    /// (some bump unconditionally, some only on change) — this
-    /// method only owns the assignment.
+    /// `(line, col)` snapshots). The adjustment maps marks by line
+    /// structure (see `adjust_marks_between`, issue #634).
+    /// Callers keep their existing `bump_text_version` (some bump
+    /// unconditionally, some only on change) — this method only
+    /// owns the assignment.
     fn assign_text(&mut self, new_text: String) {
         Self::adjust_marks_between(&mut self.motion_ctx.marks, &self.text, &new_text);
         self.text = new_text;
     }
 
-    /// Adjusts marks for one contiguous replacement described in
-    /// char offsets of `old_text`: characters before `start` keep
-    /// their offset, characters after the replaced region shift by
-    /// `new_len - old_len` (a pure insertion at a mark therefore
-    /// pushes it onto the originally-marked character), and marks
-    /// inside the replaced region clamp to `start`.
+    /// Adjusts marks from `old_text` coordinates to `new_text` by
+    /// line structure (issue #634): lines common to both texts (the
+    /// shared prefix/suffix) keep their column, suffix lines shift
+    /// by the middle region's line-count delta, and marks on
+    /// changed lines map to the same relative line within the
+    /// changed region with their column clamped to the new line.
+    ///
+    /// The previous byte-diff mapping treated any whole-text
+    /// replacement as one contiguous span and clamped every mark
+    /// inside it to the span start — so a multi-site edit
+    /// (`:%s/a/b/g`, multi-line `gU`) yanked a mark on an unchanged
+    /// line between two changes to the first changed offset.
     fn adjust_marks_between(
         marks: &mut std::collections::BTreeMap<char, (usize, usize)>,
         old_text: &str,
@@ -913,33 +924,47 @@ impl VimState {
         if marks.is_empty() || old_text == new_text {
             return;
         }
-        // Byte-wise common prefix/suffix, both ends rounded down
-        // to char boundaries valid in both strings (a shared byte
-        // run can end mid-char) — mirroring the bridge's diff.
-        let old_bytes = old_text.as_bytes();
-        let new_bytes = new_text.as_bytes();
-        let mut prefix = common_prefix_len(old_bytes, new_bytes);
-        while prefix > 0
-            && !(old_text.is_char_boundary(prefix) && new_text.is_char_boundary(prefix))
+        let old_lines: Vec<&str> = old_text.split('\n').collect();
+        let new_lines: Vec<&str> = new_text.split('\n').collect();
+        let mut prefix = 0usize;
+        while prefix < old_lines.len()
+            && prefix < new_lines.len()
+            && old_lines[prefix] == new_lines[prefix]
         {
-            prefix -= 1;
+            prefix += 1;
         }
-        let max_suffix = (old_bytes.len() - prefix).min(new_bytes.len() - prefix);
-        let mut suffix = common_suffix_len(
-            &old_bytes[old_bytes.len() - max_suffix..],
-            &new_bytes[new_bytes.len() - max_suffix..],
-        );
-        while suffix > 0
-            && !(old_text.is_char_boundary(old_bytes.len() - suffix)
-                && new_text.is_char_boundary(new_bytes.len() - suffix))
+        let mut suffix = 0usize;
+        while suffix < old_lines.len() - prefix
+            && suffix < new_lines.len() - prefix
+            && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
         {
-            suffix -= 1;
+            suffix += 1;
         }
-        let start = char_of_byte(old_text, prefix);
-        let old_len = char_of_byte(old_text, old_text.len() - suffix) - start;
-        let new_len = char_of_byte(new_text, new_text.len() - suffix) - start;
-        let mapped = Self::map_mark_offsets(marks, old_text, start, old_len, new_len);
-        Self::install_mapped_marks(marks, new_text, mapped);
+        let old_mid_end = old_lines.len() - suffix;
+        let new_mid_count = new_lines.len() - prefix - suffix;
+        let line_delta = new_mid_count as i64 - (old_mid_end - prefix) as i64;
+        let last_old_line = old_lines.len() - 1;
+        for mark in marks.values_mut() {
+            let (line, col) = *mark;
+            let line = line.min(last_old_line);
+            let mapped = if line < prefix {
+                (line, col)
+            } else if line >= old_mid_end {
+                ((line as i64 + line_delta).max(0) as usize, col)
+            } else if new_mid_count > 0 {
+                let rel = (line - prefix).min(new_mid_count - 1);
+                let new_line = prefix + rel;
+                let new_col = col.min(new_lines[new_line].chars().count());
+                (new_line, new_col)
+            } else {
+                // The mark's lines were deleted outright: clamp to
+                // the first surviving line at the deletion point.
+                let new_line = prefix.min(new_lines.len() - 1);
+                let new_col = col.min(new_lines[new_line].chars().count());
+                (new_line, new_col)
+            };
+            *mark = mapped;
+        }
     }
 
     /// Maps every mark's offset in `old_text` through the
@@ -2720,6 +2745,14 @@ impl VimState {
     }
 
     fn run_ex(&mut self, input: &str) {
+        // `@:` repeats the last executed ex command (issue #628);
+        // recorded even on parse failure, as in Vim's history.
+        // The `:g` loop below saves/restores this around its inner
+        // commands so `@:` repeats the whole `:g…`, not the inner.
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            self.last_ex_command = Some(trimmed.to_string());
+        }
         if self.run_ex_config_command(input) {
             return;
         }
@@ -3023,6 +3056,9 @@ impl VimState {
             }
             return;
         }
+        // Inner commands must not overwrite the recorded `@:`
+        // target (issue #628): it stays the whole `:g…` command.
+        let saved_ex_command = self.last_ex_command.clone();
         let mut delta: i64 = 0;
         for &li in &matched {
             let total = self.line_count_now();
@@ -3047,6 +3083,7 @@ impl VimState {
             self.effects.extend(tail);
             delta += self.line_count_now() as i64 - before;
         }
+        self.last_ex_command = saved_ex_command;
     }
 
     // -- config-layer commands (window keys, gs aliases) -----------------
@@ -4011,6 +4048,9 @@ impl VimState {
     }
 
     fn leave_insert(&mut self) {
+        // `gi` returns here (issue #627): remember where typing
+        // ended, before the normal-mode cursor clamp below.
+        self.last_insert_pos = Some(self.cursor);
         let Some(mut session) = self.insert_session.take() else {
             self.mode = crate::Mode::Normal;
             return;
@@ -4714,6 +4754,10 @@ impl VimState {
                 self.count = None;
                 self.do_gv();
             }
+            'i' => {
+                // `gi`: Insert at the last insert position (#627).
+                self.do_gi();
+            }
             '*' => self.do_word_search(false, SearchDirection::Forward),
             '#' => self.do_word_search(false, SearchDirection::Backward),
             's' => {
@@ -5062,6 +5106,8 @@ impl VimState {
                     }
                     'n' => self.do_gn(false),
                     'N' => self.do_gn(true),
+                    // Visual `gJ` joins without inserted spaces (#625).
+                    'J' => self.do_visual_join(true),
                     'u' => self.do_visual_operator(Operator::Lowercase),
                     'U' => self.do_visual_operator(Operator::Uppercase),
                     '~' => self.do_visual_operator(Operator::ToggleCase),
@@ -5203,6 +5249,8 @@ impl VimState {
             'u' => self.do_visual_operator(Operator::Lowercase),
             'U' => self.do_visual_operator(Operator::Uppercase),
             '~' => self.do_visual_operator(Operator::ToggleCase),
+            // Visual `J` joins the selected lines (#625).
+            'J' => self.do_visual_join(false),
             'g' => {
                 self.pending_g = true;
             }
@@ -6479,6 +6527,15 @@ impl VimState {
         if last == first {
             return;
         }
+        self.join_lines(first, last, no_space, count);
+    }
+
+    /// Join lines `first..=last`, parking the cursor at the last
+    /// join point. Shared by Normal `J`/`gJ` and Visual `J`/`gJ`
+    /// (issue #625).
+    fn join_lines(&mut self, first: usize, last: usize, no_space: bool, count: usize) {
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
         self.push_undo();
         let mut joined: Vec<char> = Vec::new();
         // Join-point cursor (relative to `joined`), updated at every
@@ -6542,6 +6599,30 @@ impl VimState {
             insert: String::new(),
             enter_insert: false,
         });
+    }
+
+    /// Visual `J`/`gJ` (issue #625): join every line the selection
+    /// spans and return to Normal at the (last) join point. A
+    /// single-line selection is a no-op in Vim and stays Visual.
+    fn do_visual_join(&mut self, no_space: bool) {
+        let ranges_sel = self.visual_selections();
+        let (Some(first_seg), Some(last_seg)) = (ranges_sel.first(), ranges_sel.last()) else {
+            return;
+        };
+        let chars = to_chars(&self.text);
+        let first = line_of(&chars, first_seg.start);
+        let last_char = last_seg
+            .end
+            .saturating_sub(1)
+            .max(first_seg.start)
+            .min(chars.len().saturating_sub(1));
+        let last = line_of(&chars, last_char);
+        if last <= first {
+            return;
+        }
+        let count = last - first + 1;
+        self.exit_visual();
+        self.join_lines(first, last, no_space, count);
     }
 
     /// `<C-a>`/`<C-x>` (issue #517): add/subtract `count` to the
@@ -7004,6 +7085,27 @@ impl VimState {
         self.complete_motion(spec);
     }
 
+    /// `gi` (issue #627): re-enter Insert at the position where
+    /// the last Insert/Replace session ended, clamped to that
+    /// line's end so edits since then cannot strand the cursor.
+    /// Unlike `i`, `gi` mints no dot change — `.` keeps repeating
+    /// the last real change, as in Vim.
+    fn do_gi(&mut self) {
+        if self.pending_operator.is_some() {
+            self.cancel_pending();
+            return;
+        }
+        let Some(pos) = self.last_insert_pos else {
+            return;
+        };
+        self.count = None;
+        let chars = to_chars(&self.text);
+        let pos = pos.min(chars.len());
+        self.cursor = pos.min(line_end(&chars, pos.min(chars.len().saturating_sub(1))));
+        let dot = None;
+        self.start_insert_session(dot, self.cursor, 1);
+    }
+
     fn do_gv(&mut self) {
         if let Some(last) = self.last_visual {
             let anchor = offset_of_line_col(&self.text, last.anchor);
@@ -7020,6 +7122,22 @@ impl VimState {
     }
 
     fn play_macro(&mut self, reg: char) {
+        if reg == ':' {
+            // `@:` repeats the last ex command (issue #628), a
+            // counted prefix (`2@:`) repeats it that many times.
+            // It does not clobber the `@@` target.
+            let times = self.count.take().unwrap_or(1);
+            if !self.take_expansion() {
+                self.expansion_exhausted("E223: recursive macro");
+                return;
+            }
+            if let Some(cmd) = self.last_ex_command.clone() {
+                for _ in 0..times {
+                    self.run_ex(&cmd);
+                }
+            }
+            return;
+        }
         let keys = match reg {
             '@' => self
                 .last_macro
@@ -9263,6 +9381,40 @@ mod tests {
         assert_eq!(s.text(), "abxd");
         s.feed("`a");
         assert_eq!(s.cursor(), 2);
+    }
+
+    #[test]
+    fn marks_survive_multi_site_substitute() {
+        // Regression (issue #634): `assign_text` used to diff a
+        // `:%s/a/b/g` as one contiguous span and clamp every mark
+        // inside it to the span start — a mark on the unchanged
+        // middle line jumped to offset 0. Marks now map by line
+        // structure, so the mark stays on its line/column.
+        let mut s = st("ax\ntarget\nax");
+        s.feed("jma"); // mark on 't' of "target" (offset 3)
+        s.feed(":%s/a/b/g<CR>");
+        assert_eq!(s.text(), "bx\ntbrget\nbx");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 3, "mark stays on 't' after :%s/a/b/g");
+        // Undo restores the text; the mark follows back.
+        s.feed("u");
+        assert_eq!(s.text(), "ax\ntarget\nax");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 3);
+    }
+
+    #[test]
+    fn marks_survive_multiline_case_operator() {
+        // Regression (issue #634): case-changing several lines at
+        // once goes through the same whole-text mark adjustment;
+        // the mark must stay on its character, not clamp to the
+        // region start.
+        let mut s = st("abc\ndef\nghi");
+        s.feed("jllma"); // mark on 'f' (offset 6)
+        s.feed("ggVGU");
+        assert_eq!(s.text(), "ABC\nDEF\nGHI");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 6, "mark stays on 'F'");
     }
 
     #[test]
