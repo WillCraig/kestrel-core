@@ -466,11 +466,22 @@ fn walkthrough_new_day_from_template_run_fix_rerun() {
         let line = p["line"].as_u64().unwrap() as usize;
         let col = p["col"].as_u64().unwrap_or(1) as usize;
 
-        // --- jump to the error, the shell-side way (no core export) ---
+        // --- jump to the error via the line/col export (#512) ---
+        // Cross-checked against the manual shell-side computation
+        // this replaces (whole-text fetch + char→UTF-16 math).
         let text = ed_text(ed);
         let offset = shell_offset_for_problem(&text, line, col);
+        let mut via_export = usize::MAX;
         assert_eq!(
-            kestrel_editor_set_selection_utf16(ed, offset, offset),
+            kestrel_editor_offset_utf16_for_line_col(ed, line as i32, col as i32, &mut via_export),
+            KestrelStatus::Ok
+        );
+        assert_eq!(
+            via_export, offset,
+            "export matches manual shell computation"
+        );
+        assert_eq!(
+            kestrel_editor_set_selection_line_col(ed, line as i32, col as i32),
             KestrelStatus::Ok
         );
         assert_eq!(ed_head_utf16(ed), offset);
