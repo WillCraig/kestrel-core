@@ -137,3 +137,24 @@ path = "fuzz_targets/undo_tree.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "movement"
+path = "fuzz_targets/movement.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_layout"
+path = "fuzz_targets/text_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzzy_match"
+path = "fuzz_targets/fuzzy_match.rs"
+test = false
+doc = false
+bench = false
