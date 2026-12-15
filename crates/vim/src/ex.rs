@@ -1345,7 +1345,16 @@ fn execute_move_copy(
     // `0` is the top of the buffer (`pos = 0`), which the 0-based
     // resolver cannot express, so it is computed directly.
     let pos: i64 = if matches!(dest.base, LineBase::Absolute(0)) {
-        dest.offset
+        // Checked like every other command address (issue #636):
+        // the 1-based value must stay within `[0, len]` (`0` is the
+        // top, `len` is after the last line). The direct computation
+        // used to skip this and the clamp below silently clamped
+        // `0-1` to the top and `0+999` to the bottom.
+        let value = dest.offset;
+        if value < 0 || value > ranges.len() as i64 {
+            return failed("E16: Invalid range".into());
+        }
+        value
     } else {
         match resolve_line_lines(dest, text, cursor, ctx.marks, search, false) {
             Ok(line) => line as i64 + 1,
@@ -2787,6 +2796,20 @@ mod tests {
         let out = run("a\nb\nc\nd", ":2,3m0");
         assert_eq!(out.text, "b\nc\na\nd");
         assert_eq!(out.cursor, 0);
+        // Offsets on address 0 go through the same E16 check as
+        // every other command address (issue #636): `0-1` and
+        // `0+999` used to clamp silently to the edges.
+        for cmd in [":2m0-1", ":1m0+999", ":1t0-1", ":1t0+999"] {
+            let out = run("a\nb\nc\nd", cmd);
+            assert_eq!(out.text, "a\nb\nc\nd", "{cmd}");
+            assert_eq!(out.message.as_deref(), Some("E16: Invalid range"), "{cmd}");
+        }
+        // ...while in-range 0 offsets land exactly where the
+        // equivalent plain address would (`0+1` == line 1).
+        let out = run("a\nb\nc\nd", ":3m0+1");
+        assert_eq!(out.text, "a\nc\nb\nd");
+        let out = run("a\nb\nc\nd", ":1t0+4");
+        assert_eq!(out.text, "a\nb\nc\nd\na");
         // Into itself: E134, unchanged.
         let out = run("a\nb\nc\nd", ":2,3m2");
         assert_eq!(out.text, "a\nb\nc\nd");
