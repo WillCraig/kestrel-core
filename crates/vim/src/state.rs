@@ -823,8 +823,9 @@ impl VimState {
     /// Sets the full-page line count for `<C-F>`/`<C-B>` (half-page
     /// `<C-D>`/`<C-U>` use half of it). Default 10.
     /// Sets the commentstring used by gcc/gc{motion}/visual gc (#98),
-    /// e.g. "// %s" (the default) or "/* %s */". The shell passes the
-    /// buffer language's comment token here; an explicit value wins over
+    /// e.g. "// %s" (the default) or the C block-comment form wrapping
+    /// `%s` between its delimiters. The shell passes the buffer
+    /// language's comment token here; an explicit value wins over
     /// the one derived from the file name.
     pub fn set_commentstring(&mut self, v: impl Into<String>) {
         self.commentstring = v.into();
