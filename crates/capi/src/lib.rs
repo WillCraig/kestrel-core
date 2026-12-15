@@ -553,6 +553,47 @@ pub unsafe extern "C" fn kestrel_string_free(s: *const KestrelString) -> Kestrel
     guard_status(|| string_free_impl(s))
 }
 
+/// Copies `len` bytes at `bytes` into a fresh core-owned
+/// [`KestrelString`] written to `out` (zeroed first; see
+/// [`kestrel_string_free`] for release). This is the allocation
+/// callback authors use to hand owned strings back across the
+/// boundary (e.g. filling a credential out-parameter); the core
+/// copies, so `bytes` need only outlive this call.
+///
+/// Returns [`KestrelStatus::InvalidArgument`] for a null `out`, or a
+/// null `bytes` with non-zero `len`.
+///
+/// # Safety
+/// `bytes` must point at `len` readable bytes (or be null with
+/// `len == 0`, yielding an empty string), and `out` must be writable
+/// for one `KestrelString` (a null `out` is reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_string_clone(
+    bytes: *const u8,
+    len: usize,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { *out = KestrelString::EMPTY };
+        if bytes.is_null() {
+            return if len == 0 {
+                // SAFETY: `out` checked non-null and writable.
+                unsafe { string_out(out, &[]) }
+            } else {
+                KestrelStatus::InvalidArgument
+            };
+        }
+        // SAFETY: caller guarantees `len` readable bytes at `bytes`.
+        let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+        // SAFETY: `out` checked non-null and writable per contract.
+        unsafe { string_out(out, slice) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

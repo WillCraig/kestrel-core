@@ -59,12 +59,24 @@
 //!
 //! # Fetch / pull / push
 //!
-//! Not exposed: the engine transport work is issue #46 (PR #192, open
-//! at the time of writing) and is not on `main` yet. This layer
-//! exposes ahead/behind against the last-fetched tracking ref and
-//! [`kestrel_git_transport_for_url`] so the panel can label remotes
-//! today; fetch/pull/push exports land with #46 without changing any
-//! signature here.
+//! [`kestrel_git_fetch`] / [`kestrel_git_pull`] / [`kestrel_git_push`]
+//! run the engine's blocking transport (HTTPS via rustls, SSH via an
+//! in-process russh client — never a spawned `ssh`; local paths via
+//! gix's file transport, which needs a `git-upload-pack` binary and
+//! so works on desktop/CI hosts but not inside the iOS sandbox).
+//! Pull is fetch + fast-forward only; divergence is reported, not
+//! merged. Secrets never touch this layer's JSON: HTTPS credentials,
+//! SSH private keys and host-key decisions come from C callbacks the
+//! shell installs ([`kestrel_git_set_credential_callback`],
+//! [`kestrel_git_set_ssh_callback`]), typically backed by the
+//! Keychain. Callbacks run on the calling thread (the thread running
+//! fetch/pull/push, which the shell should keep off the main
+//! thread); progress arrives through
+//! [`kestrel_git_set_progress_callback`] on that same thread. User
+//! data pointers must stay valid while the handle is alive and
+//! transport calls are made — the handle does not own them.
+//! [`kestrel_git_request_cancel`] is the one call that may run
+//! concurrently with a transport operation on another thread.
 //!
 //! # Example
 //!
@@ -80,20 +92,23 @@
 //! }
 //! ```
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use kestrel_git::commit::{CommitOptions, Identity};
 use kestrel_git::diff::split_lines;
 use kestrel_git::gutter::BaseSource;
 use kestrel_git::{
-    diff_texts, FileIndexStatus, FileWorktreeStatus, GitError, LogOptions, Repository,
-    StatusOptions, Transport, UntrackedFiles,
+    diff_texts, CancelToken, Credential, CredentialProvider, CredentialRequest, FileIndexStatus,
+    FileWorktreeStatus, GitError, LogOptions, ProgressEvent, ProgressSink, PullOutcome,
+    RemoteOptions, RemoteRef, Repository, SshAuthProvider, StatusOptions, Transport,
+    UntrackedFiles,
 };
 
 use crate::{
-    guard, guard_status, json_out, optional_string, required_string, string_out, KestrelStatus,
-    KestrelString,
+    guard, guard_status, json_out, optional_string, required_string, string_free_impl, string_out,
+    KestrelStatus, KestrelString,
 };
 
 /// Opaque git handle. Created by [`kestrel_git_open`] /
@@ -103,6 +118,14 @@ use crate::{
 pub struct KestrelGit {
     repo: Repository,
     last_error: String,
+    credentials: Option<Arc<dyn CredentialProvider>>,
+    ssh: Option<Arc<dyn SshAuthProvider>>,
+    progress: Option<Arc<dyn ProgressSink>>,
+    /// Token of the in-flight transport operation, for
+    /// `kestrel_git_request_cancel` from another thread. A fresh
+    /// token is installed per operation (cancel never poisons the
+    /// next call) and cleared when the operation returns.
+    active_cancel: Mutex<Option<CancelToken>>,
 }
 
 /// How untracked files are included in [`kestrel_git_status`].
@@ -351,6 +374,10 @@ fn open_impl(
             Box::into_raw(Box::new(KestrelGit {
                 repo,
                 last_error: String::new(),
+                credentials: None,
+                ssh: None,
+                progress: None,
+                active_cancel: Mutex::new(None),
             }))
         }
         Err(error) => fail_open(
@@ -1268,6 +1295,593 @@ pub unsafe extern "C" fn kestrel_git_diff_file(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Transport callbacks (credentials / SSH / progress) and fetch/pull/push.
+// ---------------------------------------------------------------------------
+
+/// Supplies HTTPS credentials. Called on the fetch/pull/push thread
+/// when the remote asks for authentication: return non-zero and fill
+/// `username_out` / `password_out` with core-owned strings (allocate
+/// them with `kestrel_string_clone`; the core frees them after
+/// copying) to supply credentials, or 0 to give up. `username` is
+/// null when the remote did not name one.
+pub type KestrelGitCredentialCallback = Option<
+    unsafe extern "C" fn(
+        user_data: *mut c_void,
+        url: *const c_char,
+        username: *const c_char,
+        username_out: *mut KestrelString,
+        password_out: *mut KestrelString,
+    ) -> i32,
+>;
+
+/// Persists credentials the remote accepted (`store` action). All
+/// arguments are valid NUL-terminated strings for the call.
+pub type KestrelGitStoreCallback = Option<
+    unsafe extern "C" fn(
+        user_data: *mut c_void,
+        url: *const c_char,
+        username: *const c_char,
+        password: *const c_char,
+    ),
+>;
+
+/// Supplies an SSH private key. Return non-zero and fill `key_out`
+/// with a core-owned string holding the PEM/OpenSSH bytes (see
+/// `kestrel_string_clone`) to supply a key for `user`@`host`, or 0
+/// when no key is available.
+pub type KestrelGitSshKeyCallback = Option<
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *mut KestrelString) -> i32,
+>;
+
+/// Decides whether an SSH host key is trusted. `fingerprint` is the
+/// SHA-256 fingerprint, base64 without the `SHA256:` prefix. The
+/// first string argument is an empty username placeholder (the
+/// engine's policy trait receives no username). Return non-zero to
+/// trust. A changed host key must return 0 (hard failure, never
+/// auto-trusted).
+pub type KestrelGitSshHostKeyCallback = Option<
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u16, *const c_char) -> i32,
+>;
+
+/// Receives coarse transport progress on the fetch/pull/push
+/// thread. `current` / `maximum` are -1 when unknown.
+pub type KestrelGitProgressCallback =
+    Option<unsafe extern "C" fn(*mut c_void, *const c_char, i64, i64)>;
+
+/// Copies and frees a callback-written core string (lossy UTF-8:
+/// credentials are text by construction in every provider we know).
+fn take_callback_string(s: &KestrelString) -> String {
+    let text = if s.len == 0 || s.ptr.is_null() {
+        String::new()
+    } else {
+        // SAFETY: `s` came from the callback's kestrel_string_clone.
+        let bytes = unsafe { std::slice::from_raw_parts(s.ptr.cast::<u8>(), s.len) };
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let _ = string_free_impl(s);
+    text
+}
+
+struct CredentialBridge {
+    get: KestrelGitCredentialCallback,
+    get_data: *mut c_void,
+    store: KestrelGitStoreCallback,
+    store_data: *mut c_void,
+}
+
+// SAFETY: the bridge is only invoked with the shell's user-data
+// pointers, whose validity while the handle lives is the caller's
+// documented contract; the bridge itself holds no interior state.
+unsafe impl Send for CredentialBridge {}
+unsafe impl Sync for CredentialBridge {}
+
+impl CredentialProvider for CredentialBridge {
+    fn get_credentials(&self, request: &CredentialRequest) -> Option<Credential> {
+        let callback = self.get?;
+        let Ok(url) = CString::new(request.url.as_str()) else {
+            return None;
+        };
+        let username = match request.username.as_deref() {
+            Some(name) => match CString::new(name) {
+                Ok(name) => Some(name),
+                Err(_) => return None,
+            },
+            None => None,
+        };
+        let username_ptr = username
+            .as_ref()
+            .map_or(std::ptr::null(), |name| name.as_ptr());
+        let mut username_out = KestrelString::EMPTY;
+        let mut password_out = KestrelString::EMPTY;
+        let supplied = guard(|| unsafe {
+            callback(
+                self.get_data,
+                url.as_ptr(),
+                username_ptr,
+                &mut username_out,
+                &mut password_out,
+            )
+        })
+        .unwrap_or(0);
+        let username_text = take_callback_string(&username_out);
+        let password_text = take_callback_string(&password_out);
+        (supplied != 0).then_some(Credential {
+            username: username_text,
+            password: password_text,
+        })
+    }
+
+    fn store_credentials(&self, url: &str, credential: &Credential) {
+        let Some(callback) = self.store else { return };
+        let (Ok(url), Ok(u), Ok(p)) = (
+            CString::new(url),
+            CString::new(credential.username.as_str()),
+            CString::new(credential.password.as_str()),
+        ) else {
+            return;
+        };
+        let _ =
+            guard(|| unsafe { callback(self.store_data, url.as_ptr(), u.as_ptr(), p.as_ptr()) });
+    }
+}
+
+struct SshBridge {
+    key: KestrelGitSshKeyCallback,
+    key_data: *mut c_void,
+    host_key: KestrelGitSshHostKeyCallback,
+    host_key_data: *mut c_void,
+}
+
+// SAFETY: same user-data contract as CredentialBridge.
+unsafe impl Send for SshBridge {}
+unsafe impl Sync for SshBridge {}
+
+impl SshAuthProvider for SshBridge {
+    fn private_key(&self, user: &str, host: &str) -> Option<Vec<u8>> {
+        let callback = self.key?;
+        let (Ok(user), Ok(host)) = (CString::new(user), CString::new(host)) else {
+            return None;
+        };
+        let mut out = KestrelString::EMPTY;
+        let supplied =
+            guard(|| unsafe { callback(self.key_data, user.as_ptr(), host.as_ptr(), &mut out) })
+                .unwrap_or(0);
+        let bytes = if out.len == 0 || out.ptr.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: `out` came from the callback's kestrel_string_clone.
+            unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }.to_vec()
+        };
+        let _ = string_free_impl(&out);
+        (supplied != 0 && !bytes.is_empty()).then_some(bytes)
+    }
+
+    fn check_host_key(&self, host: &str, port: u16, fingerprint_sha256_b64: &str) -> bool {
+        let Some(callback) = self.host_key else {
+            return false;
+        };
+        let (Ok(host), Ok(fp)) = (CString::new(host), CString::new(fingerprint_sha256_b64)) else {
+            return false;
+        };
+        // The engine trait has no username; pass "" so the callback
+        // signature stays uniform with the key callback.
+        let empty = CString::new("").expect("static empty");
+        guard(|| unsafe {
+            callback(
+                self.host_key_data,
+                empty.as_ptr(),
+                host.as_ptr(),
+                port,
+                fp.as_ptr(),
+            )
+        })
+        .unwrap_or(0)
+            != 0
+    }
+}
+
+struct ProgressBridge {
+    callback: KestrelGitProgressCallback,
+    user_data: *mut c_void,
+}
+
+// SAFETY: same user-data contract as CredentialBridge.
+unsafe impl Send for ProgressBridge {}
+unsafe impl Sync for ProgressBridge {}
+
+impl ProgressSink for ProgressBridge {
+    fn progress(&self, event: ProgressEvent) {
+        let Some(callback) = self.callback else {
+            return;
+        };
+        let Ok(phase) = CString::new(event.phase) else {
+            return;
+        };
+        let _ = guard(|| unsafe {
+            callback(
+                self.user_data,
+                phase.as_ptr(),
+                event.current.map_or(-1, |v| v as i64),
+                event.maximum.map_or(-1, |v| v as i64),
+            )
+        });
+    }
+}
+
+/// Builds transport options borrowing the handle's bridges and the
+/// per-operation cancel token.
+fn remote_options<'a>(state: &'a KestrelGit, token: &'a CancelToken) -> RemoteOptions<'a> {
+    RemoteOptions {
+        credentials: state.credentials.as_deref(),
+        ssh: state.ssh.clone(),
+        progress: state.progress.clone(),
+        cancel: token,
+    }
+}
+
+/// Selects the remote for a transport call: `remote_is_url` non-zero
+/// treats `remote` as an ad-hoc URL, zero as a configured remote
+/// name (usually `"origin"`).
+fn remote_ref<'a>(remote: &'a str, is_url: bool) -> RemoteRef<'a> {
+    if is_url {
+        RemoteRef::Url(remote)
+    } else {
+        RemoteRef::Named(remote)
+    }
+}
+
+/// Installs the HTTPS credential callbacks (null `get` clears). The
+/// shell typically backs these with the Keychain. `user_data`
+/// pointers must stay valid while the handle is alive.
+///
+/// # Safety
+/// `git` must be a live handle (or null, reported); callbacks must
+/// be valid C callbacks (or null) honoring the
+/// [`KestrelGitCredentialCallback`] contract whenever invoked.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_set_credential_callback(
+    git: *mut KestrelGit,
+    get: KestrelGitCredentialCallback,
+    get_user_data: *mut c_void,
+    store: KestrelGitStoreCallback,
+    store_user_data: *mut c_void,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(git) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        state.credentials = get.map(|get| {
+            Arc::new(CredentialBridge {
+                get: Some(get),
+                get_data: get_user_data,
+                store,
+                store_data: store_user_data,
+            }) as Arc<dyn CredentialProvider>
+        });
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
+/// Installs the SSH callbacks (null `key` disables key supply; null
+/// `host_key` trusts nothing — every SSH operation then fails before
+/// authentication, which is the safe default).
+///
+/// # Safety
+/// Same contract as [`kestrel_git_set_credential_callback`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_set_ssh_callback(
+    git: *mut KestrelGit,
+    key: KestrelGitSshKeyCallback,
+    key_user_data: *mut c_void,
+    host_key: KestrelGitSshHostKeyCallback,
+    host_key_user_data: *mut c_void,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(git) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        state.ssh = Some(Arc::new(SshBridge {
+            key,
+            key_data: key_user_data,
+            host_key,
+            host_key_data: host_key_user_data,
+        }) as Arc<dyn SshAuthProvider>);
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
+/// Installs (or clears, with null) the transport progress callback.
+///
+/// # Safety
+/// Same contract as [`kestrel_git_set_credential_callback`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_set_progress_callback(
+    git: *mut KestrelGit,
+    callback: KestrelGitProgressCallback,
+    user_data: *mut c_void,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(git) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        state.progress = callback.map(|callback| {
+            Arc::new(ProgressBridge {
+                callback: Some(callback),
+                user_data,
+            }) as Arc<dyn ProgressSink>
+        });
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
+/// Requests cancellation of the in-flight fetch/pull/push, if any.
+/// This is the one export that may be called from another thread
+/// while a transport operation runs on this handle; with nothing in
+/// flight it is a no-op and never poisons the next operation.
+///
+/// # Safety
+/// `git` must be a live handle (or null, reported). Do not race
+/// this with [`kestrel_git_close`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_request_cancel(git: *mut KestrelGit) -> KestrelStatus {
+    guard_status(|| {
+        if git.is_null() {
+            return KestrelStatus::NullHandle;
+        }
+        // SAFETY: caller guarantees a live handle not being closed
+        // concurrently; only the Mutex-guarded token slot is touched.
+        let slot = unsafe { &(*git).active_cancel };
+        let token = slot.lock().ok().and_then(|guard| guard.clone());
+        if let Some(token) = token {
+            token.cancel();
+        }
+        KestrelStatus::Ok
+    })
+}
+
+fn pull_outcome_value(outcome: &PullOutcome) -> serde_json::Value {
+    match outcome {
+        PullOutcome::UpToDate => serde_json::json!({"outcome": "up_to_date"}),
+        PullOutcome::FastForwarded { branch, from, to } => serde_json::json!({
+            "outcome": "fast_forwarded", "branch": branch, "from": from, "to": to,
+        }),
+        PullOutcome::Diverged { ahead, behind } => serde_json::json!({
+            "outcome": "diverged", "ahead": ahead, "behind": behind,
+        }),
+        PullOutcome::NoUpstream => serde_json::json!({"outcome": "no_upstream"}),
+        PullOutcome::DetachedHead => serde_json::json!({"outcome": "detached_head"}),
+    }
+}
+
+/// Fetches from `remote` (a configured name like `"origin"`, or an
+/// ad-hoc URL when `remote_is_url` is non-zero), updating
+/// remote-tracking refs, and writes
+/// `{"received_pack": bool, "refs": [{"local_ref", "old_oid"|null,
+/// "new_oid"}]}` to `out`. Blocking: call off the main thread.
+///
+/// # Safety
+/// `git` must be a live handle (or null, reported); `remote` must be
+/// a valid NUL-terminated string; `out` must be writable (or null,
+/// reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_fetch(
+    git: *mut KestrelGit,
+    remote: *const c_char,
+    remote_is_url: u32,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        if git.is_null() {
+            return KestrelStatus::NullHandle;
+        }
+        // SAFETY: caller guarantees `remote` NUL-terminated or null.
+        let Ok(remote) = (unsafe { required_string(remote) }) else {
+            return if remote.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees a live handle; this shared borrow
+        // only lasts for the transport call. The cancel slot is
+        // Mutex-guarded so kestrel_git_request_cancel may run
+        // concurrently on another thread.
+        let state: &KestrelGit = unsafe { &*git };
+        let token = CancelToken::new();
+        if let Ok(mut slot) = state.active_cancel.lock() {
+            *slot = Some(token.clone());
+        }
+        let options = remote_options(state, &token);
+        let result = state
+            .repo
+            .fetch(remote_ref(&remote, remote_is_url != 0), &options);
+        if let Ok(mut slot) = state.active_cancel.lock() {
+            *slot = None;
+        }
+        // SAFETY: transport call finished; no borrow of state is live
+        // on this thread, so a unique borrow for last_error is sound
+        // (concurrent request_cancel only touches the Mutex slot).
+        let state_mut: &mut KestrelGit = unsafe { &mut *git };
+        match result {
+            Ok(outcome) => {
+                state_mut.last_error.clear();
+                let value = serde_json::json!({
+                    "received_pack": outcome.received_pack,
+                    "refs": outcome.refs.iter().map(|r| serde_json::json!({
+                        "local_ref": r.local_ref,
+                        "old_oid": r.old_oid,
+                        "new_oid": r.new_oid,
+                    })).collect::<Vec<_>>(),
+                });
+                // SAFETY: `out` checked non-null and writable.
+                unsafe { json_out(out, &value) }
+            }
+            Err(error) => {
+                state_mut.last_error = error.to_string();
+                map_git_error(&error)
+            }
+        }
+    })
+}
+
+/// Fetches from `remote`, then fast-forwards the current branch to
+/// its upstream (merge/rebase are not attempted; divergence is
+/// reported). Writes an outcome object to `out`: `up_to_date`,
+/// `fast_forwarded` (+branch/from/to), `diverged` (+ahead/behind),
+/// `no_upstream`, or `detached_head`. Blocking: call off the main
+/// thread.
+///
+/// # Safety
+/// Same contract as [`kestrel_git_fetch`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_pull(
+    git: *mut KestrelGit,
+    remote: *const c_char,
+    remote_is_url: u32,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        if git.is_null() {
+            return KestrelStatus::NullHandle;
+        }
+        // SAFETY: caller guarantees `remote` NUL-terminated or null.
+        let Ok(remote) = (unsafe { required_string(remote) }) else {
+            return if remote.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: see kestrel_git_fetch for the borrow discipline.
+        let state: &KestrelGit = unsafe { &*git };
+        let token = CancelToken::new();
+        if let Ok(mut slot) = state.active_cancel.lock() {
+            *slot = Some(token.clone());
+        }
+        let options = remote_options(state, &token);
+        let result = state
+            .repo
+            .pull(remote_ref(&remote, remote_is_url != 0), &options);
+        if let Ok(mut slot) = state.active_cancel.lock() {
+            *slot = None;
+        }
+        // SAFETY: see kestrel_git_fetch.
+        let state_mut: &mut KestrelGit = unsafe { &mut *git };
+        match result {
+            Ok(outcome) => {
+                state_mut.last_error.clear();
+                let value = pull_outcome_value(&outcome);
+                // SAFETY: `out` checked non-null and writable.
+                unsafe { json_out(out, &value) }
+            }
+            Err(error) => {
+                state_mut.last_error = error.to_string();
+                map_git_error(&error)
+            }
+        }
+    })
+}
+
+/// Pushes to `remote`. `refspec` is one refspec (`src:dst`, `src`, or
+/// `:dst` to delete; branch name, full ref, or hex oid); null or
+/// empty pushes the current branch to its upstream (or same-named
+/// branch). Writes `{"unpack_ok": bool, "pack_bytes": n, "refs":
+/// [{"ref_name", "accepted": bool, "message"|null}]}` to `out`.
+/// Blocking: call off the main thread.
+///
+/// # Safety
+/// `git` must be a live handle (or null, reported); `remote` and
+/// `refspec` must be valid NUL-terminated strings (`refspec` may be
+/// null); `out` must be writable (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_push(
+    git: *mut KestrelGit,
+    remote: *const c_char,
+    remote_is_url: u32,
+    refspec: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        if git.is_null() {
+            return KestrelStatus::NullHandle;
+        }
+        // SAFETY: caller guarantees strings NUL-terminated or null.
+        let (Ok(remote), Ok(spec)) = (unsafe { required_string(remote) }, unsafe {
+            optional_string(refspec)
+        }) else {
+            return if remote.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let specs: Vec<String> = match spec {
+            Some(s) if !s.is_empty() => vec![s],
+            _ => Vec::new(),
+        };
+        let spec_refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+        // SAFETY: see kestrel_git_fetch for the borrow discipline.
+        let state: &KestrelGit = unsafe { &*git };
+        let token = CancelToken::new();
+        if let Ok(mut slot) = state.active_cancel.lock() {
+            *slot = Some(token.clone());
+        }
+        let options = remote_options(state, &token);
+        let result = state.repo.push(
+            remote_ref(&remote, remote_is_url != 0),
+            &spec_refs,
+            &options,
+        );
+        if let Ok(mut slot) = state.active_cancel.lock() {
+            *slot = None;
+        }
+        // SAFETY: see kestrel_git_fetch.
+        let state_mut: &mut KestrelGit = unsafe { &mut *git };
+        match result {
+            Ok(outcome) => {
+                state_mut.last_error.clear();
+                let value = serde_json::json!({
+                    "unpack_ok": outcome.unpack_ok,
+                    "pack_bytes": outcome.pack_bytes,
+                    "refs": outcome.refs.iter().map(|r| serde_json::json!({
+                        "ref_name": r.ref_name,
+                        "accepted": r.accepted,
+                        "message": r.message,
+                    })).collect::<Vec<_>>(),
+                });
+                // SAFETY: `out` checked non-null and writable.
+                unsafe { json_out(out, &value) }
+            }
+            Err(error) => {
+                state_mut.last_error = error.to_string();
+                map_git_error(&error)
+            }
+        }
+    })
+}
+
 /// Classifies `url` (a remote URL) as SSH / HTTPS / local and writes
 /// the [`KestrelGitTransport`] code to `transport_out` (zeroed first;
 /// null out reports [`KestrelStatus::InvalidArgument`]). Pure: no
@@ -1774,5 +2388,166 @@ mod tests {
                 KestrelStatus::InvalidArgument
             );
         }
+    }
+    #[test]
+    fn transport_fetch_pull_push_over_local_remote() {
+        // Mirrors the engine's own transport fixtures
+        // (crates/git/tests/transport.rs): a bare origin, a CLI clone
+        // as the working repo, ad-hoc URL remotes (the named-remote
+        // path goes through the same engine code but the URL shape is
+        // the one the engine tests pin).
+        let Some(fx) = Fixture::new() else { return };
+        let run = |dir: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &fx.home)
+                .env("GIT_CONFIG_GLOBAL", fx.home.join(".gitconfig"))
+                .env_remove("GIT_AUTHOR_NAME")
+                .env_remove("GIT_AUTHOR_EMAIL")
+                .env_remove("GIT_COMMITTER_NAME")
+                .env_remove("GIT_COMMITTER_EMAIL")
+                .env_remove("GIT_CONFIG_COUNT")
+                .output()
+                .expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {args:?} in {dir:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        fx.write("app.txt", "one\n");
+        fx.git_ok(&["add", "."]);
+        fx.git_ok(&["commit", "-m", "seed"]);
+        let bare = temp_dir("bare");
+        let init = Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(&bare)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &fx.home)
+            .output()
+            .expect("spawn git init --bare");
+        assert!(init.status.success(), "bare init failed");
+        fx.git_ok(&["push", bare.to_str().unwrap(), "main"]);
+        let seed = fx.git_ok(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Working clone (has origin/main upstream configured by clone).
+        let work = temp_dir("work");
+        let clone = Command::new("git")
+            .args(["clone"])
+            .arg(&bare)
+            .arg(&work)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &fx.home)
+            .output()
+            .expect("spawn git clone");
+        assert!(clone.status.success(), "clone failed");
+        run(&work, &["config", "user.email", "kestrel-test@example.com"]);
+        run(&work, &["config", "user.name", "Kestrel Test"]);
+        run(&work, &["config", "commit.gpgsign", "false"]);
+        assert_eq!(run(&work, &["rev-parse", "HEAD"]), seed);
+
+        let work_windows = work.clone();
+        let fx2 = Fixture {
+            dir: work_windows,
+            home: fx.home.clone(),
+        };
+        let git = open_fixture(&fx2);
+        let bare_c = std::ffi::CString::new(bare.to_string_lossy().as_ref()).unwrap();
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_git_set_credential_callback(
+                    git,
+                    None,
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null_mut()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_git_request_cancel(std::ptr::null_mut()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_git_request_cancel(git), KestrelStatus::Ok);
+
+            // Fetch with nothing new: no ref updates.
+            assert_eq!(
+                kestrel_git_fetch(git, bare_c.as_ptr(), 1, &mut out),
+                KestrelStatus::Ok
+            );
+            let value = json_at(&out);
+            assert_eq!(value["refs"].as_array().unwrap().len(), 0, "{value}");
+
+            // Advance origin from a second clone (CLI), then pull
+            // fast-forwards the working clone through the C ABI.
+            let other = temp_dir("other");
+            let clone2 = Command::new("git")
+                .args(["clone"])
+                .arg(&bare)
+                .arg(&other)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &fx.home)
+                .output()
+                .expect("spawn git clone");
+            assert!(clone2.status.success(), "clone2 failed");
+            run(&other, &["config", "user.email", "other@example.com"]);
+            run(&other, &["config", "user.name", "Other"]);
+            fs::write(other.join("app.txt"), "two\n").unwrap();
+            run(&other, &["add", "."]);
+            run(&other, &["commit", "-m", "advance"]);
+            let advanced = run(&other, &["rev-parse", "HEAD"]);
+            run(&other, &["push", "origin", "main"]);
+
+            assert_eq!(
+                kestrel_git_pull(git, bare_c.as_ptr(), 1, &mut out),
+                KestrelStatus::Ok
+            );
+            let value = json_at(&out);
+            assert_eq!(value["outcome"], "fast_forwarded", "{value}");
+            assert_eq!(value["to"], advanced);
+            assert_eq!(fs::read_to_string(work.join("app.txt")).unwrap(), "two\n");
+
+            // New local commit, pushed through the C ABI by refspec.
+            fs::write(work.join("app.txt"), "three\n").unwrap();
+            run(&work, &["add", "."]);
+            run(&work, &["commit", "-m", "third"]);
+            let tip = run(&work, &["rev-parse", "HEAD"]);
+            let spec = std::ffi::CString::new("main:main").unwrap();
+            assert_eq!(
+                kestrel_git_push(git, bare_c.as_ptr(), 1, spec.as_ptr(), &mut out),
+                KestrelStatus::Ok,
+                "push failed: {}",
+                {
+                    let mut e = KestrelString::EMPTY;
+                    let _ = kestrel_git_last_error(git, &mut e);
+                    take_string(&e)
+                }
+            );
+            let value = json_at(&out);
+            assert_eq!(value["unpack_ok"], true, "{value}");
+            let refs = value["refs"].as_array().unwrap();
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0]["accepted"], true, "{value}");
+            assert_eq!(run(&bare, &["rev-parse", "refs/heads/main"]), tip);
+
+            // Unknown named remote: engine error + last-error detail.
+            let nope = std::ffi::CString::new("no-such-remote").unwrap();
+            let mut err_out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_git_fetch(git, nope.as_ptr(), 0, &mut err_out),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(err_out.ptr.is_null() && err_out.len == 0);
+            assert_eq!(kestrel_git_last_error(git, &mut err_out), KestrelStatus::Ok);
+            assert!(!take_string(&err_out).is_empty());
+
+            assert_eq!(kestrel_git_close(git), KestrelStatus::Ok);
+        }
+        let _ = fs::remove_dir_all(&bare);
+        let _ = fs::remove_dir_all(&work);
     }
 }
