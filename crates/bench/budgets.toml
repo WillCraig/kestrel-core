@@ -1,17 +1,52 @@
-# Absolute benchmark budgets (see ARCHITECTURE.md, "Benchmark gate in CI").
-# CI fails if any named criterion bench exceeds its budget on GitHub-hosted
-# runners. Values here are deliberately generous (an order of magnitude over
-# local M-series-class timings) to absorb shared-runner noise; the PR
-# regression gate (same-job main-vs-head comparison) catches small skids.
-# Entries are added by the issue that owns each bench.
+# Absolute per-benchmark budgets for the CI bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
+# the backlog; until it lands in CI, this file is the declarative record
+# of the cap each bench must stay under on GitHub-hosted runners. PRs
+# that add a hot-path bench add an entry here and quote measured numbers
+# in the PR.
+#
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
+#
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Tighten as
+# runner numbers accumulate; overriding a budget needs a written
+# justification in the PR and Will's approval (ARCHITECTURE.md).
 
-[theme]
-# Representative highlight-path resolution: 1,000 scope lookups against
-# Kestrel Night (~0.46 ms measured locally on a CI-class VM, 2026-12-15).
-# Runs per visible screenful of highlighted tokens, so it must stay well
-# under a frame (8.3 ms at 120 Hz); budget leaves ~20x headroom over local.
-"style_for_1k_scopes" = 10.0 # ms
-# Parsing + validating the embedded Kestrel Night JSON (~5 us locally).
-"load_kestrel_night_json" = 5.0 # ms
-# Full WCAG audit of the high-contrast theme (~10 us locally).
-"contrast_audit_high_contrast" = 2.0 # ms
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+
+# Theme benches (issue #24): style resolution is on the highlight path —
+# 1,000 lookups must stay well under one 120 Hz frame (8.3ms); the budget
+# leaves ~20x headroom over the locally measured ~0.46ms. Load (theme
+# switch) and the full WCAG audit are startup/dev-time costs.
+[[bench]]
+name = "theme/style_for_1k_scopes"
+max_ns_per_iter = 10_000_000 # 10ms; measured ~0.46ms per 1,000 lookups
+
+[[bench]]
+name = "theme/load_kestrel_night_json"
+max_ns_per_iter = 5_000_000 # 5ms; measured ~5us
+
+[[bench]]
+name = "theme/contrast_audit_high_contrast"
+max_ns_per_iter = 2_000_000 # 2ms; measured ~10us
