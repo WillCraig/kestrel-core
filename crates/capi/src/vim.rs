@@ -44,7 +44,11 @@
 //! `{"kind":"message","text":string}`, and
 //! `{"kind":"command","id":string}` (a Kestrel command-registry id
 //! for the shell to run: tab/window switching, `<Action>`
-//! translations, `:bd`, history listings, …), and
+//! translations, history listings, …; `:bd` also encodes this way
+//! — plain `:bd` is exactly `{"kind":"command","id":"buffer.close"}`,
+//! while `:2bd`/`:bd name`/`:bd!` add `"buffer":n` / `"range":…` /
+//! `"name":…` / `"force":true` target fields, #532 — a shell must
+//! honour those fields instead of closing the current buffer), and
 //! `{"kind":"unconsumed_key","key":string}` (a key the engine did
 //! not consume — an unmapped Insert-mode Ctrl key, #352 — which
 //! the shell may handle itself; `key` is its notation, e.g.
@@ -120,6 +124,7 @@
 use std::ffi::{c_char, c_void, CString};
 
 use kestrel_vim::easymotion::{valid_target, EasymotionKind};
+use kestrel_vim::ex::{AddressRange, LineBase, LineExpr};
 use kestrel_vim::operator::Operator;
 use kestrel_vim::register::{Clipboard, RegisterContent, RegisterKind, RegisterName};
 use kestrel_vim::search::SearchDirection;
@@ -207,6 +212,86 @@ fn operator_name(operator: Operator) -> &'static str {
     }
 }
 
+/// One ex address (`LineExpr`) as JSON for `:bd` ranges (#532):
+/// `{"absolute":n,"offset":o}` / `{"dollar":true,"offset":o}` /
+/// `{"dot":true,"offset":o}` / `{"mark":"a","offset":o}` /
+/// `{"pattern":p,"backward":bool,"offset":o}`. For `:bd` the shell
+/// resolves these against its buffer list (buffer numbers, not
+/// lines), so the base kind must survive the crossing verbatim.
+fn line_expr_value(expr: &LineExpr) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    match &expr.base {
+        LineBase::Absolute(n) => {
+            obj.insert("absolute".to_string(), serde_json::json!(n));
+        }
+        LineBase::Dollar => {
+            obj.insert("dollar".to_string(), serde_json::json!(true));
+        }
+        LineBase::Dot => {
+            obj.insert("dot".to_string(), serde_json::json!(true));
+        }
+        LineBase::Mark(c) => {
+            obj.insert("mark".to_string(), serde_json::json!(c.to_string()));
+        }
+        LineBase::Pattern { pattern, backward } => {
+            obj.insert("pattern".to_string(), serde_json::json!(pattern));
+            obj.insert("backward".to_string(), serde_json::json!(backward));
+        }
+    }
+    obj.insert("offset".to_string(), serde_json::json!(expr.offset));
+    serde_json::Value::Object(obj)
+}
+
+/// `:bd[elete]` effect JSON (#532): the shell-facing shape stays
+/// `{"kind":"command","id":"buffer.close"}` (exactly what plain
+/// `:bd` emitted before #532, so existing shell handling keeps
+/// working) with additive target fields when typed: `"buffer":n`
+/// for a single absolute count (`:2bd`), `"range":{start,end}` for
+/// any other leading address (`:1,3bd`, `:%bd`), `"name":…` for the
+/// buffer-name argument, and `"force":true` for `:bd!`. A `name`
+/// present means *that* buffer, never the current one — shells
+/// must prefer the target fields over the bare `buffer.close` id.
+fn buffer_delete_value(
+    range: Option<&AddressRange>,
+    name: Option<&str>,
+    force: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("kind".to_string(), serde_json::json!("command"));
+    obj.insert("id".to_string(), serde_json::json!("buffer.close"));
+    if let Some(range) = range {
+        let single_absolute = if range.start == range.end {
+            match range.start.base {
+                LineBase::Absolute(n) if range.start.offset == 0 => Some(n),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match single_absolute {
+            Some(n) => {
+                obj.insert("buffer".to_string(), serde_json::json!(n));
+            }
+            None => {
+                obj.insert(
+                    "range".to_string(),
+                    serde_json::json!({
+                        "start": line_expr_value(&range.start),
+                        "end": line_expr_value(&range.end),
+                    }),
+                );
+            }
+        }
+    }
+    if let Some(name) = name {
+        obj.insert("name".to_string(), serde_json::json!(name));
+    }
+    if force {
+        obj.insert("force".to_string(), serde_json::json!(true));
+    }
+    serde_json::Value::Object(obj)
+}
+
 pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
     serde_json::json!(effects
         .iter()
@@ -231,6 +316,9 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
             VimEffect::OpenFile { path, raw } => serde_json::json!({
                 "kind": "open_file", "path": path, "raw": raw,
             }),
+            VimEffect::BufferDelete { range, name, force } => {
+                buffer_delete_value(range.as_ref(), name.as_deref(), *force)
+            }
             VimEffect::Message(text) => {
                 serde_json::json!({"kind": "message", "text": text})
             }
@@ -1435,6 +1523,60 @@ mod tests {
             );
             assert_eq!(json_of(&out), serde_json::Value::Null);
 
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn bd_effects_carry_count_name_and_force() {
+        // #532: plain :bd keeps the pre-existing shell shape
+        // byte-for-byte; targeted forms add fields instead of
+        // silently closing the current buffer or erroring E492.
+        let vim = unsafe { kestrel_vim_new(c"hello".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                feed_json(vim, ":bd<CR>"),
+                serde_json::json!([{"kind": "command", "id": "buffer.close"}])
+            );
+            assert_eq!(
+                feed_json(vim, ":2bd<CR>"),
+                serde_json::json!([{
+                    "kind": "command", "id": "buffer.close", "buffer": 2,
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":bdelete!<CR>"),
+                serde_json::json!([{
+                    "kind": "command", "id": "buffer.close", "force": true,
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":bd foo.txt<CR>"),
+                serde_json::json!([{
+                    "kind": "command", "id": "buffer.close", "name": "foo.txt",
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":2bdelete! foo.txt<CR>"),
+                serde_json::json!([{
+                    "kind": "command", "id": "buffer.close", "buffer": 2,
+                    "name": "foo.txt", "force": true,
+                }])
+            );
+            // A buffer-number range keeps both ends (shell resolves
+            // non-absolute bases against its buffer list).
+            assert_eq!(
+                feed_json(vim, ":1,3bd<CR>"),
+                serde_json::json!([{
+                    "kind": "command",
+                    "id": "buffer.close",
+                    "range": {
+                        "start": {"absolute": 1, "offset": 0},
+                        "end": {"absolute": 3, "offset": 0},
+                    },
+                }])
+            );
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }
