@@ -1,21 +1,53 @@
-# Absolute time budgets for benchmarks on GitHub-hosted runners.
+# Absolute per-benchmark budgets for the CI bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
+# the backlog; until it lands in CI, this file is the declarative record
+# of the cap each bench must stay under on GitHub-hosted runners. PRs
+# that add a hot-path bench add an entry here and quote measured numbers
+# in the PR.
 #
-# Format: one [[budgets]] entry per criterion benchmark, `name` matching
-# the criterion bench id and `max_ms` the maximum mean time in
-# milliseconds. The enforcement gate described in ARCHITECTURE.md
-# ("Benchmark gate in CI") is not wired up yet; until it lands, this
-# file is the record of targets and CI only runs the bench smoke.
-# Numbers were calibrated on a Linux CI-class VM (see PR for
-# kestrel-core#13); revisit when the gate lands.
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
+#
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Tighten as
+# runner numbers accumulate; overriding a budget needs a written
+# justification in the PR and Will's approval (ARCHITECTURE.md).
 
-[[budgets]]
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+
+# git diff engine (kestrel-core#13). Measured on a Linux CI-class VM,
+# criterion --sample-size 30 (2026-12-15, see PR #75); caps leave
+# headroom for slower/shared runners. diff_texts' cap is ~4x its
+# measured 4.3ms; the issue's <5ms target is recorded in the PR.
+
+[[bench]]
 name = "git/diff_texts_100k_lines_100_edits"
-max_ms = 5.0
+max_ns_per_iter = 20_000_000 # measured ~4.3ms
 
-[[budgets]]
+[[bench]]
 name = "git/diff_lines_100k_lines_100_edits"
-max_ms = 5.0
+max_ns_per_iter = 5_000_000 # measured ~0.41ms
 
-[[budgets]]
+[[bench]]
 name = "git/rediff_window_100k_lines_1_edit"
-max_ms = 1.0
+max_ns_per_iter = 1_000_000 # measured ~0.75us
