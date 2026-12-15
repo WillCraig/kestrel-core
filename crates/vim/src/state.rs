@@ -1393,6 +1393,22 @@ impl VimState {
     }
 
     fn emit_action(&mut self, action_id: &str) {
+        // Move-line actions resolve to the engine's built-in
+        // move-line (#210, issue #457): the editor has no
+        // move-lines command for the shell to fulfil, and a bare
+        // command effect would shadow the built-in `<A-j>`/`<A-k>`
+        // gestures the mapping exists to invoke.
+        match action_id {
+            "MoveLineDown" => {
+                self.do_move_line_key('j');
+                return;
+            }
+            "MoveLineUp" => {
+                self.do_move_line_key('k');
+                return;
+            }
+            _ => {}
+        }
         match action_to_command(action_id) {
             Some(info) if info.stub => {
                 self.effects.push(VimEffect::Message(format!(
