@@ -67,6 +67,11 @@ pub enum Operator {
     Lowercase,
     /// `gU` — uppercase.
     Uppercase,
+    /// `gq` — format/reflow. IdeaVim maps it to IDEA's reformat;
+    /// here the engine changes nothing itself and the state layer
+    /// emits the `lsp.format` command (#529). It therefore does
+    /// not count as a text modification (no undo, no dot record).
+    Format,
 }
 
 impl Operator {
@@ -93,6 +98,7 @@ impl Operator {
                 '~' => Some((Operator::ToggleCase, 2)),
                 'u' => Some((Operator::Lowercase, 2)),
                 'U' => Some((Operator::Uppercase, 2)),
+                'q' => Some((Operator::Format, 2)),
                 _ => None,
             },
             c => Operator::from_char(c).map(|op| (op, 1)),
@@ -102,7 +108,7 @@ impl Operator {
     /// Whether this operator modifies the text (for dot-repeat records,
     /// `y` does not count as a change).
     pub fn modifies_text(&self) -> bool {
-        !matches!(self, Operator::Yank)
+        !matches!(self, Operator::Yank | Operator::Format)
     }
 
     /// Whether this operator enters Insert mode after applying.
@@ -142,6 +148,11 @@ pub enum TextObjectKind {
     /// `is`/`as` — a sentence (up to `.`/`!`/`?` plus following blanks
     /// for the outer form).
     Sentence,
+    /// `it`/`at` — the innermost enclosing tag pair's contents (or
+    /// the pair including tags). Built into Vim (and supplied by
+    /// mini.ai-style configs); tags are recognised lexically —
+    /// see [`tag_range`] (#524).
+    Tag,
 }
 
 /// A text object with its inner/outer form.
@@ -180,6 +191,7 @@ impl TextObjectSpec {
             'B' => TextObjectKind::Bracket('{'),
             'q' => TextObjectKind::AnyQuote,
             'a' => TextObjectKind::Argument,
+            't' => TextObjectKind::Tag,
             _ => return None,
         };
         Some((TextObjectSpec { kind, outer }, 2))
@@ -436,6 +448,7 @@ pub fn range_for_text_object(
         TextObjectKind::Argument => argument_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Paragraph => paragraph_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Sentence => sentence_range(&chars, cursor, spec.outer, count)?,
+        TextObjectKind::Tag => tag_range(&chars, cursor, spec.outer, count)?,
     };
     Some(OpRange {
         start,
@@ -984,6 +997,151 @@ fn paragraph_range(
     Some((ranges[first].0, ranges[last].1))
 }
 
+/// One lexical tag token found by [`scan_tags`].
+struct TagToken {
+    /// Char offset of `<`.
+    start: usize,
+    /// Char offset just past `>`.
+    end: usize,
+    /// Tag name (also on closing tokens).
+    name: String,
+    /// Open, close, or self-closing (`<br/>`).
+    kind: TagTokenKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagTokenKind {
+    Open,
+    Close,
+    SelfClose,
+}
+
+/// Scans `<name ...>` / `</name>` / `<name/>` tokens lexically:
+/// a `<` must be followed by an ASCII letter or `_` (or `/` then
+/// one) to start a tag, attributes are skipped to the closing
+/// `>` with quoted values honoured (`>` inside quotes does not
+/// end the tag), HTML comments are skipped whole, and a `/`
+/// just before `>` (modulo blanks) marks a self-closing tag.
+fn scan_tags(chars: &[char]) -> Vec<TagToken> {
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '<' {
+            i += 1;
+            continue;
+        }
+        // `<!-- ... -->` comments are never tags.
+        if chars[i..].starts_with(&['<', '!', '-', '-']) {
+            let mut j = i + 4;
+            while j + 2 < chars.len() && !chars[j..].starts_with(&['-', '-', '>']) {
+                j += 1;
+            }
+            i = (j + 3).min(chars.len());
+            continue;
+        }
+        let mut j = i + 1;
+        let closing = j < chars.len() && chars[j] == '/';
+        if closing {
+            j += 1;
+        }
+        if j >= chars.len() || !(chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+            i += 1;
+            continue;
+        }
+        let name_start = j;
+        while j < chars.len()
+            && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '-' | ':' | '.'))
+        {
+            j += 1;
+        }
+        let name: String = chars[name_start..j].iter().collect();
+        // Find the closing `>`, honouring quoted attribute values.
+        let mut quote: Option<char> = None;
+        let mut k = j;
+        while k < chars.len() {
+            let c = chars[k];
+            match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '"' | '\'' => quote = Some(c),
+                    '>' => break,
+                    _ => {}
+                },
+            }
+            k += 1;
+        }
+        if k >= chars.len() {
+            break; // unterminated `<` — no more tags
+        }
+        let kind = if closing {
+            TagTokenKind::Close
+        } else {
+            // Self-closing when the last non-blank before `>` is `/`.
+            let mut m = k;
+            while m > name_start && matches!(chars[m - 1], ' ' | '\t') {
+                m -= 1;
+            }
+            if m > name_start && chars[m - 1] == '/' {
+                TagTokenKind::SelfClose
+            } else {
+                TagTokenKind::Open
+            }
+        };
+        tokens.push(TagToken {
+            start: i,
+            end: k + 1,
+            name,
+            kind,
+        });
+        i = k + 1;
+    }
+    tokens
+}
+
+/// `it`/`at` range (#524): pair open/close tokens of the same name
+/// with a stack (self-closing tags never pair; a close token pairs
+/// with the nearest unmatched open of the same name, discarding
+/// anything opened above it), take the pairs enclosing the cursor
+/// innermost-first, and expand by `count`. The cursor anywhere in
+/// the open or close tag itself counts as inside the pair.
+fn tag_range(chars: &[char], cursor: usize, outer: bool, count: usize) -> Option<(usize, usize)> {
+    let tokens = scan_tags(chars);
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (ti, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TagTokenKind::Open => stack.push(ti),
+            TagTokenKind::SelfClose => {}
+            TagTokenKind::Close => {
+                if let Some(pos) = stack.iter().rposition(|&oi| tokens[oi].name == tok.name) {
+                    let oi = stack[pos];
+                    stack.truncate(pos);
+                    pairs.push((oi, ti));
+                }
+            }
+        }
+    }
+    let mut enclosing: Vec<(usize, usize)> = pairs
+        .into_iter()
+        .filter(|&(oi, ci)| tokens[oi].start <= cursor && cursor < tokens[ci].end)
+        .collect();
+    if enclosing.is_empty() {
+        return None;
+    }
+    enclosing.sort_by_key(|&(oi, ci)| tokens[ci].end - tokens[oi].start);
+    let idx = (count - 1).min(enclosing.len() - 1);
+    let (oi, ci) = enclosing[idx];
+    Some(if outer {
+        (tokens[oi].start, tokens[ci].end)
+    } else {
+        (tokens[oi].end, tokens[ci].start)
+    })
+}
+
 /// Sentence spans: (start at first non-blank after the previous
 /// terminator, end just past the terminator `.`/`!`/`?`).
 fn sentence_spans(chars: &[char]) -> Vec<(usize, usize)> {
@@ -1153,6 +1311,24 @@ pub(crate) fn apply_operator_in_place(
                 content: None,
                 enter_insert: false,
                 changed,
+            }
+        }
+        Operator::Format => {
+            // No engine-side change (#529): the state layer emits
+            // `lsp.format` for the shell/IDEA to reformat. The
+            // cursor still parks like the case operators (range
+            // start charwise, first non-blank when linewise).
+            let format_cursor = if range.kind == RangeKind::Linewise {
+                let (first, _) = range.lines_str(text);
+                first_nonblank_char(text, line_range_by_index_char(text, first))
+            } else {
+                range.start
+            };
+            OpApply {
+                cursor: format_cursor,
+                content: None,
+                enter_insert: false,
+                changed: false,
             }
         }
         Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {

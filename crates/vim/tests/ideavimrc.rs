@@ -1205,6 +1205,36 @@ fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
 }
 
 #[test]
+fn ex_move_copy_yank_through_state() {
+    // Issue #525: :move/:copy/:yank used to be E492.
+    let mut s = shipped("l1\nl2\nl3\nl4");
+    s.feed(":m .+1<CR>");
+    assert_eq!(s.text(), "l2\nl1\nl3\nl4");
+    s.feed("u");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl4", "one undo step");
+
+    let mut s = shipped("l1\nl2\nl3\nl4");
+    s.feed(":1t3<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl1\nl4");
+
+    // :y fills the unnamed register linewise without editing.
+    let mut s = shipped("l1\nl2\nl3");
+    s.feed(":2y<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    s.feed("Gp");
+    assert_eq!(s.text(), "l1\nl2\nl3\nl2");
+
+    // Moving into itself reports E134 and changes nothing.
+    let mut s = shipped("l1\nl2\nl3");
+    let fx = s.feed(":2,3m2<CR>");
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    assert!(
+        messages(&fx).iter().any(|m| m.starts_with("E134")),
+        "{fx:?}"
+    );
+}
+
+#[test]
 fn gcc_is_noop_in_json_files() {
     // Issue #533: JSON has no comments, so gcc must not insert
     // `//`. The derivation is by file name; an explicit
@@ -1441,6 +1471,196 @@ fn screen_motions_and_z_scroll() {
     let mut s = shipped(&text);
     assert_eq!(commands(&s.feed("H")), vec!["buffer.previousTab"]);
     assert_eq!(commands(&s.feed("L")), vec!["buffer.nextTab"]);
+}
+
+#[test]
+fn tag_text_objects_through_state() {
+    // Issue #524: `it`/`at` did not exist — `dit` was a no-op and
+    // `vit` selected only the cursor character.
+    let text = "<div><p>hello</p><p>bye</p></div>";
+    let hello = text.find("hello").unwrap();
+
+    // Inner: contents of the innermost enclosing pair.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("dit");
+    assert_eq!(s.text(), "<div><p></p><p>bye</p></div>");
+
+    // Outer: the pair including its tags.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("dat");
+    assert_eq!(s.text(), "<div><p>bye</p></div>");
+
+    // Visual inner selection.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("vit");
+    assert_eq!(s.visual_selections(), vec![hello..hello + 5]);
+
+    // Same-name nesting: count expands to the outer pair.
+    let nested = "<div><div>x</div></div>";
+    let mut s = shipped(nested);
+    s.set_cursor(nested.find('x').unwrap());
+    s.feed("d2it");
+    assert_eq!(s.text(), "<div></div>");
+    let mut s = shipped(nested);
+    s.set_cursor(nested.find('x').unwrap());
+    s.feed("cit");
+    s.feed("y<Esc>");
+    assert_eq!(s.text(), "<div><div>y</div></div>");
+
+    // Cursor on the open tag itself still selects its contents.
+    let mut s = shipped(text);
+    s.set_cursor(6); // inside the first `<p>`
+    s.feed("dit");
+    assert_eq!(s.text(), "<div><p></p><p>bye</p></div>");
+
+    // Attributes (including `>` inside quotes) and self-closing
+    // tags do not confuse the pairing.
+    let attr = "<a href=\"x>y\">text</a>";
+    let mut s = shipped(attr);
+    s.set_cursor(attr.find("text").unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<a href=\"x>y\"></a>");
+    // `<br/>` never pairs: from `x` the innermost pair is the div,
+    // whose inner content includes the self-closing tag.
+    let selfclose = "<div><br/>x</div>";
+    let mut s = shipped(selfclose);
+    s.set_cursor(selfclose.find('x').unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<div></div>");
+
+    // Multiline pair, and no-tag failure leaves the buffer alone.
+    let multi = "<div>\n  <p>hi</p>\n</div>";
+    let mut s = shipped(multi);
+    s.set_cursor(multi.find("hi").unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<div>\n  <p></p>\n</div>");
+    let mut s = shipped("plain text");
+    s.set_cursor(2);
+    s.feed("dit");
+    assert_eq!(s.text(), "plain text");
+}
+
+#[test]
+fn block_motions_through_state() {
+    // Issue #523: `[[`/`]]`/`][`/`[]`/`[{`/`]}` were silent no-ops.
+    let text = "{\n  a;\n  if {\n    b;\n  }\n}\n{\n  c;\n}";
+    let mut s = shipped(text);
+    s.feed("]]");
+    assert_eq!(s.cursor(), 27);
+    assert_eq!(s.jump_positions(), &[0], "]] is a jump motion");
+    s.feed("]]");
+    assert_eq!(s.cursor(), 27, "no further open-brace line: stays put");
+    s.feed("[[");
+    assert_eq!(s.cursor(), 0);
+    s.feed("][");
+    assert_eq!(s.cursor(), 25);
+    s.feed("[]");
+    assert_eq!(s.cursor(), 25, "no earlier close-brace line: stays put");
+
+    // Unmatched-brace motions land on the brace itself.
+    let mut s = shipped(text);
+    s.set_cursor(16);
+    s.feed("[{");
+    assert_eq!(s.cursor(), 12);
+    s.feed("]}");
+    assert_eq!(s.cursor(), 23);
+
+    // Operator form is exclusive toward the target line start
+    // (the nearest `{` line above the last line is @27).
+    let mut s = shipped(text);
+    s.set_cursor(34);
+    s.feed("d[[");
+    assert_eq!(s.text(), "{\n  a;\n  if {\n    b;\n  }\n}\n}");
+
+    // Shipped `[b`/`]d` mappings still win over the raw brackets.
+    let mut s = shipped(text);
+    assert_eq!(commands(&s.feed("[b")), vec!["buffer.previousTab"]);
+    assert_eq!(commands(&s.feed("]b")), vec!["buffer.nextTab"]);
+}
+
+#[test]
+fn gq_operator_formats_via_lsp_command() {
+    // Issue #529: `gq` was swallowed whole, and `gqip` typed the
+    // `p` into the buffer as text.
+    let mut s = shipped("one two three");
+    let fx = s.feed("gqip");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.text(), "one two three", "no leaked motion characters");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // Linewise doubling, word motion, and to-end-of-buffer.
+    let mut s = shipped("l1\nl2\nl3");
+    assert_eq!(commands(&s.feed("gqq")), vec!["lsp.format"]);
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    let mut s = shipped("one two three");
+    assert_eq!(commands(&s.feed("gqiw")), vec!["lsp.format"]);
+    let mut s = shipped("one two\nthree four");
+    assert_eq!(commands(&s.feed("gqG")), vec!["lsp.format"]);
+    assert_eq!(s.text(), "one two\nthree four");
+
+    // A count still emits exactly one format command.
+    let mut s = shipped("l1\nl2\nl3");
+    assert_eq!(commands(&s.feed("2gqq")), vec!["lsp.format"]);
+
+    // Visual `gq` formats the selection and returns to Normal.
+    let mut s = shipped("one two three");
+    let fx = s.feed("viwgq");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.mode(), Mode::Normal);
+    assert_eq!(s.text(), "one two three");
+
+    // Escape cancels the pending operator: no format, and the
+    // next key is a plain motion again.
+    let mut s = shipped("one two three");
+    s.feed("gq");
+    s.feed("<Esc>");
+    let fx = s.feed("w");
+    assert!(commands(&fx).is_empty(), "{fx:?}");
+    assert_eq!(s.cursor(), 4);
+    assert_eq!(s.text(), "one two three");
+}
+
+#[test]
+fn sentence_motions_through_state() {
+    // Issue #522: `(` and `)` were silent no-ops (the `is`/`as`
+    // text objects existed, the motions did not).
+    let text = "One two. Three four! Five six? Seven eight";
+    let mut s = shipped(text);
+    s.feed(")");
+    assert_eq!(s.cursor(), 9);
+    s.feed(")");
+    assert_eq!(s.cursor(), 21);
+    s.feed("(");
+    assert_eq!(s.cursor(), 9);
+    assert_eq!(
+        s.jump_positions(),
+        &[0, 9, 21],
+        "sentence motions are jumps"
+    );
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 21, "<C-o> returns along the jump list");
+
+    // Counts.
+    let mut s = shipped(text);
+    s.feed("2)");
+    assert_eq!(s.cursor(), 21);
+
+    // Operators: exclusive in both directions.
+    let mut s = shipped(text);
+    s.feed("d)");
+    assert_eq!(s.text(), "Three four! Five six? Seven eight");
+    let mut s = shipped(text);
+    s.set_cursor(22);
+    s.feed("d(");
+    assert_eq!(s.text(), "One two. Three four! ive six? Seven eight");
+
+    // Visual extension.
+    let mut s = shipped(text);
+    s.feed("v)");
+    assert_eq!(s.visual_selections(), vec![0..10]);
 }
 
 #[test]

@@ -532,6 +532,9 @@ pub struct VimState {
     pending_mark: Option<PendingMark>,
     pending_set_mark: bool,
     pending_g: bool,
+    /// `[`/`]` seen, awaiting the second bracket-motion
+    /// character (`[[`, `[]`, `[{`, `]]`, `][`, `]}`, #523).
+    pending_bracket: Option<char>,
     pending_textobj: Option<(bool, Option<OpCtx>, Option<usize>)>,
     pending_gs_surround: bool,
     pending_visual_surround: bool,
@@ -728,6 +731,7 @@ impl VimState {
             pending_mark: None,
             pending_set_mark: false,
             pending_g: false,
+            pending_bracket: None,
             pending_textobj: None,
             pending_gs_surround: false,
             pending_visual_surround: false,
@@ -1616,6 +1620,7 @@ impl VimState {
             || self.pending_z
             || self.pending_gs
             || self.pending_g
+            || self.pending_bracket.is_some()
             || self.pending_register_name
             || self.pending_macro.is_some()
             || self.pending_find.is_some()
@@ -2013,12 +2018,12 @@ impl VimState {
             // `z{char}`: `zt`/`zz`/`zb` scroll the viewport
             // (#528); anything else (zv opens a fold — the fold
             // model is the shell's) is consumed without moving.
-            self.pending_z = false;
             if let Key::Char(c) = key {
                 if matches!(c, 't' | 'z' | 'b') {
                     self.do_z_scroll(c);
                 }
             }
+            self.pending_z = false;
             return;
         }
         if self.pending_gs {
@@ -2438,6 +2443,9 @@ impl VimState {
         if let Some((reg, deleted_text)) = &out.deleted {
             self.store_deleted_lines(*reg, deleted_text);
         }
+        if let Some((reg, yanked_text)) = &out.yanked {
+            self.store_yanked_lines(*reg, yanked_text);
+        }
         if let Some(body) = &out.last_substitute {
             self.last_substitute = Some(body.clone());
         }
@@ -2485,6 +2493,24 @@ impl VimState {
                     .store(other, content.clone(), Action::Delete, true);
                 self.registers
                     .store(RegisterName::Unnamed, content, Action::Delete, true);
+            }
+        }
+    }
+
+    /// Stores `:y`-yanked lines with yank routing (the `0`
+    /// register fills; the numbered delete shift does not run).
+    fn store_yanked_lines(&mut self, reg: RegisterName, text: &str) {
+        let content = RegisterContent::linewise(text.to_string());
+        match reg {
+            RegisterName::BlackHole => {}
+            RegisterName::Unnamed => {
+                self.registers.store(reg, content, Action::Yank, false);
+            }
+            other => {
+                self.registers
+                    .store(other, content.clone(), Action::Yank, true);
+                self.registers
+                    .store(RegisterName::Unnamed, content, Action::Yank, true);
             }
         }
     }
@@ -3832,6 +3858,11 @@ impl VimState {
             }
             return;
         }
+        // Pending bracket motion second character (`[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
+            return;
+        }
         // Pending find target char.
         if let Some(find) = self.pending_find.take() {
             match key {
@@ -4135,6 +4166,9 @@ impl VimState {
             'z' => {
                 self.pending_z = true;
             }
+            '[' | ']' => {
+                self.pending_bracket = Some(c);
+            }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
                     let motion_count = self.count.take();
@@ -4146,7 +4180,6 @@ impl VimState {
             }
         }
     }
-
     /// `zt`/`zz`/`zb` (#528): put the cursor line at the top /
     /// middle / bottom of the viewport. A count offsets from the
     /// named edge (`2zt` puts the cursor second from the top).
@@ -4162,17 +4195,35 @@ impl VimState {
         self.set_viewport_top(top);
     }
 
+    /// Completes a two-character bracket motion (`[[`, `[]`,
+    /// `[{`, `]]`, `][`, `]}`) from the pending `[`/`]` char and
+    /// the arriving key (#523). Counts already typed ride along
+    /// via `parse_motion`'s count prefix; a pending operator is
+    /// still in place for `complete_motion` to consume.
+    fn complete_bracket_motion(&mut self, open: char, key: Key) {
+        let Key::Char(c2) = key else {
+            self.cancel_pending();
+            return;
+        };
+        match parse_motion(&format!("{}{}{}", self.count_prefix(), open, c2)) {
+            Some(spec) => self.complete_motion(spec),
+            None => self.cancel_pending(),
+        }
+    }
+
     fn dispatch_g_normal(&mut self, key: Key) {
         self.pending_g = false;
         let Key::Char(c) = key else {
             self.cancel_pending();
             return;
         };
-        // Operator `g~`/`gu`/`gU` when no operator is pending.
-        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U') {
+        // Operator `g~`/`gu`/`gU`/`gq` when no operator is pending
+        // (`gq` formats via `lsp.format`, #529).
+        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U' | 'q') {
             let op = match c {
                 '~' => Operator::ToggleCase,
                 'u' => Operator::Lowercase,
+                'q' => Operator::Format,
                 _ => Operator::Uppercase,
             };
             self.begin_operator(op);
@@ -4279,7 +4330,7 @@ impl VimState {
                 }
             }
             'J' => self.do_join(true),
-            'U' | 'u' | '~' => {
+            'U' | 'u' | '~' | 'q' => {
                 // Reached only with an operator pending (handled
                 // above otherwise): `dgu`-style is not a Vim form;
                 // cancel.
@@ -4311,6 +4362,11 @@ impl VimState {
             }
             return;
         }
+        // Pending bracket motion second character (`d[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
+            return;
+        }
         match key {
             Key::Esc | Key::Ctrl('c') => {
                 self.cancel_pending();
@@ -4320,6 +4376,9 @@ impl VimState {
             }
             Key::Char('g') => {
                 self.pending_g = true;
+            }
+            Key::Char(c @ ('[' | ']')) => {
+                self.pending_bracket = Some(c);
             }
             Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T') => {
                 let kind = match key {
@@ -4553,6 +4612,11 @@ impl VimState {
             }
             return;
         }
+        // Pending bracket motion second character (`v[[` etc., #523).
+        if let Some(open) = self.pending_bracket.take() {
+            self.complete_bracket_motion(open, key);
+            return;
+        }
         if self.pending_g {
             self.pending_g = false;
             if let Key::Char(c) = key {
@@ -4592,6 +4656,12 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
+                    'q' => {
+                        // Visual `gq`: format the selection (#529).
+                        self.exit_visual();
+                        self.count = None;
+                        self.effects.push(VimEffect::Command("lsp.format".into()));
+                    }
                     'c' if self.options.commentary => {
                         self.do_visual_commentary();
                     }
@@ -4785,6 +4855,9 @@ impl VimState {
                 // In visual, Vim's n keeps the selection extending to
                 // the next match. Approximate: move head to next match.
                 self.do_search_repeat(c == 'N');
+            }
+            '[' | ']' => {
+                self.pending_bracket = Some(c);
             }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
@@ -5228,10 +5301,18 @@ impl VimState {
                 raw_spec.motion,
                 Motion::FirstLine
                     | Motion::LastLine
-                    | Motion::Percent
                     | Motion::ScreenTop
                     | Motion::ScreenMiddle
                     | Motion::ScreenBottom
+                    | Motion::Percent
+                    | Motion::SentenceForward
+                    | Motion::SentenceBackward
+                    | Motion::SectionOpenBackward
+                    | Motion::SectionOpenForward
+                    | Motion::SectionCloseForward
+                    | Motion::SectionCloseBackward
+                    | Motion::UnmatchedBraceBackward
+                    | Motion::UnmatchedBraceForward
                     | Motion::MarkToLine(_)
                     | Motion::MarkToExact(_)
             ) {
@@ -5561,6 +5642,11 @@ impl VimState {
             self.bump_text_version();
         }
         self.cursor = out.cursor;
+        if op == Operator::Format {
+            // `gq`: IDEA reformats the operated range (#529); the
+            // engine's text is untouched, the shell formats.
+            self.effects.push(VimEffect::Command("lsp.format".into()));
+        }
         if op.modifies_text() && changed {
             self.modified = true;
         }
@@ -6842,6 +6928,7 @@ impl VimState {
         self.pending_mark = None;
         self.pending_set_mark = false;
         self.pending_g = false;
+        self.pending_bracket = None;
         self.pending_textobj = None;
         self.pending_gs_surround = false;
         self.pending_sneak = None;
@@ -6862,6 +6949,7 @@ impl VimState {
         self.pending_set_mark = false;
         self.pending_textobj = None;
         self.pending_g = false;
+        self.pending_bracket = None;
         self.pending_visual_surround = false;
         self.pending_gs_visual = false;
         self.pending_gs = false;
@@ -7156,6 +7244,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Uppercase, 'U')
             | (Operator::Lowercase, 'u')
             | (Operator::ToggleCase, '~')
+            | (Operator::Format, 'q')
     )
 }
 
@@ -7262,10 +7351,18 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::RepeatFindReverse => ",".into(),
         Motion::Percent => "%".into(),
         Motion::ParagraphForward => "}".into(),
-        Motion::ParagraphBackward => "{".into(),
         Motion::ScreenTop => "H".into(),
         Motion::ScreenMiddle => "M".into(),
         Motion::ScreenBottom => "L".into(),
+        Motion::ParagraphBackward => "{".into(),
+        Motion::SentenceForward => ")".into(),
+        Motion::SentenceBackward => "(".into(),
+        Motion::SectionOpenBackward => "[[".into(),
+        Motion::SectionOpenForward => "]]".into(),
+        Motion::SectionCloseForward => "][".into(),
+        Motion::SectionCloseBackward => "[]".into(),
+        Motion::UnmatchedBraceBackward => "[{".into(),
+        Motion::UnmatchedBraceForward => "]}".into(),
         Motion::MarkToLine(c) => format!("'{}", notation_char(c)),
         Motion::MarkToExact(c) => format!("`{}", notation_char(c)),
     }
@@ -7283,6 +7380,7 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::AnyQuote => 'q',
         crate::operator::TextObjectKind::AnyBracket => 'b',
         crate::operator::TextObjectKind::Argument => 'a',
+        crate::operator::TextObjectKind::Tag => 't',
     };
     format!("{inner}{c}")
 }
@@ -7304,6 +7402,7 @@ impl OpKeys for Operator {
             Operator::ToggleCase => "g~",
             Operator::Lowercase => "gu",
             Operator::Uppercase => "gU",
+            Operator::Format => "gq",
         }
     }
 
