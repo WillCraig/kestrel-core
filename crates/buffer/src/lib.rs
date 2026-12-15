@@ -85,4 +85,32 @@ mod tests {
         assert_eq!(b.version(), 2);
         assert!(!b.is_empty());
     }
+
+    #[test]
+    fn line_breaks_follow_ropey_unicode_lines_semantics() {
+        // Characterizes the line indexing `Buffer` exposes today (ropey's
+        // default `unicode_lines` + `cr_lines`): LF, CRLF (one break), CR,
+        // VT, FF, NEL, LS and PS all end a line, and a trailing break still
+        // starts a final empty line. Pinned by the `rope_edits` fuzz target
+        // (issue #31), whose model must agree with these semantics exactly;
+        // the minimized fuzz input is fuzz/corpus/rope_edits/seed-007.
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[""]),
+            ("a\n", &["a\n", ""]),
+            ("a\r\nb", &["a\r\n", "b"]),
+            ("a\rb", &["a\r", "b"]),
+            ("a\u{b}b", &["a\u{b}", "b"]),
+            ("a\u{c}b", &["a\u{c}", "b"]),
+            ("a\u{85}b", &["a\u{85}", "b"]),
+            ("a\u{2028}b", &["a\u{2028}", "b"]),
+            ("a\u{2029}b", &["a\u{2029}", "b"]),
+        ];
+        for (text, expected_lines) in cases {
+            let buffer = Buffer::from_text(text);
+            assert_eq!(buffer.line_count(), expected_lines.len(), "{text:?}");
+            for (idx, expected) in expected_lines.iter().enumerate() {
+                assert_eq!(buffer.line(idx), *expected, "{text:?} line {idx}");
+            }
+        }
+    }
 }

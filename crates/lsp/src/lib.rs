@@ -50,12 +50,16 @@ pub fn decode_message(buf: &[u8]) -> Result<Option<(String, usize)>, FrameError>
     }
     let len = len.ok_or(FrameError::MissingContentLength)?;
     let start = header_end + 4;
-    if buf.len() < start + len {
+    // A length that overflows `usize` when added to `start` can never be
+    // satisfied by a real buffer. Report it as malformed instead of letting
+    // the end offset wrap back into bounds (found by the `lsp_decode`
+    // fuzz target; see fuzz/corpus/lsp_decode/seed-004).
+    let end = start.checked_add(len).ok_or(FrameError::InvalidHeader)?;
+    if buf.len() < end {
         return Ok(None);
     }
-    let body =
-        String::from_utf8(buf[start..start + len].to_vec()).map_err(|_| FrameError::InvalidUtf8)?;
-    Ok(Some((body, start + len)))
+    let body = String::from_utf8(buf[start..end].to_vec()).map_err(|_| FrameError::InvalidUtf8)?;
+    Ok(Some((body, end)))
 }
 
 #[cfg(test)]
@@ -73,6 +77,26 @@ mod tests {
         assert_eq!(
             decode_message(b"Foo: 1\r\n\r\n{}"),
             Err(FrameError::MissingContentLength)
+        );
+    }
+
+    #[test]
+    fn huge_content_length_does_not_overflow() {
+        // Regression test for the crash found by the `lsp_decode` fuzz
+        // target (issue #31): a Content-Length of `usize::MAX` used to
+        // overflow `start + len` and panic on untrusted server output.
+        // The same input is kept as fuzz/corpus/lsp_decode/seed-004.
+        let input = format!("Content-Length: {}\r\n\r\n{{}}", usize::MAX);
+        assert_eq!(
+            decode_message(input.as_bytes()),
+            Err(FrameError::InvalidHeader)
+        );
+
+        // A large length that still fits after adding the header offset is
+        // simply an incomplete frame, not an error.
+        assert_eq!(
+            decode_message(b"Content-Length: 1000000\r\n\r\n{}"),
+            Ok(None)
         );
     }
 }
