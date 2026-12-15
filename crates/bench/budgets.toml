@@ -585,3 +585,7 @@ frame_path = true
 name = "vim/feed_macro_play"
 max_ns_per_iter = 50000
 frame_path = true
+
+[[bench]]
+name = "remote/stream_output_1mib"
+max_ns_per_iter = 6000000
