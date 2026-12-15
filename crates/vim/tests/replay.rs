@@ -55,6 +55,103 @@ fn counts_multiply_everywhere() {
 }
 
 #[test]
+fn plus_minus_underscore_line_motions() {
+    // Regression (#724, Vim 9.1 oracle): `+`/`-` move `count` lines
+    // to the first non-blank, `_` moves count-1 lines (current line
+    // by default); all three are linewise for operators.
+    let text = "aa\n  bb\ncc\ndd\n";
+
+    let mut s = st(text);
+    s.feed("+");
+    assert_eq!(s.cursor(), 5, "+ lands on first non-blank of next line");
+    let mut s = st(text);
+    s.feed("2+");
+    assert_eq!(s.cursor(), 8);
+
+    let mut s = st(text);
+    s.feed("j-");
+    assert_eq!(s.cursor(), 0, "- lands on first non-blank above");
+    let mut s = st(text);
+    s.feed("2j2-");
+    assert_eq!(s.cursor(), 0);
+
+    let mut s = st("  aa\nbb\ncc\n");
+    s.feed("_");
+    assert_eq!(s.cursor(), 2, "_ defaults to the current line");
+    let mut s = st(text);
+    s.feed("2_");
+    assert_eq!(s.cursor(), 5);
+
+    // Operators are linewise.
+    let mut s = st(text);
+    s.feed("d+");
+    assert_eq!(s.text(), "cc\ndd\n");
+    let mut s = st(text);
+    s.feed("jd-");
+    assert_eq!(s.text(), "cc\ndd\n");
+    let mut s = st(text);
+    s.feed("d_");
+    assert_eq!(s.text(), "  bb\ncc\ndd\n");
+    assert_eq!(s.cursor(), 2, "cursor parks at first non-blank");
+    let mut s = st(text);
+    s.feed("d2_");
+    assert_eq!(s.text(), "cc\ndd\n");
+
+    // Dot-repeat reconstructs the motion (`+`/`-`/`_` bodies).
+    let mut s = st("aa\nbb\ncc\ndd\nee\n");
+    s.feed("d+.");
+    assert_eq!(s.text(), "ee\n");
+
+    // Visual extends the selection to the target.
+    let mut s = st(text);
+    s.feed("v+");
+    assert_eq!(s.visual_selections(), vec![0..6]);
+
+    // Boundary failures are quiet no-ops, like j/k.
+    let mut s = st("aa\nbb");
+    s.feed("G+");
+    assert_eq!(s.cursor(), 3, "+ on the last line does not move");
+    let mut s = st(text);
+    s.feed("-");
+    assert_eq!(s.cursor(), 0, "- on the first line does not move");
+
+    // `<CR>` is `+` in Normal, Visual and operator-pending modes
+    // (and a literal CR byte-fed as '\r' stands for it too).
+    let mut s = st(text);
+    s.feed("<CR>");
+    assert_eq!(s.cursor(), 5, "<CR> lands like +");
+    let mut s = st(text);
+    s.feed("\r");
+    assert_eq!(s.cursor(), 5, "literal CR lands like +");
+    let mut s = st(text);
+    s.feed("2<CR>");
+    assert_eq!(s.cursor(), 8);
+    let mut s = st(text);
+    s.feed("d<CR>");
+    assert_eq!(s.text(), "cc\ndd\n", "d<CR> is linewise like d+");
+    let mut s = st(text);
+    s.feed("v<CR>");
+    assert_eq!(s.visual_selections(), vec![0..6]);
+
+    // Empty and blank-only lines: `+`/`_` land on the last blank
+    // (Vim falls back to the last character), empty lines at col 0.
+    let mut s = st("aa\n\ncc\n");
+    s.feed("+");
+    assert_eq!(s.cursor(), 3);
+    let mut s = st("aa\n   \ncc\n");
+    s.feed("+");
+    assert_eq!(s.cursor(), 5);
+    let mut s = st("aa\n   \ncc\n");
+    s.feed("j_");
+    assert_eq!(s.cursor(), 5);
+
+    // Operator counts multiply into the linewise motion.
+    let mut s = st("aa\nbb\ncc\ndd\nee\n");
+    s.feed("2d+");
+    assert_eq!(s.text(), "dd\nee\n");
+}
+
+#[test]
 fn dot_repeat_and_count_replacement() {
     let mut s = st("hello world\nfoo bar baz");
     s.feed("ciwbye<Esc>j.");

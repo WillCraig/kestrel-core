@@ -4764,6 +4764,15 @@ impl VimState {
             Key::Ctrl('b') => self.do_page_full(false),
             Key::Ctrl('e') => self.do_scroll_viewport(true),
             Key::Ctrl('y') => self.do_scroll_viewport(false),
+            Key::Enter => {
+                // `<CR>` is `+` (Vim `motion.txt`): first non-blank
+                // of the next line, linewise for operators (#724).
+                let spec = MotionSpec {
+                    motion: Motion::NextLineFirstNonBlank,
+                    count: self.count.take().and_then(NonZeroUsize::new),
+                };
+                self.complete_motion(spec);
+            }
             Key::Char(c) => self.dispatch_normal_char(c),
             Key::Alt(c) => self.do_move_line_key(c),
             _ => {}
@@ -4934,6 +4943,14 @@ impl VimState {
             }
             '[' | ']' => {
                 self.pending_bracket = Some(c);
+            }
+            '\r' => {
+                // Literal CR stands for `<CR>`/`+` (see dispatch_normal).
+                let spec = MotionSpec {
+                    motion: Motion::NextLineFirstNonBlank,
+                    count: self.count.take().and_then(NonZeroUsize::new),
+                };
+                self.complete_motion(spec);
             }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
@@ -5323,6 +5340,15 @@ impl VimState {
             Key::Esc | Key::Ctrl('c') => {
                 self.cancel_pending();
             }
+            Key::Enter | Key::Char('\r') => {
+                // `<CR>`/`+` with an operator pending: linewise
+                // first-nonblank of the next line (#724).
+                let spec = MotionSpec {
+                    motion: Motion::NextLineFirstNonBlank,
+                    count: self.count.take().and_then(NonZeroUsize::new),
+                };
+                self.complete_motion(spec);
+            }
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
             }
@@ -5708,6 +5734,15 @@ impl VimState {
             Key::Ctrl('i') | Key::Tab => self.do_jump_list(1),
             Key::Ctrl('e') => self.do_scroll_viewport(true),
             Key::Ctrl('y') => self.do_scroll_viewport(false),
+            Key::Enter => {
+                // `<CR>`/`+`: extend the selection to the first
+                // non-blank of the next line (#724).
+                let spec = MotionSpec {
+                    motion: Motion::NextLineFirstNonBlank,
+                    count: self.count.take().and_then(NonZeroUsize::new),
+                };
+                self.complete_motion(spec);
+            }
             Key::Alt(c) => self.do_move_line_key(c),
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
@@ -5860,6 +5895,14 @@ impl VimState {
             }
             '[' | ']' => {
                 self.pending_bracket = Some(c);
+            }
+            '\r' => {
+                // Literal CR stands for `<CR>`/`+` (see dispatch_visual).
+                let spec = MotionSpec {
+                    motion: Motion::NextLineFirstNonBlank,
+                    count: self.count.take().and_then(NonZeroUsize::new),
+                };
+                self.complete_motion(spec);
             }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
@@ -9229,6 +9272,9 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::WordEndBackwardBig => "gE".into(),
         Motion::LineStart => "0".into(),
         Motion::FirstNonBlank => "^".into(),
+        Motion::NextLineFirstNonBlank => "+".into(),
+        Motion::PrevLineFirstNonBlank => "-".into(),
+        Motion::DownLinesFirstNonBlank => "_".into(),
         Motion::Column => "|".into(),
         Motion::LineEnd => "$".into(),
         Motion::LastNonBlank => "g_".into(),

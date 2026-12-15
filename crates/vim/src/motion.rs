@@ -78,6 +78,15 @@ pub enum Motion {
     /// `|` — to column {count} (1-based, default 1), inclusive.
     /// The count is a target column, not a repetition.
     Column,
+    /// `+` — to the first non-blank of the next line (`count`
+    /// lines down), linewise for operators (#724).
+    NextLineFirstNonBlank,
+    /// `-` — to the first non-blank of the previous line (`count`
+    /// lines up), linewise for operators (#724).
+    PrevLineFirstNonBlank,
+    /// `_` — to the first non-blank `count - 1` lines down (the
+    /// current line by default), linewise for operators (#724).
+    DownLinesFirstNonBlank,
     /// `$` — to the last character of the line (count lines down).
     LineEnd,
     /// `g_` — to the last non-blank character of the line
@@ -203,6 +212,9 @@ impl MotionSpec {
             | Motion::MarkToExact(_) => MotionEffect::Exclusive,
             Motion::Down
             | Motion::Up
+            | Motion::NextLineFirstNonBlank
+            | Motion::PrevLineFirstNonBlank
+            | Motion::DownLinesFirstNonBlank
             | Motion::FirstLine
             | Motion::LastLine
             | Motion::MarkToLine(_) => MotionEffect::Linewise,
@@ -417,6 +429,9 @@ fn parse_body(rest: &str) -> Option<Motion> {
         "gE" => Some(Motion::WordEndBackwardBig),
         "0" => Some(Motion::LineStart),
         "^" => Some(Motion::FirstNonBlank),
+        "+" => Some(Motion::NextLineFirstNonBlank),
+        "-" => Some(Motion::PrevLineFirstNonBlank),
+        "_" => Some(Motion::DownLinesFirstNonBlank),
         "|" => Some(Motion::Column),
         "$" => Some(Motion::LineEnd),
         "g_" => Some(Motion::LastNonBlank),
@@ -1531,6 +1546,28 @@ impl<'a> Engine<'a> {
             }
             Motion::LineStart => Some(line_start),
             Motion::FirstNonBlank => Some(self.first_nonblank_of_line(line_start)),
+            Motion::NextLineFirstNonBlank => {
+                let target_start = self.move_down(line_start, count);
+                if target_start == line_start {
+                    return None;
+                }
+                Some(self.first_nonblank_of_line(target_start))
+            }
+            Motion::PrevLineFirstNonBlank => {
+                let target_start = self.move_up(line_start, count);
+                if target_start == line_start {
+                    return None;
+                }
+                Some(self.first_nonblank_of_line(target_start))
+            }
+            Motion::DownLinesFirstNonBlank => {
+                // `count - 1` lines down (absent count = current
+                // line), clamped at the last line; never fails —
+                // on a single-line buffer it still lands on the
+                // first non-blank (#724).
+                let target_start = self.move_down(line_start, count - 1);
+                Some(self.first_nonblank_of_line(target_start))
+            }
             Motion::Column => {
                 let col0 = spec.count.map_or(0, |n| n.get() - 1);
                 Some(self.byte_at_col(line_start, col0))
