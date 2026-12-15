@@ -156,7 +156,9 @@ synchronous callers.
 dead battery from losing unsaved edits: one atomic file per buffer under a
 recovery directory (`<id>.kestrel-recovery`, written via `Fs::write_atomic`),
 holding a JSON header line (version, key, target path, saved-at time, payload
-length + FNV-1a hash, caller fingerprint of the target file) followed by the
+length + FNV-1a hash, caller fingerprint of the target file, and a digest over
+all header fields — format 2, issue #646; format 1 entries lacking the digest
+still restore when the id/key binding holds) followed by the
 raw payload bytes — typically `Buffer::to_bytes()` output, so a restore is a
 plain `Buffer::load`. Ids derive from the caller's key (`id_for_key`), so
 re-saving a buffer overwrites its entry in place. `list()` reports each
@@ -507,7 +509,10 @@ advertised.
   Task-problem coordinates (1-based line, 1-based char column — the units `Problem.col`
   carries, #512) cross via `kestrel_editor_offset_utf16_for_line_col` /
   `kestrel_editor_set_selection_line_col` (clamped like the buffer index; `col <= 1` is the
-  line start), so jump-to-error needs no whole-text fetch or shell-side column math.
+  line start), so jump-to-error needs no whole-text fetch or shell-side column math. The
+  reverse direction (#663) is `kestrel_editor_line_col_for_offset_utf16` — same units, so the
+  pair round-trips — which covers the status-bar Ln/Col readout and the caret line
+  `kestrel_tasks_run_plan_json` takes, again with no whole-text fetch.
   `kestrel_frame(editor, first_row, row_count, width_points, out)` returns the KDL1 blob above as
   a core-owned byte string via the editor's reused encode buffer (one copy out). The event queue
   is polled with `kestrel_editor_next_event` (`NoEvent` = drained): buffer-changed events are
@@ -524,7 +529,10 @@ advertised.
   `Output` chunks and the exit notification as `TaskOutput` events. From the
   shell, runner problems reach the queue via `kestrel_editor_push_problems_json`
   (issue #514; column measurement uses this editor's buffer when the resolved
-  path matches its Vim filename, else the char-column fallback).
+  path matches its filename, else the char-column fallback). The filename is
+  editor-owned (`kestrel_editor_set_filename`, issue #662 — the Vim export
+  shares the same store): settable with Vim off, applied to the bridge when
+  Vim is enabled, and survives Vim toggles, so open order never matters.
   File bytes cross length-prefixed (issue #342): `kestrel_editor_open_bytes` loads through
   `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
