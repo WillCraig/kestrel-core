@@ -227,6 +227,18 @@ impl VimBridge {
         }
     }
 
+    /// Syncs the editor's display configuration (soft wrap, gutter
+    /// presence, absolute/relative line numbers) from the Vim
+    /// options (`wrap`, `number`, `relativenumber` — issue #519).
+    /// Called on every apply and after ideavimrc loads, so
+    /// `<leader>uw` / `<leader>ul` / `<leader>uL` and `:set` toggles
+    /// change what the next frame renders, not just the options
+    /// record. The toggle *command effects* still go to the shell
+    /// as before.
+    pub fn sync_display_options(&self, editor: &mut Editor) {
+        sync_display_options(editor, self.vim.options());
+    }
+
     /// Applies the Vim state's current text + selections to `editor`
     /// as at most one undo transaction. Returns whether the buffer
     /// text changed.
@@ -255,6 +267,9 @@ impl VimBridge {
     /// mismatch falls back to the diffing
     /// [`apply_vim_to_editor`].
     fn apply_to_editor(&mut self, editor: &mut Editor) -> bool {
+        // Display options first: an options-only feed (`<leader>uw`)
+        // takes the fast path below without touching the text.
+        self.sync_display_options(editor);
         if editor.buffer().version() == self.synced_version
             && self.vim.text_version() == self.synced_text_version
         {
@@ -302,6 +317,17 @@ impl VimBridge {
     }
 }
 
+/// Copies the Vim display options onto `editor` (see
+/// [`VimBridge::sync_display_options`]): the gutter is present when
+/// `number` or `relativenumber` is set (Vim shows the number column
+/// for either), and its numbering mode follows the two toggles.
+fn sync_display_options(editor: &mut Editor, options: &crate::options::VimOptions) {
+    editor.set_wrap_enabled(options.wrap);
+    editor.set_show_gutter(options.number || options.relativenumber);
+    editor.set_absolute_line_numbers(options.number);
+    editor.set_relative_line_numbers(options.relativenumber);
+}
+
 /// Applies `vim`'s text + selections to `editor` as at most one undo
 /// transaction (see [`VimBridge::sync_to_editor`]). Returns whether
 /// the buffer text changed. Stateless counterpart of the bridge for
@@ -309,6 +335,7 @@ impl VimBridge {
 /// it always materializes the editor text to diff (the bridge's
 /// version-tracked fast path is issue #410).
 pub fn apply_vim_to_editor(editor: &mut Editor, vim: &VimState) -> bool {
+    sync_display_options(editor, vim.options());
     // Adopt an external cursor move before diffing, so a pure-motion
     // feed starts from where the shell left the caret. Text changes
     // made outside a bridge cannot be adopted here (they would need

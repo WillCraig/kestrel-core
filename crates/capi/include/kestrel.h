@@ -1061,6 +1061,54 @@ enum KestrelStatus kestrel_editor_set_vim_enabled(struct KestrelEditor *ed, int3
 int32_t kestrel_editor_vim_enabled(const struct KestrelEditor *ed);
 
 /**
+ * Enables (`enabled != 0`) or disables soft wrapping on the editor
+ * (issue #519). Enabling takes effect on the next
+ * [`kestrel_frame`] (the wrap map builds at that viewport's width);
+ * disabling drops it immediately. The Vim path needs no shell
+ * call: `<leader>uw` / `:set wrap` sync through the bridge.
+ * Reports [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_wrap_enabled(struct KestrelEditor *ed, int32_t enabled);
+
+/**
+ * Shows (`enabled != 0`) or hides the line-number gutter on the
+ * editor (issue #519); takes effect on the next frame (the text
+ * origin shifts by the gutter width). Reports
+ * [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_show_gutter(struct KestrelEditor *ed, int32_t enabled);
+
+/**
+ * Sets absolute gutter numbers (Vim `number`, issue #519): with
+ * relative numbers on, the cursor line shows its absolute number
+ * when this is set and `0` when it is clear. Reports
+ * [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_absolute_line_numbers(struct KestrelEditor *ed,
+                                                            int32_t enabled);
+
+/**
+ * Sets relative gutter numbers (Vim `relativenumber`, issue
+ * #519): lines other than the cursor line show their distance
+ * from it. Takes effect on the next frame. Reports
+ * [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_relative_line_numbers(struct KestrelEditor *ed,
+                                                            int32_t enabled);
+
+/**
  * Feeds one Vim notation sequence (`"dw"`, `"ciwbye<Esc>"`, `"."`)
  * through the bridge onto the editor (issue #205): the resulting
  * text change is applied as one undo transaction per feed
