@@ -4573,14 +4573,16 @@ impl VimState {
         self.clamp_cursor();
     }
 
-    /// Resolves a text object under the `mini-ai` option (#351):
-    /// with the option off, `iq`/`aq` do not exist and `ib`/`ab`
-    /// fall back to the classic paren-only objects. Dot-repeat
-    /// bodies keep the as-typed spec, so replay re-applies the
-    /// gate under whatever the option then is.
+    /// Resolves a text object under the `mini-ai`/`argtextobj`
+    /// options (#351, #462): with `mini-ai` off, `iq`/`aq` do not
+    /// exist and `ib`/`ab` fall back to the classic paren-only
+    /// objects; with `argtextobj` off, `ia`/`aa` do not exist.
+    /// Dot-repeat bodies keep the as-typed spec, so replay
+    /// re-applies the gate under whatever the options then are.
     fn text_object_range(&self, spec: TextObjectSpec, count: usize) -> Option<OpRange> {
         let spec = match spec.kind {
             TextObjectKind::AnyQuote if !self.options.mini_ai => return None,
+            TextObjectKind::Argument if !self.options.argtextobj => return None,
             TextObjectKind::AnyBracket if !self.options.mini_ai => TextObjectSpec {
                 kind: TextObjectKind::Bracket('('),
                 outer: spec.outer,

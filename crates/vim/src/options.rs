@@ -62,9 +62,9 @@ pub struct VimOptions {
     /// gates dispatch, off by default (#351). Off: `iq`/`aq` do not
     /// exist and `ib`/`ab` are the classic paren-only objects.
     pub mini_ai: bool,
-    /// `argtextobj` — argument text object (`ia`/`aa`). Recorded
-    /// only: `ia`/`aa` are core engine text objects since #182 and
-    /// stay available regardless of this option.
+    /// `argtextobj` — argument text object (`ia`/`aa`); gates
+    /// dispatch, off by default (#462). Off: `ia`/`aa` do not
+    /// exist, like the other bundled IdeaVim plugins.
     pub argtextobj: bool,
     /// `NERDTree` — accepted; the file explorer is Kestrel's own.
     pub nerdtree: bool,
