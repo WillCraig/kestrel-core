@@ -12,6 +12,7 @@
 //! depth) build on the same parse trees and source text.
 
 pub mod brackets;
+pub mod edit_config;
 pub mod fold;
 pub mod highlight;
 pub mod incremental;
@@ -20,6 +21,7 @@ pub mod languages;
 pub mod parser;
 
 pub use brackets::{BracketIndex, BracketKind, BracketPair};
+pub use edit_config::{edit_config_for_language, edit_config_for_path, LanguageEditConfig};
 pub use fold::{FoldRange, Folder};
 pub use highlight::{HighlightSpan, Highlighter, Scope};
 pub use incremental::{

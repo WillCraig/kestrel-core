@@ -795,7 +795,7 @@ commits. Empty results are refused (`NothingToCommit`) unless `allow_empty`. Git
 and GPG signing are **not** run/supported on iOS (no subprocesses in the sandbox);
 `head_commit`/`commit_info` read commits back through gix for the UI.
 
-### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
+### Vim engine contract (`kestrel-vim`, issues #22/#51/#52/#98)
 
 The Vim mode is layered pure functions over `&str` + char offsets, with
 one key-sequence replay engine on top:
@@ -863,3 +863,14 @@ one key-sequence replay engine on top:
   parses but has no engine; wrapped-display `gj`/`gk` uses naive
   char-column segments (the shell supplies the viewport width via
   `set_wrap_width`).
+- Plugin behaviours (#98, on the same `VimState` engine):
+  `surround` — `ys{motion}{char}`/`ds{char}`/`cs{old}{new}`/visual
+  `S{char}` plus `gsa`/`gsd`/`gsr` aliases (opening-bracket targets
+  pad with spaces; cursor tracks its character); `commentary` —
+  `gcc`/`gc{motion}`/visual `gc` line toggling over the buffer's
+  `commentstring` (`VimState::set_commentstring`, default `// %s`);
+  mini.ai text objects `iq`/`aq` (any quote) and `ib`/`ab` (any
+  bracket — replaces the classic `ib`=parens alias); argtextobj
+  `ia`/`aa` (quote-aware argument splitting, `aa` takes the
+  following separator, or the preceding blanks on the last
+  argument). All four replay live against `tests/vim-corpus`.

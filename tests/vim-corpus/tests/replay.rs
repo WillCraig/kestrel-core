@@ -12,12 +12,12 @@
 //! - full-engine replay for `needs: "51"` cases against
 //!   `kestrel-vim::state::VimState` (`operators_51_live`: buffer,
 //!   cursor, mode, selection anchor and register contents),
-//! - full-engine replay for each flipped #98 plugin category
-//!   (`mini_ai_live` today; surround/commentary/argtextobj follow).
+//! - full-engine replay for the #98 plugin categories
+//!   (`mini_ai_live`, `argtextobj_live`, `commentary_live`,
+//!   `surround_live`).
 //!
 //! The rest sits behind one `#[ignore = "needs #N"]` test per issue
-//! (#21 keymap layer, #52 visual/search/ex, #98
-//! surround/commentary/mini-ai/argtextobj). As each issue lands,
+//! (#21 keymap layer, #52 visual/search/ex). As each issue lands,
 //! delete its ignore and wire `replay_full` to the real
 //! `kestrel-vim` engine; see README.md.
 
@@ -89,7 +89,7 @@ fn corpus_well_formed() {
         );
         if let Some(issue) = &case.needs {
             assert!(
-                ["21", "22", "51", "52", "98"].contains(&issue.as_str()),
+                ["21", "22", "51", "52"].contains(&issue.as_str()),
                 "case {}: unknown needs issue {issue}",
                 case.id
             );
@@ -179,7 +179,7 @@ fn corpus_well_formed() {
         }
     }
 
-    for issue in ["21", "22", "51", "52", "98"] {
+    for issue in ["21", "22", "51", "52"] {
         assert!(
             needs_seen.contains(&Some(issue.to_string())),
             "corpus must contain needs #{issue} cases for its ignore group"
@@ -737,6 +737,15 @@ fn replay_plugin_category(category: &str) -> usize {
 }
 
 #[test]
+fn surround_live() {
+    let checked = replay_plugin_category("surround");
+    assert!(
+        checked >= 20,
+        "expected the surround cases to replay live, checked {checked}"
+    );
+}
+
+#[test]
 fn commentary_live() {
     let checked = replay_plugin_category("commentary");
     assert!(
@@ -773,10 +782,4 @@ fn visual_search_needs_52() {
 #[ignore = "needs #21"]
 fn config_needs_21() {
     replay_needs(21);
-}
-
-#[test]
-#[ignore = "needs #98"]
-fn plugins_needs_98() {
-    replay_needs(98);
 }

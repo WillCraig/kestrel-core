@@ -23,6 +23,8 @@
 
 //! * [`commentary`] — vim-commentary `gcc`/`gc{motion}`/visual `gc`
 //!   line toggling over a `commentstring` (#98).
+//! * [`surround`] — vim-surround `ys`/`ds`/`cs`/visual `S` edits and
+//!   pair finding (#98).
 
 pub mod commentary;
 pub mod config;
@@ -35,6 +37,7 @@ pub mod plugins;
 pub mod register;
 pub mod search;
 pub mod state;
+pub mod surround;
 pub mod text;
 pub mod visual;
 pub mod whichkey;
