@@ -459,7 +459,10 @@ advertised.
 - Editor surface (`crates/capi/src/editor.rs`, issue #57): `kestrel_editor_open`/`close` own an
   `Editor` on the shell's thread; `kestrel_editor_handle_command` takes a `KestrelCommand`
   discriminant as `i32` (unknown codes report `InvalidArgument`, never UB) plus the text argument
-  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. IME composition is
+  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. Language auto-indent for
+  `InsertNewline` is enabled with `kestrel_editor_set_indent_language` (stable language
+  codes 0–8, `-1` clears) or `..._set_indent_options` (tab unit vs language default;
+  issue #343) — without one of these, Enter only copies the current line's indent. IME composition is
   `kestrel_editor_set_marked_text` (UTF-16 location/length; an active composition is replaced
   wholesale, empty text clears it) + `kestrel_editor_commit_marked_text`; any explicit command,
   selection set, or close ends a composition with its text kept. Selections cross as single
@@ -478,6 +481,21 @@ advertised.
   when supplied), maps Error/Warning/Note → 1/2/3, and queues location-less
   problems at line/col 0; `push_response`/`push_run_summary` stream daemon
   `Output` chunks and the exit notification as `TaskOutput` events.
+  File bytes cross length-prefixed (issue #342): `kestrel_editor_open_bytes` loads through
+  `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
+  returns `Buffer::to_bytes` in the original encoding for save/save-as, and
+  `kestrel_editor_replace_bytes` reseeds an open editor after an external edit (selections
+  clamped, undo reset, `BufferChanged` iff the text changed).
+  Syntax highlighting crosses the same boundary (issue #329):
+  `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
+  display name for any builtin-registry grammar (Java first; JSON/Markdown/
+  Blood have no grammar and report `InvalidArgument` with prior highlights
+  untouched), parses + highlights in core against Kestrel Night on install
+  and after buffer-changing edits, and enables language-aware newline
+  indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
+  byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
+  chars in core; empty/reversed/stale spans dropped). Either install
+  replaces the other; `kestrel_frame` glyph runs then carry the colours.
 
 ## Remote protocol
 
