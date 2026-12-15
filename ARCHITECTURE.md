@@ -105,7 +105,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
 | `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
 | `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
-| `kestrel-theme` | Theme model and the default "Kestrel Night" (Dracula Colorful-inspired) | — |
+| `kestrel-theme` | Theme model (UI colors + scope→style JSON in `assets/themes/`) and built-ins: "Kestrel Night", its WCAG-AA high-contrast variant, and light "Kestrel Day" | serde |
 | `kestrel-render` | GPU-agnostic display list: rects, glyph runs, carets, quads | text, theme |
 | `kestrel-tasks` | Run/build task definitions and execution (local stub, remote real) | remote-proto |
 | `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | — |
@@ -114,6 +114,37 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
+
+### Settings contract (`kestrel-settings`)
+
+Settings files are JSONC (comments and trailing commas; `crates/settings/src/jsonc.rs`
+is a span-carrying parser, so every value and key knows its byte range and
+line/column). Layers merge coded defaults < user < project: objects deep-merge,
+scalars and arrays replace, and `null` in a higher layer clears that layer's
+value, revealing the layer below. `languages.<name>` (case-insensitive) carries
+per-language `tab_width`, `formatter` and `lsp` overrides. Each layer is validated
+when loaded — unknown keys, wrong types and out-of-range values error with the
+layer name, dotted key path and source span — and reload is atomic (a bad new
+file leaves the old settings in place, reporting the effective keys that changed).
+`Settings::json_schema()` emits the JSON Schema editors use to complete a
+settings file.
+
+### Text layout contract (`kestrel-text::layout`)
+
+- `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
+  CoreText implements it on iOS; `MonospaceShaper` is the test/bench fallback
+  (extended graphemes via `unicode-segmentation`, column widths via
+  `unicode-width`, tabs to stops). Sizes are sanitized, never panic.
+- `LayoutCache` is a bounded intrusive LRU (default 512 lines) keyed by
+  (content hash, font, size), returning shared `Arc<LaidOutLine>`s, with
+  hit/miss/eviction stats. Hash hits are verified against the stored text
+  and font, so collisions cost a reshape, never wrong glyphs.
+- Coordinates: columns are char indices (matching `kestrel-buffer`), x is
+  points from the line start. `x_for_column` snaps interior-cluster columns
+  to the cluster start; `column_for_x` splits a cluster at its midpoint
+  (ties downstream) and clamps out-of-range input. Lines are shaped without
+  their terminators. Bidi/RTL visual reordering is out of scope for the
+  monospace fallback; clusters are stored in increasing-x order.
 
 ## Threading model
 
@@ -144,6 +175,16 @@ nothing in core depends on UIKit, Metal or Swift.
 - No panics cross the boundary: every exported function catches unwinds and returns an error code.
 - Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
   with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
+- Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
+  packed little-endian layout the shell walks with zero parsing allocations. A 24-byte header
+  (`KDL1` magic, version `u16`, flags, primitive/damage/glyph counts, total length) is followed by
+  the damage rects (`x, y, w, h` as `f32` — empty means full redraw) for partial redraw, then the
+  primitives in paint order, each a 1-byte tag plus payload: rect (20 bytes), glyph run (origin,
+  colour, count, then per glyph `glyph_id u32` + `dx, dy f32` relative to the run origin — ids and
+  positions, never text), and caret (16 bytes). Colours pack `0xRRGGBBAA` in a little-endian `u32`.
+  Payloads are unaligned by design; readers use unaligned loads. A Rust decoder exists for tests
+  and rejects any non-canonical blob. Encoding a 60-line viewport frame budgets < 0.5 ms
+  (`crates/bench/budgets.toml`).
 - Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
   event queue once per frame — no Swift closures called from background Rust threads.
 
@@ -156,15 +197,35 @@ a host running **`kestrel-remote`** (macOS or Linux).
   socket for LAN use later. Auth via SSH keys stored in the iPad Keychain.
 - **Framing:** 4-byte big-endian length + JSON (`kestrel-remote-proto`). A binary encoding (e.g.
   postcard) can replace JSON behind the same framing once the schema settles.
-- **Handshake:** client sends `Ping`; daemon replies `Pong { protocol, version }`. Major-version mismatch
-  aborts with a clear message.
-- **Multiplexing:** every request carries an `id`; streamed responses (`Output`) reference it and end
-  with `Exit` or `Error`. Cancellation via `Cancel { id }`.
+- **Handshake:** client sends `Hello { protocol, version, capabilities }`; daemon replies
+  `Pong { protocol, version, capabilities }` with the negotiated major and the intersection of both
+  capability sets, or a terminal `Error { code: unsupported_protocol }`. Major-version mismatch aborts
+  with a clear message. Negotiation rules (major-only, no silent downgrade, additive fields within a
+  major, capabilities gate features) are documented on the `kestrel-remote-proto` crate.
+- **Multiplexing:** every message carries a request `id`; streamed responses (`Output`, `PtyOutput`,
+  `LspData`, watch/search events) reference the opening request's id and end with exactly one terminal
+  `Exit` or `Error` for that id. Cancellation via `Cancel { id, target }` (acked under its own id; the
+  target stream ends `Error { code: cancelled }`).
 - **Capabilities:** `Exec` (run/build/test), `Pty` (interactive terminal), `Lsp` (spawn and pipe a
-  language server; LSP JSON flows inside frames), `Fs` (read/write/list/watch for remote projects),
-  `Search` (ripgrep-style search executed on the host).
+  language server; LSP JSON flows inside frames), `Fs` (read/write/list/stat/watch for remote projects),
+  `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures
+  and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   restricts `Fs` to configured roots.
+
+### SSH client and daemon bootstrap (`kestrel-remote`, `client` module)
+
+- **No `ssh` subprocess:** the client is pure-Rust russh, so it runs inside the iOS sandbox.
+  Public-key auth (Ed25519/RSA/ECDSA) with keys loaded from the Keychain by the shell.
+- **Host keys:** verified against `known_hosts` before auth. Unknown keys go to a callback
+  (the app's confirmation prompt; trust-on-first-use only if accepted, then learned).
+  A *changed* key is a hard error with the presented fingerprint, never auto-trusted.
+- **Bootstrap:** `uname -sm` picks the matching shipped daemon binary; `kestrel-remote --version`
+  on the host decides whether it is uploaded (streamed to a `.tmp` path, `chmod 755`, atomic
+  `mv` into `~/.kestrel/bin/kestrel-remote`) or reused. The daemon is then started with `--stdio`
+  and the `Hello`/`Pong` protocol negotiation is checked before the framed channel is handed out.
+- **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
+  features multiplex over the one framed `DaemonChannel`.
 
 ## Language support matrix
 
@@ -185,6 +246,18 @@ an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
 
 Files over a threshold (default 8 MB) open in **large-file mode**: chunked lazy load into the rope,
 highlighting limited to the viewport ± margin, no soft wrap by default, LSP disabled unless asked.
+
+Loading is implemented by `Buffer::load` / `Buffer::load_with_progress` in `kestrel-buffer`
+(`crates/buffer/src/load.rs`): the reader is consumed in 64 KiB chunks and decoded incrementally
+(UTF-8 with/without BOM, UTF-16 LE/BE by BOM or heuristic; invalid bytes become U+FFFD and are
+flagged in `LoadMetadata`, never a panic). The progress callback fires after the first sample
+chunk (2 KiB) and after every chunk with the partially-loaded buffer, so the first viewport can
+paint before the full load completes; peak memory during load is the rope plus one chunk.
+Line endings (LF/CRLF/CR/mixed) are preserved verbatim in the rope and detected into the load
+metadata, so saving reproduces the file's original bytes in its original encoding.
+`LargeFileMode` (threshold + feature policy: soft wrap off, viewport-only highlight, LSP off by
+default above the threshold) classifies the loaded file; benches and budgets for 10 MB / 100 MB
+loads live in `crates/bench`.
 
 ## Testing strategy
 

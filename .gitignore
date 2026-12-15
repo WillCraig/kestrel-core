@@ -1,3 +1,9 @@
 /target
 **/*.rs.bk
 .DS_Store
+
+# cargo-fuzz build artifacts
+fuzz/target
+fuzz/Cargo.lock
+# cargo-fuzz byproducts
+fuzz/artifacts/
