@@ -1,4 +1,7 @@
 //! Benchmark fixtures shared by the criterion benches in benches/.
+//! Realistic editor workloads live in [`workloads`].
+
+pub mod workloads;
 
 /// Generates "lines" lines of code-like text.
 pub fn sample_text(lines: usize) -> String {

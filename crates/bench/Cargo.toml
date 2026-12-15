@@ -13,9 +13,16 @@ kestrel-buffer = { path = "../buffer" }
 [dev-dependencies]
 criterion = { workspace = true }
 kestrel-search = { path = "../search" }
+kestrel-editor = { path = "../editor" }
+kestrel-project = { path = "../project" }
+proptest = "1"
 
 [[bench]]
 name = "core"
+harness = false
+
+[[bench]]
+name = "workloads"
 harness = false
 
 [lints]

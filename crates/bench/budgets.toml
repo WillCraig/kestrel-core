@@ -1,0 +1,45 @@
+# Per-benchmark time ceilings for GitHub-hosted runners.
+#
+# Schema (consumed by the CI bench gate, issue #29; documented in
+# crates/bench/README.md): one [[bench]] table per benchmark with
+#   name       - exact criterion benchmark name
+#   max_ms     - ceiling on the mean iteration time, milliseconds
+#   frame_path - true for frame-path benches (also regression-gated at 5%)
+#
+# The consts in src/workloads.rs (WORKLOAD_BUDGETS) are the source of truth
+# for the workloads bench; a unit test fails if this file drifts from them.
+# Values are ceilings for slow, shared CI runners, set at roughly 10-50x
+# the means measured when the workloads landed (see the #30 PR) — loose
+# enough to never flake on runner noise, tight enough to catch an
+# order-of-magnitude regression. Tighten from recorded gate baselines,
+# never by guessing.
+
+[[bench]]
+name = "workloads/typing_replay_1000_keystrokes"
+max_ms = 5
+frame_path = true
+
+[[bench]]
+name = "workloads/scroll_sweep_100k_lines"
+max_ms = 500
+frame_path = true
+
+[[bench]]
+name = "workloads/open_100mb_log_chunked"
+max_ms = 1000
+frame_path = false
+
+[[bench]]
+name = "workloads/multi_cursor_edit_1000_cursors"
+max_ms = 25
+frame_path = true
+
+[[bench]]
+name = "workloads/fuzzy_search_50k_paths"
+max_ms = 100
+frame_path = true
+
+[[bench]]
+name = "workloads/log_search_10mb"
+max_ms = 50
+frame_path = false
