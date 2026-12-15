@@ -76,3 +76,10 @@ max_ns_per_iter = 5_000 # measured ~21 ns
 [[bench]]
 name = "remote/known_hosts_lookup_1k"
 max_ns_per_iter = 2_000_000 # measured ~88 µs
+[[bench]]
+name = "buffer/anchor_resolve_10k_after_1k_edits"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_no_edits"
+max_ns_per_iter = 5000000
