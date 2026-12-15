@@ -546,7 +546,8 @@ advertised.
   `save_bytes` output itself. Atomic save + load info (issue #452):
   `kestrel_editor_save_to_path(ed, path)` serializes via `Buffer::to_bytes` and writes
   through `LocalFs::write_atomic` rooted at the parent directory (temp + fsync + rename,
-  permissions preserved, symlink replaced not followed), then marks saved; failures are
+  permissions preserved; a live final-component symlink is written through to its target,
+  issue #652), then marks saved; failures are
   the append-only `KestrelStatus::IoError` (12, after recovery's `Corrupt` 11) and leave
   the dirty state unchanged.
   `kestrel_editor_load_info(ed, out_json)` exports `LoadMetadata` as JSON (`encoding`
