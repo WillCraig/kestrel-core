@@ -551,7 +551,14 @@ impl DaemonFs {
             }
         }
         let result = if atomic {
-            write_atomic(&resolved, data.as_bytes())
+            // Parity with LocalFs (issue #568): a live symlink is
+            // written *through* (the rename lands on its contained
+            // target, link preserved), and a dangling symlink is
+            // refused instead of being replaced by a regular file.
+            match atomic_write_target(&self.roots, &resolved, raw_path) {
+                Ok(target) => write_atomic(&target, data.as_bytes()),
+                Err((code, message)) => return error_response(id, code, message),
+            }
         } else {
             // Same read-only refusal as the atomic path (issue
             // #562): as root, std::fs::write would happily truncate
@@ -897,6 +904,52 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
             ErrorCode::Forbidden,
             format!("path is outside the configured roots: {raw_path}"),
         ))
+    }
+}
+
+/// The effective path a daemon atomic write renames onto (issue
+/// #568): `resolved` itself, unless its final component is a
+/// symlink. A live symlink resolves to its canonical target —
+/// re-checked against the roots, since a link swapped in after
+/// `resolve` must not smuggle the write outside — so the save
+/// writes through the link like `LocalFs` instead of replacing the
+/// link with a regular file. A dangling symlink is refused
+/// (`InvalidInput`), exactly like `LocalFs` (#507), so the link is
+/// never destroyed by a save.
+fn atomic_write_target(
+    roots: &[PathBuf],
+    resolved: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, (ErrorCode, String)> {
+    let is_symlink = std::fs::symlink_metadata(resolved)
+        .map(|md| md.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_symlink {
+        return Ok(resolved.to_path_buf());
+    }
+    match std::fs::metadata(resolved) {
+        Ok(md) if md.is_dir() => Err((
+            ErrorCode::InvalidInput,
+            format!("path is a directory: {raw_path}"),
+        )),
+        Ok(_) => {
+            let canonical = resolved
+                .canonicalize()
+                .map_err(|e| (io_error_code(&e), e.to_string()))?;
+            if roots.iter().any(|root| canonical.starts_with(root)) {
+                Ok(canonical)
+            } else {
+                Err((
+                    ErrorCode::Forbidden,
+                    format!("path escapes the configured roots via a symlink: {raw_path}"),
+                ))
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err((
+            ErrorCode::InvalidInput,
+            format!("path is a dangling symlink: {raw_path}"),
+        )),
+        Err(e) => Err((io_error_code(&e), e.to_string())),
     }
 }
 
@@ -2651,6 +2704,86 @@ mod tests {
                 error.message()
             );
         }
+    }
+
+    /// Regression (issue #568): a daemon atomic save through a
+    /// symlink used to replace the link with a regular file and
+    /// leave the target stale. It now writes through the link like
+    /// LocalFs: target updated (mode preserved), link intact. A
+    /// dangling symlink is refused InvalidPath and survives; a
+    /// symlink out of the roots is refused untouched.
+    #[cfg(unix)]
+    #[test]
+    fn remote_atomic_write_symlink_semantics_match_localfs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = TempRoot::new();
+        let fs = remote(&root);
+        root.write("real.txt", b"real");
+        std::fs::set_permissions(
+            root.0.join("real.txt"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        symlink(root.0.join("real.txt"), root.0.join("link.txt")).unwrap();
+
+        block_on(fs.write_atomic(Path::new("link.txt"), b"saved")).unwrap();
+        assert_eq!(std::fs::read(root.0.join("real.txt")).unwrap(), b"saved");
+        assert!(
+            root.0
+                .join("link.txt")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link survives a through-save"
+        );
+        let mode = std::fs::metadata(root.0.join("real.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "target mode preserved");
+
+        // Dangling: refused, link intact, no target created.
+        symlink(root.0.join("missing.txt"), root.0.join("dangling.txt")).unwrap();
+        let error = block_on(fs.write_atomic(Path::new("dangling.txt"), b"saved")).unwrap_err();
+        assert_eq!(error.kind(), FsErrorKind::InvalidPath);
+        assert!(root
+            .0
+            .join("dangling.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!root.0.join("missing.txt").exists());
+
+        // Read-only target through a link: refused (#562 applies to
+        // the target the write would land on), bytes untouched.
+        root.write("ro.txt", b"generated");
+        std::fs::set_permissions(
+            root.0.join("ro.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        symlink(root.0.join("ro.txt"), root.0.join("rolink.txt")).unwrap();
+        assert!(block_on(fs.write_atomic(Path::new("rolink.txt"), b"CLOBBER")).is_err());
+        assert_eq!(std::fs::read(root.0.join("ro.txt")).unwrap(), b"generated");
+
+        // Symlink out of the roots: refused, outside file untouched.
+        let outside = TempRoot::new();
+        outside.write("secret.txt", b"secret");
+        symlink(outside.0.join("secret.txt"), root.0.join("outlink.txt")).unwrap();
+        assert!(block_on(fs.write_atomic(Path::new("outlink.txt"), b"pwned")).is_err());
+        assert_eq!(
+            std::fs::read(outside.0.join("secret.txt")).unwrap(),
+            b"secret"
+        );
+        assert!(root
+            .0
+            .join("outlink.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]

@@ -1425,6 +1425,163 @@ fn ctrl_w_o_equalize_and_friends() {
 }
 
 #[test]
+fn screen_motions_and_z_scroll() {
+    // Issue #528: `M` never moved (no viewport-top state), and
+    // `H`/`L` only did anything via the shipped tab remaps.
+    let text = vec!["xx"; 30].join("\n");
+
+    // Plain state (no config): H/M/L measure from the viewport.
+    let mut s = VimState::new(&text);
+    s.set_page_lines(10);
+    s.set_viewport_top(10);
+    s.set_cursor(45); // line 15
+    s.feed("H");
+    assert_eq!(s.cursor(), 30, "top line 10");
+    s.feed("M");
+    assert_eq!(s.cursor(), 45, "middle line 15");
+    s.feed("L");
+    assert_eq!(s.cursor(), 57, "bottom line 19");
+    s.feed("2H");
+    assert_eq!(s.cursor(), 33, "one below the top");
+    s.feed("2L");
+    assert_eq!(s.cursor(), 54, "one above the bottom");
+    assert!(s.jump_positions().contains(&45), "H/M/L are jumps");
+
+    // Operator form is exclusive toward the screen line.
+    let mut s = VimState::new(&text);
+    s.set_page_lines(10);
+    s.set_viewport_top(10);
+    s.set_cursor(45);
+    s.feed("dH");
+    assert_eq!(s.text().lines().count(), 25);
+    assert_eq!(s.cursor(), 30);
+
+    // zt/zz/zb reposition the viewport around the cursor line.
+    let mut s = shipped(&text);
+    s.set_cursor(45); // line 15, page height still the default 10
+    s.feed("zz");
+    assert_eq!(s.viewport_top(), 10);
+    s.feed("zt");
+    assert_eq!(s.viewport_top(), 15);
+    s.feed("zb");
+    assert_eq!(s.viewport_top(), 6);
+
+    // Under Will's shipped config `H` is the tab mapping, which
+    // still wins over the raw screen motion.
+    let mut s = shipped(&text);
+    assert_eq!(commands(&s.feed("H")), vec!["buffer.previousTab"]);
+    assert_eq!(commands(&s.feed("L")), vec!["buffer.nextTab"]);
+}
+
+#[test]
+fn tag_text_objects_through_state() {
+    // Issue #524: `it`/`at` did not exist — `dit` was a no-op and
+    // `vit` selected only the cursor character.
+    let text = "<div><p>hello</p><p>bye</p></div>";
+    let hello = text.find("hello").unwrap();
+
+    // Inner: contents of the innermost enclosing pair.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("dit");
+    assert_eq!(s.text(), "<div><p></p><p>bye</p></div>");
+
+    // Outer: the pair including its tags.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("dat");
+    assert_eq!(s.text(), "<div><p>bye</p></div>");
+
+    // Visual inner selection.
+    let mut s = shipped(text);
+    s.set_cursor(hello);
+    s.feed("vit");
+    assert_eq!(s.visual_selections(), vec![hello..hello + 5]);
+
+    // Same-name nesting: count expands to the outer pair.
+    let nested = "<div><div>x</div></div>";
+    let mut s = shipped(nested);
+    s.set_cursor(nested.find('x').unwrap());
+    s.feed("d2it");
+    assert_eq!(s.text(), "<div></div>");
+    let mut s = shipped(nested);
+    s.set_cursor(nested.find('x').unwrap());
+    s.feed("cit");
+    s.feed("y<Esc>");
+    assert_eq!(s.text(), "<div><div>y</div></div>");
+
+    // Cursor on the open tag itself still selects its contents.
+    let mut s = shipped(text);
+    s.set_cursor(6); // inside the first `<p>`
+    s.feed("dit");
+    assert_eq!(s.text(), "<div><p></p><p>bye</p></div>");
+
+    // Attributes (including `>` inside quotes) and self-closing
+    // tags do not confuse the pairing.
+    let attr = "<a href=\"x>y\">text</a>";
+    let mut s = shipped(attr);
+    s.set_cursor(attr.find("text").unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<a href=\"x>y\"></a>");
+    // `<br/>` never pairs: from `x` the innermost pair is the div,
+    // whose inner content includes the self-closing tag.
+    let selfclose = "<div><br/>x</div>";
+    let mut s = shipped(selfclose);
+    s.set_cursor(selfclose.find('x').unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<div></div>");
+
+    // Multiline pair, and no-tag failure leaves the buffer alone.
+    let multi = "<div>\n  <p>hi</p>\n</div>";
+    let mut s = shipped(multi);
+    s.set_cursor(multi.find("hi").unwrap());
+    s.feed("dit");
+    assert_eq!(s.text(), "<div>\n  <p></p>\n</div>");
+    let mut s = shipped("plain text");
+    s.set_cursor(2);
+    s.feed("dit");
+    assert_eq!(s.text(), "plain text");
+}
+
+#[test]
+fn block_motions_through_state() {
+    // Issue #523: `[[`/`]]`/`][`/`[]`/`[{`/`]}` were silent no-ops.
+    let text = "{\n  a;\n  if {\n    b;\n  }\n}\n{\n  c;\n}";
+    let mut s = shipped(text);
+    s.feed("]]");
+    assert_eq!(s.cursor(), 27);
+    assert_eq!(s.jump_positions(), &[0], "]] is a jump motion");
+    s.feed("]]");
+    assert_eq!(s.cursor(), 27, "no further open-brace line: stays put");
+    s.feed("[[");
+    assert_eq!(s.cursor(), 0);
+    s.feed("][");
+    assert_eq!(s.cursor(), 25);
+    s.feed("[]");
+    assert_eq!(s.cursor(), 25, "no earlier close-brace line: stays put");
+
+    // Unmatched-brace motions land on the brace itself.
+    let mut s = shipped(text);
+    s.set_cursor(16);
+    s.feed("[{");
+    assert_eq!(s.cursor(), 12);
+    s.feed("]}");
+    assert_eq!(s.cursor(), 23);
+
+    // Operator form is exclusive toward the target line start
+    // (the nearest `{` line above the last line is @27).
+    let mut s = shipped(text);
+    s.set_cursor(34);
+    s.feed("d[[");
+    assert_eq!(s.text(), "{\n  a;\n  if {\n    b;\n  }\n}\n}");
+
+    // Shipped `[b`/`]d` mappings still win over the raw brackets.
+    let mut s = shipped(text);
+    assert_eq!(commands(&s.feed("[b")), vec!["buffer.previousTab"]);
+    assert_eq!(commands(&s.feed("]b")), vec!["buffer.nextTab"]);
+}
+
+#[test]
 fn gq_operator_formats_via_lsp_command() {
     // Issue #529: `gq` was swallowed whole, and `gqip` typed the
     // `p` into the buffer as text.
@@ -1464,6 +1621,46 @@ fn gq_operator_formats_via_lsp_command() {
     assert!(commands(&fx).is_empty(), "{fx:?}");
     assert_eq!(s.cursor(), 4);
     assert_eq!(s.text(), "one two three");
+}
+
+#[test]
+fn sentence_motions_through_state() {
+    // Issue #522: `(` and `)` were silent no-ops (the `is`/`as`
+    // text objects existed, the motions did not).
+    let text = "One two. Three four! Five six? Seven eight";
+    let mut s = shipped(text);
+    s.feed(")");
+    assert_eq!(s.cursor(), 9);
+    s.feed(")");
+    assert_eq!(s.cursor(), 21);
+    s.feed("(");
+    assert_eq!(s.cursor(), 9);
+    assert_eq!(
+        s.jump_positions(),
+        &[0, 9, 21],
+        "sentence motions are jumps"
+    );
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 21, "<C-o> returns along the jump list");
+
+    // Counts.
+    let mut s = shipped(text);
+    s.feed("2)");
+    assert_eq!(s.cursor(), 21);
+
+    // Operators: exclusive in both directions.
+    let mut s = shipped(text);
+    s.feed("d)");
+    assert_eq!(s.text(), "Three four! Five six? Seven eight");
+    let mut s = shipped(text);
+    s.set_cursor(22);
+    s.feed("d(");
+    assert_eq!(s.text(), "One two. Three four! ive six? Seven eight");
+
+    // Visual extension.
+    let mut s = shipped(text);
+    s.feed("v)");
+    assert_eq!(s.visual_selections(), vec![0..10]);
 }
 
 #[test]
