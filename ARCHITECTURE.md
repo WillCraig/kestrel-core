@@ -378,6 +378,20 @@ defaults, and `enabled: false` suppresses the launch. Crash policy lives in `Ser
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
 60s window and then give up, and a run stable for 60s resets the budget.
 
+### Diagnostics store (`kestrel-lsp::diagnostics`)
+
+`DiagnosticsStore` collects `publishDiagnostics` pushes and `textDocument/diagnostic` pull reports
+per URI. Incoming UTF-16 ranges are converted to char offsets against the buffer they were reported
+for (clamping/snapping per buffer-index rules) and stored as anchors that stick to the flagged
+characters (start `Bias::Right`, end `Bias::Left`, so text typed at a boundary is not absorbed) —
+so diagnostics survive arbitrary later edits and resolve on query. A publish whose
+version is older than the stored version for that URI is discarded as stale; unversioned publishes
+always apply. Pull `full` reports replace and remember their `resultId`; `unchanged` reports keep
+the diagnostics. Queries cover the whole document, overlap with a char range (zero-width
+diagnostics count as points at range edges), the caret point, and strict next/previous by
+diagnostic start, plus per-file and project severity counts (an omitted severity counts as an
+error, an unrecognised one as information). At most 10,000 diagnostics are kept per document.
+
 ## Large files
 
 Files over a threshold (default 8 MB) open in **large-file mode**: chunked lazy load into the rope,

@@ -1,6 +1,6 @@
 //! LSP client: JSON-RPC framing, request routing and capability handling.
 //!
-//! Three layers:
+//! Four layers:
 //!
 //! * [`transport`] — hardened LSP base-protocol framing over any
 //!   `AsyncRead`/`AsyncWrite` pair, plus a streaming [`transport::FrameDecoder`].
@@ -12,6 +12,10 @@
 //!   by id with cancellation and timeouts, server-request and
 //!   notification handlers, and versioned document sync
 //!   (`didOpen`/`didChange`/`didSave`/`didClose`), built on `lsp-types`.
+//! * [`diagnostics`] — the per-document diagnostics store: push and
+//!   pull reports converted from UTF-16 ranges to buffer anchors, with
+//!   stale-version rejection, severity counts, and range/navigation
+//!   queries.
 //!
 //! ```
 //! use kestrel_lsp::{decode_message, encode_message};
@@ -23,6 +27,7 @@
 //! ```
 
 pub mod client;
+pub mod diagnostics;
 pub mod registry;
 pub mod transport;
 
@@ -33,6 +38,10 @@ pub use client::{
     NullHandler, RequestKey, ServerRequest, DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT, ERROR_INVALID_PARAMS, ERROR_METHOD_NOT_FOUND,
     ERROR_REQUEST_CANCELLED, MAX_PENDING_REQUESTS,
+};
+pub use diagnostics::{
+    ApplyOutcome, DiagnosticsError, DiagnosticsStore, ResolvedDiagnostic, Severity, SeverityCounts,
+    StoredDiagnostic, MAX_DIAGNOSTICS_PER_DOCUMENT, PUBLISH_DIAGNOSTICS_METHOD,
 };
 pub use registry::{
     find_root, LaunchPlan, RestartDecision, RestartPolicy, ServerAvailability, ServerDefinition,
