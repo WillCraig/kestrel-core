@@ -28,11 +28,16 @@ kestrel-remote-proto = { path = "../remote-proto" }
 lsp-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+# `macros` is a lib dependency, not test-only: `remote::run_pump`
+# uses `tokio::select!`. It previously hid in dev-dependencies and
+# only compiled via workspace feature unification — a standalone
+# `cargo build -p kestrel-lsp` (or any dependent's dev-build without
+# a macros-enabling sibling) failed with E0433.
+tokio = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true
