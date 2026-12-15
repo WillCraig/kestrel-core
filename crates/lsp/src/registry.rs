@@ -230,6 +230,22 @@ impl ServerDefinition {
         find_root(start_dir, self.root_markers, exists)
     }
 
+    /// The nearest ancestor of `start_dir` carrying a strong-tier
+    /// marker ([`strong_root_markers`](Self::strong_root_markers)),
+    /// or `None` when the whole chain has none — strictly the
+    /// strong tier of [`detect_root`](Self::detect_root), with no
+    /// weak-marker, `.git`, or start-directory fallback. Callers
+    /// that probe opportunistically (and fall back to the parent
+    /// directory when nothing is found) use this so a probe miss is
+    /// distinguishable from a hit.
+    pub fn detect_strong_root(
+        &self,
+        start_dir: &Path,
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        nearest_with_marker(start_dir, self.strong_root_markers, exists)
+    }
+
     /// The `workspace/configuration` document for this server:
     /// `{ "<configuration_section>": { ...defaults..., ...extra... } }`.
     ///
@@ -1838,6 +1854,24 @@ mod tests {
         assert_eq!(
             java.detect_root(Path::new("/ws/src/main/java/aoc"), &exists),
             PathBuf::from("/ws")
+        );
+
+        // Strong-tier-only probe: a settings file anywhere above
+        // hits; weak markers and misses report None (no fallback).
+        let exists = exists_from(&["/ws/settings.gradle"]);
+        assert_eq!(
+            java.detect_strong_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            Some(PathBuf::from("/ws"))
+        );
+        let exists = exists_from(&["/ws/build.gradle", "/ws/pom.xml"]);
+        assert_eq!(
+            java.detect_strong_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            None
+        );
+        let exists = exists_from(&[]);
+        assert_eq!(
+            java.detect_strong_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            None
         );
 
         // Launch plan: jdtls command, pom root, seeded configuration.
