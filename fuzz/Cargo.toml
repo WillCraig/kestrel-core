@@ -1,0 +1,19 @@
+[package]
+name = "kestrel-fuzz"
+description = "cargo-fuzz targets for Kestrel (nightly only; not a workspace member)"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kestrel-vim = { path = "../crates/vim" }
+libfuzzer-sys = "0.4"
+
+# Detach from the parent workspace: `cargo test --workspace` at the repo
+# root must not try to build fuzz targets (they need a nightly compiler
+# with coverage instrumentation). Run with: cargo +nightly fuzz run motion
+[workspace]
+
+[[bin]]
+name = "motion"
+path = "fuzz_targets/motion.rs"

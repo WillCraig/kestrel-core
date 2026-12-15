@@ -1,0 +1,30 @@
+# Absolute time budgets for criterion benchmarks (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). `max_ms` is the ceiling on GitHub-hosted
+# runners, set with generous headroom over local measurements to absorb
+# runner variance while still catching order-of-magnitude regressions.
+# Local numbers were measured on x86_64 Linux with rustc 1.100; see the
+# PR that introduced each entry for the raw values.
+
+[[bench]]
+name = "vim/word_forward_100k_lines"
+max_ms = 0.01
+
+[[bench]]
+name = "vim/word_forward_count10_100k_lines"
+max_ms = 0.1
+
+[[bench]]
+name = "vim/down_100k_lines"
+max_ms = 0.01
+
+[[bench]]
+name = "vim/find_char_100k_lines"
+max_ms = 0.01
+
+[[bench]]
+name = "vim/goto_last_line_100k_lines"
+max_ms = 2.0
+
+[[bench]]
+name = "vim/percent_count_100k_lines"
+max_ms = 25.0
