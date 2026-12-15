@@ -899,6 +899,29 @@ enum KestrelStatus kestrel_editor_set_selection_line_col(struct KestrelEditor *e
                                                          int32_t col);
 
 /**
+ * Writes the 1-based line and 1-based char column of the UTF-16
+ * offset `offset_utf16` to `out_line` / `out_col` (issue #663):
+ * the reverse of [`kestrel_editor_offset_utf16_for_line_col`] /
+ * [`kestrel_editor_set_selection_line_col`], in the same units
+ * task [`Problem`](kestrel_tasks::Problem) coordinates and the
+ * forward jump use, so the two directions round-trip. This is
+ * what the shell needs for a status-bar `Ln N, Col M` readout
+ * and for the caret line [`kestrel_tasks_run_plan_json`] takes,
+ * without fetching the whole document to count lines itself.
+ * Out-of-range offsets clamp to the document per the buffer
+ * index. Both outs are zeroed on entry; a null out reports
+ * [`KestrelStatus::InvalidArgument`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and both outs
+ * writable for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_line_col_for_offset_utf16(const struct KestrelEditor *ed,
+                                                            size_t offset_utf16,
+                                                            size_t *out_line,
+                                                            size_t *out_col);
+
+/**
  * Queues runner problems as `Diagnostic` editor events (issue
  * #514): `problems_json` is the JSON array
  * [`kestrel_task_runner_problems`](crate::tasks::kestrel_task_runner_problems)

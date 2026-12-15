@@ -3371,6 +3371,68 @@ pub unsafe extern "C" fn kestrel_editor_set_selection_line_col(
     })
 }
 
+/// The reverse of [`caret_offset_utf16_for_line_col`] (issue #663):
+/// the 1-based line and 1-based char column of a UTF-16 offset
+/// (clamped/snapped like the buffer index, so an offset past the
+/// end reports the document end and a mid-surrogate-pair offset
+/// snaps down to its owning char). An offset exactly at a line
+/// start reports that line at column 1.
+fn caret_line_col_for_offset_utf16(buffer: &Buffer, offset_utf16: usize) -> (usize, usize) {
+    let char_offset = buffer.utf16_to_char(offset_utf16);
+    let point = buffer.char_to_point(char_offset);
+    let col = char_offset - buffer.line_start_char(point.line) + 1;
+    (point.line + 1, col)
+}
+
+/// Writes the 1-based line and 1-based char column of the UTF-16
+/// offset `offset_utf16` to `out_line` / `out_col` (issue #663):
+/// the reverse of [`kestrel_editor_offset_utf16_for_line_col`] /
+/// [`kestrel_editor_set_selection_line_col`], in the same units
+/// task [`Problem`](kestrel_tasks::Problem) coordinates and the
+/// forward jump use, so the two directions round-trip. This is
+/// what the shell needs for a status-bar `Ln N, Col M` readout
+/// and for the caret line [`kestrel_tasks_run_plan_json`] takes,
+/// without fetching the whole document to count lines itself.
+/// Out-of-range offsets clamp to the document per the buffer
+/// index. Both outs are zeroed on entry; a null out reports
+/// [`KestrelStatus::InvalidArgument`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and both outs
+/// writable for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_line_col_for_offset_utf16(
+    ed: *const KestrelEditor,
+    offset_utf16: usize,
+    out_line: *mut usize,
+    out_col: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        if !out_line.is_null() {
+            // SAFETY: caller guarantees a non-null out is writable.
+            unsafe { *out_line = 0 };
+        }
+        if !out_col.is_null() {
+            // SAFETY: caller guarantees a non-null out is writable.
+            unsafe { *out_col = 0 };
+        }
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        let Ok(state) = (unsafe { state_ref(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        if out_line.is_null() || out_col.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        let (line, col) = caret_line_col_for_offset_utf16(state.editor.buffer(), offset_utf16);
+        // SAFETY: checked non-null above and writable per the contract.
+        unsafe {
+            *out_line = line;
+            *out_col = col;
+        }
+        KestrelStatus::Ok
+    })
+}
+
 /// Parses one runner-shaped problem object back into a [`Problem`]
 /// for [`EditorState::push_problems`]. Returns `None` on any
 /// malformed field (the whole push then refuses). `kind`/`code`/
@@ -5597,6 +5659,65 @@ mod tests {
                 kestrel_editor_set_selection_line_col(std::ptr::null_mut(), 1, 1),
                 KestrelStatus::NullHandle
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn line_col_for_offset_round_trips_and_clamps() {
+        // Issue #663: the reverse of the #512 forward jump. Same
+        // fixture: "ab\n" (UTF-16 0..3), line 2 `x😀yz` (x at 3,
+        // 😀 at 4..6, y at 6, z at 7, \n at 8), final empty line
+        // starts at 9. Columns come back in chars, not UTF-16.
+        let ed = unsafe { kestrel_editor_open(c"ab\nx\u{1F600}yz\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let line_col = |offset: usize| {
+                let (mut line, mut col) = (usize::MAX, usize::MAX);
+                let st = kestrel_editor_line_col_for_offset_utf16(ed, offset, &mut line, &mut col);
+                (st, line, col)
+            };
+            assert_eq!(line_col(0), (KestrelStatus::Ok, 1, 1));
+            assert_eq!(line_col(3), (KestrelStatus::Ok, 2, 1), "line start");
+            assert_eq!(line_col(6), (KestrelStatus::Ok, 2, 3), "char col 3 = y");
+            assert_eq!(line_col(7), (KestrelStatus::Ok, 2, 4), "char col 4 = z");
+            // Mid-surrogate offset (inside 😀 at UTF-16 4..6) snaps
+            // down to its owning char: still char col 2.
+            assert_eq!(line_col(5), (KestrelStatus::Ok, 2, 2));
+            // The terminator itself belongs to line 2, one past z;
+            // the next offset is the final line's start.
+            assert_eq!(line_col(8), (KestrelStatus::Ok, 2, 5));
+            assert_eq!(line_col(9), (KestrelStatus::Ok, 3, 1));
+            // Past EOF clamps to the document end (line 3, col 1).
+            assert_eq!(line_col(10_000), (KestrelStatus::Ok, 3, 1));
+            // Round-trip: every offset the forward jump produces
+            // for an in-range (line, col) maps back to itself.
+            for (line, col) in [(1i32, 1i32), (2, 1), (2, 2), (2, 3), (2, 4), (3, 1)] {
+                let mut off = usize::MAX;
+                assert_eq!(
+                    kestrel_editor_offset_utf16_for_line_col(ed, line, col, &mut off),
+                    KestrelStatus::Ok
+                );
+                assert_eq!(
+                    line_col(off),
+                    (KestrelStatus::Ok, line as usize, col as usize),
+                    "round trip {line}:{col}"
+                );
+            }
+            // Null outs report InvalidArgument (the non-null out is
+            // zeroed); null handle is NullHandle with outs zeroed.
+            let mut line = 7usize;
+            assert_eq!(
+                kestrel_editor_line_col_for_offset_utf16(ed, 0, &mut line, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(line, 0);
+            let mut col = 7usize;
+            assert_eq!(
+                kestrel_editor_line_col_for_offset_utf16(std::ptr::null(), 0, &mut line, &mut col),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!((line, col), (0, 0));
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
