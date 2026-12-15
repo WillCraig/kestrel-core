@@ -2710,6 +2710,7 @@ dependencies = [
  "kestrel-editor",
  "kestrel-git",
  "kestrel-render",
+ "kestrel-vim",
  "proptest",
  "serde_json",
 ]

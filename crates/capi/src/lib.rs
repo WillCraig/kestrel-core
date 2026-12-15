@@ -46,6 +46,7 @@
 
 pub mod editor;
 pub mod git;
+pub mod vim;
 
 use kestrel_buffer::Buffer;
 use std::ffi::{c_char, CStr};

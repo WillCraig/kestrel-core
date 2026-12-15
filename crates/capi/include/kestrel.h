@@ -248,6 +248,12 @@ typedef struct KestrelEditor KestrelEditor;
 typedef struct KestrelGit KestrelGit;
 
 /**
+ * Opaque Vim handle. Created by [`kestrel_vim_new`], released by
+ * [`kestrel_vim_close`]; never construct or inspect one directly.
+ */
+typedef struct KestrelVim KestrelVim;
+
+/**
  * A core-owned string slice crossing the boundary.
  *
  * `ptr`/`len` describe `len` bytes that are **not** NUL-terminated and may
@@ -357,6 +363,22 @@ typedef int32_t (*KestrelGitSshHostKeyCallback)(void*,
  * thread. `current` / `maximum` are -1 when unknown.
  */
 typedef void (*KestrelGitProgressCallback)(void*, const char*, int64_t, int64_t);
+
+/**
+ * Clipboard read callback: return non-zero and fill `out` with a
+ * core-owned string (`kestrel_string_clone`) to supply the current
+ * pasteboard text (kind is always charwise on read), or 0 for
+ * "empty/unavailable".
+ */
+typedef int32_t (*KestrelVimClipboardGetCallback)(void*, struct KestrelString*);
+
+/**
+ * Clipboard write callback: receives the register text as a
+ * NUL-terminated string (text containing interior NULs is skipped,
+ * never truncated) plus its kind code (0 charwise, 1 linewise,
+ * 2 blockwise) and block width in chars (0 unless blockwise).
+ */
+typedef void (*KestrelVimClipboardSetCallback)(void*, const char*, int32_t, size_t);
 
 /**
  * Returns the core version as a static NUL-terminated string.
@@ -1022,5 +1044,246 @@ enum KestrelStatus kestrel_git_push(struct KestrelGit *git,
  * `transport_out` must be writable for one `u32` (or null, reported).
  */
 enum KestrelStatus kestrel_git_transport_for_url(const char *url, uint32_t *transport_out);
+
+/**
+ * Creates a Vim state over `text` (null opens an empty buffer;
+ * invalid UTF-8 returns null). Free with [`kestrel_vim_close`].
+ *
+ * # Safety
+ * `text` must be a valid NUL-terminated string, or null.
+ */
+struct KestrelVim *kestrel_vim_new(const char *text);
+
+/**
+ * Frees a Vim handle. Null is a no-op returning `Ok`.
+ *
+ * # Safety
+ * `vim` must come from [`kestrel_vim_new`] and must not be used
+ * afterwards.
+ */
+enum KestrelStatus kestrel_vim_close(struct KestrelVim *vim);
+
+/**
+ * Writes the handle's last error message (empty after success) to
+ * `out`.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported), and `out`
+ * writable for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_last_error(const struct KestrelVim *vim, struct KestrelString *out);
+
+/**
+ * Feeds one notation string (`"dw"`, `"ciwbye<Esc>"`,
+ * `"<C-V>jld"`, `"/pat<CR>"`, `":%s/a/b/g<CR>"`) and writes the
+ * effects JSON array (see the module docs) to `out`. The fake
+ * clock does not advance; use [`kestrel_vim_feed_at`] for timeout
+ * behavior.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `notation` must
+ * be a valid NUL-terminated string; `out` must be writable (or
+ * null, reported).
+ */
+enum KestrelStatus kestrel_vim_feed(struct KestrelVim *vim,
+                                    const char *notation,
+                                    struct KestrelString *out);
+
+/**
+ * Like [`kestrel_vim_feed`], but sets the engine clock to `at_ms`
+ * first, so mapping timeouts (`timeoutlen`) apply.
+ *
+ * # Safety
+ * Same contract as [`kestrel_vim_feed`].
+ */
+enum KestrelStatus kestrel_vim_feed_at(struct KestrelVim *vim,
+                                       const char *notation,
+                                       uint64_t at_ms,
+                                       struct KestrelString *out);
+
+/**
+ * Advances the engine clock to `at_ms`, expiring a pending mapping
+ * whose `timeoutlen` elapsed (a lone buffered Insert `j` lands as
+ * text; an exact mapping fires), and writes any effects JSON.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `out` writable
+ * (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_poll_at(struct KestrelVim *vim,
+                                       uint64_t at_ms,
+                                       struct KestrelString *out);
+
+/**
+ * Writes the current buffer text to `out`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_vim_last_error`].
+ */
+enum KestrelStatus kestrel_vim_text(const struct KestrelVim *vim, struct KestrelString *out);
+
+/**
+ * Writes the status JSON object (see the module docs) to `out`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_vim_last_error`].
+ */
+enum KestrelStatus kestrel_vim_status(const struct KestrelVim *vim, struct KestrelString *out);
+
+/**
+ * Writes which-key hints for the currently buffered mapping prefix
+ * (leader-level hints when nothing is buffered) as a JSON array:
+ * `[{"name", "keys_display", "description", "hidden": bool,
+ * "is_group": bool}]`. Empty when `which-key` is off or no config
+ * declared hints.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_vim_last_error`].
+ */
+enum KestrelStatus kestrel_vim_which_key_hints(const struct KestrelVim *vim,
+                                               struct KestrelString *out);
+
+/**
+ * Loads an `.ideavimrc` text into the state (options, mappings,
+ * which-key model) and writes loader diagnostics JSON
+ * (`[{"line": n, "message": string}]`, empty for a clean file) to
+ * `out`. Loading never aborts on a bad line; each problem is a
+ * diagnostic.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `text` must be a
+ * valid NUL-terminated string; `out` must be writable (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_vim_load_ideavimrc(struct KestrelVim *vim,
+                                              const char *text,
+                                              struct KestrelString *out);
+
+/**
+ * Loads Will's shipped default ideavimrc (zero diagnostics) and
+ * writes the diagnostics JSON to `out` like
+ * [`kestrel_vim_load_ideavimrc`].
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_vim_load_ideavimrc`].
+ */
+enum KestrelStatus kestrel_vim_load_shipped_ideavimrc(struct KestrelVim *vim,
+                                                      struct KestrelString *out);
+
+/**
+ * Moves the cursor to char offset `pos` (clamped by the engine;
+ * for shell taps/clicks).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_cursor(struct KestrelVim *vim, size_t pos);
+
+/**
+ * Sets the current file name (for `%` and `:e %`).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `name` must be a
+ * valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_set_filename(struct KestrelVim *vim, const char *name);
+
+/**
+ * Sets the `>`/`<` shift width in columns (engine clamps to ≥ 1).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_shiftwidth(struct KestrelVim *vim, size_t columns);
+
+/**
+ * Sets the full-page line count for `<C-F>`/`<C-B>`.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_page_lines(struct KestrelVim *vim, size_t lines);
+
+/**
+ * Sets the `commentstring` for `gcc`/`gc{motion}` (e.g. `"// %s"`).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `value` must be
+ * a valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_set_commentstring(struct KestrelVim *vim, const char *value);
+
+/**
+ * Sets the soft-wrap width in columns used by `gj`/`gk` (0 off).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_wrap_width(struct KestrelVim *vim, size_t columns);
+
+/**
+ * Marks the buffer clean (call after a successful `:w` write).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_mark_saved(struct KestrelVim *vim);
+
+/**
+ * Marks the buffer dirty (e.g. a write failed in the shell).
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_mark_modified(struct KestrelVim *vim);
+
+/**
+ * Queues substitute-confirmation answers for upcoming `:s///c`
+ * commands: each character of `answers` answers one confirmation
+ * (`y`/`Y` yes, `n`/`N` no; anything else is rejected and nothing
+ * is queued). An exhausted queue declines, like the engine.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `answers` must
+ * be a valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_queue_confirmations(struct KestrelVim *vim, const char *answers);
+
+/**
+ * Writes one register's content as JSON to `out`:
+ * `{"text": string, "kind": "charwise"|"linewise"|"blockwise",
+ * "width": number|null}`, or the JSON literal `null` when the
+ * register is empty. `name` is the single register character as
+ * typed after `"` (`a`–`z`, `A`–`Z`, `0`–`9`, `-`, `+`, `*`, `/`,
+ * `%`, `"`, `_`); anything else (or a multi-char string) reports
+ * [`KestrelStatus::InvalidArgument`].
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `name` must be a
+ * valid NUL-terminated string; `out` must be writable (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_vim_register(const struct KestrelVim *vim,
+                                        const char *name,
+                                        struct KestrelString *out);
+
+/**
+ * Installs pasteboard callbacks for `clipboard=unnamedplus`
+ * routing (null callbacks restore the engine's in-memory
+ * clipboard). User-data pointers must stay valid while the handle
+ * is alive. Callbacks run on the feeding thread. Without
+ * `unnamedplus` in force the callbacks are dormant.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); callbacks must
+ * be valid C callbacks (or null) honoring the
+ * [`KestrelVimClipboardGetCallback`] /
+ * [`KestrelVimClipboardSetCallback`] contracts.
+ */
+enum KestrelStatus kestrel_vim_set_clipboard_callbacks(struct KestrelVim *vim,
+                                                       KestrelVimClipboardGetCallback get,
+                                                       void *get_user_data,
+                                                       KestrelVimClipboardSetCallback set,
+                                                       void *set_user_data);
 
 #endif  /* KESTREL_H */

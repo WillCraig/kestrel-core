@@ -18,6 +18,8 @@ kestrel-editor = { path = "../editor" }
 # Git panel surface: status/diff/stage/commit/branch/log over gitoxide.
 # kestrel-git's own tree (MIT/Apache-2.0 via gix); see LICENSING.md.
 kestrel-git = { path = "../git" }
+# Vim mode UI surface: VimState feed/status/config/which-key (#199).
+kestrel-vim = { path = "../vim" }
 # JSON payloads for panel-shaped results (status, branches, log, diff):
 # serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
 serde_json = { workspace = true }
