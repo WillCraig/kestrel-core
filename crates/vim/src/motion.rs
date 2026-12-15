@@ -42,9 +42,9 @@ use std::num::NonZeroUsize;
 /// A single Vim motion, without its count.
 ///
 /// Counts travel separately in [`MotionSpec`], except that the line motions
-/// ([`Motion::FirstLine`], [`Motion::LastLine`], and [`Motion::Percent`]
-/// with a count) interpret the count as a target instead of a repetition,
-/// again matching Vim.
+/// ([`Motion::FirstLine`], [`Motion::LastLine`], [`Motion::Column`], and
+/// [`Motion::Percent`] with a count) interpret the count as a target instead
+/// of a repetition, again matching Vim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
     /// `h` — one character left.
@@ -75,6 +75,9 @@ pub enum Motion {
     LineStart,
     /// `^` — to the first non-blank character of the line.
     FirstNonBlank,
+    /// `|` — to column {count} (1-based, default 1), inclusive.
+    /// The count is a target column, not a repetition.
+    Column,
     /// `$` — to the last character of the line (count lines down).
     LineEnd,
     /// `gg` — to a line (first line by default), first non-blank.
@@ -204,6 +207,7 @@ impl MotionSpec {
             | Motion::WordEndBackward
             | Motion::WordEndBackwardBig
             | Motion::LineEnd
+            | Motion::Column
             | Motion::FindChar(_)
             | Motion::TillChar(_) => MotionEffect::Inclusive,
             Motion::FindCharBackward(_) | Motion::TillCharBackward(_) => MotionEffect::Exclusive,
@@ -408,6 +412,7 @@ fn parse_body(rest: &str) -> Option<Motion> {
         "gE" => Some(Motion::WordEndBackwardBig),
         "0" => Some(Motion::LineStart),
         "^" => Some(Motion::FirstNonBlank),
+        "|" => Some(Motion::Column),
         "$" => Some(Motion::LineEnd),
         "gg" => Some(Motion::FirstLine),
         "G" => Some(Motion::LastLine),
@@ -1466,6 +1471,10 @@ impl<'a> Engine<'a> {
             }
             Motion::LineStart => Some(line_start),
             Motion::FirstNonBlank => Some(self.first_nonblank_of_line(line_start)),
+            Motion::Column => {
+                let col0 = spec.count.map_or(0, |n| n.get() - 1);
+                Some(self.byte_at_col(line_start, col0))
+            }
             Motion::LineEnd => {
                 if count >= 2 && self.line_end_of(cursor) == self.len() {
                     // Vim: a count ≥ 2 on the last line is an error.
