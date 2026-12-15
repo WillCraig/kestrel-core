@@ -410,10 +410,28 @@ pub fn project_plan(
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     let compatible = |wanted: &str| ext.as_deref().is_none_or(|e| e == wanted);
+    // The active file may be today's puzzle input itself (`inputs/day15.txt`
+    // flipped to while checking the format): Cmd-R there should run that
+    // day's program, so a day-numbered `.txt` under an `inputs/` directory
+    // counts as Java-compatible for the Gradle plan (issue #593).
+    let puzzle_input = ext.as_deref() == Some("txt")
+        && file.is_some_and(|f| day_number(f).is_some())
+        && file.is_some_and(|f| {
+            f.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("inputs"))
+        });
 
-    if compatible("java")
-        && exists(&root.join("gradlew"))
-        && (exists(&root.join("build.gradle.kts")) || exists(&root.join("build.gradle")))
+    // Any single Gradle marker identifies the project, mirroring
+    // `detect_kinds` (issue #593): requiring both the wrapper and a build
+    // script made a partially-listed root silently degrade to the JDK
+    // single-file launcher, bypassing the Gradle build. A missing half
+    // then fails loudly inside Gradle instead of running the wrong thing.
+    if (compatible("java") || puzzle_input)
+        && (exists(&root.join("gradlew"))
+            || exists(&root.join("build.gradle.kts"))
+            || exists(&root.join("build.gradle")))
     {
         // With a day number the project reads it from `-Pday=<N>`;
         // a day-less file (the `Solution.java` entry point, a helper
@@ -721,6 +739,60 @@ mod tests {
         assert!(
             project_plan(Path::new("/w"), Some(Path::new("/w/Solution.java")), &never).is_none()
         );
+    }
+
+    #[test]
+    fn gradle_plan_accepts_any_single_marker() {
+        // Issue #593: one marker identifies a Gradle project (mirroring
+        // detect_kinds); a partially-listed root must not silently
+        // degrade to the single-file java launcher.
+        for marker in ["gradlew", "build.gradle", "build.gradle.kts"] {
+            let exists = exists_in(&[&format!("/w/{marker}")]);
+            let plan = project_plan(
+                Path::new("/w"),
+                Some(Path::new("/w/src/main/java/Day15.java")),
+                &exists,
+            )
+            .unwrap_or_else(|| panic!("single marker {marker} must plan Gradle"));
+            assert_eq!(plan.run.program, "./gradlew", "{marker}");
+            assert_eq!(plan.run.args, ["run", "-Pday=15"], "{marker}");
+        }
+        // Incompatible languages are still rejected with a lone marker.
+        let exists = exists_in(&["/w/gradlew"]);
+        assert!(project_plan(Path::new("/w"), Some(Path::new("/w/day01.py")), &exists).is_none());
+    }
+
+    #[test]
+    fn gradle_plan_for_active_puzzle_input() {
+        // Issue #593: Cmd-R with inputs/day15.txt active runs day 15.
+        let exists = exists_in(&["/w/build.gradle"]);
+        let plan = project_plan(
+            Path::new("/w"),
+            Some(Path::new("/w/inputs/day15.txt")),
+            &exists,
+        )
+        .unwrap();
+        assert_eq!(plan.run.program, "./gradlew");
+        assert_eq!(plan.run.args, ["run", "-Pday=15"]);
+        assert!(plan.run.stdin_file.is_none());
+
+        // A day-numbered .txt outside inputs/, and a day-less .txt inside
+        // inputs/, are not puzzle inputs for this purpose.
+        assert!(project_plan(Path::new("/w"), Some(Path::new("/w/day15.txt")), &exists).is_none());
+        assert!(project_plan(
+            Path::new("/w"),
+            Some(Path::new("/w/inputs/input.txt")),
+            &exists
+        )
+        .is_none());
+        // And without any marker the input file gets no plan at all.
+        let never = |_: &Path| false;
+        assert!(project_plan(
+            Path::new("/w"),
+            Some(Path::new("/w/inputs/day15.txt")),
+            &never
+        )
+        .is_none());
     }
 
     #[test]
