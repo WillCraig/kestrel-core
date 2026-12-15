@@ -24,7 +24,12 @@
 //! 2. [`kestrel_task_runner_start_task`] with the chosen spec's JSON,
 //!    the workspace root, the active file/line (`$FILE`/`$LINE`
 //!    expansion happens here), and a monotonic `now_ms`. Send the
-//!    returned frame verbatim.
+//!    returned frame verbatim. For Cmd-R on the active file, build
+//!    the plan with [`kestrel_tasks_run_plan_json`] (project plan
+//!    preferred — e.g. `./gradlew run -Pday=<N>` — else single-file,
+//!    with puzzle-input resolution) and start it with
+//!    [`kestrel_task_runner_start_plan`], passing the resolved
+//!    input file's contents as stdin when the plan names one.
 //! 3. For each daemon frame, [`kestrel_task_runner_feed_frame`]:
 //!    write the effects JSON (`outcome` +
 //!    `summary` when finished) and, when a plan's compile step
@@ -140,12 +145,14 @@
 //! }
 //! ```
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{c_char, c_void};
+use std::path::{Path, PathBuf};
 
 use kestrel_remote_proto::{decode, try_encode, Request, Response, Stream};
 use kestrel_tasks::problems::{parse_problems, strip_ansi, Problem};
 use kestrel_tasks::run::{ApplyOutcome, RunSummary, RunnerError, TaskRunner};
+use kestrel_tasks::run_config::{project_plan, run_plan, InputMode, RunContext, RunPlan};
 use kestrel_tasks::spec::{parse_tasks_file, TaskContext, TaskSpec, MAX_TASKS_FILE_BYTES};
 use kestrel_tasks::test_results::{
     parse_gradle_console_tests, parse_junit_xml, TestFailure, TestOutcome, TestResult,
@@ -632,6 +639,92 @@ pub unsafe extern "C" fn kestrel_task_runner_start_task(
     })
 }
 
+/// Starts a run plan (issue #513): `plan_json` is one serialized
+/// `RunPlan` (`{"compile":{…}|null,"run":{…}}`, steps in
+/// `RunConfig` shape with `label`/`program`/`args` required — see
+/// [`kestrel_tasks_run_plan_json`], whose output feeds straight
+/// in). A compile step runs first and the
+/// run step is issued when it exits 0 (the `next` outcome of
+/// [`kestrel_task_runner_feed_frame`]); without one the run step
+/// starts immediately. `stdin` carries the puzzle-input contents
+/// when the run step names a `stdin_file` (the shell reads that
+/// file — typically `inputs/dayNN.txt` — and passes its text);
+/// it must be null when the plan carries no `stdin_file`.
+/// Missing/unexpected stdin, a malformed plan, or starting while
+/// a run is in flight is `InvalidArgument` (message in
+/// [`kestrel_task_runner_last_error`]) and changes nothing.
+/// Rerun ([`kestrel_task_runner_rerun_last`]) re-issues the plan
+/// with the same stdin.
+///
+/// # Safety
+/// Same handle/out contract as [`kestrel_task_runner_start_task`];
+/// `stdin` must be valid NUL-terminated UTF-8 or null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_task_runner_start_plan(
+    runner: *mut KestrelTaskRunner,
+    plan_json: *const c_char,
+    stdin: *const c_char,
+    now_ms: u64,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        if frame_out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `frame_out` writable.
+        unsafe { zero_out(frame_out) };
+        if !id_out.is_null() {
+            // SAFETY: `id_out` writable per contract (mirrors start_task).
+            unsafe { *id_out = 0 };
+        }
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(runner) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(plan_text) = (unsafe { required_string(plan_json) }) else {
+            state.last_error = "plan_json is null or not UTF-8".to_string();
+            return if plan_json.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(stdin) = (unsafe { optional_string(stdin) }) else {
+            state.last_error = "stdin is not UTF-8".to_string();
+            return KestrelStatus::InvalidUtf8;
+        };
+        if plan_text.len() > MAX_TASKS_FILE_BYTES {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                format!("run plan exceeds {MAX_TASKS_FILE_BYTES} bytes"),
+            );
+        }
+        let plan: RunPlan = match serde_json::from_str(&plan_text) {
+            Ok(plan) => plan,
+            Err(e) => {
+                return fail(
+                    state,
+                    KestrelStatus::InvalidArgument,
+                    format!("invalid run plan json: {e}"),
+                );
+            }
+        };
+        match state.runner.start_plan(&plan, stdin.as_deref(), now_ms) {
+            Ok(request) => {
+                reset_run_state(state);
+                state.last_error.clear();
+                // SAFETY: `frame_out` checked non-null above.
+                frame_out_write(state, &request, frame_out, id_out)
+            }
+            Err(error) => runner_fail(state, &error),
+        }
+    })
+}
+
 /// Re-issues the last started run (the same expanded task) with a
 /// fresh request id, writing its frame to `frame_out`. When nothing
 /// has run yet this is `Ok` with an empty frame and `id_out` (when
@@ -1091,6 +1184,136 @@ pub unsafe extern "C" fn kestrel_task_runner_output_text(
 // ---------------------------------------------------------------------------
 // Pure helpers (no handle).
 // ---------------------------------------------------------------------------
+
+/// Builds the run plan for the active file (issue #513, Cmd-R):
+/// the compatible project plan when one exists (for a Gradle AoC
+/// tree, `./gradlew run -Pday=<N>` with the day taken from the file
+/// name), else the single-file plan (`java <file>`, `python3 -u
+/// <file>`, compiled-language compile+run pairs, …), per
+/// `kestrel-tasks`' `run_plan`. Writes the serialized `RunPlan`
+/// JSON (`{"compile":{…}|null,"run":{…}}`, steps carrying
+/// `label`/`program`/`args` and optional `cwd`/`env`/`stdin_file`/
+/// `timeout_ms`) to `out` — feed it to
+/// [`kestrel_task_runner_start_plan`], supplying the `stdin_file`
+/// contents as its stdin when one is named — or JSON `null` when
+/// no plan exists (unknown/binary language, Blood).
+///
+/// `file` (nullable) is the active editor file; with no file, only
+/// a project plan anchored at `root` is considered. `line` is the
+/// 1-based caret line (`-1` = none; `0` or below is
+/// `InvalidArgument`). `input_mode` selects how puzzle input
+/// reaches a single-file run: 0 = stdin (default), 1 = path
+/// argument, 2 = none (the program/project locates
+/// `inputs/dayNN.txt` itself, as Gradle AoC code does);
+/// `input_override` (nullable) names the input file explicitly.
+/// Existence probes (`gradlew`/`build.gradle` markers, input
+/// candidates) consult `known_paths_json` when given — a JSON
+/// array of path strings the shell has already confirmed (e.g.
+/// from its `fs_list`/`fs_stat` round trips; entries match either
+/// as written or resolved under `root` when relative) — and fall
+/// back to probing the real filesystem when it is null, which is
+/// only meaningful for local workspaces.
+///
+/// # Safety
+/// `root` must be valid NUL-terminated UTF-8; `file`,
+/// `input_override`, and `known_paths_json` likewise or null;
+/// `out` must be writable (or null, reported).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kestrel_tasks_run_plan_json(
+    root: *const c_char,
+    file: *const c_char,
+    line: i32,
+    input_mode: i32,
+    input_override: *const c_char,
+    known_paths_json: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(root) = (unsafe { required_string(root) }) else {
+            return if root.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(file) = (unsafe { optional_string(file) }) else {
+            return KestrelStatus::InvalidUtf8;
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(input_override) = (unsafe { optional_string(input_override) }) else {
+            return KestrelStatus::InvalidUtf8;
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(known_paths_json) = (unsafe { optional_string(known_paths_json) }) else {
+            return KestrelStatus::InvalidUtf8;
+        };
+        if line < -1 || line == 0 {
+            return KestrelStatus::InvalidArgument;
+        }
+        let mode = match input_mode {
+            0 => InputMode::Stdin,
+            1 => InputMode::Arg,
+            2 => InputMode::None,
+            _ => return KestrelStatus::InvalidArgument,
+        };
+        let root_buf = PathBuf::from(&root);
+        let known: Option<HashSet<PathBuf>> = match &known_paths_json {
+            None => None,
+            Some(text) => {
+                let parsed: Result<Vec<String>, _> = serde_json::from_str(text);
+                match parsed {
+                    Ok(entries) => Some(
+                        entries
+                            .iter()
+                            .map(|e| {
+                                let p = PathBuf::from(e);
+                                if p.is_absolute() {
+                                    p
+                                } else {
+                                    root_buf.join(p)
+                                }
+                            })
+                            .collect(),
+                    ),
+                    Err(_) => return KestrelStatus::InvalidArgument,
+                }
+            }
+        };
+        let exists = |probe: &Path| match &known {
+            Some(set) => set.contains(probe),
+            None => probe.exists(),
+        };
+        let plan = match &file {
+            Some(file) => {
+                let mut ctx = RunContext::new(&root_buf, PathBuf::from(file));
+                if line >= 1 {
+                    ctx.line = Some(line as u32);
+                }
+                ctx.input_mode = mode;
+                ctx.input_override = input_override.as_deref().map(PathBuf::from);
+                run_plan(&ctx, &exists)
+            }
+            None => project_plan(&root_buf, None, &exists),
+        };
+        let value = match &plan {
+            Some(plan) => match serde_json::to_value(plan) {
+                Ok(value) => value,
+                Err(_) => return KestrelStatus::InvalidArgument,
+            },
+            None => Value::Null,
+        };
+        // SAFETY: `out` checked non-null above.
+        unsafe { json_out(out, &value) }
+    })
+}
 
 /// Parses a `.kestrel/tasks.json` document (`text`) and writes the
 /// normalized `{"version":1,"tasks":[{…spec…}]}` JSON to `out`.
@@ -2011,6 +2234,274 @@ mod tests {
             KestrelStatus::NullHandle
         );
         assert_eq!(id, 0);
+        free(&frame);
+        assert_eq!(
+            unsafe { kestrel_task_runner_close(runner) },
+            KestrelStatus::Ok
+        );
+    }
+
+    fn run_plan_json(
+        root: &str,
+        file: Option<&str>,
+        line: i32,
+        input_mode: i32,
+        known_paths_json: Option<&str>,
+    ) -> (KestrelStatus, Value) {
+        let file_c = file.map(c);
+        let known_c = known_paths_json.map(c);
+        let mut out = KestrelString::EMPTY;
+        let st = unsafe {
+            kestrel_tasks_run_plan_json(
+                c(root).as_ptr(),
+                file_c.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+                line,
+                input_mode,
+                std::ptr::null(),
+                known_c.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+                &mut out,
+            )
+        };
+        let value = if out.len == 0 {
+            Value::Null
+        } else {
+            read_json(&out)
+        };
+        free(&out);
+        (st, value)
+    }
+
+    #[test]
+    fn run_plan_json_gradle_single_file_and_validation() {
+        // Gradle project wins: -Pday derived from Day15.java, no
+        // stdin attached in mode None even when the input exists.
+        // Known paths resolve under the root when relative…
+        let (st, plan) = run_plan_json(
+            "/aoc",
+            Some("/aoc/src/main/java/Day15.java"),
+            -1,
+            2,
+            Some(r#"["gradlew","build.gradle","inputs/day15.txt"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "./gradlew");
+        assert_eq!(plan["run"]["args"], json!(["run", "-Pday=15"]));
+        assert_eq!(plan["compile"], Value::Null);
+        assert_eq!(plan["run"]["stdin_file"], Value::Null);
+        assert_eq!(plan["run"]["cwd"], "/aoc");
+
+        // …and absolute known paths match too (fs_stat-shaped).
+        let (st, plan) = run_plan_json(
+            "/aoc",
+            Some("/aoc/src/main/java/Day15.java"),
+            -1,
+            2,
+            Some(r#"["/aoc/gradlew","/aoc/build.gradle.kts"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "./gradlew");
+
+        // No Gradle markers: single-file java plan; Stdin mode
+        // attaches the resolved inputs/day15.txt as stdin_file.
+        let (st, plan) = run_plan_json(
+            "/aoc",
+            Some("/aoc/src/main/java/Day15.java"),
+            -1,
+            0,
+            Some(r#"["inputs/day15.txt"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "java");
+        assert_eq!(
+            plan["run"]["args"],
+            json!(["/aoc/src/main/java/Day15.java"])
+        );
+        assert_eq!(plan["run"]["stdin_file"], "/aoc/inputs/day15.txt");
+
+        // Arg mode appends the input path instead of stdin_file.
+        let (st, plan) = run_plan_json(
+            "/aoc",
+            Some("/aoc/src/main/java/Day15.java"),
+            -1,
+            1,
+            Some(r#"["inputs/day15.txt"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["args"][1], "/aoc/inputs/day15.txt");
+        assert_eq!(plan["run"]["stdin_file"], Value::Null);
+
+        // Unknown extension: JSON null, still Ok.
+        let (st, plan) = run_plan_json("/aoc", Some("/aoc/x.blood"), -1, 0, Some("[]"));
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan, Value::Null);
+
+        // Validation: bad line / mode / known-paths JSON zero the out.
+        for (line, mode, known) in [
+            (0, 0, Some("[]")),
+            (-2, 0, Some("[]")),
+            (-1, 3, Some("[]")),
+            (-1, 0, Some("{oops")),
+            (-1, 0, Some(r#"{"a":1}"#)),
+        ] {
+            let (st, _) = run_plan_json("/aoc", Some("/aoc/Day15.java"), line, mode, known);
+            assert_eq!(
+                st,
+                KestrelStatus::InvalidArgument,
+                "line={line} mode={mode} known={known:?}"
+            );
+        }
+        let mut out = KestrelString {
+            ptr: b"x".as_ptr().cast(),
+            len: 9,
+        };
+        assert_eq!(
+            unsafe {
+                kestrel_tasks_run_plan_json(
+                    std::ptr::null(),
+                    c("/aoc/Day15.java").as_ptr(),
+                    -1,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::NullString
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+        assert_eq!(
+            unsafe {
+                kestrel_tasks_run_plan_json(
+                    c("/aoc").as_ptr(),
+                    std::ptr::null(),
+                    -1,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn start_plan_runs_validates_stdin_and_chains_compile() {
+        let runner = new_runner();
+        assert!(!runner.is_null());
+
+        // stdin_file named but no stdin supplied: refused, named.
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 0u64;
+        let plan = r#"{"compile":null,"run":{"label":"Java","program":"java","args":["Day15.java"],"stdin_file":"/aoc/inputs/day15.txt"}}"#;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_start_plan(
+                    runner,
+                    c(plan).as_ptr(),
+                    std::ptr::null(),
+                    100,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(frame.len, 0);
+        assert_eq!(id, 0);
+        free(&frame);
+        let mut err = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_task_runner_last_error(runner, &mut err) },
+            KestrelStatus::Ok
+        );
+        assert!(read(&err).contains("stdin"), "{}", read(&err));
+        free(&err);
+
+        // With stdin: the Exec frame carries it.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_start_plan(
+                    runner,
+                    c(plan).as_ptr(),
+                    c("42\n").as_ptr(),
+                    100,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let bytes = unsafe { std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len) };
+        let (req, _): (Request, usize) = decode(bytes).unwrap().unwrap();
+        match req {
+            Request::Exec { program, stdin, .. } => {
+                assert_eq!(program, "java");
+                assert_eq!(stdin.as_deref(), Some("42\n"));
+            }
+            other => panic!("expected Exec, got {other:?}"),
+        }
+        free(&frame);
+        let (status, effects, _) = feed(runner, &Response::Exit { id, code: 0 }, 200);
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "finished");
+
+        // Compile+run plan: compile frame first, `next` chains run.
+        let plan = r#"{"compile":{"label":"Build","program":"cc","args":["-c","x.c"]},"run":{"label":"Run","program":"./x","args":[]}}"#;
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_start_plan(
+                    runner,
+                    c(plan).as_ptr(),
+                    std::ptr::null(),
+                    300,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let bytes = unsafe { std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len) };
+        let (req, _): (Request, usize) = decode(bytes).unwrap().unwrap();
+        assert!(matches!(req, Request::Exec { ref program, .. } if program == "cc"));
+        free(&frame);
+        let (status, effects, next_frame) = feed(runner, &Response::Exit { id, code: 0 }, 400);
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "next");
+        let (req, _): (Request, usize) = decode(&next_frame).unwrap().unwrap();
+        assert!(matches!(req, Request::Exec { ref program, .. } if program == "./x"));
+
+        // Malformed / null plans and while-running starts refuse.
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_start_plan(
+                    runner,
+                    c("{oops").as_ptr(),
+                    std::ptr::null(),
+                    500,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        free(&frame);
+        assert_eq!(id, 0);
+        assert_eq!(
+            unsafe {
+                kestrel_task_runner_start_plan(
+                    runner,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    500,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::NullString
+        );
         free(&frame);
         assert_eq!(
             unsafe { kestrel_task_runner_close(runner) },

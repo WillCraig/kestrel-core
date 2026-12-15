@@ -408,16 +408,34 @@ fn walkthrough_new_day_from_template_run_fix_rerun() {
             let mut frame = KestrelString::EMPTY;
             let mut id = 0u64;
             let st = if first {
-                // The only run-plan construction the C API offers today:
-                // a hand-built TaskSpec JSON. There is no export of
-                // kestrel_tasks::project_plan (-Pday=N derivation) or of
-                // TaskRunner::start_plan.
-                kestrel_task_runner_start_task(
+                // Build the run plan through the core (#513): the
+                // Gradle project plan derives -Pday=15 from the file
+                // name; existence comes from the paths the shell
+                // already listed (known_paths), input mode None
+                // because the Java code reads inputs/day15.txt
+                // itself.
+                let mut plan_out = KestrelString::EMPTY;
+                assert_eq!(
+                    kestrel_tasks_run_plan_json(
+                        cs(&fx.root_str).as_ptr(),
+                        cs("src/main/java/Day15.java").as_ptr(),
+                        -1,
+                        2,
+                        std::ptr::null(),
+                        cs(r#"["gradlew","build.gradle"]"#).as_ptr(),
+                        &mut plan_out,
+                    ),
+                    KestrelStatus::Ok
+                );
+                let plan_json = take(&plan_out);
+                let plan: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+                assert_eq!(plan["run"]["program"], "./gradlew", "{plan_json}");
+                assert_eq!(plan["run"]["args"], serde_json::json!(["run", "-Pday=15"]));
+                assert_eq!(plan["compile"], serde_json::Value::Null);
+                kestrel_task_runner_start_plan(
                     runner,
-                    cs(r#"{"label":"Java: Run (Gradle)","command":"./gradlew","args":["run","-Pday=15"]}"#).as_ptr(),
-                    cs(&fx.root_str).as_ptr(),
-                    cs("src/main/java/Day15.java").as_ptr(),
-                    -1,
+                    cs(&plan_json).as_ptr(),
+                    std::ptr::null(),
                     now,
                     &mut frame,
                     &mut id,
