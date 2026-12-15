@@ -24,10 +24,14 @@
 //! by the raw payload bytes (typically `Buffer::to_bytes()` output, so
 //! a restore is a plain `Buffer::load`). The header carries the format
 //! version, id, key, target path, save time (unix millis), payload
-//! length and hash, and the caller-supplied fingerprint of the target
-//! file at save time. Length and hash are verified on every read: a
-//! torn or tampered entry is a typed [`RecoveryError::Corrupt`], never
-//! a panic and never silently-trusted bytes. The hash is FNV-1a —
+//! length and hash, the caller-supplied fingerprint of the target
+//! file at save time, and (`FORMAT_VERSION` 2) a digest over all of
+//! those fields. Length and hashes are verified on every read, and
+//! the id must be the hash of the header key: a torn or tampered
+//! entry is a typed [`RecoveryError::Corrupt`], never a panic and
+//! never silently-trusted bytes. Format 1 entries (no header digest)
+//! remain readable when the id/key binding holds, so an upgrade does
+//! not silently drop a pending crash recovery. The hash is FNV-1a —
 //! corruption detection only, not a security boundary; ids are
 //! validated to be exactly 16 lowercase hex characters before any path
 //! is built from them, so a forged id cannot escape the directory.
@@ -63,8 +67,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// File-name suffix of every recovery entry (see the module docs).
 pub const ENTRY_SUFFIX: &str = ".kestrel-recovery";
 
-/// On-disk format version written by this build.
-const FORMAT_VERSION: u32 = 1;
+/// On-disk format version written by this build. Version 2 adds the
+/// `header_hash` digest (issue #646); version 1 entries have no
+/// digest field and are still read (with the id/key binding check).
+const FORMAT_VERSION: u32 = 2;
+
+/// Legacy format version without a header digest.
+const LEGACY_FORMAT_VERSION: u32 = 1;
 
 /// Default cap on the number of recovery entries kept.
 pub const DEFAULT_MAX_ENTRIES: usize = 64;
@@ -230,6 +239,40 @@ struct EntryHeader {
     payload_len: u64,
     payload_hash: String,
     saved_fingerprint: Option<String>,
+    /// Digest over every other header field (see [`header_digest`]);
+    /// absent in format 1 entries written before issue #646.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    header_hash: Option<String>,
+}
+
+/// The authenticated digest of a header: FNV-1a (via
+/// [`content_hash`]) over a length-prefixed canonical encoding of
+/// every field except `header_hash` itself, so no field
+/// (`target_path`, `key`, `saved_at_ms`, …) can be edited — or an
+/// entry copied under another entry's file name — without detection
+/// (issue #646). Length-prefixing keeps field boundaries
+/// unambiguous (`"ab"|"c"` never collides with `"a"|"bc"`).
+fn header_digest(header: &EntryHeader) -> String {
+    fn put(buf: &mut Vec<u8>, bytes: &[u8]) {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    put(&mut buf, &header.version.to_le_bytes());
+    put(&mut buf, header.id.as_bytes());
+    put(&mut buf, header.key.as_bytes());
+    put(&mut buf, header.target_path.as_bytes());
+    put(&mut buf, &header.saved_at_ms.to_le_bytes());
+    put(&mut buf, &header.payload_len.to_le_bytes());
+    put(&mut buf, header.payload_hash.as_bytes());
+    match &header.saved_fingerprint {
+        None => buf.push(0),
+        Some(fingerprint) => {
+            buf.push(1);
+            put(&mut buf, fingerprint.as_bytes());
+        }
+    }
+    content_hash(&buf)
 }
 
 /// A parsed entry file: validated header plus payload bytes.
@@ -245,13 +288,17 @@ fn corrupt(path: &Path, detail: impl Into<String>) -> RecoveryError {
     }
 }
 
-/// Encodes one entry file: JSON header line + `\n` + payload.
+/// Encodes one entry file: JSON header line + `\n` + payload. The
+/// header digest is (re)computed here so every written entry carries
+/// it, whatever the caller left in `header_hash`.
 fn encode_entry(
     header: &EntryHeader,
     payload: &[u8],
     source: &Path,
 ) -> Result<Vec<u8>, RecoveryError> {
-    let mut out = serde_json::to_vec(header)
+    let mut header = header.clone();
+    header.header_hash = Some(header_digest(&header));
+    let mut out = serde_json::to_vec(&header)
         .map_err(|e| corrupt(source, format!("could not encode header: {e}")))?;
     out.push(b'\n');
     out.extend_from_slice(payload);
@@ -266,7 +313,7 @@ fn parse_entry(bytes: &[u8], source: &Path) -> Result<ParsedEntry, RecoveryError
     };
     let header: EntryHeader = serde_json::from_slice(&bytes[..newline])
         .map_err(|e| corrupt(source, format!("invalid header JSON: {e}")))?;
-    if header.version != FORMAT_VERSION {
+    if header.version != FORMAT_VERSION && header.version != LEGACY_FORMAT_VERSION {
         return Err(corrupt(
             source,
             format!("unsupported format version {}", header.version),
@@ -274,6 +321,19 @@ fn parse_entry(bytes: &[u8], source: &Path) -> Result<ParsedEntry, RecoveryError
     }
     if !is_valid_id(&header.id) {
         return Err(corrupt(source, "header id is not a valid entry id"));
+    }
+    // The id is derived from the key (issue #646): an entry copied
+    // under another entry's file name, or with a swapped header id,
+    // fails here even before the digest check.
+    if id_for_key(&header.key) != header.id {
+        return Err(corrupt(source, "header id does not match header key"));
+    }
+    if header.version == FORMAT_VERSION {
+        match &header.header_hash {
+            Some(digest) if *digest == header_digest(&header) => {}
+            Some(_) => return Err(corrupt(source, "header hash mismatch")),
+            None => return Err(corrupt(source, "missing header hash")),
+        }
     }
     let payload = &bytes[newline + 1..];
     if payload.len() as u64 != header.payload_len {
@@ -404,6 +464,8 @@ impl RecoveryStore {
             payload_len: payload.len() as u64,
             payload_hash: content_hash(payload),
             saved_fingerprint: saved_fingerprint.map(str::to_owned),
+            // Filled in by encode_entry (see header_digest).
+            header_hash: None,
         };
         let path = self.entry_path(&id);
         let bytes = encode_entry(&header, payload, &path)?;
@@ -529,9 +591,9 @@ impl RecoveryStore {
     }
 
     /// Reads and parses every entry file in the recovery directory,
-    /// oldest first. Unparseable files are skipped (see
-    /// [`RecoveryStore::list`]); I/O failures other than a missing
-    /// directory are errors.
+    /// oldest first. Unparseable or unreadable files are skipped
+    /// (see [`RecoveryStore::list`]); only a failure to list the
+    /// directory itself (other than it not existing yet) is an error.
     fn scan(&self) -> Result<Vec<ParsedEntry>, RecoveryError> {
         let dir_entries = match block_on(self.fs.read_dir(&self.dir)) {
             Ok(entries) => entries,
@@ -554,8 +616,13 @@ impl RecoveryStore {
             }
             let bytes = match block_on(self.fs.read(&entry.path)) {
                 Ok(bytes) => bytes,
-                Err(e) if e.kind() == FsErrorKind::NotFound => continue,
-                Err(e) => return Err(RecoveryError::Io(e)),
+                // Unreadable siblings are skipped like corrupt ones
+                // (issue #602): one bad entry file (permissions,
+                // EIO, a symlink to a directory) must not hide the
+                // recoverable entries — or fail a save whose
+                // post-write pruning scan hits it after the entry
+                // was durably written. restore() reports by id.
+                Err(_) => continue,
             };
             // Corrupt siblings never fail a scan; restore() reports them.
             if let Ok(entry) = parse_entry(&bytes, &entry.path) {
@@ -908,7 +975,7 @@ mod tests {
             let (fs, store) = fake_store();
             let id = corrupt_entry(&fs, &store, |bytes| {
                 let text = String::from_utf8(bytes.clone()).unwrap();
-                let bumped = text.replacen("\"version\":1", "\"version\":99", 1);
+                let bumped = text.replacen("\"version\":2", "\"version\":99", 1);
                 assert_ne!(bumped, text, "version field shape changed");
                 *bytes = bumped.into_bytes();
             });
@@ -917,6 +984,119 @@ mod tests {
                 Err(RecoveryError::Corrupt { .. })
             ));
         }
+    }
+
+    #[test]
+    fn tampered_header_fields_are_corrupt_never_trusted() {
+        // Issue #646: the payload hash covered only the payload, so
+        // editing target_path/key/saved_at_ms in the header JSON
+        // still verified — list() then computed
+        // differs_from_target against the forged target and
+        // prune_clean could delete believing the forged path clean.
+        // Target path tamper.
+        {
+            let (fs, store) = fake_store();
+            let id = corrupt_entry(&fs, &store, |bytes| {
+                let text = String::from_utf8(bytes.clone()).unwrap();
+                let tampered = text.replacen("\"v.rs\"", "\"evil.rs\"", 1);
+                assert_ne!(tampered, text, "target_path field shape changed");
+                *bytes = tampered.into_bytes();
+            });
+            assert!(matches!(
+                store.restore(&id),
+                Err(RecoveryError::Corrupt { .. })
+            ));
+            assert!(store.list().unwrap().is_empty());
+        }
+        // Key tamper (also breaks the id <-> key binding).
+        {
+            let (fs, store) = fake_store();
+            let id = corrupt_entry(&fs, &store, |bytes| {
+                let text = String::from_utf8(bytes.clone()).unwrap();
+                let tampered = text.replacen("\"victim\"", "\"victimX\"", 1);
+                assert_ne!(tampered, text, "key field shape changed");
+                *bytes = tampered.into_bytes();
+            });
+            assert!(matches!(
+                store.restore(&id),
+                Err(RecoveryError::Corrupt { .. })
+            ));
+        }
+        // saved_at_ms tamper (would reorder cap pruning).
+        {
+            let (fs, store) = fake_store();
+            let id = corrupt_entry(&fs, &store, |bytes| {
+                let text = String::from_utf8(bytes.clone()).unwrap();
+                let at = text.find("\"saved_at_ms\":").unwrap() + "\"saved_at_ms\":".len();
+                let digit = &mut bytes[at];
+                *digit = if *digit == b'0' { b'1' } else { b'0' };
+            });
+            assert!(matches!(
+                store.restore(&id),
+                Err(RecoveryError::Corrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn entry_copied_under_another_id_is_corrupt() {
+        // Issue #646: entry A's file copied over B's file name with
+        // only the header id string swapped used to restore A's
+        // payload under B's id (payload hash still matched), so B's
+        // recovery prompt would resurrect the wrong file's edits.
+        let (fs, store) = fake_store();
+        let id_a = store.save("a.rs", "a.rs", b"payload-A", None).unwrap();
+        let id_b = store.save("b.rs", "b.rs", b"payload-B", None).unwrap();
+        let path_a = Path::new("recovery").join(format!("{id_a}{ENTRY_SUFFIX}"));
+        let path_b = Path::new("recovery").join(format!("{id_b}{ENTRY_SUFFIX}"));
+        let bytes_a = block_on(fs.read(&path_a)).unwrap();
+        let text_a = String::from_utf8(bytes_a).unwrap();
+        let forged = text_a.replacen(
+            &format!("\"id\":\"{id_a}\""),
+            &format!("\"id\":\"{id_b}\""),
+            1,
+        );
+        assert_ne!(forged, text_a, "id field shape changed");
+        block_on(fs.write_atomic(&path_b, forged.as_bytes())).unwrap();
+        assert!(
+            matches!(store.restore(&id_b), Err(RecoveryError::Corrupt { .. })),
+            "forged entry B must not restore A's payload"
+        );
+        // The genuine entry A is untouched and still listed alone.
+        assert_eq!(store.restore(&id_a).unwrap(), b"payload-A");
+        let listed: Vec<String> = store.list().unwrap().iter().map(|e| e.id.clone()).collect();
+        assert_eq!(listed, [id_a]);
+    }
+
+    #[test]
+    fn legacy_v1_entry_restores_only_with_matching_key_binding() {
+        // Entries written by format v1 carry no header hash; they
+        // stay restorable (an upgrade must not silently drop a
+        // pending crash recovery), but only when the id is the
+        // hash of the header key.
+        let (fs, store) = fake_store();
+        block_on(fs.create_dir_all(Path::new("recovery"))).unwrap();
+        let payload: &[u8] = b"legacy-bytes";
+        let id = id_for_key("victim");
+        let path = Path::new("recovery").join(format!("{id}{ENTRY_SUFFIX}"));
+        let v1 = |key: &str| -> Vec<u8> {
+            let header = format!(
+                "{{\"version\":1,\"id\":\"{id}\",\"key\":\"{key}\",\"target_path\":\"v.rs\",\"saved_at_ms\":5,\"payload_len\":{},\"payload_hash\":\"{}\",\"saved_fingerprint\":null}}",
+                payload.len(),
+                content_hash(payload)
+            );
+            let mut bytes = header.into_bytes();
+            bytes.push(b'\n');
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+        block_on(fs.write_atomic(&path, &v1("victim"))).unwrap();
+        assert_eq!(store.restore(&id).unwrap(), payload);
+        block_on(fs.write_atomic(&path, &v1("victim2"))).unwrap();
+        assert!(matches!(
+            store.restore(&id),
+            Err(RecoveryError::Corrupt { .. })
+        ));
     }
 
     #[test]
@@ -1010,5 +1190,32 @@ mod tests {
             .map(|e| e.name.to_string_lossy().into_owned())
             .collect();
         assert!(names.is_empty(), "leftovers: {names:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scan_skips_unreadable_sibling_entries() {
+        // Regression (#602): one unreadable entry file must not
+        // brick list() — or save(), whose post-write pruning runs
+        // the same scan and used to report failure for an entry
+        // it had durably written. A symlink-to-directory named
+        // like an entry fails to read (IsDirectory) for every
+        // user, root included.
+        let temp = TempDir::new();
+        let fs: Arc<dyn Fs> = Arc::new(LocalFs::new(temp.path()).unwrap());
+        let store = RecoveryStore::new(Arc::clone(&fs), "recovery");
+        let id = store.save("k1", "a.rs", b"one", None).unwrap();
+        block_on(fs.create_dir_all(Path::new("recovery/subdir"))).unwrap();
+        std::os::unix::fs::symlink(
+            temp.path().join("recovery/subdir"),
+            temp.path()
+                .join("recovery/0123456789abcdef.kestrel-recovery"),
+        )
+        .unwrap();
+        let entries = store.list().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, id);
+        store.save("k2", "b.rs", b"two", None).unwrap();
+        assert_eq!(store.restore(&id).unwrap(), b"one");
     }
 }
