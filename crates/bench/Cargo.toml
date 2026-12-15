@@ -9,6 +9,9 @@ publish = false
 
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.8"
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -23,6 +26,8 @@ kestrel-theme = { path = "../theme" }
 kestrel-settings = { path = "../settings" }
 kestrel-remote = { path = "../remote" }
 proptest = { workspace = true }
+# Completion bench (issue #38) builds real CompletionItems to re-filter.
+lsp-types = { workspace = true }
 kestrel-syntax = { path = "../syntax" }
 kestrel-lsp = { path = "../lsp" }
 kestrel-git = { path = "../git" }
@@ -75,6 +80,9 @@ harness = false
 name = "syntax_highlight"
 harness = false
 
+[[bench]]
+name = "syntax_structure"
+harness = false
 
 [[bench]]
 name = "fs"

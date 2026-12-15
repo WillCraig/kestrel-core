@@ -23,6 +23,7 @@ kestrel-syntax = { path = "../crates/syntax" }
 kestrel-lsp = { path = "../crates/lsp" }
 serde_json = "1"
 kestrel-git = { path = "../crates/git" }
+kestrel-editor = { path = "../crates/editor" }
 kestrel-vim = { path = "../crates/vim" }
 kestrel-commands = { path = "../crates/commands" }
 kestrel-capi = { path = "../crates/capi" }
@@ -131,6 +132,10 @@ name = "syntax_blood"
 path = "fuzz_targets/syntax_blood.rs"
 
 [[bin]]
+name = "syntax_structure"
+path = "fuzz_targets/syntax_structure.rs"
+
+[[bin]]
 name = "lsp_framing"
 path = "fuzz_targets/lsp_framing.rs"
 
@@ -139,10 +144,80 @@ name = "lsp_remote_mapping"
 path = "fuzz_targets/lsp_remote_mapping.rs"
 
 [[bin]]
+name = "snippet_parse"
+path = "fuzz_targets/snippet_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "diff_lines"
 path = "fuzz_targets/diff_lines.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "buffer_index"
+path = "fuzz_targets/buffer_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "editor_edits"
+path = "fuzz_targets/editor_edits.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "undo_tree"
+path = "fuzz_targets/undo_tree.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "movement"
+path = "fuzz_targets/movement.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_layout"
+path = "fuzz_targets/text_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzzy_match"
+path = "fuzz_targets/fuzzy_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keystroke_parse"
+path = "fuzz_targets/keystroke_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "terminal_output"
+path = "fuzz_targets/terminal_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "task_substitute"
+path = "fuzz_targets/task_substitute.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "motion"
@@ -151,6 +226,12 @@ path = "fuzz_targets/motion.rs"
 [[bin]]
 name = "vim_visual"
 path = "fuzz_targets/vim_visual.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vim_state"
+path = "fuzz_targets/vim_state.rs"
 test = false
 doc = false
 
@@ -191,3 +272,7 @@ name = "remote_decode"
 path = "fuzz_targets/remote_decode.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "status-open"
+path = "fuzz_targets/status_open.rs"

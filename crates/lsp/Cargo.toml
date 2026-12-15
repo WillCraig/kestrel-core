@@ -8,10 +8,16 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# Completion (issue #38) re-filters server items locally with the
+# kestrel-search fuzzy scorer. kestrel-search is a lower-level crate
+# (project walker + matchers) with no path back into kestrel-lsp, so
+# this edge cannot cycle, and it adds no new external dependency.
+kestrel-search = { path = "../search" }
 # Workspace-internal (MIT, this repo): the language registry keys off
-# kestrel-syntax's Language enum and builds launch plans from
-# kestrel-settings' per-language LSP settings. No new external
-# dependencies.
+# kestrel-syntax's Language enum, builds launch plans from
+# kestrel-settings' per-language LSP settings, and the diagnostics
+# store anchors ranges in kestrel-buffer. No new external dependencies.
+kestrel-buffer = { path = "../buffer" }
 kestrel-settings = { path = "../settings" }
 kestrel-syntax = { path = "../syntax" }
 # Remote LSP transport (`remote` module): the wire types an

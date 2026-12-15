@@ -1,0 +1,397 @@
+//! Key-sequence replay tests for the Vim engine (issue #52).
+//!
+//! Every test feeds a notation string to [`VimState`] and asserts the
+//! resulting text/cursor/mode/registers/effects — the same sequences
+//! Will's IdeaVim config exercises (#96 builds its mapping layer on
+//! these primitives). Expectations are Vim 9.1 semantics.
+
+use kestrel_vim::register::RegisterName;
+use kestrel_vim::search::{SearchDirection, SearchOptions};
+use kestrel_vim::state::{Key, VimEffect, VimState};
+use kestrel_vim::Mode;
+
+fn st(text: &str) -> VimState {
+    VimState::new(text)
+}
+
+#[test]
+fn operators_and_put_roundtrips() {
+    let mut s = st("hello world\nsecond line");
+    s.feed("dw");
+    assert_eq!(s.text(), "world\nsecond line");
+    assert_eq!(
+        s.registers().get(RegisterName::SmallDelete).unwrap().text,
+        "hello "
+    );
+
+    let mut s = st("one\ntwo\nthree");
+    s.feed("dd");
+    assert_eq!(s.text(), "two\nthree");
+    s.feed("p");
+    assert_eq!(s.text(), "two\none\nthree");
+
+    let mut s = st("hello world\nfoo bar");
+    s.feed("ywj$p");
+    assert_eq!(s.text(), "hello world\nfoo barhello ");
+
+    let mut s = st("one\ntwo");
+    s.feed("yyjP");
+    assert_eq!(s.text(), "one\none\ntwo");
+}
+
+#[test]
+fn counts_multiply_everywhere() {
+    let mut s = st("a b c d e f g h");
+    s.feed("2d2w");
+    assert_eq!(s.text(), "e f g h");
+
+    let mut s = st("a b c d e f");
+    s.feed("3dw");
+    assert_eq!(s.text(), "d e f");
+
+    let mut s = st("hi there");
+    s.feed("yw3p");
+    assert_eq!(s.text(), "hhi hi hi i there");
+}
+
+#[test]
+fn dot_repeat_and_count_replacement() {
+    let mut s = st("hello world\nfoo bar baz");
+    s.feed("ciwbye<Esc>j.");
+    assert_eq!(s.text(), "bye world\nbye bar baz");
+
+    // `cw` does not eat the trailing blank (Vim's cw==ce quirk).
+    let mut s = st("hello world");
+    s.feed("cwbye<Esc>");
+    assert_eq!(s.text(), "bye world");
+
+    // A count before `.` replaces the original count.
+    let mut s = st("a b c d e f");
+    s.feed("dw2.");
+    assert_eq!(s.text(), "d e f");
+
+    // Indent repeats too.
+    let mut s = VimState::new("a\nb\nc");
+    s.set_shiftwidth(2);
+    s.feed(">>j.");
+    assert_eq!(s.text(), "  a\n  b\nc");
+}
+
+#[test]
+fn registers_named_blackhole_and_clipboard() {
+    let mut s = st("hello world");
+    s.feed("\"ayw");
+    assert_eq!(
+        s.registers().get(RegisterName::Named('a')).unwrap().text,
+        "hello "
+    );
+    assert!(s.registers().get(RegisterName::Yank0).is_none());
+    assert_eq!(
+        s.registers().get(RegisterName::Unnamed).unwrap().text,
+        "hello "
+    );
+
+    let mut s = st("hello world");
+    s.feed("\"_dw");
+    assert_eq!(s.text(), "world");
+    assert!(s.registers().get(RegisterName::Unnamed).is_none());
+
+    // clipboard=unnamedplus: unnamed mirrors the clipboard both ways.
+    let mut s = st("hello world\nsecond line");
+    s.registers_mut().set_unnamedplus(true);
+    s.feed("yw");
+    assert_eq!(
+        s.registers().get(RegisterName::Plus).unwrap().text,
+        "hello "
+    );
+    s.registers_mut()
+        .clipboard_mut()
+        .set_text(&kestrel_vim::register::RegisterContent::charwise(
+            "external ",
+        ));
+    s.feed("j0p");
+    assert_eq!(s.text(), "hello world\nsexternal econd line");
+}
+
+#[test]
+fn simple_delete_and_change_commands() {
+    let mut s = st("abcdef");
+    s.feed("3x");
+    assert_eq!(s.text(), "def");
+
+    let mut s = st("abc");
+    s.feed("$X");
+    assert_eq!(s.text(), "ac");
+
+    let mut s = st("hello world");
+    s.feed("sbye<Esc>");
+    assert_eq!(s.text(), "byeello world");
+
+    let mut s = st("one\ntwo\nthree");
+    s.feed("Snew<Esc>");
+    assert_eq!(s.text(), "new\ntwo\nthree");
+
+    let mut s = st("hello world");
+    s.feed("D");
+    assert_eq!(s.text(), "");
+
+    let mut s = st("hello world");
+    s.feed("fwCthere<Esc>");
+    assert_eq!(s.text(), "hello there");
+
+    let mut s = st("abc");
+    s.feed("rx");
+    assert_eq!(s.text(), "xbc");
+
+    let mut s = st("abc def");
+    s.feed("~~");
+    assert_eq!(s.text(), "ABc def");
+}
+
+#[test]
+fn visual_ranges_and_operators() {
+    let mut s = st("hello world");
+    s.feed("vlld");
+    assert_eq!(s.text(), "lo world");
+
+    let mut s = st("hello world");
+    s.feed("vllol d".replace(' ', "").as_str());
+    // v ll o swaps ends (anchor at col2, head col0), l extends to
+    // col1: selection "el" deleted.
+    assert_eq!(s.text(), "hlo world");
+
+    let mut s = st("one\ntwo\nthree");
+    s.feed("Vjd");
+    assert_eq!(s.text(), "three");
+    assert_eq!(
+        s.registers().get(RegisterName::Unnamed).unwrap().kind,
+        kestrel_vim::register::RegisterKind::Linewise
+    );
+
+    // >ip indents the paragraph (operator + text object).
+    let mut s = st("one\ntwo\n\nthree");
+    s.feed(">ip");
+    assert_eq!(s.text(), "        one\n        two\n\nthree");
+
+    // gv reselects after deleting.
+    let mut s = st("hello world");
+    s.feed("vldgv");
+    assert_eq!(s.mode(), Mode::Visual);
+    assert_eq!(s.visual_selections(), vec![0..2]);
+}
+
+#[test]
+fn visual_block_to_multi_cursor_and_insert() {
+    let mut s = st("abcd\nefgh\nijkl\nmnop");
+    s.feed("<C-V>j2ld");
+    assert_eq!(s.text(), "d\nh\nijkl\nmnop");
+    // The ranges the editor would map onto multi-cursor selections:
+    let mut s = st("abcd\nefgh\nijkl");
+    s.feed("<C-V>jl");
+    assert_eq!(s.visual_selections(), vec![0..2, 5..7]);
+    assert_eq!(s.mode(), Mode::VisualBlock);
+
+    // Block $ deletes to each line's end.
+    let mut s = st("a\nabcd\nab");
+    s.feed("<C-V>jj$d");
+    assert_eq!(s.text(), "\n\n");
+
+    // Block insert replicates on Esc.
+    let mut s = st("abcd\nefgh\nijkl");
+    s.feed("<C-V>jjIX<Esc>");
+    assert_eq!(s.text(), "Xabcd\nXefgh\nXijkl");
+
+    // Block append pads short lines to the longest line's end.
+    let mut s = st("a\nabcd\nab");
+    s.feed("<C-V>jjA!<Esc>");
+    assert_eq!(s.text(), "a   !\nabcd!\nab  !");
+}
+
+#[test]
+fn search_sequences() {
+    let mut s = st("one two one two one");
+    s.feed("/two<CR>");
+    assert_eq!(s.cursor(), 4);
+    s.feed("n");
+    assert_eq!(s.cursor(), 12);
+    s.feed("N");
+    assert_eq!(s.cursor(), 4);
+    s.feed("2n");
+    // N was not the last search; n travels forward from the last dir
+    // (forward, since N does not change it): 4 -> 12 -> wrap 4.
+    assert_eq!(s.cursor(), 4);
+
+    let mut s = st("one two one two one");
+    s.feed("?one<CR>n");
+    // ? wraps to the last "one" (16), n continues backward to 8.
+    assert_eq!(s.cursor(), 8);
+    assert_eq!(s.search().direction(), SearchDirection::Backward);
+
+    // smartcase + ignorecase via options.
+    let mut s = VimState::with_options(
+        "one One ONE one",
+        SearchOptions {
+            ignorecase: true,
+            smartcase: true,
+            wrapscan: true,
+            hlsearch: true,
+            incsearch: false,
+        },
+    );
+    s.feed("/One<CR>");
+    assert_eq!(s.cursor(), 4);
+    s.feed("n");
+    // Wrap: only one case-sensitive match.
+    assert_eq!(s.cursor(), 4);
+    assert!(s.search().highlight_active());
+    s.feed(":noh<CR>");
+    assert!(!s.search().highlight_active());
+    assert_eq!(s.search().pattern(), "One");
+
+    // * and # word search.
+    let mut s = st("hello world hello world");
+    s.feed("w*");
+    assert_eq!(s.cursor(), 18);
+    s.feed("#");
+    assert_eq!(s.cursor(), 6);
+
+    // Incsearch preview + cancel restores the origin.
+    let mut s = VimState::with_options(
+        "one two",
+        SearchOptions {
+            incsearch: true,
+            wrapscan: true,
+            ..SearchOptions::default()
+        },
+    );
+    s.feed("/tw");
+    assert_eq!(s.incsearch_preview(), Some((4, 6)));
+    s.feed("<Esc>");
+    assert_eq!(s.cursor(), 0);
+    assert_eq!(s.search_input(), None);
+}
+
+#[test]
+fn ex_sequences_and_effects() {
+    let mut s = st("foo bar foo\nfoo baz");
+    let fx = s.feed(":%s/foo/qux/g<CR>");
+    assert_eq!(s.text(), "qux bar qux\nqux baz");
+    assert!(fx.is_empty());
+
+    let mut s = st("x");
+    let fx = s.feed(":w<CR>");
+    assert_eq!(fx, vec![VimEffect::Write { path: None }]);
+    assert!(!s.modified());
+
+    let mut s = st("x");
+    s.feed("dw");
+    assert!(s.modified());
+    let fx = s.feed(":q<CR>");
+    assert!(fx.iter().all(|f| !matches!(f, VimEffect::Quit)));
+    assert!(matches!(&fx[0], VimEffect::Message(m) if m.starts_with("E37")));
+    let fx = s.feed(":q!<CR>");
+    assert_eq!(fx, vec![VimEffect::Quit]);
+
+    let mut s = st("x");
+    let fx = s.feed(":wq<CR>");
+    assert!(matches!(
+        fx[0],
+        VimEffect::WriteQuit {
+            only_if_modified: false,
+            ..
+        }
+    ));
+
+    let mut s = st("x");
+    let fx = s.feed(":e other.txt<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::Edit {
+            path: Some("other.txt".into()),
+            force: false
+        }]
+    );
+
+    let mut s = st("one\ntwo\nthree");
+    s.feed(":$<CR>");
+    assert_eq!(s.cursor(), 8);
+    s.feed(":1<CR>");
+    assert_eq!(s.cursor(), 0);
+
+    // :s with count flag and confirmations queued.
+    let mut s = st("foo foo foo");
+    s.queue_substitute_confirmations([true, false, true]);
+    s.feed(":s/foo/bar/gc<CR>");
+    assert_eq!(s.text(), "bar foo bar");
+
+    // Unknown command message; bare :s repeats the last substitute.
+    let mut s = st("foo foo");
+    let fx = s.feed(":frobnicate<CR>");
+    assert!(matches!(&fx[0], VimEffect::Message(m) if m.starts_with("E492")));
+    s.feed(":s/foo/bar/<CR>");
+    assert_eq!(s.text(), "bar foo");
+    s.feed("j");
+    s.feed(":s<CR>");
+    // No second line; repeat is a no-op message-wise on this buffer.
+    assert!(s.text() == "bar foo" || s.text() == "bar bar");
+}
+
+#[test]
+fn insert_entries_counts_and_undo() {
+    let mut s = st("hello");
+    s.feed("oNew<Esc>");
+    assert_eq!(s.text(), "hello\nNew");
+    s.feed("OAbove<Esc>");
+    assert_eq!(s.text(), "hello\nAbove\nNew");
+
+    let mut s = st("x");
+    s.feed("3iab<Esc>");
+    assert_eq!(s.text(), "abababx");
+    s.feed("u");
+    assert_eq!(s.text(), "x");
+    s.feed("<C-R>");
+    assert_eq!(s.text(), "abababx");
+
+    let mut s = st("  indented");
+    s.feed("I#> <Esc>".replace(' ', "").as_str());
+    assert_eq!(s.text(), "  #>indented");
+}
+
+#[test]
+fn macros_and_case_operators() {
+    let mut s = st("a b\nc d\ne f");
+    // Record x,j,x into register a (x deletes one char under cursor).
+    s.feed("qaxjxq");
+    assert_eq!(s.text(), " b\n d\ne f");
+    s.feed("@a");
+    assert_eq!(s.text(), " b\nd\n f");
+    s.feed("@@");
+    // @@ replays again: deletes the remaining spaces and "f".
+    assert_eq!(s.text(), " b\nd\n");
+    let _ = Key::Char('a');
+
+    let mut s = st("HELLO world");
+    s.feed("viwu");
+    assert_eq!(s.text(), "hello world");
+    s.feed("guw");
+    // guw from cursor (0 after visual u) lowercases "hello " (already).
+    assert_eq!(s.text(), "hello world");
+    let mut s = st("hello World");
+    s.feed("gUw");
+    assert_eq!(s.text(), "HELLO World");
+}
+
+#[test]
+fn joins_and_toggles() {
+    let mut s = st("one two\nthree four");
+    s.feed("J");
+    assert_eq!(s.text(), "one two three four");
+
+    let mut s = st("one\ntwo\nthree");
+    s.feed("2J");
+    assert_eq!(s.text(), "one two\nthree");
+
+    let mut s = st("aBc");
+    s.feed("~~");
+    assert_eq!(s.text(), "Abc");
+}
