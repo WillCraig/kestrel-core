@@ -85,6 +85,18 @@ pub enum Key {
     Tab,
     /// `<A-x>` (Alt/Option; letter stored lowercase).
     Alt(char),
+    /// `<Left>`.
+    Left,
+    /// `<Right>`.
+    Right,
+    /// `<Up>`.
+    Up,
+    /// `<Down>`.
+    Down,
+    /// `<Home>`.
+    Home,
+    /// `<End>`.
+    End,
 }
 
 impl Key {
@@ -99,6 +111,12 @@ impl Key {
             Key::Backspace => "<BS>".into(),
             Key::Tab => "<Tab>".into(),
             Key::Alt(c) => format!("<A-{}>", c.to_ascii_lowercase()),
+            Key::Left => "<Left>".into(),
+            Key::Right => "<Right>".into(),
+            Key::Up => "<Up>".into(),
+            Key::Down => "<Down>".into(),
+            Key::Home => "<Home>".into(),
+            Key::End => "<End>".into(),
         }
     }
 }
@@ -150,6 +168,12 @@ fn parse_angle(inner: &str) -> Option<Key> {
         "cr" | "enter" | "return" => Some(Key::Enter),
         "bs" | "backspace" => Some(Key::Backspace),
         "tab" => Some(Key::Tab),
+        "left" => Some(Key::Left),
+        "right" => Some(Key::Right),
+        "up" => Some(Key::Up),
+        "down" => Some(Key::Down),
+        "home" => Some(Key::Home),
+        "end" => Some(Key::End),
         "space" => Some(Key::Char(' ')),
         "lt" => Some(Key::Char('<')),
         "bar" => Some(Key::Char('|')),
@@ -574,6 +598,68 @@ impl VimState {
         self.motion_ctx.goal_column = GoalColumn::Column(col_of(&chars, self.cursor));
     }
 
+    /// Moves the cursor to exactly `pos` (clamped to the buffer),
+    /// without the Normal-mode "on a character" clamp of
+    /// [`Self::set_cursor`]. For shell-driven cursor placement in
+    /// Insert/Replace mode (taps, arrow keys), where the cursor may
+    /// sit after the last character of a line. The goal column is
+    /// resynced, like `set_cursor`.
+    pub fn set_cursor_exact(&mut self, pos: usize) {
+        let chars = to_chars(&self.text);
+        self.cursor = pos.min(chars.len());
+        self.motion_ctx.goal_column = GoalColumn::Column(col_of(&chars, self.cursor));
+    }
+
+    /// Replaces the whole buffer text, keeping registers, search
+    /// state, options and (for Insert/Replace/Normal) the mode. For
+    /// shell-side edits that bypassed the engine (touch/Pencil
+    /// edits, Cmd-Z undo, paste from the app keymap): the shell
+    /// pushes its text here so the engine does not go stale. All
+    /// transient pendings (visual selection, operator, mapping
+    /// buffer, insert session, ex/search input) are dropped and the
+    /// mode falls back to Normal from Visual/Select, since their
+    /// anchors referred to the old text. `modified` is set when the
+    /// text actually changes.
+    pub fn replace_text(&mut self, text: &str, cursor: usize) {
+        if text != self.text.as_str() {
+            self.modified = true;
+        }
+        self.text = text.to_string();
+        self.cursor = cursor.min(self.text.chars().count());
+        self.visual = None;
+        self.last_visual = None;
+        self.pending_operator = None;
+        self.pending_find = None;
+        self.pending_textobj = None;
+        self.pending_sneak = None;
+        self.pending_search = None;
+        self.pending_ex = None;
+        self.pending_macro = None;
+        self.pending_replace = false;
+        self.pending_g = false;
+        self.pending_gs = false;
+        self.pending_gs_surround = false;
+        self.pending_gs_visual = false;
+        self.pending_visual_surround = false;
+        self.pending_plugin_op = None;
+        self.pending_surround = None;
+        self.pending_register_name = false;
+        self.pending_ctrl_w = false;
+        self.pending_z = false;
+        self.insert_session = None;
+        self.mapping_buffer.clear();
+        self.count = None;
+        self.op_count = None;
+        self.register_prefix = None;
+        if !matches!(
+            self.mode,
+            crate::Mode::Normal | crate::Mode::Insert | crate::Mode::Replace
+        ) {
+            self.mode = crate::Mode::Normal;
+        }
+        self.sync_goal();
+    }
+
     /// The current mode.
     pub fn mode(&self) -> crate::Mode {
         self.mode
@@ -760,6 +846,13 @@ impl VimState {
         } else {
             self.which_key_model.pending(&self.mapping_buffer)
         }
+    }
+
+    /// The Which-Key popup delay in milliseconds
+    /// (`g:WhichKey_DefaultDelay`, default 200), for the shell to
+    /// schedule its hint popup after a leader prefix goes pending.
+    pub fn which_key_delay_ms(&self) -> u64 {
+        self.which_key_model.default_delay_ms
     }
 
     /// Whether the status bar should show the mode (`showmode`).
@@ -1155,6 +1248,21 @@ impl VimState {
         }
     }
 
+    /// The motion character an arrow/Home/End key stands for
+    /// outside Insert/Replace (`<Home>` is `0`, `<End>` is `$`).
+    /// Non-arrow keys pass through unchanged.
+    fn arrow_motion_char(key: Key) -> Key {
+        match key {
+            Key::Left => Key::Char('h'),
+            Key::Right => Key::Char('l'),
+            Key::Up => Key::Char('k'),
+            Key::Down => Key::Char('j'),
+            Key::Home => Key::Char('0'),
+            Key::End => Key::Char('$'),
+            other => other,
+        }
+    }
+
     fn dispatch(&mut self, key: Key) {
         // Cmdline-ish pending inputs first.
         if self.pending_search.is_some() {
@@ -1214,6 +1322,43 @@ impl VimState {
             self.dispatch_sneak_input(key);
             return;
         }
+        // Arrow/Home/End keys are motions outside Insert: in Normal
+        // and Visual they dispatch exactly like h/j/k/l/0/$, so
+        // counts and pending operators apply (`3<Down>`, `d<Right>`).
+        // The conversion is skipped while a data-entry pending
+        // (find char, text object, replace char, register/macro
+        // name, `g` prefix) is expecting a literal character — those
+        // pendings are handled inside the mode dispatchers and see
+        // the raw key (which cancels them). Select mode handles
+        // arrows itself (selection extension, not typing).
+        let key = match (self.mode, key) {
+            (
+                crate::Mode::Normal,
+                Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End,
+            ) if self.pending_find.is_none()
+                && self.pending_textobj.is_none()
+                && !self.pending_replace
+                && self.pending_macro.is_none()
+                && !self.pending_register_name
+                && !self.pending_g
+                && !self.pending_gs_surround =>
+            {
+                Self::arrow_motion_char(key)
+            }
+            (
+                crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock,
+                Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End,
+            ) if self.pending_find.is_none()
+                && self.pending_textobj.is_none()
+                && !self.pending_register_name
+                && !self.pending_g
+                && !self.pending_visual_surround
+                && !self.pending_gs_visual =>
+            {
+                Self::arrow_motion_char(key)
+            }
+            _ => key,
+        };
         match self.mode {
             crate::Mode::Insert | crate::Mode::Replace => self.dispatch_insert(key),
             crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => {
@@ -1308,6 +1453,11 @@ impl VimState {
             Key::Ctrl(_) | Key::Alt(_) => {
                 self.pending_search = Some(input);
             }
+            // No cmdline cursor/history in the core; the shell
+            // rewrites the buffer itself when it handles these.
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+                self.pending_search = Some(input);
+            }
         }
     }
 
@@ -1327,6 +1477,11 @@ impl VimState {
                 self.pending_ex = Some(buf);
             }
             Key::Tab | Key::Ctrl(_) | Key::Alt(_) => {
+                self.pending_ex = Some(buf);
+            }
+            // No cmdline cursor/history in the core; the shell
+            // rewrites the buffer itself when it handles these.
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
                 self.pending_ex = Some(buf);
             }
         }
@@ -2104,7 +2259,48 @@ impl VimState {
             Key::Ctrl(_) => {
                 // Shell keys (completion etc.) are not core-inserted.
             }
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+                self.insert_arrow_key(key);
+            }
         }
+    }
+
+    /// Arrow/Home/End cursor movement in Insert/Replace: moves the
+    /// cursor without leaving the mode or touching the text.
+    /// Left/Right cross line boundaries (through the newline char);
+    /// Up/Down keep the cursor column, like the Normal motions.
+    /// Ignored inside a block-insert session, whose typed text is
+    /// still being collected.
+    fn insert_arrow_key(&mut self, key: Key) {
+        if self
+            .insert_session
+            .as_ref()
+            .is_some_and(|s| s.block.is_some())
+        {
+            return;
+        }
+        let chars = to_chars(&self.text);
+        self.cursor = match key {
+            Key::Left => self.cursor.saturating_sub(1),
+            Key::Right => (self.cursor + 1).min(chars.len()),
+            Key::Home => line_start(&chars, self.cursor),
+            Key::End => line_end(&chars, self.cursor),
+            Key::Up | Key::Down => {
+                let ranges = line_ranges(&chars);
+                let line = line_of(&chars, self.cursor);
+                let col = col_of(&chars, self.cursor);
+                let target = if key == Key::Up {
+                    line.saturating_sub(1)
+                } else {
+                    (line + 1).min(ranges.len().saturating_sub(1))
+                };
+                let (ls, le) = ranges[target];
+                ls + col.min(le - ls)
+            }
+            _ => self.cursor,
+        };
+        self.sync_goal();
+        self.note_insert_key(key);
     }
 
     fn insert_char(&mut self, c: char, key: Key) {
@@ -3132,6 +3328,12 @@ impl VimState {
             Key::Backspace => self.select_type(None, key),
             Key::Alt(c) => self.do_move_line_key(c),
             Key::Ctrl(_) => {}
+            // Arrows/Home/End move the selection head (the Visual
+            // motion path) instead of typing over the selection.
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+                let motion = Self::arrow_motion_char(key);
+                self.dispatch_visual(motion);
+            }
         }
     }
 
@@ -5447,5 +5649,124 @@ mod tests {
         let selections = s.visual_selections();
         assert_eq!(selections.len(), 1);
         assert_eq!(selections[0], 0..0);
+
+    #[test]
+    fn arrow_keys_move_in_normal_with_counts_and_operators() {
+        let mut s = st("one\ntwo\nthree");
+        s.feed("<Down><Down>");
+        assert_eq!(s.cursor(), 8);
+        s.feed("2<Up>");
+        assert_eq!(s.cursor(), 0);
+        // Operator + arrow deletes like the motion char.
+        let mut s = st("hello world");
+        s.feed("d<Right>");
+        assert_eq!(s.text(), "ello world");
+        // Home/End are 0/$ motions in Normal.
+        let mut s = st("hello world");
+        s.feed("$<Home>");
+        assert_eq!(s.cursor(), 0);
+        s.feed("<End>");
+        assert_eq!(s.cursor(), 10);
+    }
+
+    #[test]
+    fn arrow_keys_extend_visual_selection() {
+        let mut s = st("hello world");
+        s.feed("v<Right><Right>");
+        assert_eq!(s.mode(), crate::Mode::Visual);
+        assert_eq!(s.visual_selections(), vec![0..3]);
+        assert_eq!(s.cursor(), 2);
+    }
+
+    #[test]
+    fn arrow_keys_in_insert_move_without_typing_or_leaving() {
+        let mut s = st("ab\ncd");
+        s.feed("i");
+        assert_eq!(s.mode(), crate::Mode::Insert);
+        s.feed("<Right><Right>");
+        assert_eq!(s.cursor(), 2);
+        s.feed("<Down>");
+        assert_eq!(s.cursor(), 5);
+        s.feed("X");
+        assert_eq!(s.text(), "ab\ncdX");
+        s.feed("<Home>Y<End>Z");
+        assert_eq!(s.text(), "ab\nYcdXZ");
+        assert_eq!(s.mode(), crate::Mode::Insert);
+        s.feed("<Left><Left>");
+        assert_eq!(s.cursor(), 6);
+    }
+
+    #[test]
+    fn arrow_after_find_pending_cancels_instead_of_typing_a_motion() {
+        let mut s = st("hello world");
+        s.feed("f<Right>l");
+        // The arrow cancelled the find; the following `l` is a plain
+        // motion, so nothing was deleted and the cursor moved by one.
+        assert_eq!(s.text(), "hello world");
+        assert_eq!(s.cursor(), 1);
+    }
+
+    #[test]
+    fn select_mode_arrows_extend_selection_instead_of_replacing() {
+        let mut s = st("hello world");
+        s.feed("gh");
+        assert_eq!(s.mode(), crate::Mode::Select);
+        s.feed("<Right><Right>");
+        assert_eq!(s.mode(), crate::Mode::Select);
+        assert_eq!(s.cursor(), 2);
+        assert_eq!(s.visual_selections(), vec![0..3]);
+        // Typing still replaces the selection.
+        s.feed("H");
+        assert_eq!(s.text(), "Hlo world");
+    }
+
+    #[test]
+    fn notation_parses_arrows_home_end() {
+        assert_eq!(
+            parse_keys("<Left><Right><Up><Down><Home><End>"),
+            vec![
+                Key::Left,
+                Key::Right,
+                Key::Up,
+                Key::Down,
+                Key::Home,
+                Key::End
+            ]
+        );
+        assert_eq!(Key::Left.notation(), "<Left>");
+        assert_eq!(Key::End.notation(), "<End>");
+    }
+
+    #[test]
+    fn set_cursor_exact_allows_end_of_line_in_insert() {
+        let mut s = st("ab\ncd");
+        s.feed("i");
+        s.set_cursor_exact(2);
+        assert_eq!(s.cursor(), 2);
+        s.feed("X");
+        assert_eq!(s.text(), "abX\ncd");
+        // Clamps to the buffer.
+        s.set_cursor_exact(999);
+        assert_eq!(s.cursor(), 6);
+    }
+
+    #[test]
+    fn replace_text_keeps_insert_mode_and_drops_visual() {
+        let mut s = st("hello");
+        s.feed("viw");
+        assert_eq!(s.mode(), crate::Mode::Visual);
+        s.replace_text("bye world", 3);
+        assert_eq!(s.text(), "bye world");
+        assert_eq!(s.cursor(), 3);
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        assert!(s.visual_selections().is_empty());
+        assert!(s.modified());
+        // Insert mode survives a shell-side edit (undo while typing).
+        let mut s = st("hello");
+        s.feed("i");
+        s.replace_text("hallo", 1);
+        assert_eq!(s.mode(), crate::Mode::Insert);
+        s.feed("X");
+        assert_eq!(s.text(), "hXallo");
     }
 }
