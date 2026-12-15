@@ -101,7 +101,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-remote-proto` | Remote wire protocol types and framing | serde |
 | `kestrel-remote` | Daemon binary + client transport (SSH via russh, or stdio) | remote-proto |
 | `kestrel-project` | Worktrees, file tree, ignore rules, file watching, local/remote fs trait | — |
-| `kestrel-search` | Fuzzy matcher, file finder index, project text search | — |
+| `kestrel-search` | Fuzzy matcher, file finder index, project text search | project (finder builds on the scanner's `FileTree`) |
 | `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
 | `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
 | `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
@@ -146,6 +146,28 @@ searches `.git` internals):
 - **Perf:** `search/project_50k_files/*` benches in `crates/bench` (50,000-file
   generated tree) with entries in `crates/bench/budgets.toml`. Fuzz targets in
   `fuzz/` cover untrusted contents/patterns and the preview builder.
+
+### File finder (`kestrel-search::finder`)
+
+The Cmd-P list (issue #56): a `FinderIndex` fed by the worktree scanner's
+file entries (`from_file_tree`), kept current by watcher events
+(`apply`/`add`/`remove`/`rename`, directory events via
+`remove_under`/`rename_under`) and by `sync_with_file_tree` after each
+incremental rescan. Ranking is the fuzzy score plus a flat open-buffer
+boost and an exponentially decaying recency boost (24 h default
+half-life, `FinderConfig`); an empty query therefore lists files
+most-recently-used first, and every hit carries the fuzzy match's
+character indices for highlighting. Touch records for paths outside the
+index live in a bounded history, so a file touched before its scan
+finished, or deleted and recreated by an atomic save, re-enters with
+its recency intact; renames move the touch state with the entry.
+Updates are O(1) (dense entries + path map, swap-remove); a
+per-keystroke query scores every path with the fuzzy matcher's batch
+scorer (`fuzzy_batch_scores`, parallel over scoped threads) and keeps
+the top-k under the combined ranking — budgeted at 16 ms over 100k
+paths (`search/finder_query_*` in `crates/bench/budgets.toml`, ~5.1 ms
+measured). Results are deterministic for a given index state:
+combined score, then latest access, then display path.
 
 ### Settings contract (`kestrel-settings`)
 
