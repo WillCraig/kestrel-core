@@ -5,7 +5,10 @@
 //! - final-mode assertions through `kestrel_vim::transition` for cases
 //!   flagged `live_mode` (`live_mode_transitions_match_scaffold`),
 //! - motion replay for `needs: null` cases against
-//!   `kestrel-editor::movement` (`live_motions_replay`).
+//!   `kestrel-editor::movement` (`live_motions_replay`),
+//! - engine motion replay for `needs: "22"` cases against
+//!   `kestrel-vim::motion` (`vim_engine_motions_replay`; the `{n}|`
+//!   column cases remain ignored).
 //!
 //! Everything else sits behind one `#[ignore = "needs #N"]` test per
 //! issue (#21 keymap layer, #22 motions, #51 operators/text-objects/
@@ -20,6 +23,7 @@ use kestrel_editor::movement::{
     line_end, line_start, move_down, move_up, next_grapheme, next_word_start, prev_grapheme,
     prev_word_start, WordKind,
 };
+use kestrel_vim::motion::{apply_motion, parse_motion, GoalColumn, MotionContext, MotionSpec};
 use kestrel_vim::transition;
 use kestrel_vim_corpus::{
     char_to_lc, load_corpus, mode_of, valid_insert_cursor, valid_on_char_cursor, Case, Corpus,
@@ -426,6 +430,88 @@ fn live_motions_replay() {
     assert!(checked > 0, "expected some live motion cases");
 }
 
+/// Splits a case's key tokens into engine motions, greedily: corpus
+/// motion sequences are one or two motions (`fx;`, `3fx`), and a buffer
+/// of tokens parses only once the motion body is complete.
+fn split_engine_motions(case: &Case) -> Vec<MotionSpec> {
+    let mut specs = Vec::new();
+    let mut buf = String::new();
+    for token in &case.keys {
+        buf.push_str(token);
+        if let Some(spec) = parse_motion(&buf) {
+            specs.push(spec);
+            buf.clear();
+        }
+    }
+    assert!(
+        buf.is_empty(),
+        "case {}: trailing unparseable motion keys {buf:?}",
+        case.id
+    );
+    specs
+}
+
+/// Replays a `needs: "22"` motion case against `kestrel-vim::motion`
+/// (#22/#87). A failed motion (`None`) leaves the cursor in place,
+/// matching the corpus's no-move expectations.
+fn replay_engine_motions(case: &Case) -> usize {
+    let buffer = Buffer::from_text(&case.buffer);
+    let line = buffer.line_of_char(case.cursor.min(buffer.len_chars()));
+    let col = case.cursor - buffer.line_start_char(line);
+    let mut ctx = MotionContext::new(GoalColumn::Column(col));
+    let mut pos = case.cursor;
+    for spec in split_engine_motions(case) {
+        if let Some(next) = apply_motion(&case.buffer, pos, spec, &mut ctx) {
+            pos = next;
+        }
+    }
+    pos
+}
+
+#[test]
+fn vim_engine_motions_replay() {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    let mut deferred = 0_usize;
+    let mut failures: Vec<String> = Vec::new();
+    for case in &corpus.cases {
+        if case.needs_issue() != Some(22) {
+            continue;
+        }
+        // `{n}|` (column motion) is outside `kestrel-vim::motion`'s scope
+        // for now; those cases stay in the ignored #22 group below.
+        if case.id.starts_with("motion-column-") {
+            deferred += 1;
+            continue;
+        }
+        checked += 1;
+        let pos = replay_engine_motions(case);
+        if pos != case.expect_cursor
+            || case.expect_buffer != case.buffer
+            || case.expect_mode != "normal"
+        {
+            failures.push(format!(
+                "{}: landed at {pos}, expected {} (keys {:?})",
+                case.id, case.expect_cursor, case.keys
+            ));
+        }
+    }
+    assert!(
+        checked > 50,
+        "expected the #22 motion families to replay live"
+    );
+    assert!(
+        deferred > 0,
+        "column-motion cases should remain deferred to #22"
+    );
+    assert!(
+        failures.is_empty(),
+        "engine motion mismatches ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Full replay against the `kestrel-vim` engine. Wired up per issue as
 /// the engine lands; until then it fails loudly if an ignore is lifted
 /// early, instead of passing vacuously.
@@ -448,7 +534,15 @@ fn replay_needs(issue: u32) {
 #[test]
 #[ignore = "needs #22"]
 fn motions_needs_22() {
-    replay_needs(22);
+    // Everything #22 except the column motion `{n}|`, which
+    // `kestrel-vim::motion` does not parse yet, replays live in
+    // `vim_engine_motions_replay` above.
+    let corpus = load_corpus();
+    for case in &corpus.cases {
+        if case.needs_issue() == Some(22) && case.id.starts_with("motion-column-") {
+            replay_full(case);
+        }
+    }
 }
 
 #[test]

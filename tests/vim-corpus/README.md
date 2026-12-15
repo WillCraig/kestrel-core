@@ -53,7 +53,7 @@ for review and is cross-checked by the schema test.
 
 | Category | Cases | Needs |
 |---|---|---|
-| `motions` | core motions, counts, grapheme/empty-buffer edges | live subset via `kestrel-editor::movement`; rest #22 |
+| `motions` | core motions, counts, grapheme/empty-buffer edges | live subset via `kestrel-editor::movement`; `e`/`E`/`ge`/`f`/`F`/`t`/`T`/`;`/`,`/`%`/`{`/`}` live via `kestrel-vim::motion` (#22, landed in #87); `{n}\|` deferred (#22) |
 | `operators` | `d c y > < =`-family, `gu gU g~`, `x X r s ~ J`, linewise ops | #51 |
 | `text-objects` | `iw aw i" a" i' a' i( a( i{ a{ i[ a[ ip ap is as` | #51 |
 | `registers` | named/unnamed/`0`/`+`/black-hole/append, dot-repeat | #51 |
@@ -79,6 +79,13 @@ on top of #51). The corpus issue is #97.
   a line break; counted `j`/`k` clamp to existing lines). `gj`/`gk` equal
   `j`/`k` because the config sets `nowrap` (and its expr mapping uses real
   lines whenever a count is present).
+* **Engine motions** (`needs: "22"`, 64 cases): `e E ge gE W B f F t T ; , % { }`
+  and punctuation-word variants, replayed against `kestrel-vim::motion`
+  (`parse_motion`/`apply_motion` with a threaded `MotionContext`). The three
+  `{n}|` column cases stay behind `#[ignore = "needs #22"]` because the
+  engine does not parse `|` yet. (When #87 landed, this replay corrected
+  nine hand-written expectations — paragraph motions land on the empty
+  line, `%` from inside brackets jumps to the next bracket's match.)
 
 Everything else is gated by one `#[ignore = "needs #N"]` test per issue in
 `tests/replay.rs`. The schema test still validates every case (counts,
@@ -103,8 +110,7 @@ data stays honest while the engine catches up.
 
 ## Known-uncertain semantics (flagged `verify:` in the data)
 
-Paragraph-motion landing line (`{`/`}`: blank separator vs next paragraph
-start — the movement crate targets paragraph starts), `iw` on whitespace,
+`iw` on whitespace,
 surround cursor placement, visual-object head position, block-insert cursor
 after `<Esc>`, `cc` indent retention, undo cursor placement, mini-ai
 nearest-pair choice between pairs, argtextobj separator and quote-aware

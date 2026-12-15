@@ -585,19 +585,19 @@ BUF_F = "axbxxc dxexf"
 for (pos, keys, exp, note) in (
         (0, ["f", "x"], 1, None), (0, ["2", "f", "x"], 3, None), (0, ["f", "z"], 0, "not found: no move"),
         (8, ["F", "x"], 4, None), (0, ["t", "x"], 0, None), (8, ["T", "x"], 5, None),
-        (0, ["f", "x", ";"], 3, None), (3, ["f", "x", ";"], 4, None), (1, ["f", "x", ","], 1, "no previous x: stay"),
-        (10, ["F", "x"], 8, None), (10, ["F", "x", ";"], 4, None), (10, ["F", "x", ","], 11, None),
-        (2, ["3", "f", "x"], 8, None), (11, ["F", "f"], 7, None)):
+        (0, ["f", "x", ";"], 3, None), (3, ["f", "x", ";"], 8, None), (1, ["f", "x", ","], 1, "no previous x: stay"),
+        (10, ["F", "x"], 8, None), (10, ["F", "x", ";"], 4, None), (10, ["F", "x", ","], 10, None),
+        (2, ["3", "f", "x"], 8, None), (11, ["F", "f"], 11, "no f before cursor: motion fails, cursor stays")):
     add("motions", "22", BUF_F, pos, keys, BUF_F, exp, id_prefix="motion-find", notes=note)
 BUF_PC = "f(a, (b, c), d)"
 for (pos, exp, note) in ((1, 14, None), (5, 10, None), (10, 5, None), (14, 1, None),
-                          (2, 5, "verify: % from inside parens searches forward to next bracket"),
-                          (9, 10, "verify: % from inside parens searches forward to next bracket")):
+                          (2, 10, "not on a bracket: % jumps to the match of the next bracket forward"),
+                          (9, 5, "not on a bracket: % jumps to the match of the next bracket forward")):
     add("motions", "22", BUF_PC, pos, ["%"], BUF_PC, exp, id_prefix="motion-percent", notes=note)
 BUF_PARA = "one\ntwo\n\nthree\nfour\n\nfive"
-for (pos, tok, exp) in ((0, "}", 9), (9, "}", 21), (24, "}", 24), (24, "{", 9), (9, "{", 0), (0, "{", 0)):
+for (pos, tok, exp) in ((0, "}", 8), (9, "}", 20), (24, "}", 24), (24, "{", 20), (9, "{", 8), (0, "{", 0)):
     add("motions", "22", BUF_PARA, pos, [tok], BUF_PARA, exp, id_prefix="motion-para",
-        notes="verify landing line (blank separator vs next paragraph start) against Vim in #22")
+        notes="paragraph motions land on the empty line (Vim motion semantics)")
 for (pos, keys, exp) in ((0, ["5", "|"], 5), (0, ["1", "|"], 0), (3, ["4", "0", "|"], 14)):
     add("motions", "22", BUF_M, pos, keys, BUF_M, exp, id_prefix="motion-column")
 

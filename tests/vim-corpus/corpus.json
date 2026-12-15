@@ -5636,10 +5636,10 @@
     ";"
    ],
    "expect_buffer": "axbxxc dxexf",
-   "expect_cursor": 4,
+   "expect_cursor": 8,
    "expect_cursor_lc": [
     0,
-    4
+    8
    ],
    "expect_mode": "normal"
   },
@@ -5736,10 +5736,10 @@
     ","
    ],
    "expect_buffer": "axbxxc dxexf",
-   "expect_cursor": 11,
+   "expect_cursor": 10,
    "expect_cursor_lc": [
     0,
-    11
+    10
    ],
    "expect_mode": "normal"
   },
@@ -5785,12 +5785,13 @@
     "f"
    ],
    "expect_buffer": "axbxxc dxexf",
-   "expect_cursor": 7,
+   "expect_cursor": 11,
    "expect_cursor_lc": [
     0,
-    7
+    11
    ],
-   "expect_mode": "normal"
+   "expect_mode": "normal",
+   "notes": "no f before cursor: motion fails, cursor stays"
   },
   {
    "id": "motion-percent-001",
@@ -5900,13 +5901,13 @@
     "%"
    ],
    "expect_buffer": "f(a, (b, c), d)",
-   "expect_cursor": 5,
+   "expect_cursor": 10,
    "expect_cursor_lc": [
     0,
-    5
+    10
    ],
    "expect_mode": "normal",
-   "notes": "verify: % from inside parens searches forward to next bracket"
+   "notes": "not on a bracket: % jumps to the match of the next bracket forward"
   },
   {
    "id": "motion-percent-006",
@@ -5924,13 +5925,13 @@
     "%"
    ],
    "expect_buffer": "f(a, (b, c), d)",
-   "expect_cursor": 10,
+   "expect_cursor": 5,
    "expect_cursor_lc": [
     0,
-    10
+    5
    ],
    "expect_mode": "normal",
-   "notes": "verify: % from inside parens searches forward to next bracket"
+   "notes": "not on a bracket: % jumps to the match of the next bracket forward"
   },
   {
    "id": "motion-para-001",
@@ -5948,13 +5949,13 @@
     "}"
    ],
    "expect_buffer": "one\ntwo\n\nthree\nfour\n\nfive",
-   "expect_cursor": 9,
+   "expect_cursor": 8,
    "expect_cursor_lc": [
-    3,
+    2,
     0
    ],
    "expect_mode": "normal",
-   "notes": "verify landing line (blank separator vs next paragraph start) against Vim in #22"
+   "notes": "paragraph motions land on the empty line (Vim motion semantics)"
   },
   {
    "id": "motion-para-002",
@@ -5972,13 +5973,13 @@
     "}"
    ],
    "expect_buffer": "one\ntwo\n\nthree\nfour\n\nfive",
-   "expect_cursor": 21,
+   "expect_cursor": 20,
    "expect_cursor_lc": [
-    6,
+    5,
     0
    ],
    "expect_mode": "normal",
-   "notes": "verify landing line (blank separator vs next paragraph start) against Vim in #22"
+   "notes": "paragraph motions land on the empty line (Vim motion semantics)"
   },
   {
    "id": "motion-para-003",
@@ -6002,7 +6003,7 @@
     3
    ],
    "expect_mode": "normal",
-   "notes": "verify landing line (blank separator vs next paragraph start) against Vim in #22"
+   "notes": "paragraph motions land on the empty line (Vim motion semantics)"
   },
   {
    "id": "motion-para-004",
@@ -6020,13 +6021,13 @@
     "{"
    ],
    "expect_buffer": "one\ntwo\n\nthree\nfour\n\nfive",
-   "expect_cursor": 9,
+   "expect_cursor": 20,
    "expect_cursor_lc": [
-    3,
+    5,
     0
    ],
    "expect_mode": "normal",
-   "notes": "verify landing line (blank separator vs next paragraph start) against Vim in #22"
+   "notes": "paragraph motions land on the empty line (Vim motion semantics)"
   },
   {
    "id": "motion-para-005",
@@ -6044,13 +6045,13 @@
     "{"
    ],
    "expect_buffer": "one\ntwo\n\nthree\nfour\n\nfive",
-   "expect_cursor": 0,
+   "expect_cursor": 8,
    "expect_cursor_lc": [
-    0,
+    2,
     0
    ],
    "expect_mode": "normal",
-   "notes": "verify landing line (blank separator vs next paragraph start) against Vim in #22"
+   "notes": "paragraph motions land on the empty line (Vim motion semantics)"
   },
   {
    "id": "motion-para-006",
@@ -6074,7 +6075,7 @@
     0
    ],
    "expect_mode": "normal",
-   "notes": "verify landing line (blank separator vs next paragraph start) against Vim in #22"
+   "notes": "paragraph motions land on the empty line (Vim motion semantics)"
   },
   {
    "id": "motion-column-001",
