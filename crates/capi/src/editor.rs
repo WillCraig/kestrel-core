@@ -2249,6 +2249,12 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     state.pending_save = None;
     if state.editor.reseed(buffer) {
         state.push_buffer_changed();
+        // reseed adopts the saved fingerprint, so the editor reads
+        // clean — keep the bridge's `modified` flag in step (#729)
+        // instead of waiting for its next-feed resync.
+        if let Some(bridge) = state.vim.as_mut() {
+            bridge.sync_modified_from_editor(&state.editor);
+        }
     }
     if state.syntax_language.is_some() {
         // #407: the cached tree/source describe the pre-reseed text;
@@ -2293,6 +2299,12 @@ fn mark_saved_impl(ed: *mut KestrelEditor) -> KestrelStatus {
         state.pending_save = None;
     }
     state.editor.mark_saved();
+    // Keep the bridge's `modified` flag in step with the editor
+    // fingerprint (#729): without this, Cmd-S then `:q` false-E37s
+    // until some later reseed happens to reconcile it.
+    if let Some(bridge) = state.vim.as_mut() {
+        bridge.sync_modified_from_editor(&state.editor);
+    }
     KestrelStatus::Ok
 }
 
@@ -2418,6 +2430,10 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
     // The bytes just written are the live buffer's, synchronously:
     // any earlier save_bytes capture is superseded (issue #642).
     state.pending_save = None;
+    // Same bridge-flag sync as `mark_saved_impl` (#729).
+    if let Some(bridge) = state.vim.as_mut() {
+        bridge.sync_modified_from_editor(&state.editor);
+    }
     KestrelStatus::Ok
 }
 
@@ -7200,6 +7216,49 @@ BUILD FAILED in 2s\n";
                 kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
                 KestrelStatus::InvalidArgument
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    /// Issue #729: `:q` must E37 exactly while the *editor* is
+    /// dirty. A bridge created/reseeded over a dirty editor seeds
+    /// `modified`, and the C API save paths (`mark_saved`,
+    /// `save_to_path`, `replace_bytes`) reconcile the flag, so
+    /// Cmd-S followed by `:q` quits instead of false-E37ing.
+    #[test]
+    fn q_e37_tracks_editor_dirty_across_capi_saves() {
+        let ed = unsafe { kestrel_editor_open(c"hello".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"A!<Esc>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hello!");
+
+            // Unsaved: :q E37s, no Quit effect.
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":q<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(drained.contains("E37"), "{drained}");
+            assert!(!drained.contains("\"kind\":\"quit\""), "{drained}");
+
+            // Shell Cmd-S (mark_saved): the bridge flag follows,
+            // so :q now quits clean.
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":q<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(drained.contains("\"kind\":\"quit\""), "{drained}");
+            assert!(!drained.contains("E37"), "{drained}");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }

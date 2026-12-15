@@ -93,10 +93,17 @@ pub struct VimBridge {
 impl VimBridge {
     /// Seeds the bridge from `editor`'s current text and primary
     /// cursor (an editor with no selections seeds cursor 0).
+    /// The engine's `modified` flag seeds from
+    /// [`Editor::is_dirty`](kestrel_editor::Editor::is_dirty): a
+    /// bridge created over an already-dirty editor must not let
+    /// `:q` quit clean over unsaved changes (issue #729).
     pub fn new(editor: &Editor) -> Self {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
         let mut vim = VimState::new(&editor.buffer().text());
         vim.set_cursor(head);
+        if editor.is_dirty() {
+            vim.mark_modified();
+        }
         let synced_text_version = vim.text_version();
         Self {
             vim,
@@ -170,7 +177,10 @@ impl VimBridge {
     /// external edit must not silently revert the editor to Vim
     /// defaults. Insert/Replace mode carries over too (#600), so
     /// typing continues in mode after an IME/touch edit; Visual
-    /// and Select anchors do not survive the fresh state.
+    /// and Select anchors do not survive the fresh state. The
+    /// `modified` flag instead re-seeds from the editor's saved
+    /// fingerprint on either slow path (#729), so `:q` E37s
+    /// exactly while the editor is dirty.
     pub fn sync_from_editor(&mut self, editor: &Editor) {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
         if editor.buffer().version() == self.synced_version
@@ -191,6 +201,12 @@ impl VimBridge {
         let text = editor.buffer().text();
         if text == self.vim.text() {
             self.adopt_external_cursor(editor, head);
+            // The texts agree again (e.g. an editor-side undo
+            // landed back on the Vim text): the editor's saved
+            // fingerprint is the ground truth for `modified`, so
+            // a stale flag from before the divergence must not
+            // survive into `:q`/`:x` (issue #729).
+            self.sync_modified_from_editor(editor);
         } else {
             // Collect carried configuration first, then move the
             // clipboard backend out of the old registers (#350):
@@ -241,6 +257,15 @@ impl VimBridge {
             if matches!(carried.9, Mode::Insert | Mode::Replace) {
                 vim.set_mode(carried.9);
             }
+            // `modified` does not carry either: the fresh state
+            // starts clean, so seed it from the editor's saved
+            // fingerprint — an external edit may have dirtied
+            // (touch typing) or restored (external undo) the
+            // saved bytes, and `:q` must E37 exactly when the
+            // editor is dirty (issue #729).
+            if editor.is_dirty() {
+                vim.mark_modified();
+            }
             set_vim_cursor(&mut vim, head);
             self.vim = vim;
         }
@@ -249,6 +274,23 @@ impl VimBridge {
         self.synced_text_version = self.vim.text_version();
         self.synced_epoch = editor.buffer_epoch();
         self.record_editor_head(editor);
+    }
+
+    /// Reconciles the engine's `modified` flag with the editor's
+    /// saved fingerprint (issue #729): call after the shell saves
+    /// or reseeds the editor outside the bridge (C API
+    /// `mark_saved` / `save_to_path` / `replace_bytes`), so the
+    /// status JSON and `:q` agree with the editor's dirty state.
+    /// The fast-path sync deliberately does not do this on every
+    /// feed: a `:w` effect clears the flag before the shell's
+    /// write lands, and re-deriving it from a not-yet-saved
+    /// editor on the next motion feed would flip it back.
+    pub fn sync_modified_from_editor(&mut self, editor: &Editor) {
+        if editor.is_dirty() {
+            self.vim.mark_modified();
+        } else {
+            self.vim.mark_saved();
+        }
     }
 
     /// Records the editor's primary selection head as the sync
@@ -1067,6 +1109,71 @@ mod tests {
         assert_eq!(common_suffix_len(b"abcdefgh", b"abcdefgh"), 8);
         assert_eq!(common_suffix_len(b"abcdefghij", b"hij"), 3);
         assert_eq!(common_suffix_len(b"hij", b"abcdefghij"), 3);
+    }
+
+    #[test]
+    fn bridge_over_dirty_editor_seeds_modified() {
+        // Regression (#729): a bridge created over an editor that
+        // is already dirty must know it — :q E37s instead of
+        // quitting clean over unsaved changes.
+        let mut editor = Editor::from_text("hello");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(5));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor
+            .handle(EditorCommand::InsertText("!".to_owned()))
+            .unwrap();
+        assert!(editor.is_dirty());
+        let mut bridge = VimBridge::new(&editor);
+        assert!(bridge.vim().modified());
+        let fx = bridge.feed(&mut editor, ":q<CR>");
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E37"))),
+            "{fx:?}"
+        );
+        assert!(!fx.iter().any(|e| matches!(e, VimEffect::Quit)), "{fx:?}");
+    }
+
+    #[test]
+    fn external_edit_reseed_keeps_modified_q_e37() {
+        // Regression (#729): a touch-style external edit reseeds
+        // the bridge on the next feed; the fresh engine state
+        // must inherit the editor's dirty flag, not reset clean.
+        let mut editor = Editor::from_text("hello");
+        let mut bridge = VimBridge::new(&editor);
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(5));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor
+            .handle(EditorCommand::InsertText("!".to_owned()))
+            .unwrap();
+        assert!(editor.is_dirty());
+        assert!(!bridge.vim().modified(), "not yet synced");
+        let fx = bridge.feed(&mut editor, ":q<CR>");
+        assert!(bridge.vim().modified(), "reseed must carry dirty");
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E37"))),
+            "{fx:?}"
+        );
+        assert!(!fx.iter().any(|e| matches!(e, VimEffect::Quit)), "{fx:?}");
+    }
+
+    #[test]
+    fn sync_modified_from_editor_clears_after_save() {
+        // Regression (#729): after the shell saves outside the
+        // bridge (mark_saved), the status/:q flag must follow
+        // the editor fingerprint, not stay latched dirty.
+        let mut editor = Editor::from_text("hello");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "A!<Esc>");
+        assert!(bridge.vim().modified());
+        editor.mark_saved();
+        bridge.sync_modified_from_editor(&editor);
+        assert!(!bridge.vim().modified());
+        let fx = bridge.feed(&mut editor, ":q<CR>");
+        assert!(fx.iter().any(|e| matches!(e, VimEffect::Quit)), "{fx:?}");
     }
 
     #[test]
