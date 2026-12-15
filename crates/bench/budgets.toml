@@ -281,3 +281,11 @@ max_ns_per_iter = 3_000_000_000
 [[bench]]
 name = "search/project_50k_files/streaming_parallel/50000"
 max_ns_per_iter = 3_000_000_000
+
+[[bench]]
+name = "remote/pty_utf8_decode_1mib"
+max_ns_per_iter = 2_000_000 # measured 378µs per 1 MiB in 8 KiB chunks (#48)
+
+[[bench]]
+name = "remote/pty_output_batch_1mib"
+max_ns_per_iter = 2_000_000 # measured 398µs per 1 MiB in 8 KiB chunks (#48)
