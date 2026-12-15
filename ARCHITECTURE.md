@@ -491,6 +491,17 @@ advertised.
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
   `kestrel_editor_replace_bytes` reseeds an open editor after an external edit (selections
   clamped, undo reset, `BufferChanged` iff the text changed).
+  Dirty tracking + external-change classification (issue #450, `kestrel-editor::dirty`):
+  an editor captures a saved fingerprint (streaming FNV-1a hash + byte length of
+  `Buffer::to_bytes`, plus the buffer version) at construction, `mark_saved()` and
+  reseed; `kestrel_editor_is_dirty` compares by version fast-path (O(1)) and hash
+  fallback (cached per version), so undo back to the exact saved content reads clean
+  and Vim-bridge edits count like typed ones. `kestrel_editor_check_external(ed,
+  disk_bytes, len, out)` classifies on-disk bytes against saved + live fingerprints —
+  `KestrelExternalChange` Unchanged / ExternalOnly (safe reload) / LocalOnly / Conflict
+  (shell prompts; core never merges) / Deleted (null `disk_bytes`) — encoding/BOM
+  agnostic. `kestrel_editor_mark_saved` records the saved state after the shell writes
+  `save_bytes` output itself.
   Syntax highlighting crosses the same boundary (issue #329):
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
   display name for any builtin-registry grammar (Java first; JSON/Markdown/
