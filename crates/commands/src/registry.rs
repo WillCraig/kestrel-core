@@ -266,6 +266,33 @@ impl CommandRegistry {
         registry
     }
 
+    /// Creates a registry with the built-in defaults plus every
+    /// IdeaVim command spec (see [`ideavim_commands`]). This is the
+    /// registry the shell builds when Vim mode is available, so the
+    /// palette, keymap validation and `editor.moveLineDown`-style
+    /// bindings from an ideavimrc resolve. Ids the defaults already
+    /// register (e.g. `editor.saveAll`) are kept once, from the
+    /// defaults.
+    pub fn with_defaults_and_ideavim() -> Self {
+        let mut registry = Self::with_defaults();
+        registry.register_ideavim();
+        registry
+    }
+
+    /// Registers every command from [`ideavim_commands`] that is not
+    /// already registered. Returns how many were added. Registration
+    /// order of existing commands is preserved; new commands append
+    /// in spec order.
+    pub fn register_ideavim(&mut self) -> usize {
+        let mut added = 0;
+        for command in ideavim_commands() {
+            if self.register(command).is_ok() {
+                added += 1;
+            }
+        }
+        added
+    }
+
     /// Registers a command.
     ///
     /// # Errors
@@ -348,6 +375,151 @@ impl CommandRegistry {
     }
 }
 
+/// Every command id reachable from an IdeaVim config (`<Action>(…)`
+/// mappings plus the buffer/window/vim history commands reachable
+/// via `:ex`, `<C-^>`, `gt`/`gT` and `<C-w>` sequences), de-duplicated
+/// in first-seen order (issue #207; ids/titles/categories mirror
+/// PR #190's vim-side table so both layers agree).
+///
+/// Debugger, Copilot and blame entries are stubs: they register so
+/// bindings resolve, and carry a "Not available yet" description
+/// until their subsystems land.
+pub fn ideavim_commands() -> Vec<Command> {
+    fn mapped(id: &'static str, title: &'static str, category: &'static str) -> Command {
+        Command::new(id, title, category)
+    }
+    fn stubbed(id: &'static str, title: &'static str, category: &'static str) -> Command {
+        Command::new(id, title, category).with_description("Not available yet")
+    }
+    let mut commands: Vec<Command> = Vec::new();
+    let mut push = |command: Command| {
+        if !commands.iter().any(|c| c.id == command.id) {
+            commands.push(command);
+        }
+    };
+    for command in [
+        mapped("editor.saveAll", "Save All", "file"),
+        mapped("finder.show", "Show File Finder", "finder"),
+        mapped("buffer.switcher", "Switch Buffer", "buffer"),
+        mapped("buffer.recent", "Recent Files", "buffer"),
+        mapped("buffer.newScratch", "New Scratch File", "buffer"),
+        mapped("explorer.toggle", "Toggle Explorer", "explorer"),
+        mapped("explorer.revealCurrent", "Reveal in Explorer", "explorer"),
+        mapped("workbench.toggleTerminal", "Toggle Terminal", "terminal"),
+        mapped("buffer.closeOthers", "Close Other Buffers", "buffer"),
+        mapped("buffer.togglePin", "Pin Buffer", "buffer"),
+        mapped("buffer.closeUnpinned", "Close Unpinned Buffers", "buffer"),
+        mapped("buffer.closeToLeft", "Close Buffers to the Left", "buffer"),
+        mapped(
+            "buffer.closeToRight",
+            "Close Buffers to the Right",
+            "buffer",
+        ),
+        mapped("search.project", "Search in Project", "search"),
+        mapped("editor.find", "Find", "editor"),
+        mapped("search.replaceProject", "Replace in Project", "search"),
+        mapped("symbol.documentSymbols", "File Structure", "symbol"),
+        mapped("symbol.workspaceSymbols", "Go to Symbol", "symbol"),
+        mapped("workbench.showCommands", "Show Commands", "workbench"),
+        mapped("lsp.gotoDefinition", "Go to Definition", "lsp"),
+        mapped("lsp.gotoImplementation", "Go to Implementation", "lsp"),
+        mapped("lsp.gotoTypeDefinition", "Go to Type Definition", "lsp"),
+        mapped("lsp.references", "Find Usages", "lsp"),
+        mapped("lsp.hover", "Show Hover", "lsp"),
+        mapped("lsp.signatureHelp", "Signature Help", "lsp"),
+        mapped("lsp.codeActions", "Code Actions", "lsp"),
+        mapped("lsp.rename", "Rename Symbol", "lsp"),
+        mapped("lsp.format", "Format", "lsp"),
+        mapped("lsp.organizeImports", "Organize Imports", "lsp"),
+        mapped("outline.toggle", "Toggle Outline", "symbol"),
+        mapped("diagnostics.showDetail", "Show Diagnostic", "diagnostics"),
+        mapped("diagnostics.next", "Next Diagnostic", "diagnostics"),
+        mapped("diagnostics.previous", "Previous Diagnostic", "diagnostics"),
+        mapped("diagnostics.togglePanel", "Toggle Problems", "diagnostics"),
+        mapped("search.toggleResults", "Toggle Search Results", "search"),
+        mapped("window.splitBelow", "Split Below", "window"),
+        mapped("window.splitRight", "Split Right", "window"),
+        mapped("window.toggleMaximize", "Maximize Split", "window"),
+        mapped("git.togglePanel", "Toggle Git Panel", "git"),
+        mapped("git.commitPanel", "Commit Panel", "git"),
+        mapped("git.log", "Git Log", "git"),
+        mapped("git.fileHistory", "File History", "git"),
+        stubbed("git.toggleBlame", "Toggle Blame", "git"),
+        mapped("git.diffFile", "Diff File", "git"),
+        mapped("git.nextHunk", "Next Hunk", "git"),
+        mapped("git.previousHunk", "Previous Hunk", "git"),
+        mapped("task.run", "Run", "task"),
+        mapped("task.choose", "Choose Configuration", "task"),
+        stubbed("debug.resume", "Resume Debugger", "debug"),
+        stubbed("debug.toggleBreakpoint", "Toggle Breakpoint", "debug"),
+        stubbed("debug.editBreakpoint", "Edit Breakpoint", "debug"),
+        stubbed("debug.runToCursor", "Run to Cursor", "debug"),
+        stubbed("debug.stepInto", "Step Into", "debug"),
+        stubbed("debug.stepOut", "Step Out", "debug"),
+        stubbed("debug.stepOver", "Step Over", "debug"),
+        stubbed("debug.pause", "Pause Debugger", "debug"),
+        mapped("task.cancel", "Cancel Task", "task"),
+        mapped("task.toggleOutput", "Toggle Run Output", "task"),
+        stubbed("debug.evaluate", "Evaluate Expression", "debug"),
+        mapped("task.runContext", "Run Context", "task"),
+        stubbed("ai.chat", "Copilot Chat", "ai"),
+        stubbed("ai.inlineChat", "Copilot Inline Chat", "ai"),
+        stubbed("ai.status", "Copilot Status", "ai"),
+        stubbed("ai.settings", "Copilot Settings", "ai"),
+        mapped("completion.accept", "Accept Completion", "completion"),
+        mapped(
+            "completion.acceptWord",
+            "Accept Completion Word",
+            "completion",
+        ),
+        mapped(
+            "completion.acceptLine",
+            "Accept Completion Line",
+            "completion",
+        ),
+        mapped("completion.trigger", "Trigger Completion", "completion"),
+        mapped("completion.next", "Next Completion", "completion"),
+        mapped("completion.previous", "Previous Completion", "completion"),
+        mapped("workbench.toggleZen", "Toggle Zen Mode", "workbench"),
+        mapped("editor.moveLineDown", "Move Line Down", "editor"),
+        mapped("editor.moveLineUp", "Move Line Up", "editor"),
+    ] {
+        push(command);
+    }
+    // Non-`<Action>` commands reachable via `:ex`, `<C-^>`,
+    // `gt`/`gT` and `<C-w>` sequences.
+    for (id, title, category) in [
+        ("buffer.alternate", "Alternate Buffer", "buffer"),
+        ("buffer.close", "Close Buffer", "buffer"),
+        ("buffer.previousTab", "Previous Tab", "buffer"),
+        ("buffer.nextTab", "Next Tab", "buffer"),
+        ("window.focusLeft", "Focus Split Left", "window"),
+        ("window.focusDown", "Focus Split Below", "window"),
+        ("window.focusUp", "Focus Split Above", "window"),
+        ("window.focusRight", "Focus Split Right", "window"),
+        ("window.close", "Close Split", "window"),
+        ("window.cycleFocus", "Focus Next Split", "window"),
+        ("vim.commandHistory", "Command History", "vim"),
+        ("vim.searchHistory", "Search History", "vim"),
+        ("vim.showRegisters", "Show Registers", "vim"),
+        ("vim.showJumps", "Show Jumps", "vim"),
+        ("vim.showMarks", "Show Marks", "vim"),
+        ("vim.listMappings", "List Mappings", "vim"),
+        ("vim.listLeaderMappings", "List Leader Mappings", "vim"),
+        ("vim.clearSearchHighlight", "Clear Search Highlight", "vim"),
+        ("editor.toggleLineNumbers", "Toggle Line Numbers", "editor"),
+        (
+            "editor.toggleRelativeLineNumbers",
+            "Toggle Relative Line Numbers",
+            "editor",
+        ),
+        ("editor.toggleWrap", "Toggle Wrap", "editor"),
+    ] {
+        push(Command::new(id, title, category));
+    }
+    commands
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +571,50 @@ mod tests {
         let editor = Category::new("editor");
         let titles: Vec<&str> = r.by_category(&editor).map(|c| c.title.as_str()).collect();
         assert_eq!(titles, ["One", "Two"]);
+    }
+
+    #[test]
+    fn ideavim_specs_register_without_duplicates() {
+        let specs = ideavim_commands();
+        assert!(!specs.is_empty());
+        let mut ids: Vec<&str> = specs.iter().map(|c| c.id.as_str()).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "spec ids are unique");
+        for c in &specs {
+            assert!(!c.id.is_empty() && !c.title.is_empty());
+        }
+
+        // Empty registry takes every spec exactly once.
+        let mut r = CommandRegistry::new();
+        assert_eq!(r.register_ideavim(), total);
+        assert_eq!(r.len(), total);
+        assert_eq!(r.register_ideavim(), 0, "second registration adds none");
+        // Move-line bindings from an ideavimrc resolve.
+        assert_eq!(
+            r.get_by_str("editor.moveLineDown").unwrap().title,
+            "Move Line Down"
+        );
+        assert!(r.get_by_str("editor.moveLineUp").is_some());
+        // Stubs are registered but marked unavailable.
+        let blame = r.get_by_str("git.toggleBlame").unwrap();
+        assert_eq!(blame.description.as_deref(), Some("Not available yet"));
+    }
+
+    #[test]
+    fn ideavim_specs_merge_with_defaults() {
+        let defaults = CommandRegistry::with_defaults();
+        let specs = ideavim_commands();
+        let overlap = specs.iter().filter(|c| defaults.contains(&c.id)).count();
+        let expected_added = specs.len() - overlap;
+        let r = CommandRegistry::with_defaults_and_ideavim();
+        assert_eq!(r.len(), defaults.len() + expected_added);
+        for c in &specs {
+            assert!(r.contains(&c.id), "missing {}", c.id.as_str());
+        }
+        // Defaults keep their titles for shared ids.
+        assert_eq!(r.get_by_str("editor.saveAll").unwrap().title, "Save All");
     }
 
     #[test]
