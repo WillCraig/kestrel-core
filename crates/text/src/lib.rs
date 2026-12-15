@@ -19,6 +19,7 @@
 
 pub mod layout;
 pub mod width;
+pub mod wrap;
 
 pub use layout::{
     CacheStats, Cluster, Direction, FontKey, FontMetrics, Glyph, GlyphRun, LaidOutLine,
@@ -28,4 +29,7 @@ pub use layout::{
 pub use width::{
     byte_offset_to_column, char_offset_to_column, column_to_byte_offset, column_to_char_offset,
     display_columns, grapheme_width,
+};
+pub use wrap::{
+    wrap_line, CharWidth, ColumnWidth, MonospaceWidth, Segment, WidthProvider, WrapConfig, WrapMap,
 };
