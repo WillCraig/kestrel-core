@@ -108,7 +108,67 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// Why encoding one frame failed.
+///
+/// Encoding enforces the same [`MAX_FRAME`] bound as [`decode`], so every
+/// frame this crate emits is a frame its own decoder accepts: an oversized
+/// payload fails deterministically here, at the sender, instead of
+/// surfacing later as an undecodable frame at the receiver.
+#[derive(Debug)]
+pub enum EncodeError {
+    /// Serialized message exceeds [`MAX_FRAME`] bytes.
+    TooLarge(usize),
+    /// Payload could not be serialized to JSON.
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EncodeError::TooLarge(n) => {
+                write!(f, "encoded message of {n} bytes exceeds limit {MAX_FRAME}")
+            }
+            EncodeError::Json(e) => write!(f, "invalid message json: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+/// Encodes a message as one frame (4-byte BE length + JSON), failing with
+/// [`EncodeError::TooLarge`] when the serialized message exceeds
+/// [`MAX_FRAME`] instead of truncating the length prefix or emitting a
+/// frame [`decode`] would reject. Senders that deal in unbounded payloads
+/// (file contents, streamed output) should use this and surface the error
+/// (e.g. as a terminal [`Response::Error`]) rather than panicking.
+///
+/// # Example
+///
+/// ```
+/// use kestrel_remote_proto::{try_encode, Response};
+/// let frame = try_encode(&Response::Exit { id: 3, code: 0 }).unwrap();
+/// assert_eq!(u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
+/// ```
+pub fn try_encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, EncodeError> {
+    let json = serde_json::to_vec(msg).map_err(EncodeError::Json)?;
+    if json.len() > MAX_FRAME {
+        return Err(EncodeError::TooLarge(json.len()));
+    }
+    let len = u32::try_from(json.len()).map_err(|_| EncodeError::TooLarge(json.len()))?;
+    let mut out = Vec::with_capacity(4 + json.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&json);
+    Ok(out)
+}
+
 /// Encodes a message as one frame (4-byte BE length + JSON).
+///
+/// # Panics
+///
+/// Panics if the serialized message exceeds [`MAX_FRAME`] — such a frame
+/// could never be decoded, so producing one silently (or truncating its
+/// length prefix) is worse than failing loudly at the sender. Use
+/// [`try_encode`] where oversize is a realistic outcome.
 ///
 /// # Example
 ///
@@ -118,11 +178,7 @@ impl std::error::Error for DecodeError {}
 /// assert_eq!(u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
 /// ```
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
-    let json = serde_json::to_vec(msg).expect("protocol types always serialize");
-    let mut out = Vec::with_capacity(4 + json.len());
-    out.extend_from_slice(&(json.len() as u32).to_be_bytes());
-    out.extend_from_slice(&json);
-    out
+    try_encode(msg).expect("protocol message exceeds MAX_FRAME and cannot be framed")
 }
 
 /// Decodes one frame from the start of `buf`.
@@ -221,5 +277,49 @@ mod tests {
                 message: "boom".into()
             }
         );
+    }
+
+    fn output(data: String) -> Response {
+        Response::Output {
+            id: 1,
+            stream: Stream::Stdout,
+            data,
+        }
+    }
+
+    #[test]
+    fn oversized_payload_fails_at_the_sender_not_the_receiver() {
+        // 17 MiB of output: previously encode() emitted a frame that
+        // decode() immediately rejected, discovered only at the receiver.
+        let msg = output("a".repeat(MAX_FRAME + 1024 * 1024));
+        match try_encode(&msg) {
+            Err(EncodeError::TooLarge(n)) => assert!(n > MAX_FRAME, "reported {n} bytes"),
+            other => panic!("expected TooLarge, got {}", other.is_ok()),
+        }
+        // The infallible wrapper fails loudly instead of truncating the
+        // length prefix or emitting an undecodable frame.
+        let result = std::panic::catch_unwind(|| encode(&output("a".repeat(MAX_FRAME))));
+        assert!(result.is_err(), "encode() must refuse oversized frames");
+    }
+
+    #[test]
+    fn exactly_max_frame_encodes_and_roundtrips() {
+        // JSON overhead of an empty Output frame, so the payload below
+        // lands exactly on the MAX_FRAME boundary ('a' needs no escapes).
+        let empty = encode(&output(String::new()));
+        let overhead = empty.len() - 4;
+        let at_limit = output("a".repeat(MAX_FRAME - overhead));
+        let frame = try_encode(&at_limit).unwrap();
+        assert_eq!(frame.len() - 4, MAX_FRAME);
+        let (back, used): (Response, usize) = decode(&frame).unwrap().unwrap();
+        assert_eq!(back, at_limit);
+        assert_eq!(used, frame.len());
+
+        // One byte past the limit fails deterministically at the sender.
+        let over = output("a".repeat(MAX_FRAME - overhead + 1));
+        assert!(matches!(
+            try_encode(&over),
+            Err(EncodeError::TooLarge(n)) if n == MAX_FRAME + 1
+        ));
     }
 }

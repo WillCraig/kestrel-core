@@ -1,7 +1,7 @@
 //! kestrel-remote binary. Usage: kestrel-remote --version | --stdio
 
 use kestrel_remote::{handle, VERSION};
-use kestrel_remote_proto::{decode, encode, Request};
+use kestrel_remote_proto::{decode, encode, try_encode, ErrorCode, Request, Response};
 use std::io::{Read, Write};
 
 fn main() -> std::io::Result<()> {
@@ -36,7 +36,19 @@ fn serve_stdio() -> std::io::Result<()> {
                 Ok(Some((req, used))) => {
                     buf.drain(..used);
                     for resp in handle(&req) {
-                        stdout.write_all(&encode(&resp))?;
+                        // Payloads like file contents and streamed output
+                        // are unbounded; never emit a frame the client
+                        // cannot decode. An oversized response fails here
+                        // as a terminal Error for its request instead.
+                        let frame = match try_encode(&resp) {
+                            Ok(frame) => frame,
+                            Err(e) => encode(&Response::Error {
+                                id: resp.id(),
+                                code: ErrorCode::Internal,
+                                message: format!("response too large to frame: {e}"),
+                            }),
+                        };
+                        stdout.write_all(&frame)?;
                     }
                     stdout.flush()?;
                 }
