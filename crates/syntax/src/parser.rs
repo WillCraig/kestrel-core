@@ -31,12 +31,23 @@ pub type TreeSitterLanguageFn = fn() -> tree_sitter::Language;
 /// Definitions are plain values built from function pointers and string
 /// literals, so a per-language module can hand out a `const`-friendly
 /// definition (see `crate::languages::rust::definition`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct LanguageDefinition {
     language: Language,
     tree_sitter_language: TreeSitterLanguageFn,
     highlight_query: &'static str,
 }
+
+/// Two definitions are equal when they serve the same language with the same
+/// highlight query. The loader function pointer is deliberately not compared:
+/// function-pointer addresses are not guaranteed unique across codegen units.
+impl PartialEq for LanguageDefinition {
+    fn eq(&self, other: &Self) -> bool {
+        self.language == other.language && self.highlight_query == other.highlight_query
+    }
+}
+
+impl Eq for LanguageDefinition {}
 
 impl LanguageDefinition {
     /// Creates a definition from a language, a loader for its tree-sitter

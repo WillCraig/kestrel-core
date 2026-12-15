@@ -1,0 +1,8 @@
+{
+  "type": "lsp_spawn",
+  "id": 21,
+  "program": "rust-analyzer",
+  "args": [],
+  "cwd": "/work/app",
+  "env": []
+}
