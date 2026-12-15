@@ -217,6 +217,89 @@ fn parse_angle(inner: &str) -> Option<Key> {
     }
 }
 
+/// A fold operation requested by a `z…` fold command (issue #741).
+///
+/// The engine emits these as [`VimEffect::Fold`] and keeps no fold
+/// state of its own: applying the operation to the editor's fold
+/// model (computing ranges, rendering collapsed folds, skipping
+/// folded lines in motions) is the shell's follow-up half of #741.
+/// Variant docs name the Vim key(s) that produce them, per Vim's
+/// `fold.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldAction {
+    /// `zc`: close one fold under the cursor.
+    Close,
+    /// `zo`: open one fold under the cursor.
+    Open,
+    /// `za`: toggle the fold under the cursor.
+    Toggle,
+    /// `zC`: close all folds under the cursor, recursively.
+    CloseRecursive,
+    /// `zO`: open all folds under the cursor, recursively.
+    OpenRecursive,
+    /// `zA`: toggle the fold under the cursor, recursively.
+    ToggleRecursive,
+    /// `zv`: open just enough folds that the cursor line is not folded.
+    OpenAtCursor,
+    /// `zx`: re-apply `foldlevel` (undoing manual folds), then `zv`.
+    Update,
+    /// `zX`: re-apply `foldlevel` (undoing manual folds), without `zv`.
+    Reset,
+    /// `zm`: fold more — subtract from `foldlevel`.
+    FoldMore,
+    /// `zr`: fold less — add to `foldlevel` (reduce folding).
+    FoldLess,
+    /// `zM`: close all folds (`foldlevel` to 0); the `line` is unused.
+    CloseAll,
+    /// `zR`: open all folds (`foldlevel` to the highest level); the
+    /// `line` is unused.
+    OpenAll,
+}
+
+impl FoldAction {
+    /// Stable snake_case spelling crossing the C boundary (the
+    /// `action` field of the `fold` effect JSON, issue #741).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FoldAction::Close => "close",
+            FoldAction::Open => "open",
+            FoldAction::Toggle => "toggle",
+            FoldAction::CloseRecursive => "close_recursive",
+            FoldAction::OpenRecursive => "open_recursive",
+            FoldAction::ToggleRecursive => "toggle_recursive",
+            FoldAction::OpenAtCursor => "open_at_cursor",
+            FoldAction::Update => "update",
+            FoldAction::Reset => "reset",
+            FoldAction::FoldMore => "fold_more",
+            FoldAction::FoldLess => "fold_less",
+            FoldAction::CloseAll => "close_all",
+            FoldAction::OpenAll => "open_all",
+        }
+    }
+}
+
+/// The [`FoldAction`] for the second char of a `z…` fold command, or
+/// `None` when `c` is not a fold command char (`zt`/`zz`/`zb` scroll
+/// instead; anything else stays a consumed no-op).
+fn fold_action(c: char) -> Option<FoldAction> {
+    Some(match c {
+        'c' => FoldAction::Close,
+        'o' => FoldAction::Open,
+        'a' => FoldAction::Toggle,
+        'C' => FoldAction::CloseRecursive,
+        'O' => FoldAction::OpenRecursive,
+        'A' => FoldAction::ToggleRecursive,
+        'v' => FoldAction::OpenAtCursor,
+        'x' => FoldAction::Update,
+        'X' => FoldAction::Reset,
+        'm' => FoldAction::FoldMore,
+        'r' => FoldAction::FoldLess,
+        'M' => FoldAction::CloseAll,
+        'R' => FoldAction::OpenAll,
+        _ => return None,
+    })
+}
+
 /// Side effects the shell must perform (file ops) or display (messages).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VimEffect {
@@ -316,6 +399,21 @@ pub enum VimEffect {
     YankHighlight {
         /// Yanked char ranges.
         ranges: Vec<(usize, usize)>,
+    },
+    /// A `z…` fold command (issue #741, core slice): the engine
+    /// consumed the command but owns no fold model, so it hands the
+    /// operation to the shell, which owns fold state and rendering
+    /// (the follow-up half of #741). Text, cursor and viewport are
+    /// unchanged. `line` is the 0-based cursor line when the command
+    /// dispatched — for the buffer-wide actions
+    /// ([`FoldAction::CloseAll`]/[`FoldAction::OpenAll`]/
+    /// [`FoldAction::FoldMore`]/[`FoldAction::FoldLess`]) it is
+    /// carried for uniformity and the shell may ignore it.
+    Fold {
+        /// The fold operation the typed command denotes.
+        action: FoldAction,
+        /// 0-based cursor line at dispatch.
+        line: usize,
     },
 }
 
@@ -730,7 +828,8 @@ pub struct VimState {
     normal_timeout: Option<bool>,
     /// `<C-w>` typed, awaiting the window command char.
     pending_ctrl_w: bool,
-    /// `z` typed, awaiting the fold-command char (consumed, no-op).
+    /// `z` typed, awaiting the `z…` command char (scroll, or fold
+    /// via [`VimEffect::Fold`], #741).
     pending_z: bool,
     /// `Z` typed, awaiting `Z` (write + quit) or `Q` (quit) (#624).
     pending_zz: bool,
@@ -2361,15 +2460,20 @@ impl VimState {
             return;
         }
         if self.pending_z {
-            // `z{char}`: `zt`/`zz`/`zb` scroll the viewport
-            // (#528); anything else (zv opens a fold — the fold
-            // model is the shell's) is consumed without moving.
+            // `z{char}`: `zt`/`zz`/`zb` scroll the viewport (#528);
+            // the fold commands (`zc`/`zo`/`za`/`zC`/`zO`/`zA`/`zx`/
+            // `zX`/`zm`/`zr`/`zM`/`zR`/`zv`, #741) emit
+            // [`VimEffect::Fold`] at the cursor line for the shell,
+            // which owns the fold model — previously they were
+            // consumed no-ops. Anything else is consumed silently.
+            self.pending_z = false;
             if let Key::Char(c) = key {
                 if matches!(c, 't' | 'z' | 'b') {
                     self.do_z_scroll(c);
+                } else if let Some(action) = fold_action(c) {
+                    self.do_z_fold(action);
                 }
             }
-            self.pending_z = false;
             return;
         }
         if self.pending_zz {
@@ -4842,6 +4946,18 @@ impl VimState {
             }
         }
     }
+    /// `z…` fold commands (#741, core slice): emit
+    /// [`VimEffect::Fold`] at the cursor line; the engine changes no
+    /// text, cursor or viewport. A typed count is consumed as part
+    /// of the command (Vim folds `count` levels deep / adjusts
+    /// `foldlevel` by it — carrying the count to the shell's fold
+    /// model is follow-up work, so it is not in the effect yet).
+    fn do_z_fold(&mut self, action: FoldAction) {
+        self.count = None;
+        let line = line_of_char(&self.text, self.cursor);
+        self.effects.push(VimEffect::Fold { action, line });
+    }
+
     /// `zt`/`zz`/`zb` (#528): put the cursor line at the top /
     /// middle / bottom of the viewport. A count offsets from the
     /// named edge (`2zt` puts the cursor second from the top).
