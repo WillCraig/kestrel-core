@@ -915,6 +915,20 @@ impl VimState {
     pub fn sneak_enabled(&self) -> bool {
         self.sneak_enabled
     }
+
+    /// Whether `set easymotion` is in force (#460). The option is
+    /// accepted and stored; `<Plug>(easymotion-…)` resolution is
+    /// not gated on it (see `enter_plug`).
+    pub fn easymotion_enabled(&self) -> bool {
+        self.options.easymotion
+    }
+
+    /// Whether a vim-surround operator (`ys`/`ds`/`cs`, #98) is
+    /// currently awaiting its delimiter — easymotion plugs must
+    /// not hijack that pending state (#460).
+    fn pending_operator_surround_active(&self) -> bool {
+        matches!(&self.pending_operator, Some(o) if o.surround.is_some())
+    }
     /// The current commentstring value.
     pub fn commentstring(&self) -> &str {
         &self.commentstring
@@ -1494,6 +1508,50 @@ impl VimState {
             }
             "CSurround" => {
                 self.pending_surround = Some(SurroundPending::ChangeOld);
+            }
+            // Easymotion entry points (#460): resolve through the
+            // existing pending-sneak / pending-find machinery
+            // (first-match landing, like sneak; the label overlay
+            // is a separate open item). Unlike the surround plugs
+            // these are not gated on `set easymotion`: mapping a
+            // `<Plug>` is itself the opt-in, and the option is
+            // accepted/stored for configs that set it. A pending
+            // surround operator keeps its pending state instead.
+            "(easymotion-s)" => {
+                if self.pending_operator_surround_active() {
+                    self.effects.push(VimEffect::Message(
+                        "Unsupported <Plug> mapping: <Plug>(easymotion-s) during surround".into(),
+                    ));
+                } else {
+                    let op = self.pending_operator.take();
+                    let motion_count = self.count.take();
+                    self.pending_sneak = Some(PendingSneak {
+                        backward: false,
+                        buf: String::new(),
+                        op,
+                        motion_count,
+                    });
+                }
+            }
+            "(easymotion-f)" => {
+                if self.pending_operator_surround_active() {
+                    self.effects.push(VimEffect::Message(
+                        "Unsupported <Plug> mapping: <Plug>(easymotion-f) during surround".into(),
+                    ));
+                } else {
+                    let op = self.pending_operator.take();
+                    let motion_count = self.count.take();
+                    self.pending_find = Some(PendingFind {
+                        kind: FindOf::ToNext,
+                        op,
+                        motion_count,
+                    });
+                }
+            }
+            other if other.starts_with("(easymotion-") => {
+                self.effects.push(VimEffect::Message(format!(
+                    "Unsupported <Plug> mapping: <Plug>{other} (easymotion label jumps are not available yet; use <Plug>(easymotion-s) or f instead)"
+                )));
             }
             other => {
                 self.effects.push(VimEffect::Message(format!(
@@ -3405,7 +3463,11 @@ impl VimState {
             });
             return;
         }
-        if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() {
+        // Repeat keys off `last_sneak` alone (#460): it is only set
+        // by a completed sneak/easymotion jump (and cleared when
+        // sneak is disabled or a find motion runs), so non-sneak
+        // users see no change.
+        if (c == ';' || c == ',') && self.last_sneak.is_some() {
             let motion_count = self.count.take();
             self.do_sneak_repeat(c == ',', None, motion_count);
             return;
@@ -3760,9 +3822,7 @@ impl VimState {
                     motion_count: self.count.take(),
                 });
             }
-            Key::Char(c)
-                if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() =>
-            {
+            Key::Char(c) if (c == ';' || c == ',') && self.last_sneak.is_some() => {
                 let op = self.pending_operator.take();
                 let motion_count = self.count.take();
                 self.do_sneak_repeat(c == ',', op, motion_count);
@@ -4067,7 +4127,7 @@ impl VimState {
                     motion_count: self.count.take(),
                 });
             }
-            ';' | ',' if self.sneak_enabled && self.last_sneak.is_some() => {
+            ';' | ',' if self.last_sneak.is_some() => {
                 let motion_count = self.count.take();
                 self.do_sneak_repeat(c == ',', None, motion_count);
             }
