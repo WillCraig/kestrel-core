@@ -7625,7 +7625,7 @@ fn select_mode_of(kind: VisualKind) -> crate::Mode {
 fn effective_spec(raw: MotionSpec, op_count: Option<usize>) -> MotionSpec {
     let total = multiply_counts(op_count, raw.count.map(NonZeroUsize::get));
     let count = match raw.motion {
-        Motion::FirstLine | Motion::LastLine | Motion::Percent => {
+        Motion::FirstLine | Motion::LastLine | Motion::Percent | Motion::Column => {
             raw.count
                 .or_else(|| op_count.and_then(NonZeroUsize::new))
                 .or_else(|| {
@@ -7694,6 +7694,7 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::WordEndBackwardBig => "gE".into(),
         Motion::LineStart => "0".into(),
         Motion::FirstNonBlank => "^".into(),
+        Motion::Column => "|".into(),
         Motion::LineEnd => "$".into(),
         Motion::FirstLine => "gg".into(),
         Motion::LastLine => "G".into(),

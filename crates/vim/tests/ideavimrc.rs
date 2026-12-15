@@ -891,6 +891,46 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn column_motion_through_state() {
+    // Issue #622: `{count}|` was a silent no-op. Vim: go to column
+    // {count} (1-based, default 1), inclusive, clamped to the line.
+    let mut s = shipped("abcdefghij\nxy\n\nlonger line here");
+    s.feed("5|");
+    assert_eq!(s.cursor(), 4, "5| is the fifth character");
+    s.feed("1|");
+    assert_eq!(s.cursor(), 0);
+    s.feed("|");
+    assert_eq!(s.cursor(), 0, "bare | goes to column 1");
+    s.feed("40|");
+    assert_eq!(s.cursor(), 9, "clamped to the last char of the line");
+
+    // Operator form is inclusive; the operator count is the column
+    // when no motion count is typed (`2d|`), the motion count wins
+    // when both are present (`d3|`).
+    let mut s = shipped("abcdefghij");
+    s.feed("d3|");
+    assert_eq!(s.text(), "defghij", "d3| deletes through column 3");
+    let mut s = shipped("abcdefghij");
+    s.feed("2d|");
+    assert_eq!(s.text(), "cdefghij", "2d| deletes through column 2");
+
+    // Dot-repeat reapplies the same column on the next line.
+    let mut s = shipped("abcdefghij\nklmnopqrst");
+    s.feed("d3|");
+    s.feed("j.");
+    assert_eq!(s.text(), "defghij\nnopqrst");
+
+    // Visual extends to the column; empty lines clamp to line start.
+    let mut s = shipped("abcdefghij");
+    s.feed("v5|");
+    assert_eq!(s.visual_selections(), vec![0..5]);
+    let mut s = shipped("ab\n\ncd");
+    s.set_cursor(3);
+    s.feed("9|");
+    assert_eq!(s.cursor(), 3, "empty line: stays at its start");
+}
+
+#[test]
 fn highlightedyank_emits_yank_ranges_when_set() {
     // Issue #459: operator, visual, and line yanks emit
     // YankHighlight char ranges only under `set highlightedyank`.
