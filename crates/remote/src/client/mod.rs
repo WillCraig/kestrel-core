@@ -56,7 +56,7 @@ pub use bootstrap::{
     daemon_path, daemon_start_command, detect_host, ensure_daemon, BootstrapConfig,
     BootstrappedDaemon, DEFAULT_BOOTSTRAP_COMMAND_TIMEOUT,
 };
-pub use channel::{CommandOutput, DaemonChannel, FrameStream};
+pub use channel::{CommandOutput, DaemonChannel, FrameStream, DEFAULT_DAEMON_CLOSE_TIMEOUT};
 pub use config::{ConnectionConfig, Identity, IdentityKind, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT};
 pub use error::{Error, Result};
 pub use host::{
@@ -67,7 +67,10 @@ pub use known_hosts::{
     AcceptNewHost, FixedHostKeyVerifier, FnHostKeyCallback, HostKeyCallback, HostKeyVerifier,
     KnownHostsVerifier, RejectUnknownHost,
 };
-pub use transport::{connect_with_backoff, ClientHandler, SshConnection};
+pub use transport::{
+    connect_with_backoff, ClientHandler, ExecLimits, ExecStream, SshConnection,
+    DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+};
 
 #[cfg(test)]
 mod tests;

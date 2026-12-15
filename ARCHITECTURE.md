@@ -557,6 +557,18 @@ a host running **`kestrel-remote`** (macOS or Linux).
   and the `Hello`/`Pong` protocol negotiation is checked before the framed channel is handed out.
 - **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
   features multiplex over the one framed `DaemonChannel`.
+- **Deadlines and bounded one-shots (issue #405):** the streaming `send`/`recv`/`call`/
+  `exec` entry points keep their unbounded semantics for features that legitimately stream,
+  but every one-shot leg has a caller-chosen deadline variant (`DaemonChannel::send_timeout`/
+  `recv_timeout`/`call_timeout`/`hello_timeout`, `SshConnection::open_session_timeout`,
+  `exec_with_limits`, `upload_with_limits`; `Duration::ZERO` disables, matching the connect
+  timeout). Expiry fails with `Error::DeadlineExceeded` naming the stalled operation and
+  timeout — never a hang until TCP expiry on a half-open connection. `SshConnection::exec`
+  buffers at most `DEFAULT_MAX_EXEC_OUTPUT_BYTES` (1 MiB) per stream by default
+  (`Error::OutputTooLarge` past the cap, channel dropped) under an `ExecLimits` value, and
+  `exec_streaming` hands chunks to a sink without buffering at all. Upload stderr retained
+  for errors is tail-bounded, and `connect_with_backoff(.., 0)` is `Error::InvalidArgument`
+  (a caller bug), not a network `Timeout`.
 
 ### Task execution and problem matchers (`kestrel-tasks::run` / `::problems`, issue #50)
 

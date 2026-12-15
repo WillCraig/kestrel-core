@@ -11,12 +11,13 @@
 //! yields whole frames. It is fuzzed directly.
 
 use std::io::Cursor;
+use std::time::Duration;
 
 use kestrel_remote_proto::{decode, try_encode, Capabilities, Request, Response, PROTOCOL_VERSION};
 use russh::ChannelMsg;
 use serde::de::DeserializeOwned;
 
-use super::error::{Error, Result};
+use super::error::{deadline_from, Error, Result};
 
 /// Incremental frame decoder over an append-only byte buffer.
 #[derive(Debug, Clone, Default)]
@@ -109,6 +110,10 @@ impl CommandOutput {
 /// startup with a bad `--root`).
 const MAX_DIAGNOSTIC_STDERR: usize = 16 * 1024;
 
+/// Deadline applied by [`DaemonChannel::close`] itself: closing is
+/// best-effort, so a wedged peer must not hang teardown forever.
+pub const DEFAULT_DAEMON_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct DaemonChannel {
     channel: russh::Channel<russh::client::Msg>,
     frames: FrameStream,
@@ -148,12 +153,43 @@ impl DaemonChannel {
     /// encoding exceeds the protocol frame limit);
     /// [`Error::Russh`] if the SSH channel is closed.
     pub async fn send(&self, req: &Request) -> Result<()> {
+        self.send_timeout(req, Duration::ZERO).await
+    }
+
+    /// Sends one framed request under a caller-chosen deadline.
+    ///
+    /// A half-open connection (e.g. after the iPad slept) can stall
+    /// the write until TCP retransmit expiry, far past the SSH
+    /// keepalive interval; `timeout` bounds that wait.
+    /// `Duration::ZERO` disables the deadline (the same convention
+    /// as [`send`](DaemonChannel::send)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeadlineExceeded`] (`"DaemonChannel::send"`) when
+    /// the deadline expires; otherwise as [`send`](DaemonChannel::send).
+    pub async fn send_timeout(&self, req: &Request, timeout: Duration) -> Result<()> {
+        self.send_until(req, deadline_from(timeout), timeout).await
+    }
+
+    async fn send_until(
+        &self,
+        req: &Request,
+        deadline: Option<tokio::time::Instant>,
+        timeout: Duration,
+    ) -> Result<()> {
         let bytes = frame_request(req)?;
-        self.channel
-            .data(Cursor::new(bytes))
-            .await
-            .map_err(Error::Russh)?;
-        Ok(())
+        let send = self.channel.data(Cursor::new(bytes));
+        match deadline {
+            None => send.await.map_err(Error::Russh),
+            Some(deadline) => match tokio::time::timeout_at(deadline, send).await {
+                Ok(result) => result.map_err(Error::Russh),
+                Err(_) => Err(Error::DeadlineExceeded {
+                    operation: "DaemonChannel::send",
+                    timeout,
+                }),
+            },
+        }
     }
 
     /// Daemon stderr captured so far (bounded; see
@@ -198,11 +234,50 @@ impl DaemonChannel {
     ///
     /// [`Error::Protocol`] on a malformed frame.
     pub async fn recv(&mut self) -> Result<Option<Response>> {
+        self.recv_timeout(Duration::ZERO).await
+    }
+
+    /// Awaits the next framed response under a caller-chosen deadline
+    /// covering the whole receive (including any partial-frame and
+    /// stderr messages consumed along the way).
+    /// `Duration::ZERO` disables the deadline.
+    ///
+    /// On expiry the partially-consumed state is retained — bytes
+    /// of an incomplete frame stay buffered and daemon stderr is
+    /// kept — so a later `recv` can still complete the frame.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeadlineExceeded`] (`"DaemonChannel::recv"`) when
+    /// the deadline expires; otherwise as [`recv`](DaemonChannel::recv).
+    pub async fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<Response>> {
+        self.recv_until(deadline_from(timeout), timeout).await
+    }
+
+    async fn recv_until(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+        timeout: Duration,
+    ) -> Result<Option<Response>> {
         loop {
             if let Some(resp) = self.frames.next_message::<Response>()? {
                 return Ok(Some(resp));
             }
-            match self.channel.wait().await {
+            let msg = match deadline {
+                None => self.channel.wait().await,
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, self.channel.wait()).await {
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            return Err(Error::DeadlineExceeded {
+                                operation: "DaemonChannel::recv",
+                                timeout,
+                            });
+                        }
+                    }
+                }
+            };
+            match msg {
                 Some(ChannelMsg::Data { data }) => {
                     self.frames.push(&data);
                 }
@@ -242,8 +317,23 @@ impl DaemonChannel {
     /// [`Error::Encode`] if the request cannot be framed (its
     /// encoding exceeds the protocol frame limit).
     pub async fn call(&mut self, req: &Request) -> Result<Response> {
-        self.send(req).await?;
-        match self.recv().await? {
+        self.call_timeout(req, Duration::ZERO).await
+    }
+
+    /// Sends `req` and awaits the first response under one
+    /// caller-chosen deadline covering both legs.
+    /// `Duration::ZERO` disables the deadline.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeadlineExceeded`] naming the leg that stalled
+    /// (`"DaemonChannel::send"` or `"DaemonChannel::recv"`) when
+    /// the deadline expires; otherwise as
+    /// [`call`](DaemonChannel::call).
+    pub async fn call_timeout(&mut self, req: &Request, timeout: Duration) -> Result<Response> {
+        let deadline = deadline_from(timeout);
+        self.send_until(req, deadline, timeout).await?;
+        match self.recv_until(deadline, timeout).await? {
             Some(resp) => Ok(resp),
             None => Err(self.closed_error()),
         }
@@ -264,13 +354,30 @@ impl DaemonChannel {
         id: u64,
         capabilities: Capabilities,
     ) -> Result<(u32, String, Capabilities)> {
+        self.hello_timeout(id, capabilities, Duration::ZERO).await
+    }
+
+    /// Performs the protocol handshake under a caller-chosen
+    /// deadline covering the send and the wait for `Pong`.
+    /// `Duration::ZERO` disables the deadline.
+    ///
+    /// # Errors
+    ///
+    /// As [`hello`](DaemonChannel::hello), plus
+    /// [`Error::DeadlineExceeded`] when the deadline expires.
+    pub async fn hello_timeout(
+        &mut self,
+        id: u64,
+        capabilities: Capabilities,
+        timeout: Duration,
+    ) -> Result<(u32, String, Capabilities)> {
         let req = Request::Hello {
             id,
             protocol: PROTOCOL_VERSION,
             version: crate::VERSION.to_string(),
             capabilities,
         };
-        match self.call(&req).await? {
+        match self.call_timeout(&req, timeout).await? {
             Response::Pong {
                 protocol,
                 version,
@@ -286,10 +393,27 @@ impl DaemonChannel {
         }
     }
 
-    /// Sends EOF and closes the channel (best effort).
+    /// Sends EOF and closes the channel (best effort), bounded by
+    /// [`DEFAULT_DAEMON_CLOSE_TIMEOUT`] so a wedged peer cannot
+    /// hang teardown.
     pub async fn close(&mut self) {
-        let _ = self.channel.eof().await;
-        let _ = self.channel.close().await;
+        self.close_timeout(DEFAULT_DAEMON_CLOSE_TIMEOUT).await;
+    }
+
+    /// Sends EOF and closes the channel (best effort) under a
+    /// caller-chosen deadline covering both steps.
+    /// `Duration::ZERO` waits unbounded.
+    pub async fn close_timeout(&mut self, timeout: Duration) {
+        let close = async {
+            let _ = self.channel.eof().await;
+            let _ = self.channel.close().await;
+        };
+        match deadline_from(timeout) {
+            None => close.await,
+            Some(deadline) => {
+                let _ = tokio::time::timeout_at(deadline, close).await;
+            }
+        }
     }
 }
 

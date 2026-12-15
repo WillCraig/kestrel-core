@@ -26,7 +26,9 @@ use super::known_hosts::{
     fingerprint_of, AcceptNewHost, FixedHostKeyVerifier, HostKeyVerifier, KnownHostsVerifier,
     RejectUnknownHost,
 };
-use super::transport::{connect_with_backoff, SshConnection};
+use super::transport::{
+    connect_with_backoff, ExecLimits, ExecStream, SshConnection, DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+};
 
 // ---------------------------------------------------------------------------
 // Fake SSH server
@@ -51,6 +53,17 @@ struct FakeState {
     /// (stderr, exit status) and closes, like a daemon that failed
     /// startup validation (e.g. a bad `--root`).
     daemon_startup_failure: Option<(String, u32)>,
+    /// When true, a `hang-probe` exec is accepted but never
+    /// answered, like a wedged remote shell.
+    hang_exec: bool,
+    /// Stdout sent (then close, status 0) for a `chatty-probe`
+    /// exec: lets tests pin output caps far below/above it.
+    chatty_stdout: Option<String>,
+    /// Stderr sent on the upload (`cat >`) channel before its
+    /// exit status; lets tests pin the upload stderr bound.
+    upload_stderr: Option<String>,
+    /// Exit status reported when the upload channel sees EOF.
+    upload_exit_status: u32,
     uploaded: Arc<Mutex<Vec<u8>>>,
     commands: Arc<Mutex<Vec<String>>>,
 }
@@ -66,6 +79,10 @@ fn test_state() -> FakeState {
         hang_uname: false,
         hang_auth: false,
         daemon_startup_failure: None,
+        hang_exec: false,
+        chatty_stdout: None,
+        upload_stderr: None,
+        upload_exit_status: 0,
         uploaded: Arc::new(Mutex::new(Vec::new())),
         commands: Arc::new(Mutex::new(Vec::new())),
     }
@@ -170,7 +187,15 @@ impl server::Handler for FakeHandler {
             } else {
                 self.modes.insert(channel, Mode::Daemon);
             }
+        } else if cmd.contains("hang-probe") && self.state.hang_exec {
+            // Accept the channel, then stall: the client's exec
+            // deadline must turn this into DeadlineExceeded.
+        } else if cmd.contains("chatty-probe") {
+            reply_and_close(session, channel, self.state.chatty_stdout.clone(), 0);
         } else if cmd.contains("cat >") {
+            if let Some(stderr) = &self.state.upload_stderr {
+                let _ = session.extended_data(channel, 1, stderr.clone().into_bytes());
+            }
             self.modes.insert(channel, Mode::Upload);
         } else {
             reply_and_close(session, channel, None, 0);
@@ -231,7 +256,7 @@ impl server::Handler for FakeHandler {
         session: &mut Session,
     ) -> Result<(), russh::Error> {
         if self.modes.get(&channel) == Some(&Mode::Upload) {
-            let _ = session.exit_status_request(channel, 0);
+            let _ = session.exit_status_request(channel, self.state.upload_exit_status);
             let _ = session.close(channel);
         }
         Ok(())
@@ -976,7 +1001,234 @@ async fn connect_with_backoff_zero_attempts_is_error() {
         Identity::generate_ed25519().unwrap(),
         Arc::new(KnownHostsVerifier::strict(tmp.known_hosts())),
     );
-    assert!(connect_with_backoff(&config, &tiny_policy(), 0)
+    // Zero attempts is a caller bug, not a network timeout (#405):
+    // the error must say so instead of reading as a connect timeout.
+    match connect_with_backoff(&config, &tiny_policy(), 0).await {
+        Err(Error::InvalidArgument(message)) => {
+            assert!(message.contains("max_attempts"), "{message}");
+        }
+        Err(e) => panic!("expected InvalidArgument, got {e:?}"),
+        Ok(_) => panic!("expected InvalidArgument, connected"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deadlines and bounded exec (issue #405)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn daemon_call_and_recv_timeouts_stall_then_channel_stays_usable() {
+    // The fake daemon never answers non-Hello requests, so a
+    // one-shot call stalls on the recv leg (half-open / wedged
+    // daemon). The caller-chosen deadline must surface as
+    // DeadlineExceeded naming that leg — not a hang until TCP
+    // expiry — and must not poison the channel.
+    let (addr, _state, host_pub) = start_fake_server(test_state()).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+    let binaries = [linux_binary()];
+    let mut daemon = ensure_daemon(&conn, &binaries, &BootstrapConfig::default())
         .await
-        .is_err());
+        .unwrap();
+
+    let req = Request::FsStat {
+        id: 77,
+        path: "/home/testuser/x".to_string(),
+    };
+    let started = Instant::now();
+    match daemon
+        .channel
+        .call_timeout(&req, Duration::from_millis(200))
+        .await
+    {
+        Err(Error::DeadlineExceeded { operation, timeout }) => {
+            assert_eq!(operation, "DaemonChannel::recv");
+            assert_eq!(timeout, Duration::from_millis(200));
+        }
+        Err(e) => panic!("expected DeadlineExceeded, got {e:?}"),
+        Ok(_) => panic!("expected DeadlineExceeded, got a response"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "call_timeout hung past its deadline: {:?}",
+        started.elapsed()
+    );
+
+    // A bare recv under a deadline behaves the same way.
+    match daemon
+        .channel
+        .recv_timeout(Duration::from_millis(150))
+        .await
+    {
+        Err(Error::DeadlineExceeded { operation, .. }) => {
+            assert_eq!(operation, "DaemonChannel::recv");
+        }
+        other => panic!("expected DeadlineExceeded from recv_timeout, got {other:?}"),
+    }
+
+    // The timed-out calls consumed nothing (the daemon sent no
+    // frame), so the same channel still completes a round-trip,
+    // this time under an explicit hello deadline.
+    let (protocol, version, _caps) = daemon
+        .channel
+        .hello_timeout(78, Default::default(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(protocol, PROTOCOL_VERSION);
+    assert_eq!(version, "0.2.0");
+
+    daemon.channel.close().await;
+    conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn exec_caps_output_per_stream_and_by_default() {
+    // A chatty command must fail with OutputTooLarge instead of
+    // buffering unbounded output on the iPad (#405).
+    let mut state = test_state();
+    state.chatty_stdout = Some("x".repeat(DEFAULT_MAX_EXEC_OUTPUT_BYTES + 4096));
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let tight = ExecLimits {
+        max_stdout_bytes: 1024,
+        max_stderr_bytes: 1024,
+        timeout: Duration::from_secs(10),
+    };
+    match conn.exec_with_limits("chatty-probe", tight).await {
+        Err(Error::OutputTooLarge {
+            command,
+            stream,
+            limit,
+        }) => {
+            assert_eq!(command, "chatty-probe");
+            assert_eq!(stream, "stdout");
+            assert_eq!(limit, 1024);
+        }
+        Err(e) => panic!("expected OutputTooLarge, got {e:?}"),
+        Ok(_) => panic!("expected OutputTooLarge, got output"),
+    }
+
+    // The plain exec() entry point carries the documented default cap.
+    match conn.exec("chatty-probe").await {
+        Err(Error::OutputTooLarge { limit, .. }) => {
+            assert_eq!(limit, DEFAULT_MAX_EXEC_OUTPUT_BYTES);
+        }
+        Err(e) => panic!("expected OutputTooLarge at default cap, got {e:?}"),
+        Ok(_) => panic!("expected OutputTooLarge at default cap, got output"),
+    }
+    conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn exec_with_limits_times_out_when_host_stalls() {
+    let mut state = test_state();
+    state.hang_exec = true;
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let limits = ExecLimits::default().with_timeout(Duration::from_millis(200));
+    let started = Instant::now();
+    match conn.exec_with_limits("hang-probe", limits).await {
+        Err(Error::DeadlineExceeded { operation, timeout }) => {
+            assert_eq!(operation, "SshConnection::exec");
+            assert_eq!(timeout, Duration::from_millis(200));
+        }
+        Err(e) => panic!("expected DeadlineExceeded, got {e:?}"),
+        Ok(_) => panic!("expected DeadlineExceeded, got output"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "exec hung past its deadline: {:?}",
+        started.elapsed()
+    );
+    conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn exec_streaming_delivers_chunks_without_buffering() {
+    let mut state = test_state();
+    state.chatty_stdout = Some("y".repeat(128 * 1024));
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let limits = ExecLimits {
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 0,
+        timeout: Duration::from_secs(10),
+    };
+    let mut seen_stdout = 0usize;
+    let mut chunks = 0usize;
+    let out = conn
+        .exec_streaming("chatty-probe", limits, |stream, data| {
+            assert_eq!(stream, ExecStream::Stdout);
+            seen_stdout += data.len();
+            chunks += 1;
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.status, Some(0));
+    assert!(out.stdout.is_empty(), "streamed output must not buffer");
+    assert!(out.stderr.is_empty());
+    assert_eq!(seen_stdout, 128 * 1024);
+    assert!(chunks >= 1);
+    conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn upload_bounds_stderr_tail_on_failure() {
+    // A remote `cat >` that floods stderr and fails must surface
+    // only a bounded tail, not everything it sent (#405 audit).
+    let mut state = test_state();
+    state.upload_stderr = Some("e".repeat(200 * 1024));
+    state.upload_exit_status = 3;
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    match conn
+        .upload("/home/testuser/.kestrel/bin/kestrel-remote", b"BIN")
+        .await
+    {
+        Err(Error::RemoteCommand { status, stderr, .. }) => {
+            assert_eq!(status, Some(3));
+            assert!(
+                stderr.len() <= 64 * 1024,
+                "upload stderr retained unbounded: {} bytes",
+                stderr.len()
+            );
+            assert!(!stderr.is_empty());
+        }
+        Err(e) => panic!("expected RemoteCommand, got {e:?}"),
+        Ok(()) => panic!("expected RemoteCommand, upload succeeded"),
+    }
+    conn.disconnect().await;
 }
