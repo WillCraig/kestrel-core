@@ -19,11 +19,13 @@
 //! * Doubling an operator (`dd`, `cc`, `yy`, `>>`, `<<`, `gUU`…) is
 //!   linewise over `count` lines.
 //! * `>`/`<<` shift by `shiftwidth` columns (spaces; a leading tab
-//!   counts as `shiftwidth` columns). `=` reindents each line of the
-//!   range to the indentation of the line above it — a documented
-//!   approximation of Vim's `indentkeys`/`=` behaviour with no
-//!   `indentexpr` configured (the editor's own auto-indent can replace
-//!   it later).
+//!   counts as `shiftwidth` columns). `=` (`==`, Visual `=`) does
+//!   not reindent in the engine at all: like `gq` (#529) the state
+//!   layer emits the `lsp.format` command and the shell/IDEA
+//!   reformats the range (#631) — IdeaVim's `=` runs the IDE
+//!   formatter, it never copies the line above's indent. It
+//!   therefore does not count as a text modification (no undo, no
+//!   dot record).
 //!
 //! # Example
 //!
@@ -59,7 +61,10 @@ pub enum Operator {
     IndentRight,
     /// `<` — indent left.
     IndentLeft,
-    /// `=` — reindent (see module docs for the approximation).
+    /// `=` — format/reindent. Like `gq` below, the engine changes
+    /// nothing itself and the state layer emits the `lsp.format`
+    /// command (#631); it therefore does not count as a text
+    /// modification (no undo, no dot record).
     Equal,
     /// `g~` — toggle case.
     ToggleCase,
@@ -108,7 +113,7 @@ impl Operator {
     /// Whether this operator modifies the text (for dot-repeat records,
     /// `y` does not count as a change).
     pub fn modifies_text(&self) -> bool {
-        !matches!(self, Operator::Yank | Operator::Format)
+        !matches!(self, Operator::Yank | Operator::Format | Operator::Equal)
     }
 
     /// Whether this operator enters Insert mode after applying.
@@ -1326,7 +1331,7 @@ pub(crate) fn apply_operator_in_place(
                 changed: true,
             }
         }
-        Operator::IndentRight | Operator::IndentLeft | Operator::Equal => {
+        Operator::IndentRight | Operator::IndentLeft => {
             let (first, last) = range.lines_str(text);
             let changed = shift_lines_str(text, first, last, op, shiftwidth);
             let line = line_range_by_index_char(text, line_of_char(text, cursor));
@@ -1338,11 +1343,12 @@ pub(crate) fn apply_operator_in_place(
                 changed,
             }
         }
-        Operator::Format => {
-            // No engine-side change (#529): the state layer emits
-            // `lsp.format` for the shell/IDEA to reformat. The
-            // cursor still parks like the case operators (range
-            // start charwise, first non-blank when linewise).
+        Operator::Format | Operator::Equal => {
+            // No engine-side change (#529, #631): `gq` and `=` alike
+            // emit `lsp.format` at the state layer for the
+            // shell/IDEA to reformat. The cursor still parks like
+            // the case operators (range start charwise, first
+            // non-blank when linewise).
             let format_cursor = if range.kind == RangeKind::Linewise {
                 let (first, _) = range.lines_str(text);
                 first_nonblank_char(text, line_range_by_index_char(text, first))
@@ -1614,43 +1620,8 @@ fn shift_lines_str(
                     changed = true;
                 }
             }
-            Operator::Equal => {
-                // Indent of the line above (original indentation before
-                // this pass for lines below the first in the range is
-                // approximated by the evolving buffer, bottom-up keeps
-                // earlier lines stable).
-                if li == 0 {
-                    continue;
-                }
-                let above = line_range_by_index_char(text, li - 1);
-                // Blanks are ASCII: byte and char counts coincide.
-                let above_indent = {
-                    let bs = byte_of_char(text, above.0);
-                    let be = byte_of_char(text, above.1);
-                    let bytes = &text.as_bytes()[bs..be];
-                    let mut n = 0usize;
-                    while n < bytes.len() && matches!(bytes[n], b' ' | b'\t') {
-                        n += 1;
-                    }
-                    text[bs..bs + n].to_string()
-                };
-                let cur_indent_len = {
-                    let bs = byte_of_char(text, ls);
-                    let be = byte_of_char(text, le);
-                    let bytes = &text.as_bytes()[bs..be];
-                    let mut n = 0usize;
-                    while n < bytes.len() && matches!(bytes[n], b' ' | b'\t') {
-                        n += 1;
-                    }
-                    n
-                };
-                if cur_indent_len > 0 || !above_indent.is_empty() {
-                    let bs = byte_of_char(text, ls);
-                    let be = byte_of_char(text, ls + cur_indent_len);
-                    text.replace_range(bs..be, &above_indent);
-                    changed = true;
-                }
-            }
+            // `=` never reaches here: it is a format no-op in
+            // `apply_operator_in_place` (#631), like `gq`.
             _ => {}
         }
     }
@@ -2052,6 +2023,43 @@ mod tests {
             4,
         );
         assert_eq!(out.text, "a\nb");
+    }
+
+    #[test]
+    fn equal_operator_is_format_noop() {
+        // Issue #631: `=` used to copy the line above's indent per
+        // line. Like `gq` it now changes nothing in the engine (the
+        // state layer emits `lsp.format`); the probe text from the
+        // issue (`=ip` inside a function body) must survive intact.
+        let text = "void f() {\n        x=1;\n        y=2;\n}";
+        assert!(!Operator::Equal.modifies_text());
+        let out = apply_operator(text, 19, Operator::Equal, linewise_range(text, 19, 2), 4);
+        assert_eq!(out.text, text);
+        assert!(!out.changed);
+        assert!(out.content.is_none());
+        assert!(!out.enter_insert);
+        // Charwise ranges park on the range start, like `gq`.
+        let mut c = ctx();
+        let out = apply_operator_motion(
+            "one two three",
+            4,
+            Operator::Equal,
+            parse_motion("w").unwrap(),
+            &mut c,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "one two three");
+        assert_eq!(out.cursor, 4);
+        assert!(!out.changed);
+        // Text-object form (`=ip`) is the same no-op.
+        let spec = TextObjectSpec {
+            kind: TextObjectKind::Paragraph,
+            outer: false,
+        };
+        let out = apply_operator_text_object(text, 19, Operator::Equal, spec, 1, 4).unwrap();
+        assert_eq!(out.text, text);
+        assert!(!out.changed);
     }
 
     #[test]

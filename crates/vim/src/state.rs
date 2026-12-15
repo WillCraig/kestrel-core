@@ -5384,6 +5384,13 @@ impl VimState {
             }
             '>' => self.do_visual_operator(Operator::IndentRight),
             '<' => self.do_visual_operator(Operator::IndentLeft),
+            '=' => {
+                // Visual `=`: format the selection like visual
+                // `gq` (#529, #631); the engine changes nothing.
+                self.exit_visual();
+                self.count = None;
+                self.effects.push(VimEffect::Command("lsp.format".into()));
+            }
             'u' => self.do_visual_operator(Operator::Lowercase),
             'U' => self.do_visual_operator(Operator::Uppercase),
             '~' => self.do_visual_operator(Operator::ToggleCase),
@@ -6246,9 +6253,10 @@ impl VimState {
             }
         }
         self.cursor = out.cursor;
-        if op == Operator::Format {
-            // `gq`: IDEA reformats the operated range (#529); the
-            // engine's text is untouched, the shell formats.
+        if matches!(op, Operator::Format | Operator::Equal) {
+            // `gq`/`=`: IDEA reformats the operated range (#529,
+            // #631); the engine's text is untouched, the shell
+            // formats.
             self.effects.push(VimEffect::Command("lsp.format".into()));
         }
         if op.modifies_text() && changed {

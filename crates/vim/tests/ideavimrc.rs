@@ -2095,6 +2095,54 @@ fn gq_operator_formats_via_lsp_command() {
 }
 
 #[test]
+fn equal_operator_formats_via_lsp_command() {
+    // Issue #631: `=` copied the line above's indent (`=ip`
+    // de-indented `x=1;` to column 0). Like `gq` (#529) it now
+    // emits `lsp.format` and changes no engine text.
+    let text = "void f() {\n        x=1;\n        y=2;\n}";
+    let mut s = shipped(text);
+    s.feed("j");
+    let fx = s.feed("=ip");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.text(), text, "no copy-indent approximation");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // Doubled `==`, a count, and a motion to end of buffer.
+    let mut s = shipped(text);
+    assert_eq!(commands(&s.feed("j==")), vec!["lsp.format"]);
+    assert_eq!(s.text(), text);
+    let mut s = shipped("l1\nl2\nl3");
+    assert_eq!(commands(&s.feed("2==")), vec!["lsp.format"]);
+    assert_eq!(s.text(), "l1\nl2\nl3");
+    let mut s = shipped(text);
+    assert_eq!(commands(&s.feed("gg=G")), vec!["lsp.format"]);
+    assert_eq!(s.text(), text);
+    let mut s = shipped("one two three");
+    assert_eq!(commands(&s.feed("=iw")), vec!["lsp.format"]);
+    assert_eq!(s.text(), "one two three");
+
+    // Visual `=` (char and line) formats and returns to Normal.
+    let mut s = shipped("one two three");
+    let fx = s.feed("viw=");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.mode(), Mode::Normal);
+    assert_eq!(s.text(), "one two three");
+    let mut s = shipped(text);
+    let fx = s.feed("Vj=");
+    assert_eq!(commands(&fx), vec!["lsp.format"]);
+    assert_eq!(s.mode(), Mode::Normal);
+    assert_eq!(s.text(), text);
+
+    // Escape cancels the pending operator: no format.
+    let mut s = shipped("one two three");
+    s.feed("=");
+    s.feed("<Esc>");
+    let fx = s.feed("w");
+    assert!(commands(&fx).is_empty(), "{fx:?}");
+    assert_eq!(s.text(), "one two three");
+}
+
+#[test]
 fn visual_case_operators_and_gw_format() {
     // Issue #621: Visual `gu`/`gU`/`g~` were silent no-ops (the
     // pending-`g` visual handler only knew `gq`), and `gw` was

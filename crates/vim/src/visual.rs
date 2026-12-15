@@ -418,33 +418,16 @@ pub fn apply_visual_operator(
                 changed,
             }
         }
-        Operator::Format => {
-            // No engine-side change (#529): the state layer emits
-            // `lsp.format` instead of routing visual `gq` here,
-            // but keep the pure layer total.
+        Operator::Format | Operator::Equal => {
+            // No engine-side change (#529, #631): the state layer
+            // emits `lsp.format` instead of routing visual `gq`/`=`
+            // here, but keep the pure layer total.
             VisualOutcome {
                 text: text.to_string(),
                 cursor: sel.ranges[0].start,
                 content: None,
                 enter_insert: false,
                 changed: false,
-            }
-        }
-        Operator::Equal => {
-            // Block `=` reindents the spanned lines (linewise).
-            let last_pos = sel.ranges[sel.ranges.len() - 1].end.saturating_sub(1);
-            let range = OpRange {
-                start: line_start_char(text, sel.ranges[0].start),
-                end: line_end_char(text, last_pos),
-                kind: RangeKind::Linewise,
-            };
-            let out = apply_operator(text, range.start, Operator::Equal, range, shiftwidth);
-            VisualOutcome {
-                text: out.text,
-                cursor: out.cursor,
-                content: None,
-                enter_insert: false,
-                changed: out.changed,
             }
         }
     }
@@ -566,6 +549,22 @@ mod tests {
         // stops at `len`.
         let sel = selection_range("abc\n", 0, 4, VisualKind::Char, false);
         assert_eq!(sel.ranges, vec![0..4]);
+    }
+
+    #[test]
+    fn visual_equal_is_format_noop() {
+        // Issue #631: Visual `=` (block included) formats via
+        // `lsp.format` at the state layer; the pure layer changes
+        // no text and never copies the line above's indent.
+        let text = "void f() {\n        x=1;\n        y=2;\n}";
+        let sel = selection_range(text, 19, 28, VisualKind::Line, false);
+        let out = apply_visual_operator(text, &sel, Operator::Equal, 4);
+        assert_eq!(out.text, text);
+        assert!(!out.changed);
+        let sel = selection_range(text, 11, 30, VisualKind::Block, false);
+        let out = apply_visual_operator(text, &sel, Operator::Equal, 4);
+        assert_eq!(out.text, text);
+        assert!(!out.changed);
     }
 
     #[test]
