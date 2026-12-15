@@ -13,7 +13,10 @@
 //! * [`ex`] — `:` command parsing/execution (`:w`, `:q`, `:s///`, …).
 //! * [`state`] — [`state::VimState`], the key-sequence replay engine
 //!   tying the layers together (counts, dot-repeat, macros).
+//! * [`commentary`] — vim-commentary `gcc`/`gc{motion}`/visual `gc`
+//!   line toggling over a `commentstring` (#98).
 
+pub mod commentary;
 pub mod ex;
 pub mod motion;
 pub mod operator;

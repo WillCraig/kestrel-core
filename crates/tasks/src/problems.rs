@@ -1,0 +1,1692 @@
+//! Problem matchers: turn streamed compiler output into structured
+//! [`Problem`]s linked to `file:line:col` locations.
+//!
+//! A [`ProblemParser`] consumes output in arbitrary chunks (daemon
+//! `Output` frames split mid-line and mid-escape-sequence), strips ANSI
+//! colour, and recognises the diagnostic shapes of the toolchains
+//! Kestrel targets:
+//!
+//! | Matcher | Shapes |
+//! |---|---|
+//! | Rust ([`MatcherKind::Rust`]) | cargo/rustc blocks (`error[E0308]: …` then `--> src/main.rs:4:13`), `panicked at …` test failures, location-less summaries suppressed |
+//! | Swift ([`MatcherKind::Swift`]) | `file.swift:12:34: error: …` (swiftc and xcodebuild share the shape) |
+//! | Clang/GCC ([`MatcherKind::Clang`]) | `file.c:3:5: error: … [-W…]`, `fatal error:`, GCC `In function` prelude lines ignored, `collect2: error: …` location-less link failures |
+//! | TypeScript ([`MatcherKind::Tsc`]) | `src/main.ts(3,5): error TS2322: …`, the `file:3:5 - error TS…` form, and `--pretty` location-then-message blocks |
+//! | Python ([`MatcherKind::Python`]) | tracebacks anchored at the innermost frame with the exception line as the message, pytest `test.py:12: SomeError` lines |
+//! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame) |
+//!
+//! Matchers auto-detect per line, so one parser fed the default
+//! [`MatcherKind::ALL`] set handles mixed output (e.g. a Gradle build
+//! invoking `javac` then a linker). Construct with
+//! [`ProblemParser::for_program`] to restrict to one toolchain's
+//! matchers — that also decides the [`MatcherKind`] stamped on
+//! location-less problems such as linker errors.
+//!
+//! Streaming equivalence is an invariant: feeding text in any chunk
+//! split yields exactly the problems [`parse_problems`] finds in the
+//! whole text (property-tested). The parser never panics on arbitrary
+//! input — compiler output is untrusted bytes from a remote host — and
+//! is fuzzed (`fuzz/fuzz_targets/problem_match.rs`).
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_tasks::problems::{parse_problems, Severity};
+//!
+//! let problems = parse_problems(
+//!     "error[E0308]: mismatched types\n  --> src/main.rs:4:13\n   |\n 4 |     let x: i32 = \"hi\";\n",
+//! );
+//! assert_eq!(problems.len(), 1);
+//! assert_eq!(problems[0].severity, Severity::Error);
+//! assert_eq!(problems[0].file.as_deref(), Some("src/main.rs"));
+//! assert_eq!((problems[0].line, problems[0].col), (Some(4), Some(13)));
+//! assert_eq!(problems[0].code.as_deref(), Some("E0308"));
+//! ```
+
+/// How severe a [`Problem`] is. `Note` covers notes, hints and help
+/// blocks — diagnostics that annotate another problem or suggest a fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+impl Severity {
+    /// Wire/UI spelling: `error`, `warning`, or `note`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Note => "note",
+        }
+    }
+}
+
+/// Which toolchain's matcher produced a [`Problem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatcherKind {
+    Rust,
+    Swift,
+    Clang,
+    Tsc,
+    Python,
+    Java,
+}
+
+impl MatcherKind {
+    pub const ALL: [MatcherKind; 6] = [
+        MatcherKind::Rust,
+        MatcherKind::Swift,
+        MatcherKind::Clang,
+        MatcherKind::Tsc,
+        MatcherKind::Python,
+        MatcherKind::Java,
+    ];
+
+    /// Short lowercase name for menus/logs (`rust`, `swift`, …).
+    pub fn name(self) -> &'static str {
+        match self {
+            MatcherKind::Rust => "rust",
+            MatcherKind::Swift => "swift",
+            MatcherKind::Clang => "clang",
+            MatcherKind::Tsc => "tsc",
+            MatcherKind::Python => "python",
+            MatcherKind::Java => "java",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            MatcherKind::Rust => 0,
+            MatcherKind::Swift => 1,
+            MatcherKind::Clang => 2,
+            MatcherKind::Tsc => 3,
+            MatcherKind::Python => 4,
+            MatcherKind::Java => 5,
+        }
+    }
+
+    /// The matcher set appropriate for a task program (basename match,
+    /// case-insensitive): `cargo`/`rustc` → Rust, `swift`/`xcodebuild`
+    /// → Swift, cc-family/`make`/`cmake` → Clang, `tsc`/`npm`/`bun`
+    /// → Tsc, `python*`/`pytest` → Python, `java*`/`gradle*` → Java.
+    /// Unknown programs get [`MatcherKind::ALL`] (auto-detect), which
+    /// is the right answer for shell scripts wrapping a compiler.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use kestrel_tasks::problems::MatcherKind;
+    ///
+    /// assert_eq!(MatcherKind::for_program("cargo"), [MatcherKind::Rust]);
+    /// assert_eq!(MatcherKind::for_program("/opt/tools/gradlew"), [MatcherKind::Java]);
+    /// assert_eq!(MatcherKind::for_program("make").len(), 1);
+    /// assert_eq!(MatcherKind::for_program("sh").len(), 6);
+    /// ```
+    pub fn for_program(program: &str) -> Vec<MatcherKind> {
+        let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let base = base.to_ascii_lowercase();
+        let one = |k: MatcherKind| vec![k];
+        match base.as_str() {
+            "cargo" | "rustc" | "rust-analyzer" => one(MatcherKind::Rust),
+            "swift" | "swiftc" | "xcodebuild" => one(MatcherKind::Swift),
+            "cc" | "c++" | "cpp" | "clang" | "clang++" | "gcc" | "g++" | "make" | "cmake"
+            | "ctest" | "ld" => one(MatcherKind::Clang),
+            "tsc" | "bun" | "node" | "npm" | "npx" | "deno" | "pnpm" | "yarn" => {
+                one(MatcherKind::Tsc)
+            }
+            "python" | "python3" | "pytest" | "py" | "pyright" => one(MatcherKind::Python),
+            "java" | "javac" | "gradle" | "gradlew" | "mvn" => one(MatcherKind::Java),
+            _ => {
+                // `python3.12`, `clang-17`, `gradlew.bat`, …: strip a
+                // trailing version-ish suffix and retry the core name.
+                let core = base.trim_end_matches([
+                    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '-', '_',
+                ]);
+                let core = core.trim_end_matches(".bat").trim_end_matches(".exe");
+                if core != base {
+                    return MatcherKind::for_program(core);
+                }
+                MatcherKind::ALL.to_vec()
+            }
+        }
+    }
+
+    /// The matcher kind implied by a source-file extension, for the
+    /// shared `path:line:col: severity:` shape. Unknown extensions
+    /// return `None` (the parser then falls back to its enabled set).
+    fn from_extension(path: &str) -> Option<MatcherKind> {
+        let ext = path.rsplit('.').next()?;
+        if !ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '+') {
+            return None;
+        }
+        Some(match ext.to_ascii_lowercase().as_str() {
+            "rs" => MatcherKind::Rust,
+            "swift" => MatcherKind::Swift,
+            "c" | "cc" | "cpp" | "cxx" | "c++" | "h" | "hh" | "hpp" | "hxx" | "m" | "mm" | "s"
+            | "ld" => MatcherKind::Clang,
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => MatcherKind::Tsc,
+            "py" | "pyi" => MatcherKind::Python,
+            "java" | "kt" | "kts" | "scala" => MatcherKind::Java,
+            _ => return None,
+        })
+    }
+}
+
+/// One compiler/runtime diagnostic matched in streamed output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub severity: Severity,
+    /// Diagnostic text (severity prefix and location stripped). For a
+    /// Python traceback this is the exception line; for a Java stack
+    /// trace the exception header.
+    pub message: String,
+    /// File path as written by the toolchain (may be relative to the
+    /// task's working directory). `None` for location-less problems
+    /// (linker failures, `error: could not compile`-style summaries —
+    /// the well-known summary lines are suppressed entirely).
+    pub file: Option<String>,
+    /// 1-based line, when the toolchain reported one.
+    pub line: Option<u32>,
+    /// 1-based column, when reported (`None` for `path:line:` shapes
+    /// and Python frames).
+    pub col: Option<u32>,
+    /// Machine code when present: rustc `E0308`, tsc `TS2322`,
+    /// clang `-Wunused-variable`.
+    pub code: Option<String>,
+    /// Matcher that produced this problem.
+    pub kind: MatcherKind,
+    /// Following context lines (rustc snippet rows, Python source
+    /// lines inside a traceback, …), capped by the parser. Empty for
+    /// single-line diagnostics.
+    pub context: Vec<String>,
+}
+
+impl Problem {
+    /// Whether this problem is anchored to a file (tapping it can open
+    /// the editor at [`Problem::line`]/[`Problem::col`]).
+    pub fn has_location(&self) -> bool {
+        self.file.is_some() && self.line.is_some()
+    }
+
+    fn new(severity: Severity, message: String, kind: MatcherKind) -> Self {
+        Self {
+            severity,
+            message,
+            file: None,
+            line: None,
+            col: None,
+            code: None,
+            kind,
+            context: Vec::new(),
+        }
+    }
+
+    fn located(
+        severity: Severity,
+        message: String,
+        kind: MatcherKind,
+        file: String,
+        line: Option<u32>,
+        col: Option<u32>,
+    ) -> Self {
+        let mut p = Self::new(severity, message, kind);
+        // `0` positions are the toolchains' "unknown" sentinel
+        // (`<unknown>:0: error:`); keep a real file, drop the position.
+        p.file = if line == Some(0) && file == "<unknown>" {
+            None
+        } else {
+            Some(file)
+        };
+        p.line = line.filter(|&n| n > 0);
+        p.col = col.filter(|&n| n > 0).filter(|_| p.line.is_some());
+        p
+    }
+}
+
+/// Parses every problem in a complete output text. Equivalent to
+/// feeding the text to a default [`ProblemParser`] and calling
+/// [`finish`](ProblemParser::finish) — the streaming API exists for
+/// output that arrives over time.
+///
+/// # Examples
+///
+/// ```
+/// use kestrel_tasks::problems::parse_problems;
+///
+/// let problems = parse_problems("src/main.ts(3,5): error TS2322: bad type\n");
+/// assert_eq!(problems.len(), 1);
+/// assert_eq!(problems[0].code.as_deref(), Some("TS2322"));
+/// ```
+pub fn parse_problems(text: &str) -> Vec<Problem> {
+    let mut parser = ProblemParser::default();
+    parser.feed(text);
+    parser.finish();
+    parser.problems().to_vec()
+}
+
+/// Strips ANSI escape sequences (CSI colour/cursor, OSC hyperlinks,
+/// charset designations) from a line of compiler output.
+///
+/// Total and idempotent: arbitrary/untrusted input cannot panic, and
+/// stripping an already-clean string returns it unchanged. A lone
+/// trailing `ESC` (a sequence split across chunks) is dropped rather
+/// than emitted — the parser buffers whole lines before stripping, so
+/// this only matters for direct callers. Non-escape control bytes
+/// (tabs, UTF-8 text) pass through.
+///
+/// # Examples
+///
+/// ```
+/// use kestrel_tasks::problems::strip_ansi;
+///
+/// assert_eq!(strip_ansi("\u{1b}[31merror\u{1b}[0m: boom"), "error: boom");
+/// assert_eq!(strip_ansi("plain"), "plain");
+/// ```
+pub fn strip_ansi(s: &str) -> String {
+    if !s.as_bytes().contains(&0x1b) {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            // Copy the run up to the next ESC (or end) verbatim; ASCII
+            // ESC never occurs inside a multi-byte UTF-8 sequence.
+            let start = i;
+            while i < bytes.len() && bytes[i] != 0x1b {
+                i += 1;
+            }
+            out.push_str(&s[start..i]);
+            continue;
+        }
+        i += 1; // consume ESC
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'[' => {
+                // CSI: parameter/intermediate bytes, then one final byte.
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+            }
+            b']' => {
+                // OSC: until BEL or ESC \ (ST).
+                i += 1;
+                while i < bytes.len() && bytes[i] != 0x07 && bytes[i] != 0x1b {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == 0x1b {
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+            }
+            b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => {
+                // Charset designation: ESC ( X.
+                i = (i + 2).min(bytes.len());
+            }
+            _ => {
+                // Two-byte escape (ESC \, ESC M, …): drop both bytes.
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Cap on context lines retained per problem (rustc snippets, Python
+/// source rows). Bounds memory when a hostile/broken tool floods
+/// output after a diagnostic.
+const MAX_CONTEXT_LINES: usize = 16;
+
+/// A rustc/cargo diagnostic header awaiting its `--> file:line:col`
+/// location line.
+struct PendingDiag {
+    severity: Severity,
+    message: String,
+    code: Option<String>,
+}
+
+/// An in-flight Python traceback.
+struct PythonTrace {
+    /// `(file, line)` per `File "…", line N` frame, outermost first.
+    frames: Vec<(String, u32)>,
+    /// Indented source/caret lines between frames.
+    context: Vec<String>,
+}
+
+/// An in-flight Java stack trace.
+struct JavaTrace {
+    /// Exception header line (the message).
+    header: String,
+    /// `(file, line)` per located `at …(File.java:N)` frame, throw
+    /// site first.
+    frames: Vec<(String, u32)>,
+}
+
+/// Streaming problem matcher. See the module docs for the invariant
+/// (chunk-split equivalence) and the shape catalogue.
+pub struct ProblemParser {
+    enabled: [bool; 6],
+    /// Incomplete trailing line (raw, ANSI not yet stripped).
+    partial: String,
+    pending: Option<PendingDiag>,
+    pending_tsc: Option<(String, Option<u32>, Option<u32>)>,
+    python: Option<PythonTrace>,
+    java: Option<JavaTrace>,
+    /// Index into `problems` currently collecting rustc snippet lines.
+    rust_context: Option<usize>,
+    problems: Vec<Problem>,
+}
+
+impl Default for ProblemParser {
+    /// A parser with every matcher enabled (auto-detect per line).
+    fn default() -> Self {
+        Self::with_kinds(MatcherKind::ALL)
+    }
+}
+
+impl ProblemParser {
+    /// A parser recognising only `kinds`. An empty slice recognises
+    /// nothing (every problem is still counted nowhere — feed/finish
+    /// simply produce no problems).
+    pub fn with_kinds(kinds: impl IntoIterator<Item = MatcherKind>) -> Self {
+        let mut enabled = [false; 6];
+        for k in kinds {
+            enabled[k.index()] = true;
+        }
+        Self {
+            enabled,
+            partial: String::new(),
+            pending: None,
+            pending_tsc: None,
+            python: None,
+            java: None,
+            rust_context: None,
+            problems: Vec::new(),
+        }
+    }
+
+    /// A parser restricted to [`MatcherKind::for_program`]'s set —
+    /// the right default for a task whose program is known.
+    pub fn for_program(program: &str) -> Self {
+        Self::with_kinds(MatcherKind::for_program(program))
+    }
+
+    /// Whether `kind` is enabled in this parser.
+    pub fn is_enabled(&self, kind: MatcherKind) -> bool {
+        self.enabled[kind.index()]
+    }
+
+    /// All problems matched so far (including a just-emitted one whose
+    /// context lines may still accumulate).
+    pub fn problems(&self) -> &[Problem] {
+        &self.problems
+    }
+
+    /// Drops the partial line, pending multi-line state, and all
+    /// matched problems — ready to parse a fresh run's output.
+    pub fn reset(&mut self) {
+        self.partial.clear();
+        self.pending = None;
+        self.pending_tsc = None;
+        self.python = None;
+        self.java = None;
+        self.rust_context = None;
+        self.problems.clear();
+    }
+
+    /// Feeds one streamed chunk; returns the problems *completed* by
+    /// this chunk (the rest are visible via [`problems`](Self::problems)).
+    /// Chunks may split anywhere, including mid-line and mid-escape.
+    pub fn feed(&mut self, chunk: &str) -> Vec<Problem> {
+        let mut done = Vec::new();
+        let mut rest = chunk;
+        loop {
+            match rest.find('\n') {
+                Some(nl) => {
+                    self.partial.push_str(&rest[..nl]);
+                    let line = std::mem::take(&mut self.partial);
+                    self.process_line(&line, &mut done);
+                    rest = &rest[nl + 1..];
+                }
+                None => {
+                    self.partial.push_str(rest);
+                    break;
+                }
+            }
+        }
+        done
+    }
+
+    /// Feeds one complete line (no trailing `\n` needed). Equivalent
+    /// to [`feed`](Self::feed) with a newline appended.
+    pub fn feed_line(&mut self, line: &str) -> Vec<Problem> {
+        let mut done = Vec::new();
+        self.process_line(line, &mut done);
+        done
+    }
+
+    /// Flushes the partial line and any pending multi-line diagnostic
+    /// (an unterminated traceback, a rustc header whose location never
+    /// arrived), returning the problems completed by the flush.
+    pub fn finish(&mut self) -> Vec<Problem> {
+        let mut done = Vec::new();
+        if !self.partial.is_empty() {
+            let line = std::mem::take(&mut self.partial);
+            self.process_line(&line, &mut done);
+        }
+        self.flush_pending(&mut done);
+        if let Some(trace) = self.python.take() {
+            self.emit_python(trace, None, &mut done);
+        }
+        if let Some(trace) = self.java.take() {
+            self.emit_java(trace, &mut done);
+        }
+        done
+    }
+
+    fn enabled_kind(&self, kind: MatcherKind) -> bool {
+        self.enabled[kind.index()]
+    }
+
+    /// The fallback kind for location-less problems: the sole enabled
+    /// kind, else the first enabled in `ALL` order, else Rust (the
+    /// parser still only emits when at least one kind is enabled).
+    fn fallback_kind(&self) -> MatcherKind {
+        MatcherKind::ALL
+            .into_iter()
+            .find(|k| self.enabled_kind(*k))
+            .unwrap_or(MatcherKind::Rust)
+    }
+
+    fn emit(&mut self, problem: Problem, done: &mut Vec<Problem>) {
+        self.problems.push(problem);
+        done.push(self.problems.last().unwrap().clone());
+    }
+
+    /// Emits a pending rustc header (location-less), honouring the
+    /// summary-suppression rules.
+    fn flush_pending(&mut self, done: &mut Vec<Problem>) {
+        if let Some(p) = self.pending.take() {
+            if !is_summary(&p.message) && self.enabled_kind(MatcherKind::Rust) {
+                let mut prob = Problem::new(p.severity, p.message, MatcherKind::Rust);
+                prob.code = p.code;
+                self.emit(prob, done);
+            }
+        }
+        self.pending_tsc = None;
+    }
+
+    fn emit_python(
+        &mut self,
+        trace: PythonTrace,
+        exception: Option<String>,
+        done: &mut Vec<Problem>,
+    ) {
+        if !self.enabled_kind(MatcherKind::Python) || trace.frames.is_empty() {
+            return;
+        }
+        // The innermost frame is the *last* one listed.
+        let (file, line) = trace.frames.last().unwrap().clone();
+        let message = exception.unwrap_or_else(|| "Python traceback".to_string());
+        let mut prob = Problem::located(
+            Severity::Error,
+            message.clone(),
+            MatcherKind::Python,
+            file,
+            Some(line),
+            None,
+        );
+        prob.context = trace.context.into_iter().take(MAX_CONTEXT_LINES).collect();
+        self.emit(prob, done);
+    }
+
+    fn emit_java(&mut self, trace: JavaTrace, done: &mut Vec<Problem>) {
+        if !self.enabled_kind(MatcherKind::Java) {
+            return;
+        }
+        // The throw site is the *first* frame listed.
+        let prob = match trace.frames.first() {
+            Some((file, line)) => Problem::located(
+                Severity::Error,
+                trace.header.clone(),
+                MatcherKind::Java,
+                file.clone(),
+                Some(*line),
+                None,
+            ),
+            None => Problem::new(Severity::Error, trace.header.clone(), MatcherKind::Java),
+        };
+        self.emit(prob, done);
+    }
+
+    /// Core per-line state machine. `raw` excludes the `\n`.
+    fn process_line(&mut self, raw: &str, done: &mut Vec<Problem>) {
+        let stripped = strip_ansi(raw);
+        // CRLF first (one trailing CR), then CR-progress rewrites keep
+        // only the segment after the last CR.
+        let stripped = stripped.strip_suffix('\r').unwrap_or(&stripped);
+        let line = match stripped.rfind('\r') {
+            Some(at) => &stripped[at + 1..],
+            None => stripped,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            self.flush_pending(done);
+            if let Some(trace) = self.java.take() {
+                let has_frames = !trace.frames.is_empty();
+                if has_frames {
+                    self.emit_java(trace, done);
+                }
+            }
+            self.rust_context = None;
+            return;
+        }
+
+        // --- inside a Python traceback ---------------------------------
+        if self.python.is_some() {
+            if let Some((file, ln)) = parse_python_frame(trimmed) {
+                let trace = self.python.as_mut().unwrap();
+                trace.frames.push((file, ln));
+                return;
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                let trace = self.python.as_mut().unwrap();
+                if trace.context.len() < MAX_CONTEXT_LINES {
+                    trace.context.push(line.trim_end().to_string());
+                }
+                return;
+            }
+            // A non-indented line is the exception line — unless it
+            // opens the *next* traceback, in which case this trace was
+            // truncated (still worth emitting).
+            let trace = self.python.take().unwrap();
+            self.emit_python(trace, Some(line.trim_end().to_string()), done);
+            if line.starts_with("Traceback (most recent call last):") {
+                self.python = Some(PythonTrace {
+                    frames: Vec::new(),
+                    context: Vec::new(),
+                });
+            }
+            return;
+        }
+
+        // --- inside a Java stack trace ---------------------------------
+        if self.java.is_some() {
+            if let Some(loc) = parse_java_frame(trimmed) {
+                if let Some(loc) = loc {
+                    self.java.as_mut().unwrap().frames.push(loc);
+                }
+                return;
+            }
+            let restarting = is_java_exception_header(line);
+            let trace = self.java.take().unwrap();
+            if !trace.frames.is_empty() || !restarting {
+                self.emit_java(trace, done);
+            } else {
+                // Header with no frames yet, immediately superseded by
+                // another header (chained `Caused by:`): drop it.
+            }
+            if restarting {
+                self.java = Some(JavaTrace {
+                    header: java_header_message(line),
+                    frames: Vec::new(),
+                });
+                return;
+            }
+            // Otherwise fall through and process this line afresh.
+        }
+
+        // --- states that open a multi-line diagnostic -------------------
+        if line.starts_with("Traceback (most recent call last):")
+            && self.enabled_kind(MatcherKind::Python)
+        {
+            self.python = Some(PythonTrace {
+                frames: Vec::new(),
+                context: Vec::new(),
+            });
+            return;
+        }
+        if is_java_exception_header(line) && self.enabled_kind(MatcherKind::Java) {
+            self.java = Some(JavaTrace {
+                header: java_header_message(line),
+                frames: Vec::new(),
+            });
+            return;
+        }
+
+        // --- rustc pending header ---------------------------------------
+        if self.pending.is_some() {
+            if let Some((file, ln, col)) = parse_arrow_location(trimmed) {
+                let p = self.pending.take().unwrap();
+                let mut prob =
+                    Problem::located(p.severity, p.message, MatcherKind::Rust, file, ln, col);
+                prob.code = p.code;
+                self.emit(prob, done);
+                self.rust_context = Some(self.problems.len() - 1);
+                return;
+            }
+            // Location never came: flush location-less, then process
+            // this line as a fresh diagnostic below.
+            self.flush_pending(done);
+        }
+
+        // --- tsc location awaiting its `error TS…` line -----------------
+        if self.pending_tsc.is_some() {
+            if let Some((sev, code, msg)) = parse_tsc_error_line(trimmed) {
+                let (file, ln, col) = self.pending_tsc.take().unwrap();
+                let mut prob = Problem::located(sev, msg, MatcherKind::Tsc, file, ln, col);
+                prob.code = Some(code);
+                self.emit(prob, done);
+                return;
+            }
+            self.pending_tsc = None;
+        }
+
+        // --- rustc snippet/context lines --------------------------------
+        if let Some(idx) = self.rust_context {
+            if is_rust_snippet_line(line) {
+                let prob = &mut self.problems[idx];
+                if prob.context.len() < MAX_CONTEXT_LINES {
+                    prob.context.push(line.trim_end().to_string());
+                }
+                if let Some(p) = done.last_mut() {
+                    if p.kind == MatcherKind::Rust {
+                        p.context = self.problems[idx].context.clone();
+                    }
+                }
+                return;
+            }
+        }
+        self.rust_context = None;
+
+        // --- rustc / cargo header ---------------------------------------
+        if self.enabled_kind(MatcherKind::Rust) {
+            if let Some(loc_problem) = parse_rust_panic(trimmed) {
+                self.emit(loc_problem, done);
+                return;
+            }
+            if let Some((sev, msg, code)) = parse_rust_header(trimmed) {
+                if !is_summary(&msg) {
+                    self.pending = Some(PendingDiag {
+                        severity: sev,
+                        message: msg,
+                        code,
+                    });
+                }
+                return;
+            }
+            // A bare `--> …` with no pending header is a secondary
+            // span of an already-emitted diagnostic: ignore it.
+            if parse_arrow_location(trimmed).is_some() {
+                return;
+            }
+        }
+
+        // --- tsc shapes ---------------------------------------------------
+        if self.enabled_kind(MatcherKind::Tsc) {
+            if let Some(prob) = parse_tsc_paren(line) {
+                self.emit(prob, done);
+                return;
+            }
+            if let Some(prob) = parse_tsc_dash(line) {
+                self.emit(prob, done);
+                return;
+            }
+            if let Some(loc) = parse_tsc_location_only(trimmed) {
+                self.pending_tsc = Some(loc);
+                return;
+            }
+        }
+
+        // --- shared `path:line:col: severity:` shape ----------------------
+        if let Some(colon) = parse_colon_diag(line) {
+            let kind = colon.kind.unwrap_or_else(|| self.fallback_kind());
+            // A located diagnostic whose implied kind is disabled is
+            // not ours (e.g. a Swift line in a Rust-only parse).
+            if colon.kind.is_none_or(|k| self.enabled_kind(k)) {
+                let mut prob = match (colon.file, colon.line) {
+                    (Some(f), ln) => Problem::located(
+                        colon.severity,
+                        colon.message.clone(),
+                        kind,
+                        f,
+                        ln,
+                        colon.col,
+                    ),
+                    _ => Problem::new(colon.severity, colon.message.clone(), kind),
+                };
+                prob.code = colon.code.clone();
+                if !is_summary(&colon.message) {
+                    self.emit(prob, done);
+                }
+            }
+            return;
+        }
+
+        // --- python `path.py:12: SomeError: …` (pytest short summary) -----
+        if self.enabled_kind(MatcherKind::Python) {
+            if let Some(prob) = parse_python_colon(line) {
+                self.emit(prob, done);
+                return;
+            }
+        }
+
+        // --- location-less `error: …` / `warning: …` ------------------------
+        if let Some((sev, msg)) = parse_bare_severity_line(trimmed) {
+            if !is_summary(&msg) && self.enabled.contains(&true) {
+                let kind = self.fallback_kind();
+                // Only claim a bare line when it plausibly belongs to
+                // an enabled toolchain. In auto-detect mode the Rust
+                // header path above has already claimed rustc-shaped
+                // lines (and suppressed its summaries); exclude
+                // package-manager banners (`npm …`, `make …`). In
+                // single-kind mode only bare *errors* are claimed
+                // (linker/driver failures like swiftc's `error: link
+                // command failed …`) — a single-kind parser fed a
+                // foreign toolchain's bare warnings must stay silent,
+                // and bare lines under an enabled Rust matcher were
+                // already handled as rustc headers above.
+                let n_enabled = self.enabled.iter().filter(|&&e| e).count();
+                let emit = if n_enabled >= 6 {
+                    !trimmed.starts_with("npm ") && !trimmed.starts_with("make")
+                } else if n_enabled == 1 {
+                    sev == Severity::Error && kind != MatcherKind::Rust
+                } else {
+                    false
+                };
+                if emit {
+                    self.emit(Problem::new(sev, msg, kind), done);
+                }
+            }
+        }
+    }
+}
+
+/// A `path:line:col: severity: msg` (or `path:line:`) diagnostic.
+struct ColonDiag {
+    severity: Severity,
+    message: String,
+    code: Option<String>,
+    file: Option<String>,
+    line: Option<u32>,
+    col: Option<u32>,
+    /// Kind implied by the file extension, if known.
+    kind: Option<MatcherKind>,
+}
+
+/// Finds `: error:` / `: warning:` / `: note:` / `: fatal error:`
+/// segments and parses the location to their left. Returns the first
+/// segment that yields a located (or plausible location-less, e.g.
+/// `collect2: error:`) diagnostic.
+fn parse_colon_diag(line: &str) -> Option<ColonDiag> {
+    for (idx, _) in line.match_indices(':') {
+        let rest = line[idx + 1..].trim_start();
+        let (severity, after) = if let Some(a) = rest.strip_prefix("fatal error:") {
+            (Severity::Error, a)
+        } else if let Some(a) = rest.strip_prefix("error:") {
+            (Severity::Error, a)
+        } else if let Some(a) = rest.strip_prefix("warning:") {
+            (Severity::Warning, a)
+        } else if let Some(a) = rest.strip_prefix("note:") {
+            (Severity::Note, a)
+        } else {
+            continue;
+        };
+        let left = &line[..idx];
+        let (message, code) = clean_message(after.trim());
+        return match parse_location_suffix(left) {
+            Some((file, ln, col)) => {
+                let kind = MatcherKind::from_extension(&file);
+                Some(ColonDiag {
+                    severity,
+                    message,
+                    code,
+                    file: Some(file),
+                    line: ln,
+                    col,
+                    kind,
+                })
+            }
+            None => {
+                // `collect2: error: ld returned 1 …`, `clang: error: …`:
+                // a bare tool name (no path separators/digits) before
+                // the severity is a location-less failure, not junk.
+                let tool = left.trim();
+                if !tool.is_empty()
+                    && !tool.contains(' ')
+                    && !tool.chars().any(|c| c.is_ascii_digit())
+                {
+                    Some(ColonDiag {
+                        severity,
+                        message,
+                        code,
+                        file: None,
+                        line: None,
+                        col: None,
+                        kind: None,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+    }
+    None
+}
+
+/// Parses a trailing `:line[:col]` (or `:line`) off `s`, returning
+/// `(file, line, col)`. `line`/`col` are `Some(0)`-preserving — callers
+/// map the toolchains' 0 sentinel via [`Problem::located`]. The file
+/// part must be non-empty.
+fn parse_location_suffix(s: &str) -> Option<(String, Option<u32>, Option<u32>)> {
+    let s = s.trim_end();
+    let (first_colon, first_num) = split_leading_number(s)?;
+    // first_* is the *last* `:digits` group (column, or line when
+    // there is no column). Look for a preceding `:digits` (the line).
+    match split_trailing_number(first_colon) {
+        Some((file, ln)) => {
+            if file.is_empty() {
+                return None;
+            }
+            Some((file.to_string(), Some(ln), Some(first_num)))
+        }
+        None => {
+            if first_colon.is_empty() {
+                return None;
+            }
+            Some((first_colon.to_string(), Some(first_num), None))
+        }
+    }
+}
+
+/// Splits `s` at its last `:` when the tail is all digits.
+fn split_leading_number(s: &str) -> Option<(&str, u32)> {
+    let at = s.rfind(':')?;
+    let tail = &s[at + 1..];
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((&s[..at], tail.parse().ok()?))
+}
+
+fn split_trailing_number(s: &str) -> Option<(&str, u32)> {
+    split_leading_number(s)
+}
+
+/// Strips a trailing clang-style `[-Wflag]` into a code, and trims.
+fn clean_message(msg: &str) -> (String, Option<String>) {
+    let msg = msg.trim();
+    if let Some(close) = msg.strip_suffix(']') {
+        if let Some(open) = close.rfind('[') {
+            let inner = &close[open + 1..];
+            if inner.starts_with('-') && !inner.contains(' ') {
+                return (msg[..open].trim_end().to_string(), Some(inner.to_string()));
+            }
+        }
+    }
+    (msg.to_string(), None)
+}
+
+/// Summary lines cargo/rustc print after the real diagnostics; the
+/// real problems were already emitted, so these would double-count.
+fn is_summary(message: &str) -> bool {
+    message.starts_with("could not compile")
+        || message.starts_with("aborting")
+        || message.starts_with("build failed")
+}
+
+/// Parses a bare `error: msg` / `warning: msg` / `note: msg` line.
+fn parse_bare_severity_line(trimmed: &str) -> Option<(Severity, String)> {
+    for (word, sev) in [
+        ("error:", Severity::Error),
+        ("warning:", Severity::Warning),
+        ("note:", Severity::Note),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(word) {
+            return Some((sev, rest.trim().to_string()));
+        }
+    }
+    None
+}
+
+/// Parses `error[E0308]: msg` / `warning: msg` / `note: msg` /
+/// `help: msg` rustc headers (on the trimmed line).
+fn parse_rust_header(trimmed: &str) -> Option<(Severity, String, Option<String>)> {
+    let (sev, rest) = if let Some(r) = trimmed.strip_prefix("error") {
+        (Severity::Error, r)
+    } else if let Some(r) = trimmed.strip_prefix("warning") {
+        (Severity::Warning, r)
+    } else if let Some(r) = trimmed.strip_prefix("note") {
+        (Severity::Note, r)
+    } else {
+        (Severity::Note, trimmed.strip_prefix("help")?)
+    };
+    let (code, rest) = if let Some(inner) = rest.strip_prefix('[') {
+        let close = inner.find(']')?;
+        (Some(inner[..close].to_string()), &inner[close + 1..])
+    } else {
+        (None, rest)
+    };
+    let msg = rest.strip_prefix(':')?.trim();
+    if msg.is_empty() {
+        return None;
+    }
+    Some((sev, msg.to_string(), code))
+}
+
+/// Parses `-->` / `:::` location lines: `--> src/main.rs:4:13`.
+fn parse_arrow_location(trimmed: &str) -> Option<(String, Option<u32>, Option<u32>)> {
+    let rest = trimmed
+        .strip_prefix("-->")
+        .or_else(|| trimmed.strip_prefix(":::"))?;
+    let token = rest.split_whitespace().next()?;
+    let token = token.strip_suffix(':').unwrap_or(token);
+    parse_location_suffix(token)
+}
+
+/// Whether a line is rustc snippet/gutter context for the previous
+/// diagnostic: `   |`, ` 2 | let x = …;`, `   = note: …`.
+fn is_rust_snippet_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with('|') || t.starts_with('=') {
+        return true;
+    }
+    // `<digits> | …` source rows (also right-aligned gutter numbers).
+    let t = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+    t.starts_with('|')
+}
+
+/// Parses rustc panic lines in both spellings:
+/// `thread 'x' panicked at src/main.rs:2:5:` (message on following
+/// lines — emitted as the message tail when present) and the legacy
+/// `thread 'x' panicked at 'msg', src/main.rs:2:5`.
+fn parse_rust_panic(trimmed: &str) -> Option<Problem> {
+    let at = trimmed.find("panicked at ")?;
+    if !trimmed[..at].contains("thread ") {
+        return None;
+    }
+    let rest = trimmed[at + "panicked at ".len()..].trim();
+    // Legacy: `panicked at 'explicit panic', src/main.rs:2:5`
+    if let Some(quoted) = rest.strip_prefix('\'') {
+        if let Some(end) = quoted.find('\'') {
+            let msg = quoted[..end].to_string();
+            let loc = quoted[end + 1..].trim_start_matches([',', ' ']);
+            let token = loc.split_whitespace().next().unwrap_or(loc);
+            let token = token.strip_suffix(':').unwrap_or(token);
+            if let Some((file, ln, col)) = parse_location_suffix(token) {
+                return Some(Problem::located(
+                    Severity::Error,
+                    msg,
+                    MatcherKind::Rust,
+                    file,
+                    ln,
+                    col,
+                ));
+            }
+            return Some(Problem::new(Severity::Error, msg, MatcherKind::Rust));
+        }
+    }
+    // Modern: `panicked at src/main.rs:2:5:` + optional `: message`
+    let (tok_raw, tail) = match rest.find(|c: char| c.is_whitespace()) {
+        Some(at) => (&rest[..at], rest[at..].trim()),
+        None => (rest, ""),
+    };
+    let token = tok_raw.strip_suffix(':').unwrap_or(tok_raw);
+    let tail = tail.trim_start_matches(':').trim();
+    if let Some((file, ln, col)) = parse_location_suffix(token) {
+        let message = if tail.is_empty() {
+            "panicked".to_string()
+        } else {
+            tail.to_string()
+        };
+        return Some(Problem::located(
+            Severity::Error,
+            message,
+            MatcherKind::Rust,
+            file,
+            ln,
+            col,
+        ));
+    }
+    None
+}
+
+/// Parses `src/main.ts(3,5): error TS2322: msg` (column optional).
+fn parse_tsc_paren(line: &str) -> Option<Problem> {
+    let open = line.find('(')?;
+    let close = line[open..].find(')')? + open;
+    let inside = &line[open + 1..close];
+    let mut nums = inside.split(',');
+    let ln: u32 = nums.next()?.trim().parse().ok()?;
+    let col: Option<u32> = match nums.next() {
+        Some(c) => {
+            if nums.next().is_some() {
+                return None;
+            }
+            Some(c.trim().parse().ok()?)
+        }
+        None => None,
+    };
+    let file = line[..open].trim();
+    if file.is_empty() {
+        return None;
+    }
+    let rest = line[close + 1..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let (sev, code, msg) = parse_tsc_severity(rest)?;
+    let mut prob = Problem::located(sev, msg, MatcherKind::Tsc, file.to_string(), Some(ln), col);
+    prob.code = Some(code);
+    Some(prob)
+}
+
+/// Parses `src/main.ts:3:5 - error TS2322: msg` (tsc's non-pretty
+/// long form, also printed plainly with `--pretty false` variants).
+fn parse_tsc_dash(line: &str) -> Option<Problem> {
+    for (marker, sev) in [
+        (" - error TS", Severity::Error),
+        (" - warning TS", Severity::Warning),
+    ] {
+        if let Some(at) = line.find(marker) {
+            let (file, ln, col) = parse_location_suffix(&line[..at])?;
+            let rest = &line[at + marker.len()..];
+            let code_end = rest.find(':')?;
+            let code = format!("TS{}", rest[..code_end].trim());
+            let msg = rest[code_end + 1..].trim().to_string();
+            if msg.is_empty() {
+                return None;
+            }
+            let mut prob = Problem::located(sev, msg, MatcherKind::Tsc, file, ln, col);
+            prob.code = Some(code);
+            return Some(prob);
+        }
+    }
+    None
+}
+
+/// Parses a `error TS2322: msg` / `warning TS6133: msg` severity
+/// segment (the part after a location, in either tsc shape).
+fn parse_tsc_severity(rest: &str) -> Option<(Severity, String, String)> {
+    let (sev, rest) = if let Some(r) = rest.strip_prefix("error TS") {
+        (Severity::Error, r)
+    } else {
+        (Severity::Warning, rest.strip_prefix("warning TS")?)
+    };
+    let colon = rest.find(':')?;
+    let digits = rest[..colon].trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let msg = rest[colon + 1..].trim().to_string();
+    if msg.is_empty() {
+        None
+    } else {
+        Some((sev, format!("TS{digits}"), msg))
+    }
+}
+
+/// Parses a following-line `error TS2322: msg` (tsc `--pretty` block).
+fn parse_tsc_error_line(trimmed: &str) -> Option<(Severity, String, String)> {
+    parse_tsc_severity(trimmed)
+}
+
+/// Whether the whole trimmed line is just a `path:line[:col]`
+/// location (tsc `--pretty` prints the location on its own line).
+fn parse_tsc_location_only(trimmed: &str) -> Option<(String, Option<u32>, Option<u32>)> {
+    if trimmed.contains(' ') {
+        return None;
+    }
+    let (file, ln, col) = parse_location_suffix(trimmed)?;
+    // Require a source-ish extension so stray `12:30` times or
+    // `error: …` fragments never arm the pending state, and the file
+    // must carry the location (a bare number line is not a location).
+    MatcherKind::from_extension(&file).filter(|k| *k == MatcherKind::Tsc)?;
+    Some((file, ln, col))
+}
+
+/// Parses a Python frame line body: `File "x.py", line 12, in f`
+/// (on the trimmed line).
+fn parse_python_frame(trimmed: &str) -> Option<(String, u32)> {
+    let rest = trimmed.strip_prefix("File \"")?;
+    let close = rest.find('"')?;
+    let file = &rest[..close];
+    let after = rest[close..].strip_prefix("\", line ")?.trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || file.is_empty() {
+        return None;
+    }
+    Some((file.to_string(), digits.parse().ok()?))
+}
+
+/// Parses a pytest-style `tests/test_x.py:12: SomeError: msg` line
+/// (file must be a `.py` path; the tail must start with an
+/// exception-shaped identifier — capitalised, followed by `:` or the
+/// end of the line).
+fn parse_python_colon(line: &str) -> Option<Problem> {
+    let trimmed = line.trim();
+    // Anchor on the first `.py:` so directories named `*.py` in the
+    // middle of a path cannot confuse the split.
+    let path_end = trimmed.find(".py:")? + 3;
+    let file = &trimmed[..path_end];
+    let rest = &trimmed[path_end..];
+    let rest = rest.strip_prefix(':')?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let num: u32 = digits.parse().ok()?;
+    if num == 0 {
+        return None;
+    }
+    let tail = rest[digits.len()..].strip_prefix(':')?.trim();
+    let name_len = tail
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(tail.len());
+    let name = &tail[..name_len];
+    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_uppercase()) || name.len() < 2 {
+        return None;
+    }
+    // The identifier must head the tail: end of line, or `name: …`,
+    // or `name message` summaries from pytest (`AssertionError: …`
+    // is the common shape; `Error` suffixes dominate but builtins
+    // like `KeyboardInterrupt` lack one, so capitalisation plus a
+    // separator suffices).
+    let after = &tail[name_len..];
+    if !(after.is_empty() || after.starts_with(':') || after.starts_with(' ')) {
+        return None;
+    }
+    Some(Problem::located(
+        Severity::Error,
+        tail.to_string(),
+        MatcherKind::Python,
+        file.to_string(),
+        Some(num),
+        None,
+    ))
+}
+
+/// Whether a line opens a Java exception header.
+fn is_java_exception_header(line: &str) -> bool {
+    line.starts_with("Exception in thread")
+        || line.starts_with("Caused by:")
+        || line.starts_with("Error in thread")
+}
+
+/// The message for a Java trace: the header minus `Caused by: `.
+fn java_header_message(line: &str) -> String {
+    line.trim_end()
+        .strip_prefix("Caused by:")
+        .map(str::trim_start)
+        .unwrap_or_else(|| line.trim_end())
+        .to_string()
+}
+
+/// Parses a Java frame line `at pkg.Class.method(File.java:12)`.
+/// Returns `Some(None)` for a frame with no usable location (native /
+/// unknown source), `Some(Some((file, line)))` for a located frame,
+/// and `None` when the line is not a frame at all.
+fn parse_java_frame(trimmed: &str) -> Option<Option<(String, u32)>> {
+    let rest = trimmed.strip_prefix("at ")?;
+    let open = rest.rfind('(')?;
+    let inside = rest[open + 1..].strip_suffix(')')?;
+    match parse_location_suffix(inside) {
+        Some((file, Some(ln), _)) if ln > 0 && !file.is_empty() => Some(Some((file, ln))),
+        _ => Some(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Recorded outputs, modelled on the toolchains' real spellings.
+
+    const CARGO_RUSTC: &str = "\
+   Compiling demo v0.1.0 (/home/dev/demo)
+warning: unused variable: `y`
+  --> src/main.rs:2:9
+   |
+ 2 |     let y = 3;
+   |         ^
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+error[E0308]: mismatched types
+  --> src/main.rs:4:13
+   |
+ 4 |     let x: i32 = \"hello\";
+   |                ^^^^^^^ expected integer, found `&str`
+   |
+   = note: expected type `i32`
+             found type `&str`
+
+error: could not compile `demo` (bin \"demo\") due to 1 previous error
+";
+
+    const CARGO_TEST_PANIC: &str = "\
+running 1 test
+test tests::it_panics ... FAILED
+
+failures:
+
+---- tests::it_panics stdout ----
+
+thread 'tests::it_panics' panicked at src/main.rs:2:5:
+explicit panic
+
+failures:
+    tests::it_panics
+";
+
+    const SWIFT: &str = "\
+/home/dev/app/Sources/App/main.swift:12:9: error: cannot find 'foo' in scope
+/home/dev/app/Sources/App/main.swift:20:5: warning: immutable value 'x' was never used; consider replacing it with '_' or removing it
+/home/dev/app/Sources/App/main.swift:25:13: note: did you mean 'bar'?
+/home/dev/app/Sources/App/App.swift:3: error: expected ',' separator
+error: link command failed with exit code 1 (use -v to see invocation)
+";
+
+    const CLANG: &str = "\
+src/main.c:3:5: warning: unused variable 'y' [-Wunused-variable]
+src/main.c:5:9: error: use of undeclared identifier 'z'
+src/main.c:5:9: note: previous implicit declaration is here
+src/helper.h:1:10: fatal error: 'missing.h' file not found
+1 warning and 1 error generated.
+";
+
+    const GCC: &str = "\
+src/main.c: In function \u{2018}main\u{2019}:
+src/main.c:7:13: error: \u{2018}x\u{2019} undeclared (first use in this function)
+    7 |     return x;
+      |             ^
+src/main.c:7:13: note: each undeclared identifier is reported only once for each function it appears in
+";
+
+    const TSC_PAREN: &str = "\
+src/main.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.
+src/lib.ts(10,1): error TS2304: Cannot find name 'foo'.
+src/main.ts(5,9): warning TS6133: 'y' is declared but its value is never read.
+";
+
+    const TSC_PRETTY: &str = "\
+src/main.ts:7:3 - error TS2552: Cannot find name 'foo'. Did you mean 'bar'?
+
+7 foo();
+  ~~~
+src/main.ts:9:1
+error TS2304: Cannot find name 'baz'.
+";
+
+    const PYTHON_TRACEBACK: &str = "\
+Traceback (most recent call last):
+  File \"/home/dev/day01.py\", line 9, in <module>
+    run()
+  File \"/home/dev/day01.py\", line 5, in run
+    total = solve(data)
+  File \"/home/dev/solve.py\", line 21, in solve
+    return sum(int(x) for x in values) / 0
+ZeroDivisionError: division by zero
+";
+
+    const PYTHON_SYNTAX: &str = "\
+Traceback (most recent call last):
+  File \"/home/dev/day01.py\", line 3
+    def broken(:
+               ^
+SyntaxError: invalid syntax
+";
+
+    const JAVAC: &str = "\
+src/aoc/Day01.java:14: error: ';' expected
+        solve(data)
+                    ^
+src/aoc/Day01.java:20: warning: [unchecked] unchecked call to add(E) as a member of the raw type List
+Note: Some input files use unchecked or unsafe operations.
+2 errors
+1 warning
+";
+
+    const JAVA_TRACE: &str = "\
+Exception in thread \"main\" java.lang.ArithmeticException: / by zero
+\tat aoc.Day01.solve(Day01.java:21)
+\tat aoc.Day01.run(Day01.java:9)
+\tat aoc.Day01.main(Day01.java:5)
+";
+
+    #[test]
+    fn cargo_rustc_block_with_snippet_and_summary_suppression() {
+        let problems = parse_problems(CARGO_RUSTC);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let warn = &problems[0];
+        assert_eq!(warn.severity, Severity::Warning);
+        assert_eq!(warn.file.as_deref(), Some("src/main.rs"));
+        assert_eq!((warn.line, warn.col), (Some(2), Some(9)));
+        assert!(warn.message.contains("unused variable"), "{}", warn.message);
+        assert!(!warn.context.is_empty(), "snippet rows kept as context");
+        let err = &problems[1];
+        assert_eq!(err.severity, Severity::Error);
+        assert_eq!(err.code.as_deref(), Some("E0308"));
+        assert_eq!((err.line, err.col), (Some(4), Some(13)));
+        assert!(err.has_location());
+    }
+
+    #[test]
+    fn cargo_test_panic_is_located() {
+        let problems = parse_problems(CARGO_TEST_PANIC);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].severity, Severity::Error);
+        assert_eq!(problems[0].file.as_deref(), Some("src/main.rs"));
+        assert_eq!((problems[0].line, problems[0].col), (Some(2), Some(5)));
+        assert_eq!(problems[0].kind, MatcherKind::Rust);
+    }
+
+    #[test]
+    fn swift_lines_with_and_without_col_and_linker_error() {
+        let mut parser = ProblemParser::for_program("swift");
+        parser.feed(SWIFT);
+        parser.finish();
+        let problems = parser.problems();
+        assert_eq!(problems[0].severity, Severity::Error);
+        assert_eq!(problems[0].kind, MatcherKind::Swift);
+        assert_eq!((problems[0].line, problems[0].col), (Some(12), Some(9)));
+        assert_eq!(problems[1].severity, Severity::Warning);
+        assert_eq!(problems[2].severity, Severity::Note);
+        // No-column form: line present, col absent.
+        assert_eq!((problems[3].line, problems[3].col), (Some(3), None));
+        assert_eq!(
+            problems[3].file.as_deref(),
+            Some("/home/dev/app/Sources/App/App.swift")
+        );
+        // The linker line is the 5th line; swift-only parser emits it
+        // location-less via the bare-severity fallback.
+        assert_eq!(problems.len(), 5, "{problems:?}");
+        assert_eq!(problems[4].severity, Severity::Error);
+        assert!(!problems[4].has_location());
+        assert!(problems[4].message.starts_with("link command failed"));
+    }
+
+    #[test]
+    fn clang_warning_code_stripped_fatal_error_and_note() {
+        let problems = parse_problems(CLANG);
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        assert_eq!(problems[0].severity, Severity::Warning);
+        assert_eq!(problems[0].code.as_deref(), Some("-Wunused-variable"));
+        assert!(
+            !problems[0].message.contains("[-W"),
+            "{}",
+            problems[0].message
+        );
+        assert_eq!(problems[1].severity, Severity::Error);
+        assert_eq!(problems[2].severity, Severity::Note);
+        assert_eq!(problems[3].severity, Severity::Error);
+        assert_eq!((problems[3].line, problems[3].col), (Some(1), Some(10)));
+        assert!(
+            problems[3].message.starts_with("'missing.h'"),
+            "{}",
+            problems[3].message
+        );
+        assert!(problems.iter().all(|p| p.kind == MatcherKind::Clang));
+    }
+
+    #[test]
+    fn gcc_function_prelude_ignored_caret_lines_ignored() {
+        let problems = parse_problems(GCC);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!((problems[0].line, problems[0].col), (Some(7), Some(13)));
+        assert_eq!(problems[0].severity, Severity::Error);
+        assert_eq!(problems[1].severity, Severity::Note);
+    }
+
+    #[test]
+    fn tsc_paren_and_pretty_forms() {
+        let problems = parse_problems(TSC_PAREN);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(problems[0].code.as_deref(), Some("TS2322"));
+        assert_eq!((problems[0].line, problems[0].col), (Some(3), Some(5)));
+        assert_eq!(problems[2].severity, Severity::Warning);
+        assert_eq!(problems[2].code.as_deref(), Some("TS6133"));
+
+        let pretty = parse_problems(TSC_PRETTY);
+        assert_eq!(pretty.len(), 2, "{pretty:?}");
+        assert_eq!(pretty[0].code.as_deref(), Some("TS2552"));
+        assert_eq!((pretty[0].line, pretty[0].col), (Some(7), Some(3)));
+        assert_eq!(pretty[1].code.as_deref(), Some("TS2304"));
+        assert_eq!(pretty[1].file.as_deref(), Some("src/main.ts"));
+        assert_eq!((pretty[1].line, pretty[1].col), (Some(9), Some(1)));
+    }
+
+    #[test]
+    fn python_traceback_anchored_at_innermost_frame() {
+        let problems = parse_problems(PYTHON_TRACEBACK);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let p = &problems[0];
+        assert_eq!(p.severity, Severity::Error);
+        assert_eq!(p.file.as_deref(), Some("/home/dev/solve.py"));
+        assert_eq!(p.line, Some(21));
+        assert_eq!(p.col, None);
+        assert_eq!(p.message, "ZeroDivisionError: division by zero");
+        assert_eq!(p.kind, MatcherKind::Python);
+        assert!(!p.context.is_empty());
+
+        let syntax = parse_problems(PYTHON_SYNTAX);
+        assert_eq!(syntax.len(), 1, "{syntax:?}");
+        assert_eq!(syntax[0].line, Some(3));
+        assert_eq!(syntax[0].message, "SyntaxError: invalid syntax");
+    }
+
+    #[test]
+    fn pytest_colon_line_parses() {
+        let problems =
+            parse_problems("tests/test_day01.py:14: ZeroDivisionError: division by zero\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].file.as_deref(), Some("tests/test_day01.py"));
+        assert_eq!(problems[0].line, Some(14));
+    }
+
+    #[test]
+    fn javac_errors_and_runtime_trace() {
+        let problems = parse_problems(JAVAC);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].severity, Severity::Error);
+        assert_eq!((problems[0].line, problems[0].col), (Some(14), None));
+        assert_eq!(problems[1].severity, Severity::Warning);
+
+        let trace = parse_problems(JAVA_TRACE);
+        assert_eq!(trace.len(), 1, "{trace:?}");
+        // Java lists the throw site first.
+        assert_eq!(trace[0].file.as_deref(), Some("Day01.java"));
+        assert_eq!(trace[0].line, Some(21));
+        assert!(
+            trace[0].message.contains("ArithmeticException"),
+            "{}",
+            trace[0].message
+        );
+        assert_eq!(trace[0].kind, MatcherKind::Java);
+    }
+
+    #[test]
+    fn ansi_colour_does_not_change_results() {
+        let colored = "\u{1b}[1m\u{1b}[31merror\u{1b}[0m[E0308]: mismatched types\n  \u{1b}[36m-->\u{1b}[0m src/main.rs:4:13\n";
+        let plain = "error[E0308]: mismatched types\n  --> src/main.rs:4:13\n";
+        assert_eq!(parse_problems(colored), parse_problems(plain));
+        // OSC hyperlinks (cargo/rustc can emit) are stripped too.
+        let linked =
+            "\u{1b}]8;;http://example.com\u{1b}\\src/main.rs:4:13: error: boom\u{1b}]8;;\u{1b}\\\n";
+        let problems = parse_problems(linked);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].file.as_deref(), Some("src/main.rs"));
+    }
+
+    #[test]
+    fn crlf_and_cr_progress_lines() {
+        let problems =
+            parse_problems("src/main.c:1:1: error: first\r\nsrc/main.c:2:1: error: second\r\n");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].message, "first");
+        // A CR rewrite keeps only the final segment of the line.
+        let progress = parse_problems("noise\rsrc/main.c:3:1: error: third\n");
+        assert_eq!(progress.len(), 1, "{progress:?}");
+        assert_eq!(progress[0].message, "third");
+    }
+
+    #[test]
+    fn kind_filtering_and_for_program_sets() {
+        assert_eq!(MatcherKind::for_program("cargo"), [MatcherKind::Rust]);
+        assert_eq!(
+            MatcherKind::for_program("python3.12"),
+            [MatcherKind::Python]
+        );
+        assert_eq!(MatcherKind::for_program("clang++-17"), [MatcherKind::Clang]);
+        assert_eq!(MatcherKind::for_program("./gradlew"), [MatcherKind::Java]);
+        assert_eq!(MatcherKind::for_program("swiftc"), [MatcherKind::Swift]);
+        assert_eq!(MatcherKind::for_program("mystery-tool").len(), 6);
+
+        // A Swift-only parser does not claim cargo/rustc lines: the
+        // `error[E…]` header has no colon-severity shape, the bare
+        // `warning:` is not claimed by a single-kind parser, and the
+        // `could not compile` summary is suppressed.
+        let mut swift_only = ProblemParser::with_kinds([MatcherKind::Swift]);
+        swift_only.feed(CARGO_RUSTC);
+        swift_only.finish();
+        assert!(
+            swift_only.problems().is_empty(),
+            "{:?}",
+            swift_only.problems()
+        );
+
+        // A Rust-only parser ignores every *located* Swift line; the
+        // one bare `error: link command failed …` line is claimed
+        // location-less by the rustc header path (bare `error:` lines
+        // are common to all toolchains — parsers are chosen per
+        // program via `for_program`, so this only matters on a
+        // deliberately mismatched feed).
+        let mut rust_only = ProblemParser::with_kinds([MatcherKind::Rust]);
+        rust_only.feed(SWIFT);
+        rust_only.finish();
+        assert!(
+            rust_only.problems().iter().all(|p| !p.has_location()),
+            "{:?}",
+            rust_only.problems()
+        );
+    }
+
+    #[test]
+    fn streaming_chunks_equal_one_shot() {
+        for fixture in [CARGO_RUSTC, SWIFT, PYTHON_TRACEBACK, TSC_PRETTY, JAVA_TRACE] {
+            let expected = parse_problems(fixture);
+            // Awkward splits: 1 byte at a time (also splits UTF-8 in
+            // GCC fixture only if fed lossily — str chunks here are
+            // char-boundary safe because we slice on char indices).
+            let mut parser = ProblemParser::default();
+            let mut idx = 0;
+            for ch in fixture.chars() {
+                parser.feed(&fixture[idx..idx + ch.len_utf8()]);
+                idx += ch.len_utf8();
+            }
+            parser.finish();
+            assert_eq!(
+                parser.problems(),
+                expected.as_slice(),
+                "fixture: {fixture:.40}…"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_ansi_cases() {
+        assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(strip_ansi("\u{1b}[31merror\u{1b}[0m"), "error");
+        assert_eq!(strip_ansi("\u{1b}[1;38;5;196mbold red\u{1b}[m"), "bold red");
+        assert_eq!(strip_ansi("a\u{1b}"), "a");
+        assert_eq!(strip_ansi("\u{1b}(Bxyz"), "xyz");
+        assert_eq!(
+            strip_ansi("\u{1b}]8;;uri\u{07}link\u{1b}]8;;\u{1b}\\end"),
+            "linkend"
+        );
+        // Idempotent.
+        let once = strip_ansi("\u{1b}[31mx\u{1b}[0m");
+        assert_eq!(strip_ansi(&once), once);
+    }
+
+    #[test]
+    fn zero_positions_normalised() {
+        let problems = parse_problems("<unknown>:0: error: something broke\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].file, None);
+        assert_eq!(problems[0].line, None);
+    }
+
+    #[test]
+    fn reset_clears_state() {
+        let mut parser = ProblemParser::default();
+        parser.feed("error[E1]: boom\n  --> a.rs:1:1\npartial-no-newline");
+        assert_eq!(parser.problems().len(), 1);
+        parser.reset();
+        assert!(parser.problems().is_empty());
+        parser.feed("src/a.c:2:3: error: again\n");
+        parser.finish();
+        assert_eq!(parser.problems().len(), 1);
+        assert_eq!(parser.problems()[0].kind, MatcherKind::Clang);
+    }
+
+    mod prop {
+        use super::{parse_problems, strip_ansi, ProblemParser};
+        use proptest::prelude::*;
+
+        proptest! {
+            /// Arbitrary text never panics, and every emitted problem
+            /// obeys the field invariants the UI relies on.
+            #[test]
+            fn arbitrary_text_never_panics_and_problems_are_well_formed(
+                text in any::<String>(),
+            ) {
+                // Bound the size like a fuzz corpus entry would.
+                let text: String = text.chars().take(4096).collect();
+                let problems = parse_problems(&text);
+                for p in &problems {
+                    prop_assert!(p.line.is_none_or(|n| n > 0), "line {p:?}");
+                    prop_assert!(p.col.is_none_or(|n| n > 0), "col {p:?}");
+                    if let Some(f) = &p.file {
+                        prop_assert!(!f.is_empty(), "empty file {p:?}");
+                        prop_assert!(!f.contains('\n'), "file newline {p:?}");
+                    }
+                    prop_assert!(!p.message.contains('\n'), "message newline {p:?}");
+                    prop_assert!(p.context.len() <= 16, "context cap {p:?}");
+                }
+            }
+
+            /// Chunked feeding (any split points on char boundaries)
+            /// yields exactly the one-shot result, context included.
+            #[test]
+            fn chunked_feed_equals_one_shot(
+                parts in proptest::collection::vec("[a-zA-Z0-9 :,.\\-\\[\\]()'\"/\\n\\t]{1,12}", 0..24),
+            ) {
+                let text: String = parts.concat();
+                let expected = parse_problems(&text);
+                let mut parser = ProblemParser::default();
+                for part in &parts {
+                    parser.feed(part);
+                }
+                parser.finish();
+                prop_assert_eq!(parser.problems(), expected.as_slice());
+            }
+
+            /// strip_ansi output never contains ESC and is a fixed point.
+            #[test]
+            fn strip_ansi_total_and_idempotent(text in any::<String>()) {
+                let text: String = text.chars().take(512).collect();
+                let once = strip_ansi(&text);
+                prop_assert!(!once.contains('\u{1b}'), "ESC survived: {once:?}");
+                prop_assert_eq!(strip_ansi(&once), once);
+            }
+        }
+    }
+}
