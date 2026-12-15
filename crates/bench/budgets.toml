@@ -1,0 +1,15 @@
+# Absolute bench budgets for GitHub-hosted runners (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). The CI gate that enforces these is tracked in the
+# backlog; until it lands, entries record the budget each hot-path benchmark
+# must stay under. Keys are criterion benchmark IDs; `max_ms` is the maximum
+# allowed mean time in milliseconds, sized with generous headroom over the
+# reference numbers in the PR that added each entry.
+
+[benches]
+# Width of 100k mixed ASCII/CJK/emoji/combining/tab lines (kestrel-text).
+# Reference: ~50 ms locally; budget allows ~5x for shared runners.
+"text/display_columns_100k_mixed_lines" = { max_ms = 250.0 }
+
+# char->column + column->char round trip near the end of a ~1.6k-char mixed
+# line (kestrel-text). Reference: ~0.056 ms locally.
+"text/column_mapping_mixed_line" = { max_ms = 1.0 }
