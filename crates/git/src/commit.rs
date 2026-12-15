@@ -373,7 +373,7 @@ impl Repository {
                 return Ok(());
             }
             insert(
-                &mut node.dirs.entry(parts[0].to_vec()).or_default(),
+                node.dirs.entry(parts[0].to_vec()).or_default(),
                 &parts[1..],
                 mode,
                 oid,
@@ -605,7 +605,7 @@ fn commit_info_from(commit: &gix::Commit<'_>) -> Result<CommitInfo, GitError> {
             email: committer.email.to_string(),
         },
         committer_time: committer.time.to_string(),
-        message: String::from_utf8_lossy(&message_raw.to_vec()).into_owned(),
+        message: String::from_utf8_lossy(message_raw).into_owned(),
     })
 }
 
