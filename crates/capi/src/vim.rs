@@ -57,8 +57,7 @@
 //! bool, "easymotion_overlay": bool, "easymotion_labels":
 //! [{"label": string, "offset": number}] (the pending easymotion
 //! labels to draw, #473; empty unless a label session is pending),
-//! "wrap_width": number, "now_ms": number,
-//! bool, "easymotion_enabled": bool, "wrap_width": number,
+//! "easymotion_enabled": bool, "wrap_width": number,
 //! "now_ms": number,
 //! "which_key_delay_ms": number, "last_unconsumed_key":
 //! string|null, "options": {"number": bool,
