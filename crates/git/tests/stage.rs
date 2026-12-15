@@ -610,6 +610,45 @@ fn symlinked_parent_directory_is_refused_for_stage_and_discard() {
     let _ = fs::remove_dir_all(&outside);
 }
 
+#[cfg(unix)]
+#[test]
+fn discard_hunk_in_readonly_file_is_refused_untouched() {
+    // Regression (issue #756): the temp+rename discard rewrite
+    // replaced a chmod-w file (with its mode preserved), sailing
+    // past the do-not-touch signal every other atomic writer
+    // honours (`LocalFs` #504 parity).
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let repo = seeded_repo();
+    let tracked = repo.path().join("tracked.txt");
+    repo.write("tracked.txt", "changed\n");
+    std::fs::set_permissions(&tracked, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let hunk = Hunk {
+        old_range: 0..1,
+        new_range: 0..1,
+    };
+    let result = repo.open().discard_hunk("tracked.txt", &hunk, true);
+    let bytes = repo.read("tracked.txt");
+    let mode = fs::metadata(&tracked).unwrap().mode();
+    let mut names: Vec<String> = fs::read_dir(repo.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    // Restore writability before asserting (and before `TestRepo`'s
+    // drop removes the temp dir), so cleanup can delete the file
+    // even when an assertion below fails.
+    std::fs::set_permissions(&tracked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    match &result {
+        Err(GitError::Io(message)) => {
+            assert!(message.contains("read-only"), "{message}");
+        }
+        other => panic!("expected read-only refusal, got {other:?}"),
+    }
+    assert_eq!(bytes, "changed\n", "bytes untouched");
+    assert_eq!(mode & 0o777, 0o444, "mode untouched");
+    assert_eq!(names, [".git", "tracked.txt"], "no temp litter");
+}
+
 #[test]
 fn sequential_operations_on_one_handle_see_each_others_writes() {
     // Regression: loading the index through gix's shared snapshot

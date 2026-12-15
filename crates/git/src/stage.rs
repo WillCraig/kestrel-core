@@ -348,10 +348,14 @@ impl Repository {
     /// in git — so `confirmed` must be `true`; pass the result of an
     /// explicit user confirmation. Without it, returns
     /// [`GitError::ConfirmationRequired`] and changes nothing.
-    /// Symlinks are refused rather than written through. The rewrite
-    /// itself is atomic (sibling temp file + rename, see
-    /// `crate::repo::write_atomic`): a crash mid-discard leaves either
-    /// the old or the new file, never a torn one.
+    /// Symlinks are refused rather than written through, and a
+    /// read-only worktree file is refused untouched (issue #756,
+    /// `LocalFs` #504 parity): `chmod -w` is the user's do-not-touch
+    /// signal, and the temp+rename rewrite would otherwise sail
+    /// past it. The rewrite itself is atomic (sibling temp file +
+    /// rename, see `crate::repo::write_atomic`): a crash
+    /// mid-discard leaves either the old or the new file, never a
+    /// torn one.
     pub fn discard_hunks(
         &self,
         path: impl AsRef<Path>,
@@ -378,6 +382,7 @@ impl Repository {
                 path.as_ref().display()
             )));
         }
+        refuse_readonly_worktree_file(&abs, path.as_ref())?;
         let state = self.load_index_state()?;
         reject_conflicted(&state, &rel)?;
         let index_text = self.index_text(&state, &rel)?;
@@ -516,6 +521,37 @@ fn refuse_symlinked_parent(work_dir: &Path, rel: &[u8]) -> Result<(), GitError> 
                 String::from_utf8_lossy(rel)
             )));
         }
+    }
+    Ok(())
+}
+
+/// Refuses to discard into a read-only regular file (issue #756,
+/// mirroring `LocalFs::write_atomic` issue #504 and the daemon's
+/// `refuse_if_readonly` #562): the atomic rewrite needs only a
+/// writable directory, so without this check it would replace a
+/// `chmod -w` file that every other writer refuses to touch.
+/// Missing paths and non-regular files pass (their own handling
+/// applies downstream); checkout paths deliberately do not use
+/// this — git replaces read-only tracked files on checkout.
+fn refuse_readonly_worktree_file(abs: &Path, display: &Path) -> Result<(), GitError> {
+    let Ok(md) = abs.symlink_metadata() else {
+        return Ok(());
+    };
+    if !md.file_type().is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let readonly = {
+        use std::os::unix::fs::MetadataExt;
+        md.mode() & 0o222 == 0
+    };
+    #[cfg(not(unix))]
+    let readonly = md.permissions().readonly();
+    if readonly {
+        return Err(GitError::Io(format!(
+            "refusing to discard hunks in read-only file {}: Permission denied (chmod +w and retry)",
+            display.display()
+        )));
     }
     Ok(())
 }
