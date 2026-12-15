@@ -127,7 +127,8 @@ mod tests {
         assert_eq!(slice_to_string(&[], 0..1), "");
         assert_eq!(slice_to_string(&to_chars("ab"), 0..99), "ab");
         assert_eq!(slice_to_string(&to_chars("ab"), 5..9), "");
-        assert_eq!(slice_to_string(&to_chars("ab"), 2..1), "");
+        let reversed = core::ops::Range { start: 2, end: 1 };
+        assert_eq!(slice_to_string(&to_chars("ab"), reversed), "");
         assert_eq!(slice_to_string(&to_chars("ab"), 1..2), "b");
     }
 
