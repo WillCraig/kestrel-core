@@ -282,6 +282,23 @@ max_ns_per_iter = 3_000_000_000
 name = "search/project_50k_files/streaming_parallel/50000"
 max_ns_per_iter = 3_000_000_000
 
+# File finder (issue #56): per-keystroke query over 100k paths must stay
+# under the ARCHITECTURE.md budget of 16 ms; measured ~5.12 ms (empty
+# query ~1.14 ms) on a cloud VM, criterion sample-size 30. The update
+# bench (add+rename+remove) measured ~1.1 us.
+
+[[bench]]
+name = "search/finder_query_100k"
+max_ns_per_iter = 16_000_000
+
+[[bench]]
+name = "search/finder_query_empty_100k"
+max_ns_per_iter = 10_000_000
+
+[[bench]]
+name = "search/finder_update_100k"
+max_ns_per_iter = 1_000_000
+
 [[bench]]
 name = "syntax/parse_10k_lines"
 max_ns_per_iter = 1000000000
