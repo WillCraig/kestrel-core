@@ -28,11 +28,6 @@ kestrel-remote-proto = { path = "../remote-proto" }
 # JSON payloads for panel-shaped results (status, branches, log, diff):
 # serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
 serde_json = { workspace = true }
-# Problem/diagnostic producers (issue #206): task-run Problems and
-# daemon Responses queue as Diagnostic/TaskOutput events. Both are
-# workspace-internal (MIT, this repo); no new external dependencies.
-kestrel-tasks = { path = "../tasks" }
-kestrel-remote-proto = { path = "../remote-proto" }
 
 [dev-dependencies]
 # Property tests for the FFI error/round-trip invariants (MIT/Apache-2.0).
