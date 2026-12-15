@@ -2624,20 +2624,47 @@ impl VimState {
     // -- config-layer commands (window keys, gs aliases) -----------------
 
     fn handle_ctrl_w(&mut self, key: Key) {
-        let Key::Char(c) = key else { return };
-        let id = match c {
-            'h' => "window.focusLeft",
-            'j' => "window.focusDown",
-            'k' => "window.focusUp",
-            'l' => "window.focusRight",
-            'c' => "window.close",
-            's' => "window.splitBelow",
-            'v' => "window.splitRight",
-            'w' => "window.cycleFocus",
+        // `<C-w><C-h>` and friends are the same subcommands as
+        // `<C-w>h` in Vim.
+        let c = match key {
+            Key::Char(c) | Key::Ctrl(c) => c,
             _ => return,
         };
+        let id = match c {
+            'h' => Some("window.focusLeft"),
+            'j' => Some("window.focusDown"),
+            'k' => Some("window.focusUp"),
+            'l' => Some("window.focusRight"),
+            'c' => Some("window.close"),
+            's' => Some("window.splitBelow"),
+            'v' => Some("window.splitRight"),
+            'w' => Some("window.cycleFocus"),
+            'p' => Some("window.focusPrevious"),
+            'o' => Some("window.closeOthers"),
+            '=' => Some("window.equalizeSizes"),
+            _ => None,
+        };
         self.cancel_pending();
-        self.effects.push(VimEffect::Command(id.to_string()));
+        if let Some(id) = id {
+            self.effects.push(VimEffect::Command(id.to_string()));
+            return;
+        }
+        // Move/rotate/swap/resize subcommands have no iPad meaning
+        // yet (issue #521): say so instead of silently swallowing
+        // the key. Unrecognized chars (count digits etc.) stay
+        // silent, as before.
+        let stub = match c {
+            'H' | 'J' | 'K' | 'L' => Some("Move Split"),
+            'r' => Some("Rotate Splits"),
+            'x' => Some("Exchange Splits"),
+            't' => Some("Open Tab"),
+            '+' | '-' | '<' | '>' | '_' | '|' => Some("Resize Split"),
+            _ => None,
+        };
+        if let Some(title) = stub {
+            self.effects
+                .push(VimEffect::Message(format!("Not available yet: {title}")));
+        }
     }
 
     fn handle_gs_alias(&mut self, key: Key) {

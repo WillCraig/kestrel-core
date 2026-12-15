@@ -1159,3 +1159,51 @@ fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
     s.feed(".");
     assert_eq!(s.text(), "{X} {X} {c}");
 }
+
+#[test]
+fn ctrl_w_o_equalize_and_friends() {
+    // Issue #521: <C-w>o/= and the resize/move subcommands were
+    // silently swallowed.
+    let mut s = shipped("hello");
+    assert_eq!(commands(&s.feed("<C-w>o")), vec!["window.closeOthers"]);
+    assert_eq!(commands(&s.feed("<C-w>=")), vec!["window.equalizeSizes"]);
+    assert_eq!(commands(&s.feed("<C-w>p")), vec!["window.focusPrevious"]);
+    // <C-w><C-h> is <C-w>h.
+    assert_eq!(commands(&s.feed("<C-w><C-h>")), vec!["window.focusLeft"]);
+    assert_eq!(commands(&s.feed("<C-w><C-w>")), vec!["window.cycleFocus"]);
+    // Existing subcommands unchanged.
+    assert_eq!(commands(&s.feed("<C-w>s")), vec!["window.splitBelow"]);
+    assert_eq!(commands(&s.feed("<C-w>c")), vec!["window.close"]);
+
+    // Move/rotate/resize subcommands report instead of vanishing.
+    for (keys, title) in [
+        ("<C-w>H", "Move Split"),
+        ("<C-w>J", "Move Split"),
+        ("<C-w>r", "Rotate Splits"),
+        ("<C-w>x", "Exchange Splits"),
+        ("<C-w>t", "Open Tab"),
+        ("<C-w>+", "Resize Split"),
+        ("<C-w>-", "Resize Split"),
+        ("<C-w>_", "Resize Split"),
+        ("<C-w>|", "Resize Split"),
+    ] {
+        let mut s = shipped("hello");
+        let fx = s.feed(keys);
+        assert!(commands(&fx).is_empty(), "{keys}: {fx:?}");
+        assert_eq!(
+            messages(&fx),
+            vec![format!("Not available yet: {title}")],
+            "{keys}"
+        );
+    }
+
+    // The new command ids are registered shell specs.
+    let specs = kestrel_vim::keymap_vim::ideavim_command_specs();
+    for id in [
+        "window.closeOthers",
+        "window.equalizeSizes",
+        "window.focusPrevious",
+    ] {
+        assert!(specs.iter().any(|sp| sp.id == id && !sp.stub), "{id}");
+    }
+}
