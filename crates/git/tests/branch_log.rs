@@ -286,6 +286,43 @@ fn checkout_carries_over_dirty_file_unchanged_between_branches() {
     assert_eq!(repo.read("shared.txt"), "feature\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn checkout_aborts_before_mutating_when_dirty_file_is_unreadable() {
+    // Regression (issue #589): a dirty file that cannot be
+    // snapshotted must abort the checkout *before* anything is
+    // rewritten — previously capture fell back to empty bytes and
+    // an error surfaced only mid-checkout, after gix had already
+    // started rewriting the worktree.
+    use std::os::unix::fs::PermissionsExt;
+    let repo = two_branch_repo();
+    // only_main.txt is identical on both branches, so its dirty
+    // content would normally carry over.
+    repo.write("only_main.txt", "precious dirty bytes\n");
+    let file = repo.path().join("only_main.txt");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        // Root reads regardless of mode bits; nothing to prove.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        return;
+    }
+    let handle = repo.open();
+    let err = handle.checkout_branch("feature").unwrap_err();
+    assert!(matches!(err, GitError::Io(_)), "expected typed Io: {err:?}");
+    assert_eq!(
+        handle.branch_name().as_deref(),
+        Some("main"),
+        "HEAD unmoved"
+    );
+    assert_eq!(
+        repo.read("shared.txt"),
+        "main\n",
+        "no partially-switched files"
+    );
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(repo.read("only_main.txt"), "precious dirty bytes\n");
+}
+
 #[test]
 fn checkout_refuses_untracked_collision() {
     let repo = two_branch_repo();
