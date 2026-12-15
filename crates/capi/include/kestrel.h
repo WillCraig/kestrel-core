@@ -248,6 +248,13 @@ typedef struct KestrelEditor KestrelEditor;
 typedef struct KestrelGit KestrelGit;
 
 /**
+ * Opaque task-runner handle. Created by [`kestrel_task_runner_new`],
+ * released by [`kestrel_task_runner_close`]; never construct or
+ * inspect one directly.
+ */
+typedef struct KestrelTaskRunner KestrelTaskRunner;
+
+/**
  * Opaque Vim handle. Created by [`kestrel_vim_new`], released by
  * [`kestrel_vim_close`]; never construct or inspect one directly.
  */
@@ -363,6 +370,17 @@ typedef int32_t (*KestrelGitSshHostKeyCallback)(void*,
  * thread. `current` / `maximum` are -1 when unknown.
  */
 typedef void (*KestrelGitProgressCallback)(void*, const char*, int64_t, int64_t);
+
+/**
+ * Receives one queued event's JSON bytes (one `Value` serialized)
+ * synchronously on the thread calling
+ * [`kestrel_task_runner_feed_frame`], before that call writes its
+ * effects JSON. `event_json`/`event_len` borrow bytes valid only
+ * for the duration of the call (copy what you need). The callback
+ * must not call back into the same runner handle. Polling
+ * [`kestrel_task_runner_next_event`] sees the same events.
+ */
+typedef void (*KestrelTaskEventCallback)(void*, const uint8_t*, size_t);
 
 /**
  * Clipboard read callback: return non-zero and fill `out` with a
@@ -1044,6 +1062,239 @@ enum KestrelStatus kestrel_git_push(struct KestrelGit *git,
  * `transport_out` must be writable for one `u32` (or null, reported).
  */
 enum KestrelStatus kestrel_git_transport_for_url(const char *url, uint32_t *transport_out);
+
+/**
+ * Creates a task runner (no run in flight, nothing run yet).
+ *
+ * # Safety
+ * No pointer arguments; the returned handle must be released with
+ * [`kestrel_task_runner_close`].
+ */
+struct KestrelTaskRunner *kestrel_task_runner_new(void);
+
+/**
+ * Frees a task-runner handle, dropping queued events. Null is a
+ * no-op returning `Ok`.
+ *
+ * # Safety
+ * `runner` must come from [`kestrel_task_runner_new`] and must not
+ * be used afterwards.
+ */
+enum KestrelStatus kestrel_task_runner_close(struct KestrelTaskRunner *runner);
+
+/**
+ * Writes the handle's last error message (empty after success) to
+ * `out`.
+ *
+ * # Safety
+ * `runner` must be a live handle (or null, reported), and `out`
+ * writable for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_task_runner_last_error(const struct KestrelTaskRunner *runner,
+                                                  struct KestrelString *out);
+
+/**
+ * Registers (or, with a null callback, clears) the synchronous
+ * event callback. `user_data` is caller-owned and must stay valid
+ * while the callback is registered.
+ *
+ * # Safety
+ * `runner` must be a live handle (or null, reported). `user_data`
+ * must be valid for the callback's duration of use (the core never
+ * dereferences it).
+ */
+enum KestrelStatus kestrel_task_runner_set_event_callback(struct KestrelTaskRunner *runner,
+                                                          KestrelTaskEventCallback callback,
+                                                          void *user_data);
+
+/**
+ * Starts a task from its spec JSON and writes the daemon `Exec`
+ * frame to `frame_out` (send it verbatim). `id_out`, when non-null,
+ * receives the frame's request id.
+ *
+ * `spec_json` is one `TaskSpec` object (`label`/`command` required;
+ * `args`, `cwd`, `env`, `group` optional) — e.g. one entry of the
+ * [`kestrel_tasks_parse_file`] output. `root` is the workspace root
+ * on the daemon host (relative `cwd` resolves against it); `file`
+ * (nullable) and `line` (`-1` = none, otherwise ≥ 1) feed
+ * `$FILE`/`$LINE` expansion. Starting while a run is in flight, or
+ * with an empty (post-expansion) command, is `InvalidArgument` and
+ * leaves the runner untouched.
+ *
+ * # Safety
+ * `runner` must be a live handle (or null, reported); the string
+ * arguments must be valid NUL-terminated UTF-8 or null (`file`
+ * only); `frame_out` must be writable (or null, reported);
+ * `id_out` must be writable or null.
+ */
+enum KestrelStatus kestrel_task_runner_start_task(struct KestrelTaskRunner *runner,
+                                                  const char *spec_json,
+                                                  const char *root,
+                                                  const char *file,
+                                                  int32_t line,
+                                                  uint64_t now_ms,
+                                                  struct KestrelString *frame_out,
+                                                  uint64_t *id_out);
+
+/**
+ * Re-issues the last started run (the same expanded task) with a
+ * fresh request id, writing its frame to `frame_out`. When nothing
+ * has run yet this is `Ok` with an empty frame and `id_out` (when
+ * given) zeroed. While a run is in flight it is `InvalidArgument`.
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_task_runner_start_task`].
+ */
+enum KestrelStatus kestrel_task_runner_rerun_last(struct KestrelTaskRunner *runner,
+                                                  uint64_t now_ms,
+                                                  struct KestrelString *frame_out,
+                                                  uint64_t *id_out);
+
+/**
+ * Asks the daemon to abort the active run, writing the `Cancel`
+ * frame to `frame_out`. When idle this is `Ok` with an empty frame
+ * and `id_out` (when given) zeroed. The run then finishes when its
+ * stream ends with the cancelled terminal frame (feed it back
+ * through [`kestrel_task_runner_feed_frame`]).
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_task_runner_start_task`].
+ */
+enum KestrelStatus kestrel_task_runner_cancel(struct KestrelTaskRunner *runner,
+                                              struct KestrelString *frame_out,
+                                              uint64_t *id_out);
+
+/**
+ * Feeds exactly one daemon frame (`bytes`/`len` = one
+ * `kestrel-remote-proto` frame, prefix included) to the runner at
+ * monotonic `now_ms`, writing the effects JSON to `effects_out`:
+ * `{"outcome":"consumed"|"ignored"|"next"|"finished",
+ * "summary":{…}|null}`. On `next` (a plan compile step succeeded)
+ * the run step's `Exec` frame is in `frame_out`; otherwise
+ * `frame_out` is empty. Streamed output / problem / finished
+ * events are queued for [`kestrel_task_runner_next_event`] (and the
+ * synchronous callback, when set).
+ *
+ * Frames for a foreign id, `Ack`s, and any frame while idle are
+ * `ignored` — never an error. Malformed input (empty, truncated,
+ * trailing bytes, undecodable JSON) is `InvalidArgument` with the
+ * runner untouched.
+ *
+ * # Safety
+ * `runner` must be a live handle (or null, reported);
+ * `bytes` must point to `len` readable bytes; both outs must be
+ * writable (or null, reported — validated before the frame is
+ * consumed, so a null out never eats a frame).
+ */
+enum KestrelStatus kestrel_task_runner_feed_frame(struct KestrelTaskRunner *runner,
+                                                  const uint8_t *bytes,
+                                                  size_t len,
+                                                  uint64_t now_ms,
+                                                  struct KestrelString *frame_out,
+                                                  struct KestrelString *effects_out);
+
+/**
+ * Pops the oldest queued event as JSON to `out` (see the module
+ * docs for kinds). Returns `NoEvent` (with `out` zeroed) when the
+ * queue is drained.
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_next_event(struct KestrelTaskRunner *runner,
+                                                  struct KestrelString *out);
+
+/**
+ * Writes runner status JSON to `out`:
+ * `{"running":bool,"active_id":…|null,"has_last":bool,
+ * "problem_count":…,"queued_events":…}`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_status(const struct KestrelTaskRunner *runner,
+                                              struct KestrelString *out);
+
+/**
+ * Writes the problems matched so far (active run, or the last
+ * finished run's) as a JSON array to `out`.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_problems(const struct KestrelTaskRunner *runner,
+                                                struct KestrelString *out);
+
+/**
+ * Writes the last finished run's summary JSON to `out`, or JSON
+ * `null` when no run has finished.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_last_summary(const struct KestrelTaskRunner *runner,
+                                                    struct KestrelString *out);
+
+/**
+ * Writes the active run's live capture JSON to `out` at monotonic
+ * `now_ms`: `{"elapsed_ms":…,"line_count":…,"summary":"running · …",
+ * "stdout_lines":[…],"stderr_lines":[…],"stdout_partial":…,
+ * "stderr_partial":…}`, or JSON `null` when no run is active (after
+ * finishing, use [`kestrel_task_runner_last_summary`] and
+ * [`kestrel_task_runner_output_text`]).
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_capture(const struct KestrelTaskRunner *runner,
+                                               uint64_t now_ms,
+                                               struct KestrelString *out);
+
+/**
+ * Writes the accumulated raw output text of the current (or last)
+ * run to `out` as `{"stdout":…,"stderr":…}` (chunks verbatim, ANSI
+ * intact; strip with [`kestrel_tasks_strip_ansi`] for display).
+ * Retained after the run finishes; reset by the next start.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_task_runner_last_error`].
+ */
+enum KestrelStatus kestrel_task_runner_output_text(const struct KestrelTaskRunner *runner,
+                                                   struct KestrelString *out);
+
+/**
+ * Parses a `.kestrel/tasks.json` document (`text`) and writes the
+ * normalized `{"version":1,"tasks":[{…spec…}]}` JSON to `out`.
+ * Malformed or oversized input is `InvalidArgument` with `out`
+ * zeroed. There is no handle, so no sticky error is recorded;
+ * check the status.
+ *
+ * # Safety
+ * `text` must be a valid NUL-terminated string (or null,
+ * reported); `out` must be writable (or null, reported).
+ */
+enum KestrelStatus kestrel_tasks_parse_file(const char *text, struct KestrelString *out);
+
+/**
+ * Parses complete output `text` for problems (all matchers) and
+ * writes the JSON array (see the module docs) to `out`. For
+ * streamed output the runner's problem events are the source; this
+ * is for one-shot text (saved logs, pasted output).
+ *
+ * # Safety
+ * Same contract as [`kestrel_tasks_parse_file`].
+ */
+enum KestrelStatus kestrel_tasks_parse_problems(const char *text, struct KestrelString *out);
+
+/**
+ * Writes `text` with ANSI escape sequences stripped to `out`
+ * (CSI colour/cursor, OSC hyperlinks). Idempotent; never fails on
+ * well-formed string input.
+ *
+ * # Safety
+ * Same contract as [`kestrel_tasks_parse_file`].
+ */
+enum KestrelStatus kestrel_tasks_strip_ansi(const char *text, struct KestrelString *out);
 
 /**
  * Creates a Vim state over `text` (null opens an empty buffer;
