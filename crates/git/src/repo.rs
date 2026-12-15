@@ -539,12 +539,36 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-    let temp = parent.join(atomic_temp_name(&file_name));
-    let write_result: std::io::Result<()> = (|| {
-        let mut file = std::fs::OpenOptions::new()
+    // Create the temp file, skipping names a crashed earlier
+    // process with this pid left behind (issue #586): the counter
+    // restarts at 0 per process, so pid reuse after a reboot
+    // replays the same names. A collision is never fatal and
+    // never deletes the other file — the next counter value
+    // names a fresh temp.
+    const MAX_TEMP_ATTEMPTS: usize = 4096;
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let candidate = parent.join(atomic_temp_name(&file_name));
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp)?;
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((temp, mut file)) = created else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free atomic temp name",
+        ));
+    };
+    let write_result: std::io::Result<()> = (|| {
         // Apply preserved permissions before writing content
         // (issue #506): chmodding after write+fsync briefly left the
         // new contents at the default umask mode.
@@ -683,6 +707,35 @@ mod tests {
         write_atomic(&file, b"x").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
         assert_eq!(temp.names(), [name]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_skips_stale_temp_from_crashed_process() {
+        // Regression (issue #586): a temp left by a process that died
+        // mid-write (jetsam) blocks the write whose replayed counter
+        // reaches the same name after pid reuse. The write must skip
+        // to a free name instead of failing AlreadyExists, and must
+        // not delete the stale file it collided with.
+        let temp = TempDir::new();
+        let file = temp.path().join("f.txt");
+        write_atomic(&file, b"old").unwrap();
+        let next = WRITE_ATOMIC_COUNTER.load(Ordering::Relaxed);
+        let mut planted = Vec::new();
+        for c in next..next + 8 {
+            let name = format!(".kestrel-git-tmp-{}-{c}-f.txt", std::process::id());
+            std::fs::write(temp.path().join(&name), b"stale").unwrap();
+            planted.push(name);
+        }
+        write_atomic(&file, b"new content").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new content");
+        for name in &planted {
+            assert_eq!(
+                std::fs::read(temp.path().join(name)).unwrap(),
+                b"stale",
+                "stale temp {name} must be left untouched"
+            );
+        }
     }
 
     #[test]

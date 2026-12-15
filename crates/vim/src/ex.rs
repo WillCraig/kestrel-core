@@ -265,14 +265,21 @@ fn pattern_address_line(
 }
 
 /// Resolves one address expression against the buffer lines,
-/// pattern-aware (see [`pattern_address_line`]). Non-pattern bases
-/// go through the legacy [`LineExpr::resolve`] with the `E20` check.
+/// pattern-aware (see [`pattern_address_line`]). Pattern bases
+/// clamp their offsets into the buffer (Vim-probed: even with a
+/// command, `:/pat/+999d` deletes the last line). Non-pattern
+/// bases are checked instead of clamped (issue #598): a result
+/// below line 0 — 1-based line 0 itself is legal and means the
+/// first line — is always `E16`, and overflow above the last
+/// line is `E16` too unless `clamp_overflow` (bare goto, where
+/// Vim clamps).
 fn resolve_expr_aware(
     expr: &LineExpr,
     cursor_line: usize,
     lines: &[String],
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
+    clamp_overflow: bool,
 ) -> Result<usize, String> {
     match &expr.base {
         LineBase::Pattern { pattern, backward } => {
@@ -286,9 +293,52 @@ fn resolve_expr_aware(
             if expr.missing_mark(mark_lines).is_some() {
                 return Err("E20: Mark not set".into());
             }
-            Ok(expr.resolve(cursor_line, lines.len(), mark_lines))
+            resolve_nonpattern_checked(expr, cursor_line, lines.len(), mark_lines, clamp_overflow)
         }
     }
+}
+
+/// Checked resolution of a non-pattern address (issue #598).
+/// The arithmetic is 1-based in spirit: base and offset combine
+/// into a 0-based value where `-1` is Vim's legal line 0 (the
+/// first line); anything below that, or above the last line
+/// when `clamp_overflow` is false, is `E16: Invalid range`.
+/// Mark bases are clamped into the buffer first (a stale mark
+/// past EOF resolves to the last line until marks track edits,
+/// issue #575), then the offset is checked like any other.
+fn resolve_nonpattern_checked(
+    expr: &LineExpr,
+    cursor_line: usize,
+    line_count: usize,
+    mark_lines: &[(char, usize)],
+    clamp_overflow: bool,
+) -> Result<usize, String> {
+    let last = line_count.saturating_sub(1) as i64;
+    let base: i64 = match expr.base {
+        LineBase::Absolute(n) => n as i64 - 1,
+        LineBase::Dollar => last,
+        LineBase::Dot => (cursor_line as i64).min(last),
+        LineBase::Mark(ch) => mark_lines
+            .iter()
+            .find(|(name, _)| *name == ch)
+            .map_or((cursor_line as i64).min(last), |(_, line)| {
+                (*line as i64).clamp(0, last)
+            }),
+        // Pattern bases are handled by the caller.
+        LineBase::Pattern { .. } => (cursor_line as i64).min(last),
+    };
+    let value = base.saturating_add(expr.offset);
+    if value < -1 {
+        return Err("E16: Invalid range".into());
+    }
+    if value > last {
+        return if clamp_overflow {
+            Ok(last.max(0) as usize)
+        } else {
+            Err("E16: Invalid range".into())
+        };
+    }
+    Ok(value.max(0) as usize)
 }
 
 /// Resolves a range pattern-aware. Both ends search independently
@@ -296,6 +346,8 @@ fn resolve_expr_aware(
 /// address does not start from the first address's line). Vim
 /// auto-swaps backwards ranges of every flavour, pattern
 /// addresses included, so the pair is unordered (issue #599).
+/// Ranges always resolve in command context: out-of-buffer
+/// non-pattern addresses are E16 (issue #598), never clamped.
 fn resolve_range_aware(
     range: &AddressRange,
     cursor_line: usize,
@@ -303,8 +355,8 @@ fn resolve_range_aware(
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
 ) -> Result<(usize, usize), String> {
-    let a = resolve_expr_aware(&range.start, cursor_line, lines, mark_lines, search)?;
-    let b = resolve_expr_aware(&range.end, cursor_line, lines, mark_lines, search)?;
+    let a = resolve_expr_aware(&range.start, cursor_line, lines, mark_lines, search, false)?;
+    let b = resolve_expr_aware(&range.end, cursor_line, lines, mark_lines, search, false)?;
     Ok((a.min(b), a.max(b)))
 }
 
@@ -326,16 +378,27 @@ pub(crate) fn resolve_range_lines(
 
 /// Resolves a single address (standalone pattern goto `:/pat/`)
 /// against `text`/`cursor`; see [`resolve_range_lines`].
+/// `clamp_overflow` selects goto semantics (Vim clamps a bare
+/// goto address to the last line) over command semantics
+/// (`E16`, issue #598); underflow is `E16` either way.
 pub(crate) fn resolve_line_lines(
     expr: &LineExpr,
     text: &str,
     cursor: usize,
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
+    clamp_overflow: bool,
 ) -> Result<usize, String> {
     let lines = buffer_lines(text);
     let cursor_line = line_of_char(text, cursor);
-    resolve_expr_aware(expr, cursor_line, &lines, mark_lines, search)
+    resolve_expr_aware(
+        expr,
+        cursor_line,
+        &lines,
+        mark_lines,
+        search,
+        clamp_overflow,
+    )
 }
 
 /// `:s` flag set.
@@ -1049,7 +1112,7 @@ pub fn execute_ex(
                 // Pattern-aware (also sets @/ for pattern
                 // addresses); non-pattern bases resolve exactly
                 // as before.
-                match resolve_line_lines(expr, text, cursor, ctx.marks, search) {
+                match resolve_line_lines(expr, text, cursor, ctx.marks, search, true) {
                     Ok(li) => {
                         let ranges = line_ranges(&chars_all);
                         ExOutcome {
@@ -1224,7 +1287,7 @@ fn execute_move_copy(
     let pos: i64 = if matches!(dest.base, LineBase::Absolute(0)) {
         dest.offset
     } else {
-        match resolve_line_lines(dest, text, cursor, ctx.marks, search) {
+        match resolve_line_lines(dest, text, cursor, ctx.marks, search, false) {
             Ok(line) => line as i64 + 1,
             Err(e) => return failed(e),
         }
@@ -2306,6 +2369,56 @@ mod tests {
         };
         let (out, _) = run_search(text, ":/É/", 7, options, None);
         assert_eq!(out.cursor, 7);
+    }
+
+    #[test]
+    fn out_of_range_command_addresses_error_e16() {
+        // Regression (#598): a command-following address outside the
+        // buffer is E16 in Vim, not a silent clamp to the edge line
+        // (`:1,999d` used to delete the whole buffer).
+        let five = "l1\nl2\nl3\nl4\nl5";
+        for cmd in [":1,999d", ":999d", ":$+1d", ":2m999", ":999s/l5/L5/"] {
+            let out = run(five, cmd);
+            assert_eq!(out.text, five, "{cmd}");
+            assert_eq!(out.message.as_deref(), Some("E16: Invalid range"), "{cmd}");
+        }
+        // The typed-count prefill shape `2:s/...` on the last line
+        // (`. , .+1`) errors the same way instead of substituting it.
+        let (out, _) = run_search(five, ":.+1s/l5/L5/", 12, SearchOptions::default(), None);
+        assert_eq!(out.text, five);
+        assert_eq!(out.message.as_deref(), Some("E16: Invalid range"));
+    }
+
+    #[test]
+    fn zero_and_offset_addresses_at_the_edge_stay_legal() {
+        // Result exactly line 0 (1-based) is legal in Vim: `:1-1d`
+        // and `:0d` both address the first line.
+        let five = "l1\nl2\nl3\nl4\nl5";
+        assert_eq!(run(five, ":1-1d").text, "l2\nl3\nl4\nl5");
+        assert_eq!(run(five, ":0d").text, "l2\nl3\nl4\nl5");
+    }
+
+    #[test]
+    fn pattern_address_offsets_still_clamp() {
+        // Vim clamps pattern-base offsets even with a command.
+        let text = "l1\nl2 foo\nl3\nl4\nl5";
+        assert_eq!(run(text, ":/foo/+999d").text, "l1\nl2 foo\nl3\nl4");
+    }
+
+    #[test]
+    fn goto_overflow_clamps_but_underflow_errors() {
+        // Bare goto: overflow clamps to the last line in Vim, but
+        // underflow below line 0 is E16 (no move).
+        let five = "l1\nl2\nl3\nl4\nl5";
+        let out = run(five, ":999");
+        assert_eq!(out.message, None);
+        assert_eq!(out.cursor, 12);
+        for cmd in [":1-2", ":-5"] {
+            let out = run(five, cmd);
+            assert_eq!(out.text, five, "{cmd}");
+            assert_eq!(out.cursor, 0, "{cmd}");
+            assert_eq!(out.message.as_deref(), Some("E16: Invalid range"), "{cmd}");
+        }
     }
 
     #[test]
