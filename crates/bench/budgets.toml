@@ -704,8 +704,9 @@ frame_path = true
 # thread bar is < 4ms keystroke-to-frame. The Vim insert leg was
 # tightened to 4ms by #326 (measured ~116us after the bridge
 # version fast-path + byte diff and in-place insert edits; was
-# ~1.59ms). The dw leg keeps its pre-fix ceiling until the
-# operator-path rebuild issue (#339) lands.
+# ~1.59ms). The dw leg was tightened to 4ms by #339 (measured
+# ~199us after byte-spliced operator application replaced the
+# whole-document Vec<char> rebuilds; was ~1.26ms).
 
 [[bench]]
 name = "e2e/capi_type_to_frame_java10k"
@@ -719,7 +720,7 @@ frame_path = true
 
 [[bench]]
 name = "e2e/capi_vim_dw_to_frame_java10k"
-max_ns_per_iter = 12_000_000 # measured ~1.32ms after #326; tightens to 4ms with #339
+max_ns_per_iter = 4_000_000 # measured ~199µs after #339 (was ~1.26ms); thread bar <4ms
 frame_path = true
 
 [[bench]]
