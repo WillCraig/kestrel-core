@@ -2298,6 +2298,12 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
     if text.is_empty() {
         return KestrelStatus::InvalidArgument;
     }
+    // A trailing separator denotes a directory: `Path::file_name`
+    // ignores it and would happily create a regular file at the
+    // stripped path, so reject explicitly (issue #606).
+    if text.ends_with('/') {
+        return KestrelStatus::InvalidArgument;
+    }
     let path = Path::new(&text);
     let Some(file_name) = path.file_name() else {
         // "/", "..", or a trailing-slash directory path: no file to write.
@@ -5210,6 +5216,53 @@ mod tests {
             );
             assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
             assert_eq!(dirty, 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_path_trailing_slash_is_invalid_argument() {
+        // Regression (#606): documented InvalidArgument with
+        // nothing created and dirty unchanged. `Path::file_name`
+        // alone accepts trailing-slash paths (returns the last
+        // component), so the save created a regular file there.
+        let dir = save_test_dir("trailing-slash");
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            // Nonexistent file with trailing slash: not created.
+            let target = dir.join("newfile");
+            let mut with_slash = target.to_str().unwrap().to_owned();
+            with_slash.push('/');
+            let cpath = CString::new(with_slash).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(!target.exists());
+            // Existing directory with trailing slash: also
+            // InvalidArgument (not IoError), both variants.
+            let subdir = dir.join("subdir");
+            std::fs::create_dir_all(&subdir).unwrap();
+            let mut with_slash = subdir.to_str().unwrap().to_owned();
+            with_slash.push('/');
+            let cpath = CString::new(with_slash).unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, cpath.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path_guarded(ed, cpath.as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            let mut dirty: i32 = 0;
+            assert_eq!(kestrel_editor_is_dirty(ed, &mut dirty), KestrelStatus::Ok);
+            assert_eq!(dirty, 1, "rejected saves leave the editor dirty");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
         let _ = std::fs::remove_dir_all(&dir);
