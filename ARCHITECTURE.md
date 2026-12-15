@@ -924,6 +924,26 @@ one key-sequence replay engine on top:
   option (#96) calls it; off by default so `s`/`S` keep their
   substitute meanings. Forward jumps are operator-inclusive,
   backward exclusive; a find motion supersedes sneak repeat.
+- `easymotion` (#473): label overlay for easymotion-style jumps.
+  `easymotion::candidates` computes every forward match of a
+  one-char (`f`-style) or two-char (sneak-scan) target after the
+  cursor and assigns labels nearest-first from the home-row pool
+  (`asdf…`, expanding to two-char labels past the pool, capped at
+  the label space). `VimState::begin_easymotion` starts a pending
+  label session (capturing any pending operator; exactly one
+  match jumps immediately, none is a no-op) and the next fed
+  keypresses narrow/resolve/cancel it in Normal, Visual and
+  operator-pending alike; a two-char resolution records the
+  sneak repeat. With the API opt-in `set_easymotion_overlay`
+  (default off; the `set easymotion` option and `<Plug>` routing
+  belong to #460), a typed forward `s{aa}` labels instead of
+  landing first-match — backward, repeats, counts and surround
+  keep sneak semantics. The shell draws the labels from the C API
+  (`easymotion_labels` in the vim status JSON, or
+  `kestrel_editor_vim_easymotion_labels` /
+  `kestrel_vim_easymotion_labels`, begun via
+  `…_easymotion_begin(ed/vim, kind, target, out)`) at char offsets;
+  bench `vim/easymotion_labels_100k_lines`.
 - `state`: Select mode (`gh`/`gH`, `<C-G>` Visual↔Select toggle,
   typing replaces the selection; `map_scope()` = `'s'` for `smap`
   dispatch, #208). `VimState` replays notation strings (`"ciwbye<Esc>"`,

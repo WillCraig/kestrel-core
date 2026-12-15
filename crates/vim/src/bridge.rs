@@ -148,10 +148,10 @@ impl VimBridge {
     /// registers/search/dot-repeat history is discarded, because the
     /// engine's snapshot history no longer describes the buffer.
     /// The applied ideavimrc config (mappings/options), filename,
-    /// commentstring, shiftwidth, page lines, wrap width and sneak
-    /// gate carry over (#305): they are configuration, not buffer
-    /// history, so an external edit must not silently revert the
-    /// editor to Vim defaults.
+    /// commentstring, shiftwidth, page lines, wrap width, sneak
+    /// gate and easymotion overlay opt-in carry over (#305, #473):
+    /// they are configuration, not buffer history, so an external
+    /// edit must not silently revert the editor to Vim defaults.
     pub fn sync_from_editor(&mut self, editor: &Editor) {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
         if editor.buffer().version() == self.synced_version {
@@ -184,6 +184,7 @@ impl VimBridge {
                     old.page_lines(),
                     old.wrap_width(),
                     old.sneak_enabled(),
+                    old.easymotion_overlay_enabled(),
                 )
             };
             let clipboard = self.vim.registers_mut().take_clipboard();
@@ -201,6 +202,7 @@ impl VimBridge {
             vim.set_page_lines(carried.4);
             vim.set_wrap_width(carried.5);
             vim.set_sneak(carried.6);
+            vim.set_easymotion_overlay(carried.7);
             vim.registers_mut().set_clipboard(clipboard);
             vim.set_cursor(head);
             self.vim = vim;

@@ -31,6 +31,7 @@
 pub mod bridge;
 pub mod commentary;
 pub mod config;
+pub mod easymotion;
 pub mod ex;
 pub mod keymap_vim;
 pub mod motion;

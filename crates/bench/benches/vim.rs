@@ -8,6 +8,7 @@
 //! #96).
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use kestrel_vim::easymotion::EasymotionKind;
 use kestrel_vim::state::VimState;
 
 const SNIPPET: &str = "fn compute_value(input: &str) -> i32 {\n    let parsed = input.trim().parse().unwrap_or(0);\n    parsed * 2 + 1\n}\n";
@@ -137,6 +138,24 @@ fn vim_benches(c: &mut Criterion) {
             black_box(vim.feed("ds\""));
             black_box(vim.cursor())
         })
+    });
+
+    // Easymotion label computation (#473): begin a two-char label
+    // session and read the offered labels over a 100k-line buffer
+    // with a match on every line (candidates cap at the
+    // two-char label space). Setup (state construction) is untimed.
+    c.bench_function("vim/easymotion_labels_100k_lines", |b| {
+        b.iter_batched(
+            || {
+                let text = "let value = compute(alpha, beta);\n".repeat(100_000);
+                VimState::new(black_box(&text))
+            },
+            |mut vim| {
+                black_box(vim.begin_easymotion(EasymotionKind::TwoChar, black_box("co")));
+                black_box(vim.easymotion_labels())
+            },
+            BatchSize::SmallInput,
+        )
     });
 
     // One macro play: record `dw`, then replay it with `@a`.

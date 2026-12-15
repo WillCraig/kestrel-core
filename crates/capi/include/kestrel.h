@@ -1120,6 +1120,58 @@ enum KestrelStatus kestrel_editor_vim_which_key_hints(struct KestrelEditor *ed,
                                                       struct KestrelString *out);
 
 /**
+ * Writes the pending easymotion labels (issue #473) as a JSON
+ * array `[{"label": string, "offset": char offset}]` — the same
+ * shape as [`crate::vim::kestrel_vim_easymotion_labels`] (and the
+ * `easymotion_labels` field of [`kestrel_editor_vim_status`]).
+ * Empty unless a label session is pending; the shell draws each
+ * label at its offset and the next fed keypress resolves it.
+ * Reports [`KestrelStatus::InvalidArgument`] when Vim mode is
+ * disabled or `out` is null.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` must
+ * be writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_easymotion_labels(struct KestrelEditor *ed,
+                                                        struct KestrelString *out);
+
+/**
+ * Begins an easymotion label session on the editor's Vim engine
+ * (issue #473) and writes the offered labels JSON to `out`. Same
+ * contracts as [`crate::vim::kestrel_vim_easymotion_begin`]:
+ * `kind` 0 = two-char target, 1 = one-char; a pending operator
+ * is captured; exactly one match jumps immediately, none leaves
+ * the text untouched (both write `[]`). Reports
+ * [`KestrelStatus::InvalidArgument`] for an unknown kind, a
+ * wrong-length target, Vim disabled, or null `out`.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported); `target` must
+ * be a valid NUL-terminated string (or null, reported); `out`
+ * must be writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_easymotion_begin(struct KestrelEditor *ed,
+                                                       int32_t kind,
+                                                       const char *target,
+                                                       struct KestrelString *out);
+
+/**
+ * Opts in/out of the easymotion label overlay on the editor's
+ * Vim engine (issue #473): when enabled (nonzero), a typed
+ * forward sneak gesture labels every match and waits for a label
+ * keypress instead of landing on the first match (sneak must be
+ * enabled for the typed gesture). The opt-in survives bridge
+ * reseeds from external edits. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_easymotion_overlay(struct KestrelEditor *ed,
+                                                             int32_t enabled);
+
+/**
  * Installs pasteboard callbacks for `clipboard=unnamedplus`
  * routing on the editor's Vim engine (null callbacks restore
  * the engine's in-memory clipboard). Same callback contracts
@@ -2541,6 +2593,45 @@ enum KestrelStatus kestrel_vim_which_key_hints(const struct KestrelVim *vim,
                                                struct KestrelString *out);
 
 /**
+ * Writes the pending easymotion labels (issue #473) as a JSON
+ * array: `[{"label": string, "offset": char offset}]` — the same
+ * value the `easymotion_labels` status field carries. Empty
+ * unless a label session is pending. The shell draws each label
+ * at its offset; the next key fed through
+ * [`kestrel_vim_feed`] resolves it.
+ *
+ * # Safety
+ * Same out contract as [`kestrel_vim_last_error`].
+ */
+enum KestrelStatus kestrel_vim_easymotion_labels(const struct KestrelVim *vim,
+                                                 struct KestrelString *out);
+
+/**
+ * Begins an easymotion label session for `target` ahead of the
+ * cursor (issue #473) and writes the offered labels JSON (same
+ * shape as [`kestrel_vim_easymotion_labels`]) to `out`. `kind` is
+ * `0` for a two-character target (`(easymotion-s)`) or `1` for a
+ * one-character target (`(easymotion-f)`); a pending operator
+ * (e.g. after feeding `d`) is captured and applies to the chosen
+ * match. With several matches the session pends for label
+ * keypresses fed through [`kestrel_vim_feed`]; with exactly one
+ * the jump already happened and with none nothing moved — both
+ * write `[]` (tell them apart via the status cursor). An unknown
+ * `kind` or a target of the wrong length reports
+ * [`KestrelStatus::InvalidArgument`] with `out` zeroed and no
+ * state change.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `target` must
+ * be a valid NUL-terminated string (or null, reported); `out`
+ * must be writable (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_easymotion_begin(struct KestrelVim *vim,
+                                                int32_t kind,
+                                                const char *target,
+                                                struct KestrelString *out);
+
+/**
  * Loads an `.ideavimrc` text into the state (options, mappings,
  * which-key model) and writes loader diagnostics JSON
  * (`[{"line": n, "message": string}]`, empty for a clean file) to
@@ -2633,6 +2724,18 @@ enum KestrelStatus kestrel_vim_set_commentstring(struct KestrelVim *vim, const c
  * `vim` must be a live handle (or null, reported).
  */
 enum KestrelStatus kestrel_vim_set_wrap_width(struct KestrelVim *vim, size_t columns);
+
+/**
+ * Opts in/out of the easymotion label overlay (issue #473): when
+ * enabled (nonzero), a typed forward sneak gesture labels every
+ * match and waits for a label keypress instead of landing on the
+ * first match. Off (the default) keeps plain sneak landing.
+ * Turning it off drops any pending label session.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_vim_set_easymotion_overlay(struct KestrelVim *vim, int32_t enabled);
 
 /**
  * Marks the buffer clean (call after a successful `:w` write).

@@ -54,7 +54,10 @@
 //! "incsearch_preview": [start,end]|null, "ex_input": string|null,
 //! "visual_selections": [[start,end]], "pending_mapping": notation
 //! string, "show_mode": bool, "show_cmd": bool, "sneak_enabled":
-//! bool, "wrap_width": number, "now_ms": number,
+//! bool, "easymotion_overlay": bool, "easymotion_labels":
+//! [{"label": string, "offset": number}] (the pending easymotion
+//! labels to draw, #473; empty unless a label session is pending),
+//! "wrap_width": number, "now_ms": number,
 //! "which_key_delay_ms": number, "last_unconsumed_key":
 //! string|null, "options": {"number": bool,
 //! "relativenumber": bool, "wrap": bool, "scrolloff": number,
@@ -107,6 +110,7 @@
 
 use std::ffi::{c_char, c_void, CString};
 
+use kestrel_vim::easymotion::{valid_target, EasymotionKind};
 use kestrel_vim::operator::Operator;
 use kestrel_vim::register::{Clipboard, RegisterContent, RegisterKind, RegisterName};
 use kestrel_vim::search::SearchDirection;
@@ -268,6 +272,11 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
         "show_mode": state.show_mode(),
         "show_cmd": state.show_cmd(),
         "sneak_enabled": state.sneak_enabled(),
+        // Easymotion label overlay (#473, additive): whether the
+        // overlay is opted in, and the labels the shell should draw
+        // at their char offsets while a session is pending.
+        "easymotion_overlay": state.easymotion_overlay_enabled(),
+        "easymotion_labels": easymotion_labels_value(state),
         "wrap_width": state.wrap_width(),
         "now_ms": state.now_ms(),
         "which_key_delay_ms": state.which_key_delay_ms(),
@@ -305,6 +314,22 @@ pub(crate) fn which_key_hints_value(state: &VimState) -> serde_json::Value {
             "hidden": e.hidden,
             "is_group": e.is_group,
             "next_key": e.keys.last().map(|k| k.notation()).unwrap_or_default(),
+        }))
+        .collect::<Vec<_>>())
+}
+
+/// Easymotion label JSON for `state` (issue #473, shared by the
+/// pure and editor-path exports): `[{"label": string, "offset":
+/// char offset}]`, empty unless a label session is pending (and
+/// narrowed by any label prefix already typed). The shell draws
+/// each label at its offset; the next fed keypress resolves it.
+pub(crate) fn easymotion_labels_value(state: &VimState) -> serde_json::Value {
+    serde_json::json!(state
+        .easymotion_labels()
+        .iter()
+        .map(|c| serde_json::json!({
+            "label": c.label,
+            "offset": c.offset,
         }))
         .collect::<Vec<_>>())
 }
@@ -611,6 +636,97 @@ pub unsafe extern "C" fn kestrel_vim_which_key_hints(
     })
 }
 
+/// Writes the pending easymotion labels (issue #473) as a JSON
+/// array: `[{"label": string, "offset": char offset}]` — the same
+/// value the `easymotion_labels` status field carries. Empty
+/// unless a label session is pending. The shell draws each label
+/// at its offset; the next key fed through
+/// [`kestrel_vim_feed`] resolves it.
+///
+/// # Safety
+/// Same out contract as [`kestrel_vim_last_error`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_easymotion_labels(
+    vim: *const KestrelVim,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: null handle reported by state_ref.
+        let Ok(state) = (unsafe { state_ref(vim) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        let value = easymotion_labels_value(&state.state);
+        // SAFETY: `out` checked non-null and writable per contract.
+        unsafe { json_out(out, &value) }
+    })
+}
+
+/// Begins an easymotion label session for `target` ahead of the
+/// cursor (issue #473) and writes the offered labels JSON (same
+/// shape as [`kestrel_vim_easymotion_labels`]) to `out`. `kind` is
+/// `0` for a two-character target (`(easymotion-s)`) or `1` for a
+/// one-character target (`(easymotion-f)`); a pending operator
+/// (e.g. after feeding `d`) is captured and applies to the chosen
+/// match. With several matches the session pends for label
+/// keypresses fed through [`kestrel_vim_feed`]; with exactly one
+/// the jump already happened and with none nothing moved — both
+/// write `[]` (tell them apart via the status cursor). An unknown
+/// `kind` or a target of the wrong length reports
+/// [`KestrelStatus::InvalidArgument`] with `out` zeroed and no
+/// state change.
+///
+/// # Safety
+/// `vim` must be a live handle (or null, reported); `target` must
+/// be a valid NUL-terminated string (or null, reported); `out`
+/// must be writable (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_easymotion_begin(
+    vim: *mut KestrelVim,
+    kind: i32,
+    target: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(vim) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        let Some(kind) = EasymotionKind::from_code(kind) else {
+            state.last_error = "easymotion kind must be 0 (two-char) or 1 (one-char)".to_string();
+            return KestrelStatus::InvalidArgument;
+        };
+        // SAFETY: caller guarantees `target` NUL-terminated or null.
+        let Ok(target) = (unsafe { required_string(target) }) else {
+            state.last_error = "target is null or not UTF-8".to_string();
+            return if target.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        if !valid_target(kind, &target) {
+            state.last_error =
+                "easymotion target must be 2 chars (kind 0) or 1 char (kind 1)".to_string();
+            return KestrelStatus::InvalidArgument;
+        }
+        state.state.begin_easymotion(kind, &target);
+        state.last_error.clear();
+        let value = easymotion_labels_value(&state.state);
+        // SAFETY: `out` checked non-null and writable per contract.
+        unsafe { json_out(out, &value) }
+    })
+}
+
 /// Loads an `.ideavimrc` text into the state (options, mappings,
 /// which-key model) and writes loader diagnostics JSON
 /// (`[{"line": n, "message": string}]`, empty for a clean file) to
@@ -854,6 +970,30 @@ pub unsafe extern "C" fn kestrel_vim_set_wrap_width(
             return KestrelStatus::NullHandle;
         };
         state.state.set_wrap_width(columns);
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
+/// Opts in/out of the easymotion label overlay (issue #473): when
+/// enabled (nonzero), a typed forward sneak gesture labels every
+/// match and waits for a label keypress instead of landing on the
+/// first match. Off (the default) keeps plain sneak landing.
+/// Turning it off drops any pending label session.
+///
+/// # Safety
+/// `vim` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_set_easymotion_overlay(
+    vim: *mut KestrelVim,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(vim) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        state.state.set_easymotion_overlay(enabled != 0);
         state.last_error.clear();
         KestrelStatus::Ok
     })
@@ -1343,6 +1483,118 @@ mod tests {
             );
             assert_eq!(json_of(&out)["text"], "seeded");
             assert!(clip.gets >= 1);
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn easymotion_begin_labels_status_and_resolution() {
+        // #473: begin writes the offered labels, the status JSON
+        // carries the same labels (and the overlay flag), and the
+        // label keypress resolves through the normal feed path.
+        let vim = unsafe { kestrel_vim_new(c"axaxax".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            // Bad kind / wrong-length target: InvalidArgument, out zeroed.
+            assert_eq!(
+                kestrel_vim_easymotion_begin(vim, 7, c"a".as_ptr(), &mut out),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(out.len, 0);
+            assert_eq!(
+                kestrel_vim_easymotion_begin(vim, 0, c"a".as_ptr(), &mut out),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_vim_easymotion_begin(vim, 1, std::ptr::null(), &mut out),
+                KestrelStatus::NullString
+            );
+
+            assert_eq!(
+                kestrel_vim_easymotion_begin(vim, 1, c"a".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            let labels = json_of(&out);
+            let expected = serde_json::json!([
+                {"label": "a", "offset": 2},
+                {"label": "s", "offset": 4},
+            ]);
+            assert_eq!(labels, expected);
+
+            let status = status_json(vim);
+            assert_eq!(status["easymotion_overlay"], serde_json::json!(false));
+            assert_eq!(status["easymotion_labels"], expected);
+
+            // The dedicated labels export mirrors the status field.
+            assert_eq!(
+                kestrel_vim_easymotion_labels(vim, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(json_of(&out), expected);
+
+            // Label `s` resolves through feed: cursor lands on 4.
+            assert_eq!(
+                kestrel_vim_feed(vim, c"s".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            let _ = json_of(&out);
+            let status = status_json(vim);
+            assert_eq!(status["cursor"], serde_json::json!(4));
+            assert_eq!(status["easymotion_labels"], serde_json::json!([]));
+
+            // The overlay setter flips the status flag.
+            assert_eq!(
+                kestrel_vim_set_easymotion_overlay(vim, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                status_json(vim)["easymotion_overlay"],
+                serde_json::json!(true)
+            );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn easymotion_overlay_labels_typed_sneak_through_capi() {
+        // #473: with sneak on (via ideavimrc) and the overlay opted
+        // in, a typed `s{aa}` gesture offers labels in the status
+        // JSON instead of landing on the first match.
+        let vim = unsafe { kestrel_vim_new(c"hello hello hello".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_vim_load_ideavimrc(vim, c"set sneak\n".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            let _ = json_of(&out);
+            assert_eq!(
+                kestrel_vim_set_easymotion_overlay(vim, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_vim_feed(vim, c"slo".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            let _ = json_of(&out);
+            let status = status_json(vim);
+            assert_eq!(status["cursor"], serde_json::json!(0));
+            assert_eq!(
+                status["easymotion_labels"],
+                serde_json::json!([
+                    {"label": "a", "offset": 3},
+                    {"label": "s", "offset": 9},
+                    {"label": "d", "offset": 15},
+                ])
+            );
+            assert_eq!(
+                kestrel_vim_feed(vim, c"s".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            let _ = json_of(&out);
+            assert_eq!(status_json(vim)["cursor"], serde_json::json!(9));
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }
