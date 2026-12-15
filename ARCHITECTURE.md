@@ -1004,7 +1004,14 @@ file, never a torn one (issue #453). Stage/discard refuse a path whose
 parent components (below the worktree root) contain a symlink, so a
 symlinked directory cannot smuggle outside bytes into the index or
 redirect a discard rewrite outside the worktree (issue #718); a
-final-component symlink keeps its per-operation semantics.
+final-component symlink keeps its per-operation semantics. Tree
+replacement refuses symlinked parents before mutating anything too:
+the pull fast-forward reset checks every affected path (#774) and
+branch checkout checks every old∪new tracked path, plus each
+dirty-file snapshot capture (#781), via the shared
+`repo::refuse_symlinked_parent_path` helper — so a planted link cannot
+redirect a checkout write, removal or snapshot restore outside the
+worktree.
 
 ## Commits (`kestrel-git::commit`)
 

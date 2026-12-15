@@ -31,7 +31,10 @@ use gix::refs::{FullName, Target};
 
 #[cfg(not(unix))]
 use crate::repo::write_atomic;
-use crate::repo::{bytes_to_path, write_atomic_with_mode, AheadBehind, GitError, Repository};
+use crate::repo::{
+    bytes_to_path, refuse_symlinked_parent_path, write_atomic_with_mode, AheadBehind, GitError,
+    Repository,
+};
 use crate::status::{CancelToken, FileWorktreeStatus, StatusOptions, UntrackedFiles};
 
 /// Upstream tracking details for a local branch (internal helper).
@@ -450,6 +453,20 @@ impl Repository {
             }
         }
 
+        // Refuse symlinked parent directories before anything is
+        // mutated (issue #781): the removal loop, gix's checkout
+        // writes and the dirty-file snapshot restore below all join
+        // paths onto `work_dir`, and following a planted symlink
+        // would write/remove outside the worktree (or, for gix,
+        // silently skip the file while HEAD and the index move).
+        // Every tracked path is checked, not just affected ones:
+        // snapshot paths are dirty-but-unaffected, and failures
+        // here beat the opaque lstat error gix status would
+        // otherwise produce for the same shape.
+        for path in old_entries.keys().chain(new_entries.keys()) {
+            refuse_symlinked_parent_path(&work_dir, path)?;
+        }
+
         // Refuse when any affected path carries uncommitted changes.
         let status = self.status_with_options(
             &StatusOptions {
@@ -496,6 +513,17 @@ impl Repository {
                 FileWorktreeStatus::Modified
                 | FileWorktreeStatus::TypeChanged
                 | FileWorktreeStatus::Deleted => {
+                    // Capture must not read through a symlinked
+                    // parent either (issue #781, the snapshot-capture
+                    // piece deferred from #807): the restore below
+                    // would write the captured bytes back out through
+                    // the same link. The old∪new pre-check above
+                    // covers tracked snapshot paths; this also covers
+                    // snapshot paths outside both trees (e.g. a
+                    // staged addition). Restore is not re-checked:
+                    // ancestors were verified here and the checkout
+                    // in between only rewrites pre-checked paths.
+                    refuse_symlinked_parent_path(&work_dir, &entry.path)?;
                     snapshots.push((
                         entry.path.clone(),
                         WorktreeSnapshot::of(&work_dir.join(&entry.path))?,

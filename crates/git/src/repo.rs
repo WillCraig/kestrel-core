@@ -821,6 +821,38 @@ mod tests {
         assert_eq!(temp.names(), Vec::<String>::new());
     }
 
+    /// Issue #781 helper semantics: only *parent* components below
+    /// the worktree root are refused — a final-component symlink
+    /// and a missing ancestor both pass, a symlinked ancestor at
+    /// any depth refuses.
+    #[cfg(unix)]
+    #[test]
+    fn refuse_symlinked_parent_path_checks_only_parent_components() {
+        let temp = TempDir::new();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("real/deep")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink("real/deep", root.join("link")).unwrap();
+
+        // Final-component symlink: legitimate tracked content.
+        assert!(refuse_symlinked_parent_path(root, Path::new("link")).is_ok());
+        // Missing ancestors pass (tree replacement creates them).
+        assert!(refuse_symlinked_parent_path(root, Path::new("missing/file.txt")).is_ok());
+        assert!(refuse_symlinked_parent_path(root, Path::new("real/deep/file.txt")).is_ok());
+        // Symlinked parent at the first and at a deeper level.
+        let err = refuse_symlinked_parent_path(root, Path::new("linkdir/file.txt")).unwrap_err();
+        assert!(
+            matches!(err, GitError::InvalidPath(ref m) if m.contains("linkdir/file.txt")),
+            "{err:?}"
+        );
+        assert!(
+            refuse_symlinked_parent_path(root, Path::new("link/file.txt")).is_err(),
+            "a symlink used as a parent component refuses even when final"
+        );
+        // Root-level file: no parent components at all.
+        assert!(refuse_symlinked_parent_path(root, Path::new("file.txt")).is_ok());
+    }
+
     /// A failed save (here: the parent directory rejects the temp
     /// file) must leave the original bytes intact — the property the
     /// old truncate-and-write lacked. Skipped where the test process

@@ -377,6 +377,92 @@ fn checkout_carries_over_dirty_symlink() {
     );
 }
 
+/// Issue #781: a *new* file in the target tree whose parent directory
+/// is a planted symlink to an outside directory must refuse the
+/// checkout before anything mutates. Pre-fix this returned Ok,
+/// moved HEAD and wrote the index, yet never wrote the file
+/// anywhere visible (gix will not step through the symlink).
+#[cfg(unix)]
+#[test]
+fn checkout_refuses_new_file_under_symlinked_parent() {
+    let repo = TestRepo::new();
+    repo.write("keep.txt", "keep\n");
+    repo.commit_all("seed on main");
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    repo.write("sub/file.txt", "feature content\n");
+    repo.commit_all("feature adds sub/file.txt");
+    repo.git_ok(&["checkout", "main"]);
+
+    let outside = temp_dir("checkout-newfile-outside");
+    fs::write(outside.join("file.txt"), "precious outside\n").unwrap();
+    std::os::unix::fs::symlink(&outside, repo.path().join("sub")).unwrap();
+
+    let handle = repo.open();
+    let err = handle.checkout_branch("feature").unwrap_err();
+    assert!(
+        matches!(err, GitError::InvalidPath(ref m) if m.contains("sub/file.txt")),
+        "expected typed symlinked-parent refusal, got {err:?}"
+    );
+    assert_eq!(
+        handle.branch_name().as_deref(),
+        Some("main"),
+        "HEAD must not move"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("file.txt")).unwrap(),
+        "precious outside\n",
+        "outside file must be untouched"
+    );
+    assert!(
+        repo.path().join("sub").is_symlink(),
+        "planted symlink must be untouched"
+    );
+    let _ = fs::remove_dir_all(&outside);
+}
+
+/// Issue #781: a tracked file that *changes* between branches under
+/// a symlinked parent refuses with the typed error (pre-fix this
+/// surfaced only as an opaque gix status lstat error), leaving
+/// HEAD, the outside file and the symlink untouched.
+#[cfg(unix)]
+#[test]
+fn checkout_refuses_tracked_change_under_symlinked_parent() {
+    let repo = TestRepo::new();
+    repo.write("sub/file.txt", "main content\n");
+    repo.commit_all("seed on main");
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    repo.write("sub/file.txt", "feature content\n");
+    repo.commit_all("feature changes sub/file.txt");
+    repo.git_ok(&["checkout", "main"]);
+
+    let outside = temp_dir("checkout-tracked-outside");
+    fs::write(outside.join("file.txt"), "main content\n").unwrap();
+    fs::remove_dir_all(repo.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.path().join("sub")).unwrap();
+
+    let handle = repo.open();
+    let err = handle.checkout_branch("feature").unwrap_err();
+    assert!(
+        matches!(err, GitError::InvalidPath(ref m) if m.contains("sub/file.txt")),
+        "expected typed symlinked-parent refusal, got {err:?}"
+    );
+    assert_eq!(
+        handle.branch_name().as_deref(),
+        Some("main"),
+        "HEAD must not move"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("file.txt")).unwrap(),
+        "main content\n",
+        "outside file must be untouched"
+    );
+    assert!(
+        repo.path().join("sub").is_symlink(),
+        "planted symlink must be untouched"
+    );
+    let _ = fs::remove_dir_all(&outside);
+}
+
 #[test]
 fn checkout_refuses_untracked_collision() {
     let repo = two_branch_repo();
