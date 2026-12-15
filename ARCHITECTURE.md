@@ -145,7 +145,12 @@ sibling file (issue #587); paths that merely end at a dangling symlink keep
 the #507/#567 behaviour.
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
-API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+API). Namespace operations (`create_dir_all`, `remove`, `rename`, and the
+daemon's `FsCopy`/`FsRename`/`FsCreateDir`/`FsRemove`) fsync the affected
+parent directories after succeeding, so the directory entries themselves are
+crash-durable — a removed entry cannot resurrect after power loss (issue #648;
+sync errors are ignored, matching `write_atomic`, since the operation has
+already succeeded). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
 watch events) so every behaviour is testable without touching disk. The trait
 uses boxed futures and needs no async runtime; `block_on` drives it from
 synchronous callers.
@@ -156,7 +161,9 @@ synchronous callers.
 dead battery from losing unsaved edits: one atomic file per buffer under a
 recovery directory (`<id>.kestrel-recovery`, written via `Fs::write_atomic`),
 holding a JSON header line (version, key, target path, saved-at time, payload
-length + FNV-1a hash, caller fingerprint of the target file) followed by the
+length + FNV-1a hash, caller fingerprint of the target file, and a digest over
+all header fields — format 2, issue #646; format 1 entries lacking the digest
+still restore when the id/key binding holds) followed by the
 raw payload bytes — typically `Buffer::to_bytes()` output, so a restore is a
 plain `Buffer::load`. Ids derive from the caller's key (`id_for_key`), so
 re-saving a buffer overwrites its entry in place. `list()` reports each
@@ -507,7 +514,10 @@ advertised.
   Task-problem coordinates (1-based line, 1-based char column — the units `Problem.col`
   carries, #512) cross via `kestrel_editor_offset_utf16_for_line_col` /
   `kestrel_editor_set_selection_line_col` (clamped like the buffer index; `col <= 1` is the
-  line start), so jump-to-error needs no whole-text fetch or shell-side column math.
+  line start), so jump-to-error needs no whole-text fetch or shell-side column math. The
+  reverse direction (#663) is `kestrel_editor_line_col_for_offset_utf16` — same units, so the
+  pair round-trips — which covers the status-bar Ln/Col readout and the caret line
+  `kestrel_tasks_run_plan_json` takes, again with no whole-text fetch.
   `kestrel_frame(editor, first_row, row_count, width_points, out)` returns the KDL1 blob above as
   a core-owned byte string via the editor's reused encode buffer (one copy out). The event queue
   is polled with `kestrel_editor_next_event` (`NoEvent` = drained): buffer-changed events are
@@ -524,7 +534,10 @@ advertised.
   `Output` chunks and the exit notification as `TaskOutput` events. From the
   shell, runner problems reach the queue via `kestrel_editor_push_problems_json`
   (issue #514; column measurement uses this editor's buffer when the resolved
-  path matches its Vim filename, else the char-column fallback).
+  path matches its filename, else the char-column fallback). The filename is
+  editor-owned (`kestrel_editor_set_filename`, issue #662 — the Vim export
+  shares the same store): settable with Vim off, applied to the bridge when
+  Vim is enabled, and survives Vim toggles, so open order never matters.
   File bytes cross length-prefixed (issue #342): `kestrel_editor_open_bytes` loads through
   `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
@@ -540,7 +553,10 @@ advertised.
   `KestrelExternalChange` Unchanged / ExternalOnly (safe reload) / LocalOnly / Conflict
   (shell prompts; core never merges) / Deleted (null `disk_bytes`) — encoding/BOM
   agnostic.   `kestrel_editor_mark_saved` records the saved state after the shell writes
-  `save_bytes` output itself. Atomic save + load info (issue #452):
+  `save_bytes` output itself; while a capture is pending it only adopts when the live
+  buffer still matches the captured content, so an edit landing during the shell's
+  asynchronous write stays dirty instead of reading falsely clean (issue #642).
+  Atomic save + load info (issue #452):
   `kestrel_editor_save_to_path(ed, path)` serializes via `Buffer::to_bytes` and writes
   through `LocalFs::write_atomic` rooted at the parent directory (temp + fsync + rename,
   permissions preserved; a live final-component symlink is written through to its target,
