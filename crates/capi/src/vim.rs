@@ -183,7 +183,7 @@ fn operator_name(operator: Operator) -> &'static str {
     }
 }
 
-fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
+pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
     serde_json::json!(effects
         .iter()
         .map(|effect| match effect {

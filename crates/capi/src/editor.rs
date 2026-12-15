@@ -51,6 +51,8 @@
 //! per feed (insert-mode typing fed key by key groups like typed
 //! input), queues a buffer-changed event when the text changed, and
 //! [`kestrel_editor_vim_mode`] reports the engine mode for the status line.
+//! The latest feed's effects (command ids, messages, ex file
+//! effects) are drained with [`kestrel_editor_vim_effects`] (#306).
 //! Cursor/visual selections are readable through the ordinary
 //! selection exports. While Vim is enabled, undo goes through Vim
 //! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
@@ -94,9 +96,11 @@ use kestrel_remote_proto::{Response, Stream};
 use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
 use kestrel_vim::bridge::VimBridge;
+use kestrel_vim::state::VimEffect;
 
 use crate::{
-    guard, guard_status, owned_string, string_free_impl, text_checked, KestrelStatus, KestrelString,
+    guard, guard_status, json_out, owned_string, string_free_impl, text_checked, KestrelStatus,
+    KestrelString,
 };
 
 /// Maximum queued events; pushing past the cap drops the oldest event.
@@ -117,6 +121,9 @@ struct EditorState {
     events: VecDeque<KestrelEvent>,
     /// Live Vim bridge when Vim mode is enabled (issue #205).
     vim: Option<VimBridge>,
+    /// Effects of the most recent Vim feed, awaiting drain via
+    /// `kestrel_editor_vim_effects` (#306).
+    vim_effects: Vec<VimEffect>,
     /// Char range of the current IME composition, if any.
     marked: Option<Range<usize>>,
     /// Reused encode buffer for [`kestrel_frame`]; the blob handed out
@@ -744,6 +751,7 @@ fn open_impl(text: *const c_char) -> *mut KestrelEditor {
             editor,
             events: VecDeque::new(),
             vim: None,
+            vim_effects: Vec::new(),
             marked: None,
             frame_blob: Vec::new(),
         },
@@ -971,6 +979,7 @@ fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
         }
     } else {
         state.vim = None;
+        state.vim_effects.clear();
     }
     KestrelStatus::Ok
 }
@@ -988,9 +997,9 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
         return KestrelStatus::InvalidUtf8;
     };
     let notation = valid.to_owned();
-    let Some(bridge) = state.vim.as_mut() else {
+    if state.vim.is_none() {
         return KestrelStatus::InvalidArgument;
-    };
+    }
     // A Vim feed is an explicit command: it ends any IME composition
     // the same way apply_command does (the composed text stays).
     state.marked = None;
@@ -1001,7 +1010,16 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     // after an external edit).
     let before = state.editor.buffer().text();
     // Disjoint field borrows: the bridge and the editor it drives.
-    let _effects = bridge.feed(&mut state.editor, &notation);
+    // The effects are retained for `kestrel_editor_vim_effects`
+    // (#306) instead of being dropped: they carry the command ids
+    // (`finder.show`, `editor.saveAll`, …), stub messages and ex
+    // file effects the shell must act on.
+    let effects = {
+        // Checked above; this cannot be None.
+        let bridge = state.vim.as_mut().unwrap();
+        bridge.feed(&mut state.editor, &notation)
+    };
+    state.vim_effects = effects;
     let changed = state.editor.buffer().text() != before;
     if changed {
         state.push_buffer_changed();
@@ -1025,6 +1043,25 @@ fn vim_mode_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { *out = bridge.mode().as_i32() };
     KestrelStatus::Ok
+}
+
+fn vim_effects_impl(ed: *mut KestrelEditor, out: *mut KestrelString) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    if state.vim.is_none() {
+        return KestrelStatus::InvalidArgument;
+    }
+    let effects = std::mem::take(&mut state.vim_effects);
+    let value = crate::vim::effects_value(&effects);
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { json_out(out, &value) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,6 +1419,28 @@ pub unsafe extern "C" fn kestrel_editor_vim_mode(
     out: *mut i32,
 ) -> KestrelStatus {
     guard_status(|| vim_mode_impl(ed, out))
+}
+
+/// Drains the effects of the most recent [`kestrel_editor_vim_feed`]
+/// as a JSON array (the same shape as `kestrel_vim_feed`'s out
+/// parameter: `{"kind":"command","id":…}`, `{"kind":"message",…}`,
+/// `{"kind":"write",…}`, `{"kind":"quit"}`, …) and clears them, so
+/// a second call returns `[]`. This is how the shell learns the
+/// command ids, stub messages and ex file effects a feed produced
+/// (#306). `*out` is zeroed first, so on error it holds
+/// [`KestrelString::EMPTY`]. Reports
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled or
+/// `out` is null.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` must be
+/// writable for one [`KestrelString`] (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_effects(
+    ed: *mut KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| vim_effects_impl(ed, out))
 }
 
 #[cfg(test)]
@@ -2213,6 +2272,89 @@ BUILD FAILED in 2s\n";
                 ffi_next_event(ed).is_none(),
                 "motion-only feed queues no BufferChanged"
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    /// Takes (reads + frees) a core-owned out-string.
+    /// # Safety-caller: `out` must hold a live core string.
+    unsafe fn take_ffi_string(out: &KestrelString) -> String {
+        let bytes = if out.len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }.to_vec()
+        };
+        assert_eq!(unsafe { kestrel_string_free(out) }, KestrelStatus::Ok);
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn vim_feed_effects_drain_through_c_abi() {
+        // #306: command/message/ex effects of a feed must reach the
+        // shell instead of being dropped. Ex-command effects are
+        // config-independent, so they pin the drain mechanics on
+        // any branch; leader-mapped effects use the same path.
+        let ed = unsafe { kestrel_editor_open(c"hello".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            // Disabled: drain refuses.
+            assert_eq!(
+                kestrel_editor_vim_effects(ed, &mut out),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_effects(std::ptr::null_mut(), &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_vim_effects(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+
+            // Motion-only feed: nothing to drain.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"l".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(take_ffi_string(&out), "[]");
+
+            // :bd emits the buffer.close command effect.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":bd<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                drained.contains("\"kind\":\"command\"")
+                    && drained.contains("\"id\":\"buffer.close\""),
+                "{drained}"
+            );
+            // Drained: a second call is empty.
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(take_ffi_string(&out), "[]");
+
+            // :registers emits its listing command.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":registers<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(drained.contains("vim.showRegisters"), "{drained}");
+
+            // Disabling clears any undrained effects.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":bd<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 0), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(take_ffi_string(&out), "[]");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
