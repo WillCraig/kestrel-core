@@ -1,0 +1,28 @@
+# Absolute criterion budgets for GitHub-hosted runners (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). The gate itself is tracked in the backlog; until
+# it lands, CI only runs a bench smoke, so these entries record the budget
+# each hot-path bench must stay under once enforced. Values are generous
+# multiples (~25-50x) of the measured local medians recorded in the PR that
+# added each entry, because shared runners are slower and noisier. Tighten
+# them as the regression gate arrives; never loosen without a written
+# justification in the PR.
+#
+# Format: [[bench]] name = "<criterion bench id>", max_ms = <budget>.
+# Local medians (issue #9, x86_64 dev machine, release): cold 0.072 ms,
+# warm 0.0053 ms, cold_no_cache 0.065 ms, hit_test 0.00045 ms.
+
+[[bench]]
+name = "text/layout_viewport_60_cold"
+max_ms = 2.0
+
+[[bench]]
+name = "text/layout_viewport_60_warm"
+max_ms = 0.25
+
+[[bench]]
+name = "text/layout_viewport_60_cold_no_cache"
+max_ms = 2.0
+
+[[bench]]
+name = "text/hit_test_column_for_x"
+max_ms = 0.05

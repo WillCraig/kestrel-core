@@ -1,4 +1,15 @@
-//! Text layout: display columns, tab expansion and (later) shaping and line wrapping.
+//! Text layout: display columns, tab expansion, shaping, and line-layout
+//! caching. Shaping and the cache live in [`layout`]; see that module for
+//! the coordinate model (char columns vs points) shared with the buffer
+//! and render crates.
+
+pub mod layout;
+
+pub use layout::{
+    CacheStats, Cluster, Direction, FontKey, FontMetrics, Glyph, GlyphRun, LaidOutLine,
+    LayoutCache, MonospaceShaper, Shaper, DEFAULT_CHAR_WIDTH_RATIO, DEFAULT_FONT_SIZE,
+    DEFAULT_TAB_WIDTH,
+};
 
 /// Display width of "line" in columns, expanding tabs to "tab_width" stops.
 ///
