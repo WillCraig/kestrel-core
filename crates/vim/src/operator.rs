@@ -398,6 +398,9 @@ fn word_range(
     if chars.is_empty() {
         return None;
     }
+    // A cursor at/past EOF (the virtual trailing line) refers to the
+    // last char (Vim's normal-mode cursor never leaves the text).
+    let cursor = cursor.min(chars.len() - 1);
     if chars[cursor] == '\n' {
         // On an empty line's break the word object is empty (Vim).
         return Some((cursor, cursor));
@@ -1293,6 +1296,19 @@ mod tests {
 
     fn ctx() -> MotionContext {
         MotionContext::default()
+    }
+
+    #[test]
+    fn word_range_clamps_cursor_at_eof() {
+        // Regression (vim_state fuzz): cursor == len (EOF) indexed
+        // chars[cursor] out of bounds.
+        let chars = to_chars("abcd");
+        assert_eq!(word_range(&chars, 4, false, false, 1), Some((0, 4)));
+        assert_eq!(
+            word_range(&chars, usize::MAX, false, false, 1),
+            Some((0, 4))
+        );
+        assert_eq!(word_range(&[], 0, false, false, 1), None);
     }
 
     #[test]
