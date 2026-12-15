@@ -23,6 +23,8 @@
 
 //! * [`commentary`] — vim-commentary `gcc`/`gc{motion}`/visual `gc`
 //!   line toggling over a `commentstring` (#98).
+//! * [`surround`] — vim-surround `ys`/`ds`/`cs`/visual `S` edits and
+//!   pair finding (#98).
 
 pub mod commentary;
 pub mod config;
@@ -34,7 +36,9 @@ pub mod options;
 pub mod plugins;
 pub mod register;
 pub mod search;
+pub mod sneak;
 pub mod state;
+pub mod surround;
 pub mod text;
 pub mod visual;
 pub mod whichkey;
@@ -46,6 +50,13 @@ pub enum Mode {
     Visual,
     VisualLine,
     VisualBlock,
+    /// Select mode (`gh`): like Visual, but typing replaces the
+    /// selection instead of running a command.
+    Select,
+    /// Linewise Select mode (`gH`).
+    SelectLine,
+    /// Blockwise Select mode (VisualBlock toggled with `<C-G>`).
+    SelectBlock,
     Replace,
 }
 
@@ -59,6 +70,12 @@ pub fn transition(mode: Mode, key: &str) -> Mode {
         (Mode::Visual, "<C-V>") => Mode::VisualBlock,
         (Mode::VisualBlock, "<C-V>") => Mode::Visual,
         (Mode::Normal, "R") => Mode::Replace,
+        (Mode::Visual, "<C-G>") => Mode::Select,
+        (Mode::VisualLine, "<C-G>") => Mode::SelectLine,
+        (Mode::VisualBlock, "<C-G>") => Mode::SelectBlock,
+        (Mode::Select, "<C-G>") => Mode::Visual,
+        (Mode::SelectLine, "<C-G>") => Mode::VisualLine,
+        (Mode::SelectBlock, "<C-G>") => Mode::VisualBlock,
         (_, "escape") => Mode::Normal,
         (m, _) => m,
     }
@@ -74,5 +91,12 @@ mod tests {
         assert_eq!(transition(Mode::Insert, "escape"), Mode::Normal);
         assert_eq!(transition(Mode::Normal, "V"), Mode::VisualLine);
         assert_eq!(transition(Mode::Insert, "x"), Mode::Insert);
+        assert_eq!(transition(Mode::Visual, "<C-G>"), Mode::Select);
+        assert_eq!(transition(Mode::VisualLine, "<C-G>"), Mode::SelectLine);
+        assert_eq!(transition(Mode::VisualBlock, "<C-G>"), Mode::SelectBlock);
+        assert_eq!(transition(Mode::Select, "<C-G>"), Mode::Visual);
+        assert_eq!(transition(Mode::SelectLine, "<C-G>"), Mode::VisualLine);
+        assert_eq!(transition(Mode::SelectBlock, "<C-G>"), Mode::VisualBlock);
+        assert_eq!(transition(Mode::Select, "escape"), Mode::Normal);
     }
 }

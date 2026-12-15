@@ -590,6 +590,15 @@ impl Sink for ForwardSink<'_, '_> {
                 true
             })
             .map_err(|err| io::Error::other(err.to_string()))?;
+        // Delivered ranges must land on char boundaries of the delivered
+        // line (the documented contract, and what highlight/replace
+        // slicing assumes). Empty-matching patterns (`x*`, `\n?`, `$`)
+        // can report zero-width matches at byte offsets inside a
+        // multi-byte character, and byte-mode regexes (`(?-u).`) can
+        // match partial characters outright — drop those ranges.
+        ranges.retain(|range| {
+            line_cow.is_char_boundary(range.start) && line_cow.is_char_boundary(range.end)
+        });
         if ranges.is_empty() {
             // The searcher matched only the line terminator itself (e.g. a
             // pattern of `\n`); there is no in-line range to report.
@@ -1447,6 +1456,31 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn empty_regex_matches_never_split_a_char() {
+        // Regression (fuzz crash): pattern `\n?` matches empty at every
+        // byte offset, including inside the multi-byte chars below.
+        // Delivered ranges must stay on char boundaries.
+        let fx = Fixture::new();
+        fx.write("a.txt", "\u{e9}\u{1f600}x\n");
+        let options = SearchOptions::regex("\\n?");
+        let (matches, _) = collect(&fx.root, &options);
+        assert!(
+            !matches.is_empty(),
+            "boundary empty matches still delivered"
+        );
+        for matched in &matches {
+            for range in &matched.ranges {
+                assert!(
+                    matched.line.is_char_boundary(range.start),
+                    "start {range:?}"
+                );
+                assert!(matched.line.is_char_boundary(range.end), "end {range:?}");
+                assert!(matched.matched_text(*range).is_some());
+            }
+        }
     }
 
     #[test]

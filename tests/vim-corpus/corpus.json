@@ -13678,7 +13678,7 @@
   {
    "id": "surround-yiw-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "say hello there friend",
    "cursor": 4,
@@ -13706,7 +13706,7 @@
   {
    "id": "surround-yiw-002",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "say hello there friend",
    "cursor": 4,
@@ -13733,7 +13733,7 @@
   {
    "id": "surround-yiw-003",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "say hello there friend",
    "cursor": 4,
@@ -13760,7 +13760,7 @@
   {
    "id": "surround-yiw-004",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "say hello there friend",
    "cursor": 4,
@@ -13788,7 +13788,7 @@
   {
    "id": "surround-y2w-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say hello there friend",
    "cursor": 4,
@@ -13815,7 +13815,7 @@
   {
    "id": "surround-yaw-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "say hello there friend",
    "cursor": 4,
@@ -13831,7 +13831,7 @@
     "w",
     "\""
    ],
-   "expect_buffer": "say \"hello \" there friend",
+   "expect_buffer": "say \"hello \"there friend",
    "expect_cursor": 5,
    "expect_cursor_lc": [
     0,
@@ -13843,7 +13843,7 @@
   {
    "id": "surround-y-count-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say hello there friend",
    "cursor": 4,
@@ -13870,7 +13870,7 @@
   {
    "id": "surround-yss-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say hello there friend",
    "cursor": 0,
@@ -13896,7 +13896,7 @@
   {
    "id": "surround-ds-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say \"hello\" there",
    "cursor": 5,
@@ -13921,7 +13921,7 @@
   {
    "id": "surround-cs-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say \"hello\" there",
    "cursor": 5,
@@ -13947,7 +13947,7 @@
   {
    "id": "surround-cs-002",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say \"hello\" there",
    "cursor": 5,
@@ -13973,7 +13973,7 @@
   {
    "id": "surround-cs-003",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say \"hello\" there",
    "cursor": 5,
@@ -14000,7 +14000,7 @@
   {
    "id": "surround-ds-002",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say 'hello' there",
    "cursor": 5,
@@ -14025,7 +14025,7 @@
   {
    "id": "surround-cs-004",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say 'hello' there",
    "cursor": 5,
@@ -14051,7 +14051,7 @@
   {
    "id": "surround-ds-inner-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "f(a, (b, c), d)",
    "cursor": 6,
@@ -14066,18 +14066,18 @@
     "("
    ],
    "expect_buffer": "f(a, b, c, d)",
-   "expect_cursor": 6,
+   "expect_cursor": 5,
    "expect_cursor_lc": [
     0,
-    6
+    5
    ],
    "expect_mode": "normal",
-   "notes": "ds( removes the innermost enclosing pair"
+   "notes": "ds( removes the innermost enclosing pair; cursor tracks its character (shifted left by the removed '(')"
   },
   {
    "id": "surround-ds-outer-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "f(a, (b, c), d)",
    "cursor": 2,
@@ -14092,18 +14092,18 @@
     ")"
    ],
    "expect_buffer": "fa, (b, c), d",
-   "expect_cursor": 2,
+   "expect_cursor": 1,
    "expect_cursor_lc": [
     0,
-    2
+    1
    ],
    "expect_mode": "normal",
-   "notes": "verify: ds) from inside nested parens removes the enclosing pair"
+   "notes": "ds) from inside nested parens removes the enclosing pair; cursor tracks its character (shifted left by the removed '(')"
   },
   {
    "id": "surround-visS-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "say hello there",
    "cursor": 4,
@@ -14132,7 +14132,7 @@
   {
    "id": "surround-vislineS-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "one\ntwo",
    "cursor": 0,
@@ -14143,6 +14143,7 @@
    "mode": "normal",
    "keys": [
     "V",
+    "j",
     "S",
     "\""
    ],
@@ -14154,12 +14155,12 @@
    ],
    "expect_mode": "normal",
    "sel_anchor": 0,
-   "notes": "verify: visual-line S surrounds each affected line"
+   "notes": "visual-line S surrounds each affected line (V then j selects both lines)"
   },
   {
    "id": "surround-gsa-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "say hello there friend",
    "cursor": 4,
@@ -14188,7 +14189,7 @@
   {
    "id": "surround-gsd-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say \"hello\" there",
    "cursor": 5,
@@ -14215,7 +14216,7 @@
   {
    "id": "surround-gsr-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "say \"hello\" there",
    "cursor": 5,
@@ -14243,7 +14244,7 @@
   {
    "id": "surround-visgsa-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "say hello there",
    "cursor": 4,
@@ -14274,7 +14275,7 @@
   {
    "id": "surround-ds-brace-001",
    "category": "surround",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "if (x) {\n  doThing();\n}",
    "cursor": 13,
@@ -14295,7 +14296,35 @@
     4
    ],
    "expect_mode": "normal",
-   "notes": "multiline ds{: verify cursor shift by removed delimiter"
+   "notes": "multiline ds{: cursor tracks its character, shifted by the removed '{'"
+  },
+  {
+   "id": "surround-dot-001",
+   "category": "surround",
+   "needs": null,
+   "live_mode": true,
+   "buffer": "say \"hello\" there\nsay \"hi\" there",
+   "cursor": 5,
+   "cursor_lc": [
+    0,
+    5
+   ],
+   "mode": "normal",
+   "keys": [
+    "d",
+    "s",
+    "\"",
+    "j",
+    "."
+   ],
+   "expect_buffer": "say hello there\nsay hi there",
+   "expect_cursor": 20,
+   "expect_cursor_lc": [
+    1,
+    4
+   ],
+   "expect_mode": "normal",
+   "notes": "dot-repeat replays ds on the next line; cursor tracks its character"
   },
   {
    "id": "comment-gcc-001",

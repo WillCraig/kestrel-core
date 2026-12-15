@@ -61,13 +61,15 @@ for review and is cross-checked by the schema test.
 | `visual` | `v V <C-v>`, `o`, `gv`, visual objects, visual shift + reselect | #52 |
 | `search` | `/ ? n N * #`, smartcase (incl. `\c`/`\C`), regex, `gn`, `:s///` | #52 |
 | `config` | `jj` escape, `<Space>` Nop, `<leader>ur`, `<Esc>` | #21 |
-| `surround` | `ys cs ds S` and `gsa gsd gsr` aliases | #98 |
-| `commentary` | `gcc`, `gc{motion}`, visual `gc` | #98 |
-| `mini-ai` | `iq aq ib ab` | #98 |
-| `argtextobj` | `ia aa` | #98 |
+| `surround` | `ys cs ds S` and `gsa gsd gsr` aliases | live (#98) |
+| `commentary` | `gcc`, `gc{motion}`, visual `gc` | live (#98) |
+| `mini-ai` | `iq aq ib ab` | live (#98) |
+| `argtextobj` | `ia aa` | live (#98) |
 
-#98 is the plugin-extensions issue (surround/commentary/mini-ai/argtextobj
-on top of #51). The corpus issue is #97.
+#98 (surround/commentary/mini-ai/argtextobj on top of #51) has landed;
+each category replays live in `tests/replay.rs`
+(`surround_live`/`commentary_live`/`mini_ai_live`/`argtextobj_live`).
+The corpus issue is #97.
 
 ## What replays live today
 
@@ -79,6 +81,11 @@ on top of #51). The corpus issue is #97.
   a line break; counted `j`/`k` clamp to existing lines). `gj`/`gk` equal
   `j`/`k` because the config sets `nowrap` (and its expr mapping uses real
   lines whenever a count is present).
+* **Plugin behaviours** (#98, live): surround (`ys`/`cs`/`ds`/visual
+  `S`/`gsa`/`gsd`/`gsr`), commentary (`gcc`/`gc{motion}`/visual `gc`
+  over `commentstring = "// %s"`), mini.ai (`iq`/`aq` any-quote,
+  `ib`/`ab` any-bracket), and argtextobj (`ia`/`aa`) cases replay
+  against `VimState` (buffer/cursor/mode/registers).
 * **Engine motions** (`needs: "22"`, 64 cases): `e E ge gE W B f F t T ; , % { }`
   and punctuation-word variants, replayed against `kestrel-vim::motion`
   (`parse_motion`/`apply_motion` with a threaded `MotionContext`). The three

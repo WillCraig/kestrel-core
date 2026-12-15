@@ -119,6 +119,26 @@ fn vim_benches(c: &mut Criterion) {
         })
     });
 
+    // vim-surround (#98): `ysiw"` wraps the current word.
+    c.bench_function("vim/feed_ysiw", |b| {
+        b.iter(|| {
+            let mut vim = VimState::new(black_box("say hello there friend\n"));
+            vim.set_cursor(black_box(4));
+            black_box(vim.feed("ysiw\""));
+            black_box(vim.cursor())
+        })
+    });
+
+    // vim-surround (#98): `ds"` deletes the surrounding quotes.
+    c.bench_function("vim/feed_ds", |b| {
+        b.iter(|| {
+            let mut vim = VimState::new(black_box("say \"hello\" there\n"));
+            vim.set_cursor(black_box(5));
+            black_box(vim.feed("ds\""));
+            black_box(vim.cursor())
+        })
+    });
+
     // One macro play: record `dw`, then replay it with `@a`.
     c.bench_function("vim/feed_macro_play", |b| {
         b.iter(|| {

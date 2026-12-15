@@ -47,7 +47,7 @@ use crate::config::{Diagnostic, VimConfig};
 use crate::ex::{execute_ex, parse_ex, ExContext, ExEffect};
 use crate::keymap_vim::{
     action_to_command, Mapping, MappingTable, RhsToken, SCOPE_INSERT, SCOPE_NORMAL, SCOPE_OPERATOR,
-    SCOPE_VISUAL,
+    SCOPE_SELECT, SCOPE_VISUAL,
 };
 use crate::motion::{apply_motion, parse_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use crate::operator::{
@@ -58,6 +58,10 @@ use crate::options::VimOptions;
 use crate::plugins::{self, SurroundTarget};
 use crate::register::{apply_put, Action, RegisterName, Registers};
 use crate::search::{word_at, word_search_pattern, SearchDirection, SearchOptions, SearchState};
+use crate::sneak::sneak_target;
+use crate::surround::{
+    add_surround, change_surround, delete_surround, surround_lines, surround_pair,
+};
 use crate::text::*;
 use crate::visual::{apply_visual_operator, VisualKind, VisualState};
 use crate::whichkey::WhichKeyEntry;
@@ -289,6 +293,27 @@ struct OpCtx {
     op_count: Option<usize>,
     register: RegisterName,
     prefix_keys: String,
+    /// Set while a vim-surround gesture (`ys`/`ds`/`cs`, #98) is in
+    /// flight on this operator; `None` for ordinary operators.
+    surround: Option<SurroundState>,
+}
+
+/// A vim-surround gesture in flight (#98), carried on the pending
+/// operator context so counts/motions/text-objects reuse the
+/// operator machinery.
+#[derive(Debug, Clone)]
+enum SurroundState {
+    /// `ys`/`gsa` seen; awaiting the motion or text object to wrap.
+    Add,
+    /// Motion done; awaiting the target delimiter character.
+    /// `body_after` is the dot-repeat body up to the target (`ysiw`).
+    AddAwaitChar { range: OpRange, body_after: String },
+    /// `ds`/`gsd` seen; awaiting the delimiter to remove.
+    DeleteAwaitChar,
+    /// `cs`/`gsr` seen; awaiting the old delimiter.
+    ChangeAwaitOld,
+    /// Old delimiter captured; awaiting the new one.
+    ChangeAwaitNew { old: char },
 }
 
 /// Pending `f`/`F`/`t`/`T` find.
@@ -297,6 +322,23 @@ struct PendingFind {
     kind: FindOf,
     op: Option<OpCtx>,
     motion_count: Option<usize>,
+}
+
+/// Pending sneak target: collecting the two target characters after
+/// `s`/`S` (issue #209).
+#[derive(Debug, Clone)]
+struct PendingSneak {
+    backward: bool,
+    buf: String,
+    op: Option<OpCtx>,
+    motion_count: Option<usize>,
+}
+
+/// The last completed sneak jump, for `;`/`,` repeat (#209).
+#[derive(Debug, Clone)]
+struct LastSneak {
+    backward: bool,
+    target: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,6 +417,12 @@ pub struct VimState {
     pending_find: Option<PendingFind>,
     pending_g: bool,
     pending_textobj: Option<(bool, Option<OpCtx>, Option<usize>)>,
+    pending_gs_surround: bool,
+    pending_visual_surround: bool,
+    pending_gs_visual: bool,
+    sneak_enabled: bool,
+    pending_sneak: Option<PendingSneak>,
+    last_sneak: Option<LastSneak>,
     pending_search: Option<SearchInput>,
     pending_ex: Option<String>,
     pending_register_name: bool,
@@ -462,6 +510,12 @@ impl VimState {
             pending_find: None,
             pending_g: false,
             pending_textobj: None,
+            pending_gs_surround: false,
+            pending_visual_surround: false,
+            pending_gs_visual: false,
+            sneak_enabled: false,
+            pending_sneak: None,
+            last_sneak: None,
             pending_search: None,
             pending_ex: None,
             pending_register_name: false,
@@ -573,6 +627,23 @@ impl VimState {
         self.commentstring_explicit = true;
     }
 
+    /// Enables (`set sneak`) or disables the two-character sneak
+    /// motion on `s`/`S` (issue #209). Default off: `s`/`S` keep
+    /// their substitute/line-change meanings. `sync_options`
+    /// calls this from the `sneak` option, so `set sneak` in an
+    /// ideavimrc (via `apply_config`/`load_ideavimrc`) gates it.
+    pub fn set_sneak(&mut self, on: bool) {
+        self.sneak_enabled = on;
+        if !on {
+            self.pending_sneak = None;
+            self.last_sneak = None;
+        }
+    }
+
+    /// Whether the sneak motion currently owns `s`/`S`.
+    pub fn sneak_enabled(&self) -> bool {
+        self.sneak_enabled
+    }
     /// The current commentstring value.
     pub fn commentstring(&self) -> &str {
         &self.commentstring
@@ -655,6 +726,8 @@ impl VimState {
         self.search.set_options(search_options);
         self.shiftwidth = shiftwidth.max(1);
         self.registers.set_unnamedplus(unnamedplus);
+        // `set sneak` gates the two-char motion engine (#209).
+        self.set_sneak(self.options.sneak);
     }
 
     /// Sets the soft-wrap width (columns) used by `gj`/`gk`; 0 (the
@@ -745,13 +818,39 @@ impl VimState {
 
     /// The visual selection as per-segment ranges for the editor's
     /// multi-cursor model (see `visual` module docs). Empty when not
-    /// in a visual mode.
+    /// in a visual or select mode.
     pub fn visual_selections(&self) -> Vec<std::ops::Range<usize>> {
         match (&self.visual, self.mode) {
-            (Some(v), crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock) => {
-                v.selections(&self.text, self.cursor)
-            }
+            (
+                Some(v),
+                crate::Mode::Visual
+                | crate::Mode::VisualLine
+                | crate::Mode::VisualBlock
+                | crate::Mode::Select
+                | crate::Mode::SelectLine
+                | crate::Mode::SelectBlock,
+            ) => v.selections(&self.text, self.cursor),
             _ => Vec::new(),
+        }
+    }
+
+    /// The mapping scope for the current state, for map layers that
+    /// dispatch by mode (`nmap`/`xmap`/`omap`/`imap`/`smap`): `'n'`
+    /// Normal, `'o'` operator-pending, `'i'` Insert/Replace, `'x'`
+    /// Visual, `'s'` Select. This is the scope an `smap` binding
+    /// matches against (issue #208).
+    pub fn map_scope(&self) -> char {
+        match self.mode {
+            crate::Mode::Normal => {
+                if self.pending_operator.is_some() {
+                    'o'
+                } else {
+                    'n'
+                }
+            }
+            crate::Mode::Insert | crate::Mode::Replace => 'i',
+            crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => 'x',
+            crate::Mode::Select | crate::Mode::SelectLine | crate::Mode::SelectBlock => 's',
         }
     }
 
@@ -874,6 +973,9 @@ impl VimState {
             crate::Mode::Insert | crate::Mode::Replace => SCOPE_INSERT,
             crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => {
                 SCOPE_VISUAL
+            }
+            crate::Mode::Select | crate::Mode::SelectLine | crate::Mode::SelectBlock => {
+                SCOPE_SELECT
             }
             crate::Mode::Normal => {
                 if self.pending_operator.is_some() {
@@ -1108,10 +1210,17 @@ impl VimState {
                 return;
             }
         }
+        if self.pending_sneak.is_some() {
+            self.dispatch_sneak_input(key);
+            return;
+        }
         match self.mode {
             crate::Mode::Insert | crate::Mode::Replace => self.dispatch_insert(key),
             crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => {
                 self.dispatch_visual(key)
+            }
+            crate::Mode::Select | crate::Mode::SelectLine | crate::Mode::SelectBlock => {
+                self.dispatch_select(key)
             }
             crate::Mode::Normal => self.dispatch_normal(key),
         }
@@ -1970,7 +2079,8 @@ impl VimState {
             }
             Key::Char(c) => self.insert_char(c, key),
             Key::Tab => self.insert_char('\t', key),
-            Key::Ctrl(_) | Key::Alt(_) => {
+            Key::Alt(c) => self.do_move_line_key(c),
+            Key::Ctrl(_) => {
                 // Shell keys (completion etc.) are not core-inserted.
             }
         }
@@ -2195,6 +2305,33 @@ impl VimState {
             }
             return;
         }
+        // Pending surround alias (`gsa`/`gsd`/`gsr`, #98): the `s`
+        // after `g` set the flag; this key picks the gesture, which
+        // then rides the pending-operator machinery like `ys`/`ds`/`cs`.
+        if self.pending_gs_surround {
+            self.pending_gs_surround = false;
+            let gesture = match key {
+                Key::Char('a') => Some((Operator::Yank, SurroundState::Add)),
+                Key::Char('d') => Some((Operator::Delete, SurroundState::DeleteAwaitChar)),
+                Key::Char('r') => Some((Operator::Change, SurroundState::ChangeAwaitOld)),
+                _ => None,
+            };
+            match gesture {
+                Some((op, surround)) => {
+                    let (prefix, register) = self.take_register();
+                    let op_count = self.count.take();
+                    self.pending_operator = Some(OpCtx {
+                        op,
+                        op_count,
+                        register,
+                        prefix_keys: prefix,
+                        surround: Some(surround),
+                    });
+                }
+                None => self.cancel_pending(),
+            }
+            return;
+        }
         // Pending `g` prefix.
         if self.pending_g {
             self.dispatch_g_normal(key);
@@ -2245,6 +2382,7 @@ impl VimState {
             Key::Ctrl('f') => self.do_page_full(true),
             Key::Ctrl('b') => self.do_page_full(false),
             Key::Char(c) => self.dispatch_normal_char(c),
+            Key::Alt(c) => self.do_move_line_key(c),
             _ => {}
         }
     }
@@ -2263,6 +2401,20 @@ impl VimState {
             // Terminating q (we did not record it).
             self.recording = None;
             self.cancel_pending_counts();
+            return;
+        }
+        if self.sneak_enabled && (c == 's' || c == 'S') {
+            self.pending_sneak = Some(PendingSneak {
+                backward: c == 'S',
+                buf: String::new(),
+                op: None,
+                motion_count: self.count.take(),
+            });
+            return;
+        }
+        if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() {
+            let motion_count = self.count.take();
+            self.do_sneak_repeat(c == ',', None, motion_count);
             return;
         }
         match c {
@@ -2450,12 +2602,37 @@ impl VimState {
                 };
                 self.complete_motion(spec);
             }
+            'h' => {
+                // `gh`: charwise Select mode (no operator form).
+                if self.pending_operator.is_none() {
+                    self.enter_select(VisualKind::Char);
+                } else {
+                    self.cancel_pending();
+                }
+            }
+            'H' => {
+                // `gH`: linewise Select mode.
+                if self.pending_operator.is_none() {
+                    self.enter_select(VisualKind::Line);
+                } else {
+                    self.cancel_pending();
+                }
+            }
             'v' => {
                 self.count = None;
                 self.do_gv();
             }
             '*' => self.do_word_search(false, SearchDirection::Forward),
             '#' => self.do_word_search(false, SearchDirection::Backward),
+            's' => {
+                // Surround aliases `gsa`/`gsd`/`gsr` (#98), only
+                // with no operator already pending.
+                if self.pending_operator.is_none() {
+                    self.pending_gs_surround = true;
+                } else {
+                    self.cancel_pending();
+                }
+            }
             'J' => self.do_join(true),
             'U' | 'u' | '~' => {
                 // Reached only with an operator pending (handled
@@ -2468,6 +2645,27 @@ impl VimState {
     }
 
     fn dispatch_operator_pending(&mut self, key: Key) {
+        // Surround gestures awaiting their delimiter character
+        // consume any character key literally (`ys…{char}`,
+        // `ds{char}`, `cs{old}{new}`).
+        let awaiting_delimiter = matches!(
+            self.pending_operator
+                .as_ref()
+                .and_then(|o| o.surround.as_ref()),
+            Some(
+                SurroundState::AddAwaitChar { .. }
+                    | SurroundState::DeleteAwaitChar
+                    | SurroundState::ChangeAwaitOld
+                    | SurroundState::ChangeAwaitNew { .. }
+            )
+        );
+        if awaiting_delimiter {
+            match key {
+                Key::Char(c) => self.complete_surround_char(c),
+                _ => self.cancel_pending(),
+            }
+            return;
+        }
         match key {
             Key::Esc | Key::Ctrl('c') => {
                 self.cancel_pending();
@@ -2496,34 +2694,67 @@ impl VimState {
                 let op = self.pending_operator.take();
                 self.pending_textobj = Some((key == Key::Char('a'), op, self.count.take()));
             }
-            // Built-in surround fallback when no `cs`/`ds`/`ys`
-            // mapping shadowed the operator (plugin enabled only).
+            // vim-surround entry points: `ys` (add), `ds` (delete),
+            // `cs` (change) ride on the pending operator. With a
+            // surround already in flight (`yss`, `ysS`) the guard
+            // falls through to the motion arm's linewise handling.
             Key::Char('s')
-                if self.options.surround
-                    && matches!(
-                        self.pending_operator.as_ref().map(|c| c.op),
-                        Some(Operator::Yank | Operator::Delete | Operator::Change)
-                    ) =>
+                if self.pending_operator.as_ref().is_some_and(|o| {
+                    o.surround.is_none() && (o.op == Operator::Yank || !self.sneak_enabled)
+                }) =>
             {
-                let op_ctx = self.pending_operator.take().unwrap();
-                let total = multiply_counts(op_ctx.op_count, self.count.take());
-                self.count = total;
-                let plug = match op_ctx.op {
-                    Operator::Yank => "YSurround",
-                    Operator::Delete => "DSurround",
-                    _ => "CSurround",
+                let surround = match self.pending_operator.as_ref().unwrap().op {
+                    Operator::Yank => Some(SurroundState::Add),
+                    Operator::Delete => Some(SurroundState::DeleteAwaitChar),
+                    Operator::Change => Some(SurroundState::ChangeAwaitOld),
+                    _ => None,
                 };
-                self.enter_plug(plug);
+                match surround {
+                    Some(state) => {
+                        if let Some(ctx) = &mut self.pending_operator {
+                            ctx.surround = Some(state);
+                        }
+                    }
+                    None => self.cancel_pending(),
+                }
             }
-            // Operator + search repeat (`dn`/`dN`, the onoremap
+            // Operator + search repeat (dn/dN, the onoremap
             // LazyVim form): operate to the next match.
             Key::Char(c @ ('n' | 'N')) if !self.search.pattern().is_empty() => {
                 let reverse = c == 'N';
                 self.do_operator_search(reverse);
             }
+            Key::Char(c) if self.sneak_enabled && (c == 's' || c == 'S') => {
+                let op = self.pending_operator.take();
+                self.pending_sneak = Some(PendingSneak {
+                    backward: c == 'S',
+                    buf: String::new(),
+                    op,
+                    motion_count: self.count.take(),
+                });
+            }
+            Key::Char(c)
+                if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() =>
+            {
+                let op = self.pending_operator.take();
+                let motion_count = self.count.take();
+                self.do_sneak_repeat(c == ',', op, motion_count);
+            }
             Key::Char(c) => {
-                // Doubled operator?
+                // `yss`/`ysS`: surround whole line(s) (vim-surround).
                 let op_ctx = self.pending_operator.clone().unwrap();
+                if matches!(op_ctx.surround, Some(SurroundState::Add)) && (c == 's' || c == 'S') {
+                    let motion_count = self.count.take();
+                    let total = multiply_counts(op_ctx.op_count, motion_count).unwrap_or(1);
+                    let range = linewise_range(&self.text, self.cursor, total);
+                    let motion_digits = motion_count.map(|n| n.to_string()).unwrap_or_default();
+                    let body_after = format!("ys{motion_digits}{c}");
+                    if let Some(ctx) = &mut self.pending_operator {
+                        ctx.surround = Some(SurroundState::AddAwaitChar { range, body_after });
+                    }
+                    return;
+                }
+                // Doubled operator?
                 if is_doubled(op_ctx.op, c) {
                     self.pending_operator = None;
                     let total = multiply_counts(op_ctx.op_count, self.count.take());
@@ -2568,6 +2799,24 @@ impl VimState {
                 if let Some(name) = RegisterName::from_char(c) {
                     self.register_prefix = Some((name, format!("\"{c}")));
                 }
+            }
+            return;
+        }
+        // Pending visual surround target (`S{char}` / `gsa{char}`,
+        // #98): any character key is the delimiter; other keys just
+        // clear the pending state, staying in visual (mirrors the
+        // text-object pending behaviour below).
+        if self.pending_visual_surround {
+            self.pending_visual_surround = false;
+            if let Key::Char(c) = key {
+                self.do_visual_surround(c);
+            }
+            return;
+        }
+        if self.pending_gs_visual {
+            self.pending_gs_visual = false;
+            if key == Key::Char('a') {
+                self.pending_visual_surround = true;
             }
             return;
         }
@@ -2646,8 +2895,19 @@ impl VimState {
                     'c' => {
                         self.do_visual_commentary();
                     }
-                    's' if self.options.surround => {
-                        self.pending_gs = true;
+                    's' => {
+                        // Visual surround alias `gsa` (#98): await `a`.
+                        self.pending_gs_visual = true;
+                    }
+                    'h' | 'H' => {
+                        // `gh`/`gH` in Visual: restart as Select anchored
+                        // at the head (issue #208).
+                        let kind = if c == 'h' {
+                            VisualKind::Char
+                        } else {
+                            VisualKind::Line
+                        };
+                        self.enter_select(kind);
                     }
                     _ => self.cancel_visual_pending(),
                 }
@@ -2678,6 +2938,13 @@ impl VimState {
                     self.mode = visual_mode_of(v.kind);
                 }
             }
+            Key::Ctrl('g') => {
+                // `<C-G>`: Visual -> Select, selection preserved (#208).
+                if let Some(v) = &self.visual {
+                    self.mode = select_mode_of(v.kind);
+                }
+            }
+            Key::Alt(c) => self.do_move_line_key(c),
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
             }
@@ -2730,6 +2997,23 @@ impl VimState {
             'd' | 'x' => self.do_visual_operator(Operator::Delete),
             'y' => self.do_visual_operator(Operator::Yank),
             'c' => self.do_visual_operator(Operator::Change),
+            'S' => {
+                // Visual surround (`S{char}`, #98): await the target.
+                self.count = None;
+                self.pending_visual_surround = true;
+            }
+            's' if self.sneak_enabled => {
+                self.pending_sneak = Some(PendingSneak {
+                    backward: c == 'S',
+                    buf: String::new(),
+                    op: None,
+                    motion_count: self.count.take(),
+                });
+            }
+            ';' | ',' if self.sneak_enabled && self.last_sneak.is_some() => {
+                let motion_count = self.count.take();
+                self.do_sneak_repeat(c == ',', None, motion_count);
+            }
             '>' => self.do_visual_operator(Operator::IndentRight),
             '<' => self.do_visual_operator(Operator::IndentLeft),
             'u' => self.do_visual_operator(Operator::Lowercase),
@@ -2753,9 +3037,6 @@ impl VimState {
             }
             'i' | 'a' => {
                 self.pending_textobj = Some((c == 'a', None, self.count.take()));
-            }
-            'S' if self.options.surround => {
-                self.pending_surround = Some(SurroundPending::VisualChar);
             }
             'z' => {
                 self.pending_z = true;
@@ -2791,7 +3072,248 @@ impl VimState {
         }
     }
 
+    // -- select mode -----------------------------------------------------
+
+    fn enter_select(&mut self, kind: VisualKind) {
+        self.count = None;
+        self.visual = Some(VisualState::new(kind, self.cursor));
+        self.mode = select_mode_of(kind);
+    }
+
+    fn dispatch_select(&mut self, key: Key) {
+        match key {
+            Key::Esc | Key::Ctrl('c') => {
+                self.exit_visual();
+                self.cancel_pending_counts();
+            }
+            Key::Ctrl('g') => {
+                // `<C-G>`: Select -> Visual, selection preserved (#208).
+                if let Some(v) = &self.visual {
+                    self.mode = visual_mode_of(v.kind);
+                }
+            }
+            Key::Ctrl('v') => {
+                if let Some(v) = &mut self.visual {
+                    v.kind = match v.kind {
+                        VisualKind::Block => VisualKind::Char,
+                        _ => VisualKind::Block,
+                    };
+                    v.to_eol = false;
+                    self.mode = select_mode_of(v.kind);
+                }
+            }
+            // Vim-probed (#208): every printable key — motion letters
+            // and digits included — replaces the selection; there are
+            // no select-mode letter motions.
+            Key::Char(c) => self.select_type(Some(c), key),
+            Key::Enter => self.select_type(Some('\n'), key),
+            Key::Tab => self.select_type(Some('\t'), key),
+            Key::Backspace => self.select_type(None, key),
+            Key::Alt(c) => self.do_move_line_key(c),
+            Key::Ctrl(_) => {}
+        }
+    }
+
+    /// Select-mode typing: delete the selection and enter Insert,
+    /// inserting `typed` when given (`<BS>` passes `None`). Blockwise
+    /// selections type at the block column on every segment line,
+    /// mirroring block insert. The delete and the typing are one
+    /// undo unit (the insert session snapshot is the pre-delete text).
+    fn select_type(&mut self, typed: Option<char>, key: Key) {
+        let Some(v) = self.visual else { return };
+        let sel = v.selection(&self.text, self.cursor);
+        let pre = (self.text.clone(), self.cursor);
+        if sel.ranges.iter().all(|r| r.is_empty()) && typed.is_none() {
+            // Nothing selected to delete and nothing typed (empty
+            // block segments + <BS>): still enter Insert, as Vim does.
+            self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+            self.last_change = None;
+            self.visual = None;
+            self.start_insert_session(None, self.cursor, 1);
+            return;
+        }
+        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        let block_ctx = if sel.kind == VisualKind::Block {
+            let chars = to_chars(&pre.0);
+            let lines: Vec<usize> = sel
+                .ranges
+                .iter()
+                .map(|r| line_of(&chars, r.start))
+                .collect();
+            Some(BlockInsert {
+                column: sel.block_left,
+                lines,
+                typed: typed
+                    .filter(|c| *c != '\n')
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
+            })
+        } else {
+            None
+        };
+        let dot_body = match sel.kind {
+            VisualKind::Char => Some("gh"),
+            VisualKind::Line => Some("gH"),
+            VisualKind::Block => None,
+        };
+        let (_, register) = self.take_register();
+        let out = apply_visual_operator(&self.text, &sel, Operator::Delete, self.shiftwidth);
+        self.text = out.text;
+        self.cursor = out.cursor;
+        if out.changed {
+            self.modified = true;
+        }
+        if let Some(content) = out.content.clone() {
+            let action = if matches!(sel.kind, VisualKind::Line) {
+                Action::Delete
+            } else {
+                Action::Change
+            };
+            let large = matches!(sel.kind, VisualKind::Line) || content.is_large();
+            self.registers.store(register, content, action, large);
+        }
+        self.visual = None;
+        if let Some(block) = block_ctx {
+            let chars = to_chars(&self.text);
+            let ranges = line_ranges(&chars);
+            if let Some(&first) = block.lines.first() {
+                if first < ranges.len() {
+                    let (ls, le) = ranges[first];
+                    self.cursor = (ls + block.column).min(le);
+                }
+            }
+            self.insert_session = Some(InsertSession {
+                dot: None,
+                undo_snapshot: pre,
+                insert_start: self.cursor,
+                repeat: 1,
+                block: Some(block),
+            });
+            self.mode = crate::Mode::Insert;
+            self.sync_goal();
+            return;
+        }
+        let dot = dot_body.map(|body| DotChange {
+            prefix: String::new(),
+            count: None,
+            body: body.to_string(),
+            insert: String::new(),
+            enter_insert: true,
+        });
+        self.start_insert_session(dot, self.cursor, 1);
+        if let Some(session) = &mut self.insert_session {
+            session.undo_snapshot = pre;
+        }
+        if let Some(c) = typed {
+            self.insert_char(c, key);
+        }
+        self.sync_goal();
+    }
+
     // -- completion helpers ------------------------------------------------
+
+    /// Collects the two sneak target characters (`s`/`S` + 2 keys).
+    fn dispatch_sneak_input(&mut self, key: Key) {
+        let mut pending = self.pending_sneak.take().unwrap();
+        match key {
+            Key::Char(c) => {
+                pending.buf.push(c);
+                if pending.buf.chars().count() < 2 {
+                    self.pending_sneak = Some(pending);
+                    return;
+                }
+                let target = std::mem::take(&mut pending.buf);
+                self.complete_sneak(
+                    target,
+                    pending.backward,
+                    pending.op,
+                    pending.motion_count,
+                    true,
+                );
+            }
+            Key::Backspace => {
+                // Correct the target being typed; with an empty buf
+                // there is nothing to pop and we keep waiting.
+                pending.buf.pop();
+                self.pending_sneak = Some(pending);
+            }
+            _ => self.cancel_pending(),
+        }
+    }
+
+    /// `;` (same direction) / `,` (reverse) sneak repeat (#209).
+    /// Repeats never overwrite the remembered jump, exactly like
+    /// `f`-repeat keeps `last_find` (#22).
+    fn do_sneak_repeat(&mut self, reverse: bool, op: Option<OpCtx>, motion_count: Option<usize>) {
+        let Some(last) = self.last_sneak.clone() else {
+            self.cancel_pending_counts();
+            return;
+        };
+        let backward = last.backward ^ reverse;
+        self.complete_sneak(last.target, backward, op, motion_count, false);
+    }
+
+    /// Lands (or operates to) the sneak target. Forward jumps are
+    /// inclusive for operators (both target chars), backward jumps
+    /// exclusive of the cursor char (#209 docs).
+    fn complete_sneak(
+        &mut self,
+        target: String,
+        backward: bool,
+        op: Option<OpCtx>,
+        motion_count: Option<usize>,
+        record: bool,
+    ) {
+        let op_count = op.as_ref().and_then(|o| o.op_count);
+        let total = multiply_counts(op_count, motion_count).unwrap_or(1);
+        let Some(start) = sneak_target(&self.text, self.cursor, &target, backward, total) else {
+            self.cancel_pending_counts();
+            return;
+        };
+        if record {
+            self.last_sneak = Some(LastSneak {
+                backward,
+                target: target.clone(),
+            });
+        }
+        if let Some(op_ctx) = op {
+            let chars_len = self.text.chars().count();
+            let range = if backward {
+                OpRange {
+                    start,
+                    end: self.cursor,
+                    kind: RangeKind::Charwise,
+                }
+            } else {
+                OpRange {
+                    start: self.cursor,
+                    end: (start + target.chars().count()).min(chars_len),
+                    kind: RangeKind::Charwise,
+                }
+            };
+            let motion_digits = motion_count.map(|n| n.to_string()).unwrap_or_default();
+            let body_after = format!(
+                "{}{}{}{}",
+                op_ctx.op.keys(),
+                motion_digits,
+                if backward { "S" } else { "s" },
+                target
+            );
+            self.execute_operator(
+                op_ctx.op,
+                range,
+                op_ctx.register,
+                DotParts {
+                    prefix: op_ctx.prefix_keys.clone(),
+                    count: op_ctx.op_count,
+                    body_after,
+                },
+            );
+            return;
+        }
+        self.cursor = start;
+        self.sync_goal();
+    }
 
     fn complete_motion(&mut self, raw_spec: MotionSpec) {
         // Commentary `gc{motion}`.
@@ -2832,8 +3354,54 @@ impl VimState {
             }
             return;
         }
+        // A find motion supersedes sneak repeat for `;`/`,` (#209):
+        // after `f{char}`, `;` repeats the find again.
+        if matches!(
+            raw_spec.motion,
+            Motion::FindChar(_)
+                | Motion::FindCharBackward(_)
+                | Motion::TillChar(_)
+                | Motion::TillCharBackward(_)
+                | Motion::RepeatFind
+                | Motion::RepeatFindReverse
+        ) {
+            self.last_sneak = None;
+        }
         // Operator-pending?
         if let Some(op_ctx) = self.pending_operator.take() {
+            // vim-surround add (`ys{motion}`): capture the range and
+            // await the target delimiter instead of operating.
+            if matches!(op_ctx.surround, Some(SurroundState::Add)) {
+                let motion = raw_spec.motion;
+                let motion_digits = raw_spec
+                    .count
+                    .map(|n| n.get().to_string())
+                    .unwrap_or_default();
+                let spec = effective_spec(raw_spec, op_ctx.op_count);
+                let Some(mut range) =
+                    range_for_motion(&self.text, self.cursor, spec, &mut self.motion_ctx)
+                else {
+                    self.cancel_pending_counts();
+                    return;
+                };
+                // Motion-sourced ranges drop trailing blanks the way
+                // the plugin does (`ys2w` wraps "hello there", not
+                // "hello there "); text-object ranges (`ysaw`) keep
+                // them, matching the corpus cases for both forms.
+                if range.kind == RangeKind::Charwise {
+                    let chars = to_chars(&self.text);
+                    while range.end > range.start
+                        && matches!(chars.get(range.end - 1), Some(' ' | '\t'))
+                    {
+                        range.end -= 1;
+                    }
+                }
+                let body_after = format!("ys{}{}", motion_digits, motion_body_keys(motion));
+                let mut op_ctx = op_ctx;
+                op_ctx.surround = Some(SurroundState::AddAwaitChar { range, body_after });
+                self.pending_operator = Some(op_ctx);
+                return;
+            }
             // Vim quirk: `cw`/`cW` behave like `ce`/`cE` (change to the
             // end of the word, not including following blanks), unlike
             // `dw` which deletes the trailing blanks too.
@@ -2937,6 +3505,26 @@ impl VimState {
             return;
         }
         if let Some(op_ctx) = self.pending_operator.take() {
+            // vim-surround add (`ys{text-object}`): capture the range
+            // and await the target delimiter, as for motions.
+            if matches!(op_ctx.surround, Some(SurroundState::Add)) {
+                let count =
+                    multiply_counts(op_ctx.op_count, self.take_op_motion_count).unwrap_or(1);
+                let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count)
+                else {
+                    self.cancel_pending_counts();
+                    return;
+                };
+                let motion_digits = self
+                    .take_op_motion_count
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                let body_after = format!("ys{}{}", motion_digits, text_object_keys(spec));
+                let mut op_ctx = op_ctx;
+                op_ctx.surround = Some(SurroundState::AddAwaitChar { range, body_after });
+                self.pending_operator = Some(op_ctx);
+                return;
+            }
             let count = multiply_counts(op_ctx.op_count, self.take_op_motion_count).unwrap_or(1);
             let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
                 self.cancel_pending_counts();
@@ -2965,6 +3553,133 @@ impl VimState {
                 self.cursor = clamp_normal_cursor(&chars, range.start);
             }
         }
+    }
+
+    fn complete_surround_char(&mut self, c: char) {
+        let Some(op_ctx) = self.pending_operator.take() else {
+            return;
+        };
+        match op_ctx.surround {
+            Some(SurroundState::ChangeAwaitOld) => {
+                let mut op_ctx = op_ctx;
+                op_ctx.surround = Some(SurroundState::ChangeAwaitNew { old: c });
+                self.pending_operator = Some(op_ctx);
+            }
+            Some(SurroundState::DeleteAwaitChar) => {
+                let chars = to_chars(&self.text);
+                let Some(pair) = surround_pair(&chars, self.cursor, c) else {
+                    self.cancel_pending_counts();
+                    return;
+                };
+                let (text, cursor) = delete_surround(&self.text, self.cursor, pair);
+                self.finish_surround(
+                    text,
+                    cursor,
+                    op_ctx.prefix_keys.clone(),
+                    op_ctx.op_count,
+                    format!("ds{c}"),
+                );
+            }
+            Some(SurroundState::ChangeAwaitNew { old }) => {
+                let chars = to_chars(&self.text);
+                let Some(pair) = surround_pair(&chars, self.cursor, old) else {
+                    self.cancel_pending_counts();
+                    return;
+                };
+                let (text, cursor) = change_surround(&self.text, self.cursor, pair, c);
+                self.finish_surround(
+                    text,
+                    cursor,
+                    op_ctx.prefix_keys.clone(),
+                    op_ctx.op_count,
+                    format!("cs{old}{c}"),
+                );
+            }
+            Some(SurroundState::AddAwaitChar { range, body_after }) => {
+                let (text, cursor) = add_surround(&self.text, range.start, range.end, c);
+                let body = format!("{body_after}{c}");
+                self.finish_surround(
+                    text,
+                    cursor,
+                    op_ctx.prefix_keys.clone(),
+                    op_ctx.op_count,
+                    body,
+                );
+            }
+            _ => self.cancel_pending(),
+        }
+    }
+
+    fn finish_surround(
+        &mut self,
+        new_text: String,
+        new_cursor: usize,
+        prefix: String,
+        count: Option<usize>,
+        body: String,
+    ) {
+        let changed = new_text != self.text;
+        let pre = (self.text.clone(), self.cursor);
+        self.text = new_text;
+        self.cursor = new_cursor;
+        if changed {
+            self.modified = true;
+            self.push_undo_snapshot_taken(pre);
+            self.last_change = Some(DotChange {
+                prefix,
+                count,
+                body,
+                insert: String::new(),
+                enter_insert: false,
+            });
+        }
+        self.sync_goal();
+        self.clamp_cursor();
+    }
+
+    fn do_visual_surround(&mut self, target: char) {
+        let Some(v) = self.visual else { return };
+        let sel = v.selection(&self.text, self.cursor);
+        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        let pre = (self.text.clone(), self.cursor);
+        let (new_text, new_cursor) = match v.kind {
+            VisualKind::Char => {
+                let r = &sel.ranges[0];
+                add_surround(&self.text, r.start, r.end, target)
+            }
+            VisualKind::Line => {
+                let chars = to_chars(&self.text);
+                let first = line_of(&chars, sel.ranges[0].start);
+                let last_end = sel.ranges[0].end;
+                let last = line_of(&chars, last_end.saturating_sub(1).min(chars.len()));
+                surround_lines(&self.text, first, last, target)
+            }
+            VisualKind::Block => {
+                // Block `S` wraps each selected segment (like
+                // linewise `S` wraps each line); cursor parks on the
+                // first segment's first content character.
+                let mut text = self.text.clone();
+                let mut first_cursor = self.cursor;
+                for (i, r) in sel.ranges.iter().enumerate().rev() {
+                    let (t, c) = add_surround(&text, r.start, r.end, target);
+                    text = t;
+                    if i == 0 {
+                        first_cursor = c;
+                    }
+                }
+                (text, first_cursor)
+            }
+        };
+        self.visual = None;
+        self.mode = crate::Mode::Normal;
+        if new_text != pre.0 {
+            self.text = new_text;
+            self.cursor = new_cursor;
+            self.modified = true;
+            self.push_undo_snapshot_taken(pre);
+        }
+        self.sync_goal();
+        self.clamp_cursor();
     }
 
     fn select_text_object(&mut self, spec: TextObjectSpec) {
@@ -3263,6 +3978,138 @@ impl VimState {
             insert: String::new(),
             enter_insert: false,
         });
+    }
+
+    /// `<A-j>`/`<A-k>` move-line (#210): Normal moves the current
+    /// line, Visual/Select the selected lines, Insert the current
+    /// line while staying in Insert. A count moves that many lines
+    /// (clamped at the buffer edges, where the move is a no-op with
+    /// no undo entry). Only the plain Normal form dot-repeats.
+    fn do_move_line_key(&mut self, c: char) {
+        let down = match c {
+            'j' => true,
+            'k' => false,
+            _ => return,
+        };
+        let count = self.count.take().unwrap_or(1);
+        let plain_normal = self.mode == crate::Mode::Normal && self.visual.is_none();
+        let prefix = self.take_register_prefix();
+        if self.move_lines(down, count) && plain_normal {
+            self.last_change = Some(DotChange {
+                prefix,
+                count: Some(count),
+                body: if down { "<A-j>".into() } else { "<A-k>".into() },
+                insert: String::new(),
+                enter_insert: false,
+            });
+        }
+    }
+
+    fn move_lines(&mut self, down: bool, count: usize) -> bool {
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
+        if ranges.len() <= 1 {
+            return false;
+        }
+        let (first, last) = match (self.visual, self.mode) {
+            (
+                Some(v),
+                crate::Mode::Visual
+                | crate::Mode::VisualLine
+                | crate::Mode::VisualBlock
+                | crate::Mode::Select
+                | crate::Mode::SelectLine
+                | crate::Mode::SelectBlock,
+            ) => {
+                let sel = v.selection(&self.text, self.cursor);
+                let first = sel
+                    .ranges
+                    .iter()
+                    .map(|r| line_of(&chars, r.start))
+                    .min()
+                    .unwrap_or(0);
+                let last = if v.kind == VisualKind::Line && !sel.ranges.is_empty() {
+                    line_of(&chars, sel.ranges[0].end.saturating_sub(1))
+                } else {
+                    sel.ranges
+                        .iter()
+                        .map(|r| line_of(&chars, r.start))
+                        .max()
+                        .unwrap_or(first)
+                };
+                (first, last.max(first))
+            }
+            _ => {
+                let li = line_of(&chars, self.cursor).min(ranges.len() - 1);
+                (li, li)
+            }
+        };
+        let shift = if down {
+            count.min(ranges.len() - 1 - last)
+        } else {
+            count.min(first)
+        };
+        if shift == 0 {
+            return false;
+        }
+        let anchor_lc = self
+            .visual
+            .as_ref()
+            .map(|v| line_col_of(&self.text, v.anchor));
+        // Insert cursors may sit one past the last char; keep that
+        // column instead of normal-clamping it away.
+        let cursor_lc = if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
+            (
+                line_of(&chars, self.cursor),
+                self.cursor - line_start(&chars, self.cursor),
+            )
+        } else {
+            line_col_of(&self.text, self.cursor)
+        };
+        let in_block = |li: usize| (first..=last).contains(&li);
+        let map_line = |li: usize| {
+            if !in_block(li) {
+                li
+            } else if down {
+                li + shift
+            } else {
+                li - shift
+            }
+        };
+        // Line contents joined by '\n' on rebuild: reordering them
+        // reproduces the buffer byte-for-byte (a trailing newline is
+        // the final empty range, which joins back into place). The
+        // terminator must not travel with a moved line.
+        let mut lines: Vec<String> = ranges
+            .iter()
+            .map(|&(s, e)| chars[s..e].iter().collect())
+            .collect();
+        let block: Vec<String> = lines.drain(first..=last).collect();
+        let insert_at = if down { first + shift } else { first - shift };
+        for (i, line) in block.into_iter().enumerate() {
+            lines.insert(insert_at + i, line);
+        }
+        self.push_undo();
+        self.text = lines.join("\n");
+        let new_cursor_line = map_line(cursor_lc.0);
+        if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
+            // Insert cursors may sit one past the last char.
+            let new_chars = to_chars(&self.text);
+            let new_ranges = line_ranges(&new_chars);
+            if new_cursor_line < new_ranges.len() {
+                let (ls, le) = new_ranges[new_cursor_line];
+                self.cursor = (ls + cursor_lc.1).min(le);
+            }
+        } else {
+            self.cursor = offset_of_line_col(&self.text, (new_cursor_line, cursor_lc.1));
+        }
+        if let (Some(v), Some((al, ac))) = (&mut self.visual, anchor_lc) {
+            v.anchor = offset_of_line_col(&self.text, (map_line(al), ac));
+        }
+        self.modified = true;
+        self.sync_goal();
+        self.clamp_cursor();
+        true
     }
 
     fn do_join(&mut self, no_space: bool) {
@@ -3613,12 +4460,19 @@ impl VimState {
     }
 
     fn exit_visual(&mut self) {
+        self.pending_visual_surround = false;
+        self.pending_gs_visual = false;
         if let Some(v) = self.visual.take() {
             self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
         }
         if matches!(
             self.mode,
-            crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock
+            crate::Mode::Visual
+                | crate::Mode::VisualLine
+                | crate::Mode::VisualBlock
+                | crate::Mode::Select
+                | crate::Mode::SelectLine
+                | crate::Mode::SelectBlock
         ) {
             self.mode = crate::Mode::Normal;
         }
@@ -3860,6 +4714,7 @@ impl VimState {
             op_count: self.count.take(),
             register,
             prefix_keys,
+            surround: None,
         });
     }
 
@@ -3895,6 +4750,8 @@ impl VimState {
         self.pending_find = None;
         self.pending_g = false;
         self.pending_textobj = None;
+        self.pending_gs_surround = false;
+        self.pending_sneak = None;
         self.pending_replace = false;
         self.register_prefix = None;
         self.pending_plugin_op = None;
@@ -3904,9 +4761,12 @@ impl VimState {
     }
 
     fn cancel_visual_pending(&mut self) {
+        self.pending_sneak = None;
         self.pending_find = None;
         self.pending_textobj = None;
         self.pending_g = false;
+        self.pending_visual_surround = false;
+        self.pending_gs_visual = false;
         self.pending_gs = false;
         self.count = None;
     }
@@ -4035,6 +4895,15 @@ fn visual_mode_of(kind: VisualKind) -> crate::Mode {
         VisualKind::Char => crate::Mode::Visual,
         VisualKind::Line => crate::Mode::VisualLine,
         VisualKind::Block => crate::Mode::VisualBlock,
+    }
+}
+
+/// The Select counterpart of a visual kind (`gh`/`gH`/`<C-G>`, #208).
+fn select_mode_of(kind: VisualKind) -> crate::Mode {
+    match kind {
+        VisualKind::Char => crate::Mode::Select,
+        VisualKind::Line => crate::Mode::SelectLine,
+        VisualKind::Block => crate::Mode::SelectBlock,
     }
 }
 
@@ -4388,6 +5257,103 @@ mod tests {
         assert_eq!(s.visual_selections(), vec![5..15]);
         s.feed("d");
         assert_eq!(s.text(), "run `` now");
+    }
+
+    #[test]
+    fn replay_surround() {
+        // `ys{motion}{char}` with text objects, motions and counts.
+        let mut s = st("say hello there friend");
+        s.set_cursor(4);
+        s.feed("ysiw\"");
+        assert_eq!(s.text(), "say \"hello\" there friend");
+        assert_eq!(s.cursor(), 5);
+        let mut s = st("say hello there friend");
+        s.set_cursor(4);
+        s.feed("ys2w\"");
+        assert_eq!(s.text(), "say \"hello there\" friend");
+        let mut s = st("say hello there friend");
+        s.set_cursor(4);
+        s.feed("2ysw\"");
+        assert_eq!(s.text(), "say \"hello there\" friend");
+        // Opening-bracket targets pad with spaces.
+        let mut s = st("say hello there friend");
+        s.set_cursor(4);
+        s.feed("ysiw(");
+        assert_eq!(s.text(), "say ( hello ) there friend");
+        assert_eq!(s.cursor(), 6);
+        // `yss` surrounds the whole line.
+        let mut s = st("say hello there friend");
+        s.feed("yss\"");
+        assert_eq!(s.text(), "\"say hello there friend\"");
+        assert_eq!(s.cursor(), 1);
+        // `ds` removes the pair and tracks the cursor character.
+        let mut s = st("say \"hello\" there");
+        s.set_cursor(5);
+        s.feed("ds\"");
+        assert_eq!(s.text(), "say hello there");
+        assert_eq!(s.cursor(), 4);
+        let mut s = st("f(a, (b, c), d)");
+        s.set_cursor(6);
+        s.feed("ds(");
+        assert_eq!(s.text(), "f(a, b, c, d)");
+        assert_eq!(s.cursor(), 5);
+        // Dot-repeat replays `ds`.
+        let mut s = st("say \"hello\" there\nsay \"hi\" there");
+        s.set_cursor(5);
+        s.feed("ds\"");
+        s.feed("j.");
+        assert_eq!(s.text(), "say hello there\nsay hi there");
+        // `cs` swaps delimiters, padding per the new target.
+        let mut s = st("say \"hello\" there");
+        s.set_cursor(5);
+        s.feed("cs\"'");
+        assert_eq!(s.text(), "say 'hello' there");
+        assert_eq!(s.cursor(), 5);
+        let mut s = st("say \"hello\" there");
+        s.set_cursor(5);
+        s.feed("cs\"(");
+        assert_eq!(s.text(), "say ( hello ) there");
+        assert_eq!(s.cursor(), 6);
+        // `gsa`/`gsd`/`gsr` aliases (Will's config).
+        let mut s = st("say hello there friend");
+        s.set_cursor(4);
+        s.feed("gsaiw\"");
+        assert_eq!(s.text(), "say \"hello\" there friend");
+        let mut s = st("say \"hello\" there");
+        s.set_cursor(5);
+        s.feed("gsd\"");
+        assert_eq!(s.text(), "say hello there");
+        let mut s = st("say \"hello\" there");
+        s.set_cursor(5);
+        s.feed("gsr\")");
+        assert_eq!(s.text(), "say (hello) there");
+        // Visual `S` and `gsa` wrap the selection.
+        let mut s = st("say hello there");
+        s.set_cursor(4);
+        s.feed("vllS\"");
+        assert_eq!(s.text(), "say \"hel\"lo there");
+        assert_eq!(s.cursor(), 5);
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        let mut s = st("say hello there");
+        s.set_cursor(4);
+        s.feed("vllgsa\"");
+        assert_eq!(s.text(), "say \"hel\"lo there");
+        // Visual-line `S` wraps each line and parks at line start.
+        let mut s = st("one\ntwo");
+        s.feed("VjS\"");
+        assert_eq!(s.text(), "\"one\"\n\"two\"");
+        assert_eq!(s.cursor(), 0);
+        // Esc cancels a pending surround without edits.
+        let mut s = st("say \"hello\" there");
+        s.set_cursor(5);
+        s.feed("ds<Esc>");
+        assert_eq!(s.text(), "say \"hello\" there");
+        assert_eq!(s.cursor(), 5);
+        // `ds` with no pair around is a no-op.
+        let mut s = st("say hello there");
+        s.set_cursor(5);
+        s.feed("ds\"");
+        assert_eq!(s.text(), "say hello there");
     }
 
     #[test]
