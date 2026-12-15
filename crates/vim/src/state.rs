@@ -19,8 +19,16 @@
 //!   The editor integration will translate the operations emitted here
 //!   onto rope edits + the editor undo tree; this engine keeps its own
 //!   snapshot undo/redo stack so replay tests are self-contained.
-//! * Insert mode handles chars, `<CR>`, `<BS>`; `<C-W>`/`<C-U>` word/line
-//!   kills and completion keys belong to the shell/mapping layer (#96).
+//! * Insert mode handles chars, `<CR>`, `<BS>`, and the vanilla
+//!   `<C-H>` (= `<BS>`), `<C-W>` (delete word before cursor) and
+//!   `<C-U>` (delete to line start) kills, recorded for dot-repeat
+//!   like typed deletions (#352). Any other unmapped Ctrl key in
+//!   Insert/Replace is not core-inserted: it surfaces as
+//!   [`VimEffect::UnconsumedKey`] (and
+//!   [`VimState::last_unconsumed_key`]) so the shell can fall back
+//!   to its own handling (completion, `<C-^>` last-inserted text).
+//!   Mapped keys (the mapping layer runs first) never reach that
+//!   fallthrough.
 //! * Macros `q`/`@`/`@@` are recorded as normalized notation and
 //!   replayed with a hard budget (100k keys per top-level feed) plus
 //!   a nesting-depth cap, so a self-referential macro cannot hang
@@ -234,6 +242,14 @@ pub enum VimEffect {
     /// Command ids are the registry ids in
     /// [`crate::keymap_vim::ideavim_command_specs`].
     Command(String),
+    /// A key the engine did not consume: an unmapped Ctrl key in
+    /// Insert/Replace mode (issue #352). The key changed nothing —
+    /// the shell may handle it itself (completion next/prev when
+    /// unmapped, `<C-^>` insert-last-inserted-text, …) instead of
+    /// the key being silently swallowed. Mapped keys and the
+    /// built-in Insert Ctrl keys (`<C-H>`/`<C-W>`/`<C-U>`/`<C-C>`)
+    /// never produce this effect.
+    UnconsumedKey(Key),
 }
 
 impl From<&ExEffect> for VimEffect {
@@ -511,12 +527,63 @@ pub struct VimState {
     pending_surround: Option<SurroundPending>,
     /// Soft-wrap width in columns for `gj`/`gk` (0 = no wrap).
     wrap_width: usize,
+    /// The most recent unconsumed key dispatched during the latest
+    /// top-level feed (issue #352), cleared when a new top-level
+    /// key starts. `None` when the last key was consumed — or is
+    /// still buffered as a mapping prefix, not yet dispatched.
+    last_unconsumed_key: Option<Key>,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum MacroKind {
     Record,
     Play,
+}
+
+/// Char offset of the start of the line containing `cursor`
+/// (the char after the preceding `'\n'`, or 0), for insert-mode
+/// line-bounded deletions (#352).
+fn line_start_char(text: &str, cursor: usize) -> usize {
+    let end = byte_of_char(text, cursor);
+    let start_byte = text[..end].rfind('\n').map_or(0, |i| i + 1);
+    text[..start_byte].chars().count()
+}
+
+/// Char class for insert-mode `<C-W>` word deletion (#352):
+/// 0 blank (space/tab), 1 word (alphanumeric or `_`, Vim's default
+/// `iskeyword` core), 2 other (punctuation and symbols).
+fn insert_word_class(c: char) -> u8 {
+    if c == ' ' || c == '\t' {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Char offset where an Insert `<C-W>` deletion starts (#352):
+/// from `cursor` back over any blanks, then over the run of
+/// same-class non-blank chars before them — all within the current
+/// line, so at line start nothing is deleted (no line join). This
+/// matches Vim: mid-word deletes to the word start; after blanks it
+/// deletes the blanks and the preceding word run (word chars, or a
+/// punctuation run such as `->`).
+fn word_before_start(text: &str, cursor: usize) -> usize {
+    let end = byte_of_char(text, cursor);
+    let start_byte = text[..end].rfind('\n').map_or(0, |i| i + 1);
+    let prefix: Vec<char> = text[start_byte..end].chars().collect();
+    let mut i = prefix.len();
+    while i > 0 && insert_word_class(prefix[i - 1]) == 0 {
+        i -= 1;
+    }
+    if i > 0 {
+        let class = insert_word_class(prefix[i - 1]);
+        while i > 0 && insert_word_class(prefix[i - 1]) == class {
+            i -= 1;
+        }
+    }
+    text[..start_byte].chars().count() + i
 }
 
 impl VimState {
@@ -591,6 +658,7 @@ impl VimState {
             pending_plugin_op: None,
             pending_surround: None,
             wrap_width: 0,
+            last_unconsumed_key: None,
         }
     }
 
@@ -602,6 +670,19 @@ impl VimState {
     /// The cursor char offset.
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// The key most recently dispatched without being consumed
+    /// (issue #352): currently only unmapped Ctrl keys in
+    /// Insert/Replace mode, which also emit
+    /// [`VimEffect::UnconsumedKey`]. Cleared when a new top-level
+    /// key starts, so after a feed it describes that feed's last
+    /// dispatched key (`None` = consumed, or still buffered as a
+    /// mapping prefix). Shells that forward one key at a time can
+    /// poll this after the feed and fall back to their own handling
+    /// for the key.
+    pub fn last_unconsumed_key(&self) -> Option<Key> {
+        self.last_unconsumed_key
     }
 
     /// Moves the cursor (clamped; goal column resynced). For shell
@@ -1086,6 +1167,11 @@ impl VimState {
             return;
         }
         self.key_budget -= 1;
+        // Per-key unconsumed signal (#352): reset before dispatch so
+        // `last_unconsumed_key()` after a feed describes its final
+        // key. Mapping expansions drive this recursively; their last
+        // dispatched key wins, which matches the same reading.
+        self.last_unconsumed_key = None;
         // Macro recording captures typed keys (not playback, not the
         // `q` that stops it — handled in the dispatch below by
         // checking before appending there). We approximate Vim here:
@@ -2378,42 +2464,119 @@ impl VimState {
             Key::Enter => {
                 self.insert_char('\n', key);
             }
-            Key::Backspace => {
-                if let Some(session) = &mut self.insert_session {
-                    if session.block.is_some() {
-                        if let Some(b) = &mut session.block {
-                            b.typed.pop();
-                        }
-                        if let Some(d) = &mut session.dot {
-                            d.insert.pop();
-                        }
-                        return;
-                    }
-                }
-                if self.cursor > 0 {
-                    // Delete the char before the cursor in place
-                    // (#326): byte span via the prev char boundary,
-                    // no whole-document Vec<char> rebuild.
-                    let end = byte_of_char(&self.text, self.cursor);
-                    let start = self.text[..end]
-                        .char_indices()
-                        .next_back()
-                        .map_or(0, |(byte, _)| byte);
-                    self.text.drain(start..end);
-                    self.cursor -= 1;
-                }
-                self.note_insert_key(key);
-            }
+            Key::Backspace => self.insert_backspace(key),
             Key::Char(c) => self.insert_char(c, key),
             Key::Tab => self.insert_char('\t', key),
             Key::Alt(c) => self.do_move_line_key(c),
-            Key::Ctrl(_) => {
-                // Shell keys (completion etc.) are not core-inserted.
+            // Vanilla Insert Ctrl kills (#352), recorded for
+            // dot-repeat like Backspace. `<C-h>` is `<BS>` in every
+            // terminal naming; the mapping layer still runs first,
+            // so a mapped `<C-h>`/`<C-w>`/`<C-u>` never reaches here.
+            Key::Ctrl('h') => self.insert_backspace(key),
+            Key::Ctrl('w') => self.insert_delete_word_before(key),
+            Key::Ctrl('u') => self.insert_delete_to_line_start(key),
+            Key::Ctrl(c) => {
+                // Not core-inserted (completion keys the shell owns,
+                // `<C-^>`, …): surface the key instead of silently
+                // swallowing it (#352), so the shell can fall back.
+                self.last_unconsumed_key = Some(key);
+                self.effects.push(VimEffect::UnconsumedKey(Key::Ctrl(c)));
             }
             Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
                 self.insert_arrow_key(key);
             }
         }
+    }
+
+    /// `<BS>`/`<C-H>` in Insert/Replace: delete the char before the
+    /// cursor (joining lines at column 0, like Vim). Inside a
+    /// block-insert session it pops the last typed char instead of
+    /// editing (the block text is applied on `<Esc>`); the dot
+    /// record pops in step so a replay types the final text.
+    fn insert_backspace(&mut self, key: Key) {
+        if let Some(session) = &mut self.insert_session {
+            if session.block.is_some() {
+                if let Some(b) = &mut session.block {
+                    b.typed.pop();
+                }
+                if let Some(d) = &mut session.dot {
+                    d.insert.pop();
+                }
+                return;
+            }
+        }
+        if self.cursor > 0 {
+            // Delete the char before the cursor in place
+            // (#326): byte span via the prev char boundary,
+            // no whole-document Vec<char> rebuild.
+            let end = byte_of_char(&self.text, self.cursor);
+            let start = self.text[..end]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(byte, _)| byte);
+            self.text.drain(start..end);
+            self.cursor -= 1;
+        }
+        self.note_insert_key(key);
+    }
+
+    /// `<C-W>` in Insert/Replace (#352): delete the word before the
+    /// cursor on the current line (never across the line start).
+    /// Recorded for dot-repeat like Backspace, so replaying the
+    /// change re-executes the word kill at the new cursor.
+    fn insert_delete_word_before(&mut self, key: Key) {
+        if self
+            .insert_session
+            .as_ref()
+            .is_some_and(|s| s.block.is_some())
+        {
+            if let Some(session) = &mut self.insert_session {
+                if let Some(b) = &mut session.block {
+                    let start = word_before_start(&b.typed, b.typed.chars().count());
+                    let byte = byte_of_char(&b.typed, start);
+                    b.typed.truncate(byte);
+                }
+            }
+            self.note_insert_key(key);
+            return;
+        }
+        let start = word_before_start(&self.text, self.cursor);
+        if start < self.cursor {
+            let end = byte_of_char(&self.text, self.cursor);
+            let begin = byte_of_char(&self.text, start);
+            self.text.drain(begin..end);
+            self.cursor = start;
+        }
+        self.note_insert_key(key);
+    }
+
+    /// `<C-U>` in Insert/Replace (#352): delete from the line start
+    /// to the cursor. Recorded for dot-repeat like Backspace.
+    fn insert_delete_to_line_start(&mut self, key: Key) {
+        if self
+            .insert_session
+            .as_ref()
+            .is_some_and(|s| s.block.is_some())
+        {
+            if let Some(session) = &mut self.insert_session {
+                if let Some(b) = &mut session.block {
+                    // Drop the current typed line (after the last
+                    // newline the block session accumulated).
+                    let keep = b.typed.rfind('\n').map_or(0, |i| i + 1);
+                    b.typed.truncate(keep);
+                }
+            }
+            self.note_insert_key(key);
+            return;
+        }
+        let start = line_start_char(&self.text, self.cursor);
+        if start < self.cursor {
+            let end = byte_of_char(&self.text, self.cursor);
+            let begin = byte_of_char(&self.text, start);
+            self.text.drain(begin..end);
+            self.cursor = start;
+        }
+        self.note_insert_key(key);
     }
 
     /// Arrow/Home/End cursor movement in Insert/Replace: moves the

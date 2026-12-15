@@ -1,0 +1,4 @@
+/work/app/main.rs
+fn main() { let x = 1; }
+{"exec":true,"fs_read":true}
+["--stdio"]
