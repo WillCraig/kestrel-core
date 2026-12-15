@@ -68,6 +68,11 @@ pub struct VimOptions {
     pub which_key: bool,
     /// `shiftwidth` — indent step for `>`/`<`.
     pub shiftwidth: usize,
+    /// Whether `shiftwidth` was set explicitly (`set shiftwidth=…`
+    /// in a config or at runtime), as opposed to carrying the
+    /// default. The engine lets an explicit width win over the
+    /// per-language indent width derived from the file name.
+    pub shiftwidth_explicit: bool,
     /// `tabstop` — stored for the shell; the text engine uses chars.
     pub tabstop: usize,
 }
@@ -101,6 +106,7 @@ impl Default for VimOptions {
             sneak: false,
             which_key: false,
             shiftwidth: 8,
+            shiftwidth_explicit: false,
             tabstop: 8,
         }
     }
@@ -256,7 +262,10 @@ impl VimOptions {
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid number for option {name}: {value:?}"))?
             }
-            "shiftwidth" => self.shiftwidth = num(value)?.max(1),
+            "shiftwidth" => {
+                self.shiftwidth = num(value)?.max(1);
+                self.shiftwidth_explicit = true;
+            }
             "tabstop" => self.tabstop = num(value)?.max(1),
             "clipboard" => self.apply_clipboard(op, value),
             "idearefactormode" => self.idearefactormode = value.to_string(),
