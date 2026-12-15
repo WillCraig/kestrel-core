@@ -2398,6 +2398,34 @@ mod tests {
     }
 
     #[test]
+    fn run_plan_json_single_marker_and_active_input() {
+        // Issue #593: a lone gradlew (no build script in the known set)
+        // still plans Gradle instead of degrading to `java <file>`.
+        let (st, plan) = run_plan_json(
+            "/aoc",
+            Some("/aoc/src/main/java/Day15.java"),
+            -1,
+            2,
+            Some(r#"["gradlew"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "./gradlew");
+        assert_eq!(plan["run"]["args"], json!(["run", "-Pday=15"]));
+
+        // Cmd-R with the puzzle input itself active runs its day.
+        let (st, plan) = run_plan_json(
+            "/aoc",
+            Some("/aoc/inputs/day15.txt"),
+            -1,
+            0,
+            Some(r#"["build.gradle"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "./gradlew");
+        assert_eq!(plan["run"]["args"], json!(["run", "-Pday=15"]));
+    }
+
+    #[test]
     fn start_plan_runs_validates_stdin_and_chains_compile() {
         let runner = new_runner();
         assert!(!runner.is_null());
