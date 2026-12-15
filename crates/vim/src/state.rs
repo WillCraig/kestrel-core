@@ -1941,11 +1941,17 @@ impl VimState {
         }
     }
 
-    fn resolve_ex_range(&self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
+    fn resolve_ex_range(&mut self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
         match range {
             Some(r) => {
                 let marks = self.mark_lines_vec();
-                crate::ex::resolve_range_lines(&r, &self.text, self.cursor, &marks)
+                crate::ex::resolve_range_lines(
+                    &r,
+                    &self.text,
+                    self.cursor,
+                    &marks,
+                    &mut self.search,
+                )
             }
             None => {
                 let li = line_of_char(&self.text, self.cursor);
@@ -1997,7 +2003,7 @@ impl VimState {
         match cmd {
             ExCommand::Normal { range, keys } => {
                 let keys = keys.clone();
-                match self.resolve_ex_range(*range) {
+                match self.resolve_ex_range(range.clone()) {
                     Ok((first, last)) => {
                         let mut delta: i64 = 0;
                         for li in first..=last {
@@ -2021,7 +2027,7 @@ impl VimState {
                 let inner = inner.clone();
                 let pattern = pattern.clone();
                 let invert = *invert;
-                let range = *range;
+                let range = range.clone();
                 self.run_global_lines(range, &pattern, invert, &inner);
             }
             _ => {}
@@ -7176,6 +7182,28 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, VimEffect::Message(m) if m == "E20: Mark not set")));
+    }
+
+    #[test]
+    fn pattern_address_in_ex_command() {
+        // `:/three/` goes to the next line matching `three` below
+        // the cursor line, first non-blank column (#421).
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":/three/<CR>");
+        assert_eq!(s.cursor(), 8);
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        // A range substitutes on the found line only; the same text
+        // on the cursor line is not part of the range.
+        let mut s = st("two\ntwo\ntwo");
+        s.feed(":/two/s/two/TWO/<CR>");
+        assert_eq!(s.text(), "two\nTWO\ntwo");
+        // No match at all surfaces E486 and changes nothing.
+        let mut s = st("aa\nbb");
+        let fx = s.feed(":/zzz/<CR>");
+        assert_eq!(s.text(), "aa\nbb");
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, VimEffect::Message(m) if m == "E486: Pattern not found: zzz")));
     }
 
     #[test]

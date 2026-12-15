@@ -911,7 +911,9 @@ one key-sequence replay engine on top:
   remap in #96 layers on top), `*`/`#`, and search history.
 - `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
-  addresses and ranges, `:noh`. File effects are returned for the
+  addresses and ranges — numeric, mark (`'a`, `` `a ``, `'<,'>`, `''`,
+  #417), and Vim-regex pattern (`/pat/`, `?pat?`, #421) — plus `:noh`.
+  File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer
   (bare `:set` lists current values and `:set opt?` queries one
   option, #353).
