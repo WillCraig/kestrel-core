@@ -276,6 +276,13 @@ typedef enum KestrelStatus {
    * discriminants 0–11 are unchanged.
    */
   IoError = 12,
+  /**
+   * The find pattern was empty or (with regex enabled) did not
+   * compile (in-file find/replace, issue #468). Appended in the
+   * find FFI; discriminants 0–12 are unchanged. The editor is
+   * left unmutated: no text change, no selection move.
+   */
+  InvalidPattern = 13,
 } KestrelStatus;
 
 /**
@@ -412,6 +419,34 @@ typedef struct KestrelHighlightSpan {
    */
   uint32_t rgba;
 } KestrelHighlightSpan;
+
+/**
+ * Options for the in-file find/replace exports (issue #468),
+ * mirroring `kestrel_editor::FindOptions`. Every flag is an `i32`
+ * where nonzero means true and zero means false (the C `bool`
+ * convention would also work; `i32` matches the other flag
+ * parameters in this ABI, e.g. `kestrel_editor_set_vim_enabled`).
+ * Zero-initialising the struct therefore gives case-insensitive,
+ * substring, literal search — set `case_sensitive` explicitly for
+ * the usual exact-case Cmd-F default.
+ */
+typedef struct KestrelFindOptions {
+  /**
+   * Match letter case exactly when nonzero.
+   */
+  int32_t case_sensitive;
+  /**
+   * Only accept matches whose neighbouring chars are not word
+   * chars (alphanumeric or `_`), or that touch a buffer edge.
+   */
+  int32_t whole_word;
+  /**
+   * Treat the pattern as a regular expression when nonzero, as a
+   * literal string when zero. For regexes, replacement text
+   * expands captures (`$1`, `${name}`, `$$`).
+   */
+  int32_t regex;
+} KestrelFindOptions;
 
 /**
  * Clipboard read callback: return non-zero and fill `out` with a
@@ -1117,8 +1152,18 @@ enum KestrelStatus kestrel_editor_set_indent_options(struct KestrelEditor *ed,
  * extension with or without the leading dot (`"java"`, `".rs"`), or
  * a display name (`"Java"`, `"C++"`, `"TypeScript"`). Every language
  * in the builtin registry is supported (Java, Rust, Swift, C, C++,
- * Python, TypeScript, TSX); designators with no grammar — unknown
- * names, `"blood"`, `"json"`, `"markdown"` — report
+ * Python, TypeScript, TSX).
+ *
+ * Clearing to plain text (issue #469): an explicit no-language
+ * designator — `""` (empty or whitespace-only), `"none"`, `"text"`,
+ * `"plain-text"` (also `"plaintext"` / `"plain_text"` / `"txt"`),
+ * case-insensitive — or a path/dotted file designator with no
+ * grammar (`"inputs/day15.txt"`, `"data.json"`, `".txt"`) clears
+ * any installed language and highlights (manual spans included)
+ * and disables language-aware indent, reporting
+ * [`KestrelStatus::Ok`], so the shell can call this unconditionally
+ * on open-file. Bare designators with no grammar — unknown names,
+ * `"blood"`, `"json"`, `"markdown"` — report
  * [`KestrelStatus::InvalidArgument`] and leave any previously
  * installed highlights untouched. Null `language` reports
  * [`KestrelStatus::NullString`], non-UTF-8 bytes
@@ -1167,6 +1212,136 @@ enum KestrelStatus kestrel_editor_set_language(struct KestrelEditor *ed, const c
 enum KestrelStatus kestrel_editor_set_highlights(struct KestrelEditor *ed,
                                                  const struct KestrelHighlightSpan *spans,
                                                  size_t count);
+
+/**
+ * Finds the next match of `pattern` at or after the primary
+ * selection's head and moves the selection onto it (issue #468).
+ *
+ * On return `found_out` is 1 and `start_utf16_out` /
+ * `end_utf16_out` hold the match's UTF-16 range; when there is no
+ * match (and `wrap` is zero) `found_out` is 0, the outs are zero,
+ * the selection is unchanged, and the status is still
+ * [`KestrelStatus::Ok`] — "no match" is a result, not an error.
+ * With `wrap` nonzero the search continues from the top of the
+ * buffer. Searching from the selection head means repeating the
+ * call steps through successive matches. All outs are zeroed
+ * first, so every error leaves them 0. An empty `pattern`, or a
+ * `pattern` that does not compile with `options.regex` set,
+ * reports [`KestrelStatus::InvalidPattern`] and changes nothing.
+ * Ends any IME composition, like an explicit command.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), `pattern` a
+ * valid NUL-terminated string (or null, reported), and each out
+ * writable for one `i32` / `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_find_next(struct KestrelEditor *ed,
+                                            const char *pattern,
+                                            struct KestrelFindOptions options,
+                                            int32_t wrap,
+                                            int32_t *found_out,
+                                            size_t *start_utf16_out,
+                                            size_t *end_utf16_out);
+
+/**
+ * Finds the previous match of `pattern` — the last match starting
+ * before the primary selection's start — and moves the selection
+ * onto it (issue #468). The mirror of
+ * [`kestrel_editor_find_next`]: same outs (match UTF-16 range,
+ * `found_out` 1/0), same wrap and error rules; with `wrap` nonzero
+ * the search continues from the end of the buffer.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), `pattern` a
+ * valid NUL-terminated string (or null, reported), and each out
+ * writable for one `i32` / `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_find_prev(struct KestrelEditor *ed,
+                                            const char *pattern,
+                                            struct KestrelFindOptions options,
+                                            int32_t wrap,
+                                            int32_t *found_out,
+                                            size_t *start_utf16_out,
+                                            size_t *end_utf16_out);
+
+/**
+ * Writes the number of matches of `pattern` in the editor under
+ * `options` to `count_out` (issue #468): 0 is a valid count, not an
+ * error. The selection and buffer are untouched and no event is
+ * queued — this is the Cmd-F "3 of 12" counter's data source,
+ * together with the current match index the shell derives from
+ * [`kestrel_editor_find_next`] / [`kestrel_editor_find_prev`].
+ * `count_out` is zeroed first, so every error leaves it 0. An
+ * empty `pattern`, or a `pattern` that does not compile with
+ * `options.regex` set, reports [`KestrelStatus::InvalidPattern`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), `pattern` a
+ * valid NUL-terminated string (or null, reported), and `count_out`
+ * writable for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_find_count(const struct KestrelEditor *ed,
+                                             const char *pattern,
+                                             struct KestrelFindOptions options,
+                                             size_t *count_out);
+
+/**
+ * Replaces the next occurrence of `pattern` at or after the primary
+ * selection's start with `replacement` (issue #468), wrapping to the
+ * first occurrence when `wrap` is nonzero, and writes 1 (replaced)
+ * or 0 (no match) to `replaced_out`. The replacement is one undo
+ * step in the editor's undo tree — undo restores the text and the
+ * selections from before the call — searching from the start
+ * means a selection left on a match by
+ * [`kestrel_editor_find_next`] is itself replaced — the cursor
+ * lands just past the inserted text (read it back with
+ * [`kestrel_editor_selection_utf16`]), and a buffer-changed event
+ * is queued exactly when the text changed. For regex patterns the
+ * replacement expands captures (`$1`, `${name}`, `$$`); for
+ * literal patterns it is inserted verbatim (an empty replacement
+ * deletes the match). `replaced_out` is zeroed first, so every
+ * error leaves it 0. An empty `pattern`, or a `pattern` that does
+ * not compile with `options.regex` set, reports
+ * [`KestrelStatus::InvalidPattern`] and changes nothing. Ends any
+ * IME composition on success, like an explicit command.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), `pattern` and
+ * `replacement` valid NUL-terminated strings (or null, reported),
+ * and `replaced_out` writable for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_replace_next(struct KestrelEditor *ed,
+                                               const char *pattern,
+                                               struct KestrelFindOptions options,
+                                               const char *replacement,
+                                               int32_t wrap,
+                                               size_t *replaced_out);
+
+/**
+ * Replaces every occurrence of `pattern` with `replacement`
+ * (issue #468) and writes how many matches were replaced to
+ * `replaced_out` (0 when there were none — still
+ * [`KestrelStatus::Ok`], with buffer and selections untouched and
+ * no undo step recorded). The whole replace-all is one undo step
+ * in the editor's undo tree — a single undo restores the original
+ * text and the pre-replace selections — and queues a
+ * buffer-changed event exactly when the text changed. One
+ * collapsed cursor is left just past each inserted text (the
+ * multi-cursor edit path's usual aftermath; the shell can collapse
+ * it with [`kestrel_editor_set_selection_utf16`] if it wants a
+ * single caret). Expansion, error, and composition rules match
+ * [`kestrel_editor_replace_next`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), `pattern` and
+ * `replacement` valid NUL-terminated strings (or null, reported),
+ * and `replaced_out` writable for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_replace_all(struct KestrelEditor *ed,
+                                              const char *pattern,
+                                              struct KestrelFindOptions options,
+                                              const char *replacement,
+                                              size_t *replaced_out);
 
 /**
  * Loads an `.ideavimrc` text into the editor's Vim engine (options,

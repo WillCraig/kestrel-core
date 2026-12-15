@@ -535,9 +535,13 @@ advertised.
   save would bake in lossy decoding.
   Syntax highlighting crosses the same boundary (issue #329):
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
-  display name for any builtin-registry grammar (Java first; JSON/Markdown/
-  Blood have no grammar and report `InvalidArgument` with prior highlights
-  untouched); highlighting is lazy and incremental against Kestrel Night
+  display name for any builtin-registry grammar (Java first; bare
+  JSON/Markdown/Blood names have no grammar and report `InvalidArgument` with
+  prior highlights untouched). Clearing to plain text (issue #469) is explicit:
+  an empty/`"none"`/`"text"`/`"plain-text"` designator, or a path/dotted file
+  designator with no grammar (`inputs/day15.txt`), clears the installed
+  language/highlights and indent language and reports `Ok`, so the shell can
+  call it unconditionally on open-file; highlighting is lazy and incremental against Kestrel Night
   (issue #407): the first frame after install (or after a reseed) parses
   once and colours the viewport ± margin, edits byte-diff against the
   newest issued source for one incremental reparse, and scrolls
@@ -551,6 +555,19 @@ advertised.
   byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
   chars in core; empty/reversed/stale spans dropped). Either install
   replaces the other; `kestrel_frame` glyph runs then carry the colours.
+  In-file find/replace crosses the same boundary (issue #468):
+  `kestrel_editor_find_next` / `..._find_prev` step the selection to
+  the next/previous match of the pattern (searched from the primary
+  selection's head/start, wrapping when asked) and report its
+  UTF-16 range, `kestrel_editor_find_count` counts matches without
+  moving anything, and `kestrel_editor_replace_next` /
+  `..._replace_all` replace through the editor's transaction
+  recording — one undo step for the whole replace, undo restoring
+  the pre-replace selections — queueing `BufferChanged` exactly
+  when the text changed. `KestrelFindOptions` carries the
+  case-sensitive / whole-word / regex flags; an empty pattern or an
+  uncompilable regex reports the appended `InvalidPattern` status
+  and mutates nothing.
 
 ## Remote protocol
 
