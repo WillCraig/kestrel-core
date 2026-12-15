@@ -108,7 +108,8 @@ typedef enum KestrelEventKind {
   /**
    * A diagnostic (`value` = severity: 1 error, 2 warning, 3 info,
    * 4 hint). `line` is zero-based, `column_utf16` a UTF-16 column,
-   * `message` the diagnostic text.
+   * `message` the diagnostic text, `path` the resolved
+   * workspace-relative file (empty when location-less).
    */
   Diagnostic = 1,
   /**
@@ -293,11 +294,11 @@ typedef struct KestrelString {
 /**
  * One queued event, handed out by [`kestrel_editor_next_event`].
  *
- * Ownership of `message`'s bytes passes to the caller, who must
- * release them exactly once with [`kestrel_string_free`] (an empty
- * message is a freeable no-op). All other fields are plain values.
- * After any error return from `kestrel_editor_next_event` the
- * out-struct holds the zeroed event and owns nothing.
+ * Ownership of `message`'s and `path`'s bytes passes to the caller,
+ * who must release each exactly once with [`kestrel_string_free`]
+ * (an empty string is a freeable no-op). All other fields are plain
+ * values. After any error return from `kestrel_editor_next_event`
+ * the out-struct holds the zeroed event and owns nothing.
  */
 typedef struct KestrelEvent {
   /**
@@ -326,6 +327,14 @@ typedef struct KestrelEvent {
    * [`kestrel_string_free`] exactly once.
    */
   struct KestrelString message;
+  /**
+   * Core-owned workspace-relative file path for located
+   * diagnostics (`/`-separated, resolved by
+   * [`EditorState::push_problems`]); empty for every other kind
+   * and for location-less problems. Release exactly like
+   * `message`. Appended in issue #206 (pre-release ABI).
+   */
+  struct KestrelString path;
 } KestrelEvent;
 
 /**
@@ -699,6 +708,65 @@ enum KestrelStatus kestrel_editor_text(const struct KestrelEditor *ed, struct Ke
  * `ed` must be a live handle from `kestrel_editor_open`, or null.
  */
 size_t kestrel_editor_len_utf16(const struct KestrelEditor *ed);
+
+/**
+ * Enables (`enabled != 0`) or disables Vim mode on an editor
+ * (issue #205). Enabling seeds the Vim engine from the editor's
+ * current text + primary cursor; enabling an already-enabled
+ * editor is a no-op (engine state is kept). Disabling drops the
+ * engine; the editor text/selections already reflect every feed.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_vim_enabled(struct KestrelEditor *ed, int32_t enabled);
+
+/**
+ * Whether Vim mode is currently enabled on the editor (1/0); 0 for
+ * a null handle or on panic.
+ *
+ * # Safety
+ * `ed` must be a live handle from `kestrel_editor_open`, or null.
+ */
+int32_t kestrel_editor_vim_enabled(const struct KestrelEditor *ed);
+
+/**
+ * Feeds one Vim notation sequence (`"dw"`, `"ciwbye<Esc>"`, `"."`)
+ * through the bridge onto the editor (issue #205): the resulting
+ * text change is applied as one undo transaction per feed
+ * (insert-mode typing fed key by key groups like typed input),
+ * selections follow the Vim cursor/visual segments, and a
+ * [`KestrelEventKind::BufferChanged`] event is queued iff the text
+ * changed. Feeding ends any IME composition (its text stays).
+ *
+ * Engine effects (`:w`, messages, shell commands) are not surfaced
+ * through the event queue yet; the shell reads mode/cursor through
+ * [`kestrel_editor_vim_mode`] and the selection exports.
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] when Vim mode is
+ * disabled, [`KestrelStatus::NullString`] for a null `notation`,
+ * and [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any
+ * error the editor is untouched.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `notation` a
+ * valid NUL-terminated string (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_vim_feed(struct KestrelEditor *ed, const char *notation);
+
+/**
+ * Writes the current Vim mode code (see `kestrel_vim::Mode::as_i32`:
+ * 0 normal, 1 insert, 2 visual, 3 visual-line, 4 visual-block,
+ * 5 select, 6 select-line, 7 select-block, 8 replace) to `out`.
+ * `*out` is zeroed first, so on error it holds 0. Reports
+ * [`KestrelStatus::InvalidArgument`] for a null `out` or when Vim
+ * mode is disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out`
+ * writable for one `i32` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_mode(const struct KestrelEditor *ed, int32_t *out);
 
 /**
  * Opens the repository at `path` (a worktree root or `.git`

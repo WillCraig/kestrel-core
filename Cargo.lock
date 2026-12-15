@@ -2904,6 +2904,7 @@ dependencies = [
 name = "kestrel-vim"
 version = "0.1.0"
 dependencies = [
+ "kestrel-editor",
  "proptest",
  "regex",
 ]
