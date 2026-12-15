@@ -2714,6 +2714,7 @@ dependencies = [
  "kestrel-remote-proto",
  "kestrel-render",
  "kestrel-settings",
+ "kestrel-syntax",
  "kestrel-tasks",
  "kestrel-vim",
  "lsp-types",

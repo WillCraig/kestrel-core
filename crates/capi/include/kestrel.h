@@ -770,6 +770,41 @@ enum KestrelStatus kestrel_editor_vim_feed(struct KestrelEditor *ed, const char 
 enum KestrelStatus kestrel_editor_vim_mode(const struct KestrelEditor *ed, int32_t *out);
 
 /**
+ * Sets the language whose auto-indent [`KestrelCommand::InsertNewline`]
+ * follows (issue #343): newline then indents one level after an
+ * opener-ended line and dedents before a closer, using the
+ * language's default indent unit (see
+ * `kestrel_syntax::indent::IndentOptions::for_language`).
+ *
+ * `language_code` is a stable ABI discriminant: `-1` clears the
+ * language (plain copy-the-line's-indent behaviour, the default);
+ * otherwise `0` Swift, `1` Blood, `2` Rust, `3` C++, `4` C,
+ * `5` Python, `6` TypeScript, `7` TSX, `8` Java. Any other code
+ * reports [`KestrelStatus::InvalidArgument`] and changes nothing.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_indent_language(struct KestrelEditor *ed,
+                                                      int32_t language_code);
+
+/**
+ * Like [`kestrel_editor_set_indent_language`], with explicit indent
+ * units from the shell's tab settings: `use_tabs != 0` indents with
+ * one tab per level, `use_tabs == 0` uses the language default.
+ * `language_code == -1` clears the language (`use_tabs` ignored);
+ * unknown codes report [`KestrelStatus::InvalidArgument`] and change
+ * nothing. When the file's own indent style disagrees with the unit,
+ * the file's style wins for the added/removed level (issue #344).
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_indent_options(struct KestrelEditor *ed,
+                                                     int32_t language_code,
+                                                     int32_t use_tabs);
+
+/**
  * Loads an `.ideavimrc` text into the editor's Vim engine (options,
  * mappings, plugin gates), replacing the shipped default loaded by
  * [`kestrel_editor_set_vim_enabled`], and writes the loader

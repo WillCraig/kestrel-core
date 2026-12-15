@@ -459,7 +459,10 @@ advertised.
 - Editor surface (`crates/capi/src/editor.rs`, issue #57): `kestrel_editor_open`/`close` own an
   `Editor` on the shell's thread; `kestrel_editor_handle_command` takes a `KestrelCommand`
   discriminant as `i32` (unknown codes report `InvalidArgument`, never UB) plus the text argument
-  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. IME composition is
+  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. Language auto-indent for
+  `InsertNewline` is enabled with `kestrel_editor_set_indent_language` (stable language
+  codes 0–8, `-1` clears) or `..._set_indent_options` (tab unit vs language default;
+  issue #343) — without one of these, Enter only copies the current line's indent. IME composition is
   `kestrel_editor_set_marked_text` (UTF-16 location/length; an active composition is replaced
   wholesale, empty text clears it) + `kestrel_editor_commit_marked_text`; any explicit command,
   selection set, or close ends a composition with its text kept. Selections cross as single
