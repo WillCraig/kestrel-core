@@ -27,6 +27,9 @@ globset = "0.4.15"
 # Same regex-automata lineage as the grep crates above (MIT/Apache-2.0);
 # already transitive in the lockfile, now a direct workspace dependency.
 regex = "1"
+# Unix process-group signalling for the remote daemon's exec kill path
+# (issue #404); MIT/Apache-2.0, already transitive in the lockfile.
+libc = "0.2"
 unicode-width = "0.2"
 unicode-segmentation = "1"
 

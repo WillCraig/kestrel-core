@@ -19,9 +19,16 @@
 //!
 //! Shutdown: [`ExecManager::shutdown`] (also called when the manager is
 //! dropped) asks every running child to terminate; waiters kill their child
-//! and still report its terminal `Exit` frame. A grandchild that inherits a
-//! child's pipes can delay that child's terminal frame until it closes them
-//! — the same caveat as `std::process::Command::output`.
+//! and still report its terminal `Exit` frame.
+//!
+//! Termination (cancel, timeout, shutdown) on Unix kills the child's
+//! whole process group, not just the child (issue #404): every exec
+//! child is spawned as a process-group leader, so grandchildren that
+//! inherited its stdout/stderr pipes (a shell backgrounding `sleep`, a
+//! test runner forking workers) die with it and the reader threads
+//! reach EOF, letting the terminal frame arrive promptly instead of
+//! waiting for the grandchild to exit on its own. Non-Unix targets
+//! keep the direct-child kill (and its pipe-holding caveat).
 //!
 //! Root restriction (issue #102): a manager built with
 //! [`ExecManager::with_roots`] resolves every cwd through the
@@ -292,6 +299,15 @@ impl ExecManager {
         for entry in env {
             command.env(&entry.key, &entry.value);
         }
+        // Unix: lead our own process group (pgid == child pid) so a
+        // kill can signal the whole tree — grandchildren holding the
+        // output pipes otherwise delay the terminal frame until they
+        // exit (issue #404; see `kill_child`).
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
@@ -475,6 +491,27 @@ fn spawn_reader<R: Read + Send + 'static>(
     })
 }
 
+/// Terminates `child`. On Unix the child leads its own process group
+/// (see the spawn site), so signal the whole group (`-pgid`) with
+/// SIGKILL: grandchildren that inherited the child's output pipes die
+/// too, the reader threads reach EOF, and the terminal frame is not
+/// delayed until they exit (issue #404). If the group signal fails
+/// (group already gone), fall back to killing the child directly.
+/// Killing an already-exited child is a harmless error either way —
+/// the caller's `try_wait` reaps it. The pgid cannot have been reused
+/// by a new group yet: the child is unreaped (a zombie still owns its
+/// pid) until that `try_wait` runs.
+fn kill_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id().cast_signed();
+        if pgid > 0 && unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
 /// Waits for `child`, terminating it first if its kill flag becomes set or
 /// `deadline` passes. The flag is `true` when the deadline (not the child
 /// itself or a kill request) ended it.
@@ -488,10 +525,10 @@ fn wait_killable(
         if kill_flag.load(Ordering::SeqCst) != KILL_NONE {
             // Killing an already-exited child errors; that is fine, the
             // try_wait below reaps it either way.
-            let _ = child.kill();
+            kill_child(child);
         } else if !timed_out && deadline.is_some_and(|d| Instant::now() >= d) {
             timed_out = true;
-            let _ = child.kill();
+            kill_child(child);
         }
         match child.try_wait() {
             Ok(Some(status)) => return Ok((status, timed_out)),
@@ -854,6 +891,79 @@ mod tests {
             frames.push(frame);
         }
         assert_eq!(output_text(&frames, Stream::Stdout), "survivor\n");
+    }
+
+    /// `sh` backgrounds a `sleep` that inherits sh's stdout pipe,
+    /// then waits. Killing only sh leaves the grandchild holding the
+    /// pipe: the reader threads block, the waiter never joins them,
+    /// and no terminal frame arrives until the sleeper exits (#404).
+    /// Group kill must end the exec promptly instead.
+    const GRANDCHILD_SCRIPT: &str = "sleep 30 & echo started; wait";
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_kills_grandchild_holding_stdout_promptly() {
+        let (tx, rx) = channel();
+        let manager = ExecManager::new(tx);
+        manager.spawn(
+            30,
+            "sh",
+            &["-c".to_string(), GRANDCHILD_SCRIPT.to_string()],
+            None,
+            &[],
+        );
+        // Let the script print + background the sleeper.
+        thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        assert!(manager.kill(30));
+        let frames = collect_until_terminal(&rx, 30);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "cancel took {:?} (grandchild held the pipes?)",
+            start.elapsed()
+        );
+        assert_eq!(output_text(&frames, Stream::Stdout), "started\n");
+        assert!(matches!(
+            frames.last().unwrap(),
+            Response::Error {
+                id: 30,
+                code: ErrorCode::Cancelled,
+                ..
+            }
+        ));
+        assert_eq!(manager.running_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_grandchild_holding_stdout_promptly() {
+        let (tx, rx) = channel();
+        let manager = ExecManager::new(tx);
+        manager.spawn_with(
+            31,
+            "sh",
+            &["-c".to_string(), GRANDCHILD_SCRIPT.to_string()],
+            None,
+            &[],
+            None,
+            Some(300),
+        );
+        let start = Instant::now();
+        let frames = collect_until_terminal(&rx, 31);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout termination took {:?} (grandchild held the pipes?)",
+            start.elapsed()
+        );
+        assert!(matches!(
+            frames.last().unwrap(),
+            Response::Error {
+                id: 31,
+                code: ErrorCode::Timeout,
+                ..
+            }
+        ));
+        assert_eq!(manager.running_count(), 0);
     }
 
     #[cfg(unix)]

@@ -21,7 +21,9 @@
 //! the count without changing text, `p` print replaced lines into the
 //! outcome message, `c` confirm each match through the caller's
 //! confirmer (the replay engine supplies a scripted one; the shell
-//! prompts). Replacement: `&`/`\0` whole match, `\1`–`\9` groups,
+//! prompts), leading `&` (first flag character only) merges the
+//! previous substitution's flags under any flags typed after it.
+//! Replacement: `&`/`\0` whole match, `\1`–`\9` groups,
 //! `\u`/`\l` next-char case, `\U`/`\L`…`\E` region case, `\r` newline,
 //! `\n` NUL (as in Vim), `\&` literal `&`, `\\` literal backslash.
 //! An empty pattern reuses the last search pattern; bare `:s` repeats
@@ -175,6 +177,11 @@ pub struct SubFlags {
     pub count_only: bool,
     /// `p` — print the substituted lines.
     pub print_lines: bool,
+    /// `&` — reuse the previous substitution's flags. Only valid as
+    /// the first flag character; resolved (merged) at execution time
+    /// against [`ExContext::last_substitute`], so an executed command
+    /// never carries it.
+    pub reuse_last: bool,
 }
 
 /// A parsed ex command.
@@ -459,8 +466,12 @@ fn parse_substitute(range: Option<AddressRange>, args: &str) -> Result<ExCommand
         (cur, String::new(), String::new())
     };
     let mut flags = SubFlags::default();
-    for f in flags_str.trim().chars() {
+    for (idx, f) in flags_str.trim().chars().enumerate() {
         match f {
+            // `&` reuses the previous substitution's flags and is
+            // only valid as the first flag character (Vim rejects
+            // `g&`-style placements as trailing characters).
+            '&' if idx == 0 => flags.reuse_last = true,
             'g' => flags.global = true,
             'i' => {
                 flags.ignore_case = true;
@@ -689,7 +700,11 @@ fn execute_substitute(
 ) -> ExOutcome {
     let (pattern, replacement, flags, remember) = if repeat_last {
         match ctx.last_substitute.and_then(parse_substitute_body) {
-            Some((p, r, f)) => {
+            Some((p, r, mut f)) => {
+                // Stored bodies hold effective flags (never `&`);
+                // clear defensively so a hand-built body containing
+                // `&` repeats its typed flags instead of re-merging.
+                f.reuse_last = false;
                 let remember = body_to_string(&p, &r, &f);
                 (p, r, f, remember)
             }
@@ -701,11 +716,13 @@ fn execute_substitute(
             }
         }
     } else {
+        let flags = merge_reused_flags(flags, ctx.last_substitute.and_then(parse_substitute_body));
+        let remember = body_to_string(pattern, replacement, &flags);
         (
             pattern.to_string(),
             replacement.to_string(),
             flags,
-            body_to_string(pattern, replacement, &flags),
+            remember,
         )
     };
     let pattern = if pattern.is_empty() {
@@ -848,6 +865,34 @@ fn execute_substitute(
         substituted,
         last_substitute: Some(remember),
     }
+}
+
+/// Resolves a leading `&` flag: boolean flags OR with the previous
+/// substitution's, while a case flag (`i`/`I`) typed after the `&`
+/// overrides the reused case. Without `&` — or without a previous
+/// substitution — the typed flags stand (the `&` is then a no-op,
+/// as in Vim). The returned flags never carry `reuse_last`.
+fn merge_reused_flags(flags: SubFlags, last: Option<(String, String, SubFlags)>) -> SubFlags {
+    if !flags.reuse_last {
+        return flags;
+    }
+    let mut flags = flags;
+    flags.reuse_last = false;
+    let Some((_, _, last)) = last else {
+        return flags;
+    };
+    // A stored body could itself carry `&` only if a caller built it
+    // by hand; treat its typed flags as effective (no recursion).
+    flags.global |= last.global;
+    flags.confirm |= last.confirm;
+    flags.suppress_error |= last.suppress_error;
+    flags.count_only |= last.count_only;
+    flags.print_lines |= last.print_lines;
+    if !flags.ignore_case && !flags.case_sensitive {
+        flags.ignore_case = last.ignore_case;
+        flags.case_sensitive = last.case_sensitive;
+    }
+    flags
 }
 
 fn body_to_string(pattern: &str, replacement: &str, flags: &SubFlags) -> String {
@@ -1159,6 +1204,18 @@ mod tests {
         execute_ex(text, 0, &mut search, &cmd, &ctx, &mut |_, _, _| true)
     }
 
+    fn run_with_last(text: &str, cmd_line: &str, last: Option<&str>) -> ExOutcome {
+        let cmd = parse_ex(cmd_line).unwrap();
+        let mut search = SearchState::default();
+        let ctx = ExContext {
+            filename: None,
+            modified: false,
+            last_substitute: last,
+            marks: &[],
+        };
+        execute_ex(text, 0, &mut search, &cmd, &ctx, &mut |_, _, _| true)
+    }
+
     #[test]
     fn mark_addresses_parse() {
         assert!(matches!(
@@ -1225,5 +1282,61 @@ mod tests {
         let out = run_marks("one\ntwo", ":'z", &[]);
         assert_eq!(out.message.as_deref(), Some("E20: Mark not set"));
         assert_eq!(out.cursor, 0);
+    }
+
+    #[test]
+    fn substitute_ampersand_flag_reuses_global() {
+        // Vim-probed pair: `:s/a/b/g` then `:s/b/c/&` replaces all.
+        let out = run_with_last("b b b", ":s/b/c/&", Some("/a/b/g"));
+        assert_eq!(out.text, "c c c");
+        assert_eq!(out.substituted, 3);
+        // The remembered body carries the effective (merged) flags.
+        assert_eq!(out.last_substitute.as_deref(), Some("/b/c/g"));
+    }
+
+    #[test]
+    fn substitute_ampersand_flag_reuses_case_but_typed_wins() {
+        // Reused `i`: lowercase pattern matches uppercase text.
+        let out = run_with_last("X", ":s/x/w/&", Some("/x/Q/i"));
+        assert_eq!(out.text, "w");
+        // `I` typed after `&` overrides the reused `i`.
+        let out = run_with_last("X", ":s/x/w/&I", Some("/x/Q/i"));
+        assert_eq!(out.text, "X");
+        assert_eq!(out.message.as_deref(), Some("E486: Pattern not found: x"));
+    }
+
+    #[test]
+    fn substitute_ampersand_flag_merges_typed_flags() {
+        // `&n` with a previous `g`: counts every match, changes none.
+        let out = run_with_last("y y", ":s/y/z/&n", Some("/x/y/g"));
+        assert_eq!(out.text, "y y");
+        assert_eq!(out.substituted, 2);
+        assert_eq!(out.message.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn substitute_ampersand_flag_without_previous_is_noop() {
+        let out = run("a a", ":s/a/b/&");
+        assert_eq!(out.text, "b a");
+        assert_eq!(out.last_substitute.as_deref(), Some("/a/b/"));
+    }
+
+    #[test]
+    fn substitute_ampersand_flag_must_lead() {
+        match parse_ex(":s/a/b/g&") {
+            Err(e) => assert_eq!(e, "E488: Trailing characters: &"),
+            Ok(cmd) => panic!("expected E488, got {cmd:?}"),
+        }
+        assert!(matches!(
+            parse_ex(":s/a/b/&g").unwrap(),
+            ExCommand::Substitute {
+                flags: SubFlags {
+                    reuse_last: true,
+                    global: true,
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }
