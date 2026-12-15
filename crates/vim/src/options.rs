@@ -1,0 +1,389 @@
+//! Vim `:set` options for the IdeaVim config layer (issue #96).
+//!
+//! [`VimOptions`] is the single mutable options record the config loader
+//! writes and the replay engine reads. It deliberately covers exactly
+//! the option vocabulary Will's `.ideavimrc` uses (plus the usual Vim
+//! abbreviations and a few neighbours such as `shiftwidth`/`wrapscan`
+//! the engine already honours); anything else is an `E518` error the
+//! loader reports as a warning with its line number instead of
+//! aborting. IDEA-only options (`ideajoin`, `ideaput`, …) are accepted
+//! and ignored, matching the issue checklist.
+
+use crate::search::{SearchOptions};
+
+/// Editor options settable from `:set` lines (see module docs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VimOptions {
+    /// `number` — absolute line number on the cursor line.
+    pub number: bool,
+    /// `relativenumber` — relative numbers beside the cursor line.
+    pub relativenumber: bool,
+    /// `wrap` (off with `nowrap`) — soft-wrap long lines.
+    pub wrap: bool,
+    /// `scrolloff` — lines of context kept around the cursor.
+    pub scrolloff: usize,
+    /// `sidescrolloff` — columns of context kept around the cursor.
+    pub sidescrolloff: usize,
+    /// `incsearch` — preview matches while typing a pattern.
+    pub incsearch: bool,
+    /// `hlsearch` — highlight matches.
+    pub hlsearch: bool,
+    /// `ignorecase` — case-insensitive search.
+    pub ignorecase: bool,
+    /// `smartcase` — lowercase patterns ignore case (with `ignorecase`).
+    pub smartcase: bool,
+    /// `wrapscan` — wrap searches around the buffer ends.
+    pub wrapscan: bool,
+    /// `showmode` — show the current mode in the status bar.
+    pub showmode: bool,
+    /// `showcmd` — show the pending operator/count in the status bar.
+    pub showcmd: bool,
+    /// `timeout` — pending mappings expire after `timeoutlen`.
+    pub timeout: bool,
+    /// `timeoutlen` — mapping timeout in milliseconds.
+    pub timeoutlen: u64,
+    /// `clipboard=unnamedplus` — the unnamed register mirrors the
+    /// system clipboard.
+    pub unnamedplus: bool,
+    /// `clipboard=ideaput` — accepted, IDEA-only, has no effect here.
+    pub ideaput: bool,
+    /// `ideajoin` — accepted, IDEA-only, has no effect here.
+    pub ideajoin: bool,
+    /// `idearefactormode` — accepted, IDEA-only, stored verbatim.
+    pub idearefactormode: String,
+    /// `commentary` — bundled comment plugin (`gcc`/`gc{motion}`).
+    pub commentary: bool,
+    /// `surround` — bundled surround plugin (`ys`/`cs`/`ds`/`S`).
+    pub surround: bool,
+    /// `mini-ai` — any-quote/any-bracket text objects (`iq`/`ib`…).
+    pub mini_ai: bool,
+    /// `argtextobj` — argument text object (`ia`/`aa`).
+    pub argtextobj: bool,
+    /// `NERDTree` — accepted; the file explorer is Kestrel's own.
+    pub nerdtree: bool,
+    /// `sneak` — optional two-character jump; parsed, no engine yet.
+    pub sneak: bool,
+    /// `which-key` — enable the pending-key hint popup model.
+    pub which_key: bool,
+    /// `shiftwidth` — indent step for `>`/`<`.
+    pub shiftwidth: usize,
+    /// `tabstop` — stored for the shell; the text engine uses chars.
+    pub tabstop: usize,
+}
+
+impl Default for VimOptions {
+    fn default() -> Self {
+        Self {
+            number: false,
+            relativenumber: false,
+            wrap: true,
+            scrolloff: 0,
+            sidescrolloff: 0,
+            incsearch: false,
+            hlsearch: false,
+            ignorecase: false,
+            smartcase: false,
+            wrapscan: true,
+            showmode: true,
+            showcmd: true,
+            timeout: true,
+            timeoutlen: 1000,
+            unnamedplus: false,
+            ideaput: false,
+            ideajoin: false,
+            idearefactormode: String::new(),
+            commentary: false,
+            surround: false,
+            mini_ai: false,
+            argtextobj: false,
+            nerdtree: false,
+            sneak: false,
+            which_key: false,
+            shiftwidth: 8,
+            tabstop: 8,
+        }
+    }
+}
+
+/// Boolean option names mapped to their current value (for `noopt`
+/// resolution and `exists('&opt')`).
+fn bool_option(options: &VimOptions, name: &str) -> Option<bool> {
+    Some(match canonical(name) {
+        "number" => options.number,
+        "relativenumber" => options.relativenumber,
+        "wrap" => options.wrap,
+        "incsearch" => options.incsearch,
+        "hlsearch" => options.hlsearch,
+        "ignorecase" => options.ignorecase,
+        "smartcase" => options.smartcase,
+        "wrapscan" => options.wrapscan,
+        "showmode" => options.showmode,
+        "showcmd" => options.showcmd,
+        "timeout" => options.timeout,
+        "unnamedplus" => options.unnamedplus,
+        "ideaput" => options.ideaput,
+        "ideajoin" => options.ideajoin,
+        "commentary" => options.commentary,
+        "surround" => options.surround,
+        "mini-ai" => options.mini_ai,
+        "argtextobj" => options.argtextobj,
+        "nerdtree" => options.nerdtree,
+        "sneak" => options.sneak,
+        "which-key" => options.which_key,
+        _ => return None,
+    })
+}
+
+/// Canonical spelling for common Vim abbreviations.
+pub fn canonical(name: &str) -> &str {
+    match name {
+        "nu" => "number",
+        "rnu" => "relativenumber",
+        "so" => "scrolloff",
+        "siso" => "sidescrolloff",
+        "is" => "incsearch",
+        "hls" => "hlsearch",
+        "ic" => "ignorecase",
+        "scs" => "smartcase",
+        "ws" => "wrapscan",
+        "smd" => "showmode",
+        "sc" => "showcmd",
+        "to" => "timeout",
+        "ttm" => "timeoutlen",
+        "sw" => "shiftwidth",
+        "ts" => "tabstop",
+        "nrformats" | "complete" => "",
+        "NERDTree" => "nerdtree",
+        other => other,
+    }
+}
+
+/// Whether `name` is a boolean option (after canonicalisation).
+pub fn is_bool_option(name: &str) -> bool {
+    bool_option(&VimOptions::default(), name).is_some()
+}
+
+/// Whether `name` is any option this layer knows.
+pub fn is_known_option(name: &str) -> bool {
+    is_bool_option(name)
+        || matches!(
+            canonical(name),
+            "scrolloff"
+                | "sidescrolloff"
+                | "timeoutlen"
+                | "clipboard"
+                | "idearefactormode"
+                | "shiftwidth"
+                | "tabstop"
+        )
+}
+
+impl VimOptions {
+    /// The search behaviour these options imply.
+    pub fn search_options(&self) -> SearchOptions {
+        SearchOptions {
+            ignorecase: self.ignorecase,
+            smartcase: self.smartcase,
+            wrapscan: self.wrapscan,
+            hlsearch: self.hlsearch,
+            incsearch: self.incsearch,
+        }
+    }
+
+    /// Current boolean value of an option, if it is boolean.
+    pub fn bool_value(&self, name: &str) -> Option<bool> {
+        bool_option(self, name)
+    }
+
+    /// Applies one `:set` token (`opt`, `noopt`, `opt!`, `opt=value`,
+    /// `opt+=value`, `opt-=value`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an `E518`-style message for unknown options and a plain
+    /// message for type errors (a value-less numeric option, toggling a
+    /// non-boolean). The caller reports it and keeps going.
+    pub fn apply_token(&mut self, token: &str) -> Result<(), String> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Ok(());
+        }
+        // Toggle form: `opt!`.
+        if let Some(name) = token.strip_suffix('!') {
+            let canon = canonical(name);
+            let Some(current) = self.bool_value(canon) else {
+                return Err(format!("E518: Unknown option: {name}"));
+            };
+            return self.set_bool(canon, !current);
+        }
+        // Assignment forms.
+        for op in ["+=", "-=", "="] {
+            if let Some((name, value)) = token.split_once(op) {
+                return self.apply_assignment(name.trim(), op, value.trim());
+            }
+        }
+        // `noopt` form.
+        if let Some(rest) = token.strip_prefix("no") {
+            if self.bool_value(rest).is_some() {
+                let canon = canonical(rest).to_string();
+                return self.set_bool(&canon, false);
+            }
+        }
+        // Plain boolean enable.
+        let canon = canonical(token);
+        if self.bool_value(canon).is_some() {
+            let canon = canon.to_string();
+            return self.set_bool(&canon, true);
+        }
+        if is_known_option(token) {
+            return Err(format!("Option requires a value: {token}"));
+        }
+        Err(format!("E518: Unknown option: {token}"))
+    }
+
+    fn apply_assignment(&mut self, name: &str, op: &str, value: &str) -> Result<(), String> {
+        let canon = canonical(name);
+        let num = |v: &str| -> Result<usize, String> {
+            v.parse::<usize>()
+                .map_err(|_| format!("Invalid number for option {name}: {v:?}"))
+        };
+        match canon {
+            "scrolloff" => self.scrolloff = num(value)?,
+            "sidescrolloff" => self.sidescrolloff = num(value)?,
+            "timeoutlen" => self.timeoutlen = value.parse::<u64>().map_err(|_| {
+                format!("Invalid number for option {name}: {value:?}")
+            })?,
+            "shiftwidth" => self.shiftwidth = num(value)?.max(1),
+            "tabstop" => self.tabstop = num(value)?.max(1),
+            "clipboard" => self.apply_clipboard(op, value),
+            "idearefactormode" => self.idearefactormode = value.to_string(),
+            _ if self.bool_value(canon).is_some() => {
+                return Err(format!("Boolean option requires no value: {name}"));
+            }
+            _ => return Err(format!("E518: Unknown option: {name}")),
+        }
+        Ok(())
+    }
+
+    fn apply_clipboard(&mut self, op: &str, value: &str) {
+        let apply_one = |options: &mut VimOptions, item: &str| match item {
+            "unnamedplus" => options.unnamedplus = op != "-=",
+            "ideaput" => options.ideaput = op != "-=",
+            _ => {}
+        };
+        if op == "=" {
+            self.unnamedplus = false;
+            self.ideaput = false;
+        }
+        for item in value.split(',') {
+            let item = item.trim();
+            if !item.is_empty() {
+                apply_one(self, item);
+            }
+        }
+    }
+
+    fn set_bool(&mut self, canon: &str, on: bool) -> Result<(), String> {
+        match canon {
+            "number" => self.number = on,
+            "relativenumber" => self.relativenumber = on,
+            "wrap" => self.wrap = on,
+            "incsearch" => self.incsearch = on,
+            "hlsearch" => self.hlsearch = on,
+            "ignorecase" => self.ignorecase = on,
+            "smartcase" => self.smartcase = on,
+            "wrapscan" => self.wrapscan = on,
+            "showmode" => self.showmode = on,
+            "showcmd" => self.showcmd = on,
+            "timeout" => self.timeout = on,
+            "unnamedplus" => self.unnamedplus = on,
+            "ideaput" => self.ideaput = on,
+            "ideajoin" => self.ideajoin = on,
+            "commentary" => self.commentary = on,
+            "surround" => self.surround = on,
+            "mini-ai" => self.mini_ai = on,
+            "argtextobj" => self.argtextobj = on,
+            "nerdtree" => self.nerdtree = on,
+            "sneak" => self.sneak = on,
+            "which-key" => self.which_key = on,
+            other => return Err(format!("E518: Unknown option: {other}")),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_forms() {
+        let mut o = VimOptions::default();
+        o.apply_token("number").unwrap();
+        assert!(o.number);
+        o.apply_token("nonumber").unwrap();
+        assert!(!o.number);
+        o.apply_token("number!").unwrap();
+        assert!(o.number);
+        o.apply_token("nowrap").unwrap();
+        assert!(!o.wrap);
+        o.apply_token("wrap!").unwrap();
+        assert!(o.wrap);
+        o.apply_token("scrolloff=4").unwrap();
+        assert_eq!(o.scrolloff, 4);
+        o.apply_token("rnu").unwrap();
+        assert!(o.relativenumber);
+        o.apply_token("timeoutlen=500").unwrap();
+        assert_eq!(o.timeoutlen, 500);
+    }
+
+    #[test]
+    fn clipboard_and_ignored_idea_options() {
+        let mut o = VimOptions::default();
+        o.apply_token("clipboard=unnamedplus,ideaput").unwrap();
+        assert!(o.unnamedplus && o.ideaput);
+        o.apply_token("clipboard-=unnamedplus").unwrap();
+        assert!(!o.unnamedplus && o.ideaput);
+        o.apply_token("ideajoin").unwrap();
+        o.apply_token("idearefactormode=select").unwrap();
+        assert!(o.ideajoin);
+        assert_eq!(o.idearefactormode, "select");
+    }
+
+    #[test]
+    fn plugin_and_which_key_toggles() {
+        let mut o = VimOptions::default();
+        for token in ["commentary", "surround", "mini-ai", "argtextobj", "NERDTree"] {
+            o.apply_token(token).unwrap();
+        }
+        assert!(o.commentary && o.surround && o.mini_ai && o.argtextobj);
+        o.apply_token("which-key").unwrap();
+        assert!(o.which_key);
+        o.apply_token("nowhich-key").unwrap();
+        assert!(!o.which_key);
+        // Option names are case-sensitive in the file (`NERDTree`), but
+        // the canonical lookup is exact; `nerdtree` also works.
+        o.apply_token("nerdtree").unwrap();
+        assert!(o.nerdtree);
+    }
+
+    #[test]
+    fn unknown_and_bad_values_error() {
+        let mut o = VimOptions::default();
+        assert!(o.apply_token("frobnicate").unwrap_err().contains("E518"));
+        assert!(o.apply_token("scrolloff").is_err());
+        assert!(o.apply_token("scrolloff=wide").is_err());
+        assert!(o.apply_token("number=true").is_err());
+    }
+
+    #[test]
+    fn search_options_follow_flags() {
+        let mut o = VimOptions::default();
+        o.apply_token("ignorecase").unwrap();
+        o.apply_token("smartcase").unwrap();
+        o.apply_token("hlsearch").unwrap();
+        o.apply_token("incsearch").unwrap();
+        let s = o.search_options();
+        assert!(s.ignorecase && s.smartcase && s.hlsearch && s.incsearch && s.wrapscan);
+    }
+}

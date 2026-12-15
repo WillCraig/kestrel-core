@@ -13,15 +13,27 @@
 //! * [`ex`] — `:` command parsing/execution (`:w`, `:q`, `:s///`, …).
 //! * [`state`] — [`state::VimState`], the key-sequence replay engine
 //!   tying the layers together (counts, dot-repeat, macros).
+//! * [`config`] — the `.ideavimrc` subset loader (issue #96):
+//!   options, mappings, `g:` globals, autocmd timeout switching.
+//! * [`options`] — the `:set` option record.
+//! * [`keymap_vim`] — mapping table, key notation and the
+//!   IntelliJ `<Action>` → Kestrel command translation.
+//! * [`plugins`] — built-in commentary/surround text transforms.
+//! * [`whichkey`] — the pending-key hint model for the shell popup.
 
+pub mod config;
 pub mod ex;
+pub mod keymap_vim;
 pub mod motion;
 pub mod operator;
+pub mod options;
+pub mod plugins;
 pub mod register;
 pub mod search;
 pub mod state;
 pub mod text;
 pub mod visual;
+pub mod whichkey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {

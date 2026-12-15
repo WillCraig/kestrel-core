@@ -128,6 +128,14 @@ pub enum TextObjectKind {
     /// `is`/`as` — a sentence (up to `.`/`!`/`?` plus following blanks
     /// for the outer form).
     Sentence,
+    /// `iq`/`aq` — inside/around *any* quote (`"`, `'`, or `` ` ``)
+    /// on the line (mini-ai).
+    AnyQuote,
+    /// `ib`/`ab` — inside/around *any* bracket pair (mini-ai; plain
+    /// Vim's `ib` is the `()` alias, folded into this kind).
+    AnyBracket,
+    /// `ia`/`aa` — a function argument, comma-aware (argtextobj).
+    Argument,
 }
 
 /// A text object with its inner/outer form.
@@ -162,7 +170,9 @@ impl TextObjectSpec {
             '[' | ']' => TextObjectKind::Bracket('['),
             '{' | '}' => TextObjectKind::Bracket('{'),
             '<' | '>' => TextObjectKind::Bracket('<'),
-            'b' => TextObjectKind::Bracket('('),
+            'b' => TextObjectKind::AnyBracket,
+            'q' => TextObjectKind::AnyQuote,
+            'a' => TextObjectKind::Argument,
             _ => return None,
         };
         Some((TextObjectSpec { kind, outer }, 2))
@@ -342,6 +352,9 @@ pub fn range_for_text_object(
         TextObjectKind::Bracket(open) => bracket_range(&chars, cursor, open, spec.outer, count)?,
         TextObjectKind::Paragraph => paragraph_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Sentence => sentence_range(&chars, cursor, spec.outer, count)?,
+        TextObjectKind::AnyQuote => any_quote_range(&chars, cursor, spec.outer, count)?,
+        TextObjectKind::AnyBracket => any_bracket_range(&chars, cursor, spec.outer, count)?,
+        TextObjectKind::Argument => argument_range(&chars, cursor, spec.outer, count)?,
     };
     Some(OpRange {
         start,
@@ -604,6 +617,186 @@ fn match_pair_backward(chars: &[char], close_pos: usize, open: char, close: char
         }
         i -= 1;
     }
+}
+
+fn any_quote_range(
+    chars: &[char],
+    cursor: usize,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let ls = line_start(chars, cursor);
+    let le = line_end(chars, cursor);
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for q in ['"', '\'', '`'] {
+        let positions: Vec<usize> = (ls..le).filter(|&i| chars[i] == q).collect();
+        pairs.extend(
+            positions
+                .chunks(2)
+                .filter(|pair| pair.len() == 2)
+                .map(|pair| (pair[0], pair[1])),
+        );
+    }
+    pairs.sort_unstable();
+    if pairs.is_empty() {
+        return None;
+    }
+    let idx = pairs
+        .iter()
+        .position(|&(a, b)| cursor >= a && cursor <= b)
+        .or_else(|| pairs.iter().position(|&(a, _)| a > cursor))?
+        ;
+    let first = idx.saturating_sub(count - 1).min(idx);
+    let last = (idx + count - 1).min(pairs.len() - 1);
+    let (start, mut end) = if outer {
+        (pairs[first].0, pairs[last].1 + 1)
+    } else {
+        (pairs[first].0 + 1, pairs[last].1)
+    };
+    if outer {
+        while end < le && is_blank(chars[end]) {
+            end += 1;
+        }
+    }
+    Some((start, end))
+}
+
+/// All matched bracket pairs (any type) by a stack scan.
+fn all_bracket_pairs(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut pairs = Vec::new();
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '(' | '[' | '{' | '<' => stack.push((c, i)),
+            ')' | ']' | '}' | '>' => {
+                let want = match c {
+                    ')' => '(',
+                    ']' => '[',
+                    '}' => '{',
+                    _ => '<',
+                };
+                if let Some(pos) = stack.iter().rposition(|&(o, _)| o == want) {
+                    let (_, lo) = stack.remove(pos);
+                    pairs.push((lo, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
+fn any_bracket_range(
+    chars: &[char],
+    cursor: usize,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let mut containing: Vec<(usize, usize)> = all_bracket_pairs(chars)
+        .into_iter()
+        .filter(|&(lo, hi)| cursor >= lo && cursor <= hi)
+        .collect();
+    containing.sort_by_key(|&(lo, hi)| hi - lo);
+    let (lo, hi) = containing.get(count - 1).copied().or_else(|| containing.last().copied())?;
+    Some(if outer { (lo, hi + 1) } else { (lo + 1, hi) })
+}
+
+fn argument_range(
+    chars: &[char],
+    cursor: usize,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    // Container: innermost bracket pair holding the cursor, else the
+    // cursor's line.
+    let (content_start, content_end) = {
+        let mut containing: Vec<(usize, usize)> = all_bracket_pairs(chars)
+            .into_iter()
+            .filter(|&(lo, hi)| cursor >= lo && cursor <= hi)
+            .collect();
+        containing.sort_by_key(|&(lo, hi)| hi - lo);
+        match containing.first() {
+            Some(&(lo, hi)) => (lo + 1, hi),
+            None => (line_start(chars, cursor), line_end(chars, cursor)),
+        }
+    };
+    // Top-level commas inside the container (quote- and nest-aware).
+    let mut commas: Vec<usize> = Vec::new();
+    let mut depth = 0i64;
+    let mut quote: Option<char> = None;
+    let mut i = content_start;
+    while i < content_end {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' | ']' | '}' | '>' => depth -= 1,
+                ',' if depth == 0 => commas.push(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    // Raw segment bounds between commas.
+    let mut raw: Vec<(usize, usize)> = Vec::new();
+    let mut start = content_start;
+    for &comma in &commas {
+        raw.push((start, comma));
+        start = comma + 1;
+    }
+    raw.push((start, content_end));
+    if raw.is_empty() {
+        return None;
+    }
+    let mut idx = raw.len() - 1;
+    for (k, &(_, end)) in raw.iter().enumerate() {
+        if cursor < commas.get(k).copied().unwrap_or(end) || k == raw.len() - 1 {
+            idx = k;
+            break;
+        }
+        if cursor <= end {
+            idx = k;
+            break;
+        }
+    }
+    if cursor >= content_start && cursor < content_end {
+        // The loop above already settled on the segment at/after the
+        // cursor; a cursor exactly on a comma moves to the next arg.
+        if let Some(k) = commas.iter().position(|&c| c == cursor) {
+            idx = (k + 1).min(raw.len() - 1);
+        }
+    }
+    let last_idx = (idx + count.max(1) - 1).min(raw.len() - 1);
+    let trim = |mut s: usize, mut e: usize| {
+        while s < e && matches!(chars[s], ' ' | '\t' | '\n' | '\r') {
+            s += 1;
+        }
+        while e > s && matches!(chars[e - 1], ' ' | '\t' | '\n' | '\r') {
+            e -= 1;
+        }
+        (s, e)
+    };
+    let (inner_start, inner_end) = trim(raw[idx].0, raw[last_idx].1);
+    if !outer {
+        return Some((inner_start, inner_end));
+    }
+    if let Some(&comma) = commas.get(last_idx) {
+        let mut end = comma + 1;
+        while end < content_end && matches!(chars[end], ' ' | '\t') {
+            end += 1;
+        }
+        return Some((inner_start, end));
+    }
+    if idx > 0 {
+        let comma = commas[idx - 1];
+        return Some((comma, inner_end));
+    }
+    Some((inner_start, inner_end))
 }
 
 fn paragraph_range(

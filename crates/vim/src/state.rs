@@ -42,7 +42,15 @@
 //! assert_eq!(s.cursor(), 4);
 //! ```
 
+use crate::config::{Diagnostic, VimConfig};
 use crate::ex::{execute_ex, parse_ex, ExContext, ExEffect};
+use crate::keymap_vim::{
+    action_to_command, Mapping, MappingTable, RhsToken, SCOPE_INSERT, SCOPE_NORMAL,
+    SCOPE_OPERATOR, SCOPE_VISUAL,
+};
+use crate::options::VimOptions;
+use crate::plugins::{self, SurroundTarget};
+use crate::whichkey::WhichKeyEntry;
 use crate::motion::{apply_motion, parse_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use crate::operator::{
     apply_operator, linewise_range, range_for_motion, range_for_text_object, OpRange, Operator,
@@ -70,6 +78,8 @@ pub enum Key {
     Backspace,
     /// `<Tab>`.
     Tab,
+    /// `<A-x>` (Alt/Option; letter stored lowercase).
+    Alt(char),
 }
 
 impl Key {
@@ -83,6 +93,7 @@ impl Key {
             Key::Ctrl(c) => format!("<C-{}>", c.to_ascii_uppercase()),
             Key::Backspace => "<BS>".into(),
             Key::Tab => "<Tab>".into(),
+            Key::Alt(c) => format!("<A-{}>", c.to_ascii_lowercase()),
         }
     }
 }
@@ -139,13 +150,23 @@ fn parse_angle(inner: &str) -> Option<Key> {
         "bar" => Some(Key::Char('|')),
         _ => {
             let mut it = lower.chars();
-            if it.next() == Some('c') && it.next() == Some('-') {
-                let c = it.next()?;
-                if it.next().is_none() {
-                    return Some(Key::Ctrl(c));
+            match (it.next(), it.next()) {
+                (Some('c'), Some('-')) => {
+                    let c = it.next()?;
+                    if it.next().is_none() {
+                        return Some(Key::Ctrl(c));
+                    }
+                    None
                 }
+                (Some('a') | Some('m'), Some('-')) => {
+                    let c = it.next()?;
+                    if it.next().is_none() {
+                        return Some(Key::Alt(c));
+                    }
+                    None
+                }
+                _ => None,
             }
-            None
         }
     }
 }
@@ -178,6 +199,11 @@ pub enum VimEffect {
     },
     /// A status-bar message (errors, counts).
     Message(String),
+    /// A Kestrel command for the shell to run (tab/window switching,
+    /// `<Action>` translations, history/register listings, `:bd`, …).
+    /// Command ids are the registry ids in
+    /// [`crate::keymap_vim::ideavim_command_specs`].
+    Command(String),
 }
 
 impl From<&ExEffect> for VimEffect {
@@ -280,6 +306,46 @@ enum FindOf {
     TillPrev,
 }
 
+/// A pending plugin operator (commentary `gc`) awaiting its motion.
+#[derive(Debug, Clone, Copy)]
+enum PluginOp {
+    /// `gc{motion}` — toggle comments over the motion's range.
+    Comment { op_count: Option<usize> },
+}
+
+/// A surround job whose target range (or old pair) is known and only
+/// the delimiter/tag is still to come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SurroundJob {
+    /// Wrap this char range (`ys{motion}` / `yss`).
+    WrapRange {
+        start: usize,
+        end: usize,
+        dot: Option<String>,
+    },
+    /// Change an existing pair to a new one (`cs{old}` typed).
+    ChangeNew { old: char },
+}
+
+/// Pending surround state (see [`VimState::dispatch_surround`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SurroundPending {
+    /// `ys` typed; awaiting a motion or text object.
+    Motion { count: Option<usize> },
+    /// Range/old-target known; awaiting the delimiter char.
+    Char(SurroundJob),
+    /// Awaiting a tag name (terminated by `>` or `<CR>`).
+    Tag { job: SurroundJob, buf: String },
+    /// Visual `S`/`<Plug>VSurround` typed; awaiting the delimiter.
+    VisualChar,
+    /// Visual surround awaiting a tag name.
+    VisualTag { buf: String },
+    /// `ds` typed; awaiting the pair char to delete.
+    DeleteChar,
+    /// `cs` typed; awaiting the old-pair char.
+    ChangeOld,
+}
+
 /// Pending `/` or `?` input.
 #[derive(Debug, Clone)]
 struct SearchInput {
@@ -328,6 +394,35 @@ pub struct VimState {
     confirmations: std::collections::VecDeque<bool>,
     take_op_motion_count: Option<usize>,
     effects: Vec<VimEffect>,
+    /// IdeaVim config layer (#96): options, mappings, which-key.
+    options: VimOptions,
+    mapping_table: MappingTable,
+    which_key_model: crate::whichkey::WhichKeyModel,
+    /// Keys buffered as a possible mapping prefix.
+    mapping_buffer: Vec<Key>,
+    /// Fake-clock time (ms) when the mapping buffer last grew.
+    mapping_since_ms: u64,
+    /// Current fake-clock time (ms); advanced only by `*_at` feeds.
+    now_ms: u64,
+    /// Recursive-mapping expansion depth (also suppresses macro
+    /// recording capture for expanded keys).
+    mapping_depth: usize,
+    /// `InsertEnter` autocmd timeout override, if configured.
+    insert_timeout: Option<bool>,
+    /// `InsertLeave` autocmd timeout override, if configured.
+    normal_timeout: Option<bool>,
+    /// `<C-w>` typed, awaiting the window command char.
+    pending_ctrl_w: bool,
+    /// `z` typed, awaiting the fold-command char (consumed, no-op).
+    pending_z: bool,
+    /// `gs` typed (built-in fallback), awaiting `a`/`d`/`r`.
+    pending_gs: bool,
+    /// Pending commentary `gc` operator.
+    pending_plugin_op: Option<PluginOp>,
+    /// Pending surround sequence.
+    pending_surround: Option<SurroundPending>,
+    /// Soft-wrap width in columns for `gj`/`gk` (0 = no wrap).
+    wrap_width: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -383,6 +478,21 @@ impl VimState {
             confirmations: std::collections::VecDeque::new(),
             take_op_motion_count: None,
             effects: Vec::new(),
+            options: VimOptions::default(),
+            mapping_table: MappingTable::new(),
+            which_key_model: crate::whichkey::WhichKeyModel::default(),
+            mapping_buffer: Vec::new(),
+            mapping_since_ms: 0,
+            now_ms: 0,
+            mapping_depth: 0,
+            insert_timeout: None,
+            normal_timeout: None,
+            pending_ctrl_w: false,
+            pending_z: false,
+            pending_gs: false,
+            pending_plugin_op: None,
+            pending_surround: None,
+            wrap_width: 0,
         }
     }
 
@@ -465,6 +575,103 @@ impl VimState {
         &mut self.search
     }
 
+    /// The IdeaVim-config options currently in force.
+    pub fn options(&self) -> &VimOptions {
+        &self.options
+    }
+
+    /// The mapping table currently in force.
+    pub fn mappings(&self) -> &MappingTable {
+        &self.mapping_table
+    }
+
+    /// Applies a parsed config: options (synced into search options,
+    /// registers and shift width), mappings, Which-Key model and the
+    /// autocmd timeout overrides.
+    pub fn apply_config(&mut self, config: VimConfig) {
+        self.options = config.options;
+        self.mapping_table = config.mappings;
+        self.which_key_model = config.which_key;
+        self.insert_timeout = config.insert_timeout;
+        self.normal_timeout = config.normal_timeout;
+        self.mapping_buffer.clear();
+        self.pending_plugin_op = None;
+        self.pending_surround = None;
+        self.sync_options();
+    }
+
+    /// Loads an ideavimrc text and applies it; returns the loader
+    /// diagnostics (empty for Will's shipped file).
+    pub fn load_ideavimrc(&mut self, text: &str) -> Vec<Diagnostic> {
+        let config = VimConfig::load(text);
+        let diagnostics = config.diagnostics.clone();
+        self.apply_config(config);
+        diagnostics
+    }
+
+    /// Loads Will's shipped default ideavimrc.
+    pub fn load_shipped_ideavimrc(&mut self) -> Vec<Diagnostic> {
+        self.load_ideavimrc(crate::config::SHIPPED_IDEAVIMRC)
+    }
+
+    /// Replaces the options and re-syncs the derived state.
+    pub fn set_options(&mut self, options: VimOptions) {
+        self.options = options;
+        self.sync_options();
+    }
+
+    fn sync_options(&mut self) {
+        let search_options = self.options.search_options();
+        let shiftwidth = self.options.shiftwidth;
+        let unnamedplus = self.options.unnamedplus;
+        self.search.set_options(search_options);
+        self.shiftwidth = shiftwidth.max(1);
+        self.registers.set_unnamedplus(unnamedplus);
+    }
+
+    /// Sets the soft-wrap width (columns) used by `gj`/`gk`; 0 (the
+    /// default) means lines are not wrapped, so display motions fall
+    /// back to real-line motions. The shell sets this from its
+    /// viewport width; `wrap` off also disables it.
+    pub fn set_wrap_width(&mut self, columns: usize) {
+        self.wrap_width = columns;
+    }
+
+    /// The soft-wrap width for `gj`/`gk` (0 = unwrapped).
+    pub fn wrap_width(&self) -> usize {
+        self.wrap_width
+    }
+
+    /// Keys currently buffered as a possible mapping prefix
+    /// (empty when no mapping is pending).
+    pub fn pending_mapping(&self) -> &[Key] {
+        &self.mapping_buffer
+    }
+
+    /// Which-Key hints for the currently buffered mapping prefix,
+    /// when `which-key` is enabled; empty otherwise.
+    pub fn which_key_hints(&self) -> Vec<WhichKeyEntry> {
+        if !self.options.which_key {
+            return Vec::new();
+        }
+        if self.mapping_buffer.is_empty() {
+            self.which_key_model.pending(self.mapping_table.leader())
+        } else {
+            self.which_key_model.pending(&self.mapping_buffer)
+        }
+    }
+
+    /// Whether the status bar should show the mode (`showmode`).
+    pub fn show_mode(&self) -> bool {
+        self.options.showmode
+    }
+
+    /// Whether the status bar should show the pending command
+    /// (`showcmd`): the buffered mapping keys, count and operator.
+    pub fn show_cmd(&self) -> bool {
+        self.options.showcmd
+    }
+
     /// The pending operator, for the shell's status line (`showcmd`).
     pub fn pending_operator(&self) -> Option<Operator> {
         self.pending_operator.as_ref().map(|c| c.op)
@@ -522,9 +729,36 @@ impl VimState {
 
     /// Feeds a notation string (`"dw"`, `"ciwbye<Esc>"`, `"<C-V>jld"`,
     /// `"2/pat<CR>"`, `":%s/a/b/g<CR>"`). Returns effects produced.
+    /// The fake clock does not advance, so mapping timeouts only
+    /// expire via [`Self::feed_at`]/[`Self::poll_at`].
     pub fn feed(&mut self, notation: &str) -> Vec<VimEffect> {
         let keys = parse_keys(notation);
         self.feed_keys(keys)
+    }
+
+    /// Feeds a notation string as of `at_ms` on the fake clock
+    /// (mapping timeouts, e.g. Insert `jj`, honour `timeoutlen`).
+    pub fn feed_at(&mut self, notation: &str, at_ms: u64) -> Vec<VimEffect> {
+        self.now_ms = at_ms;
+        let keys = parse_keys(notation);
+        self.feed_keys(keys)
+    }
+
+    /// Advances the fake clock and expires a pending mapping buffer
+    /// whose timeout has elapsed (firing its exact binding if any,
+    /// otherwise replaying the buffered keys unmapped — so a lone
+    /// Insert `j` lands as text after `timeoutlen`). Returns effects.
+    pub fn poll_at(&mut self, at_ms: u64) -> Vec<VimEffect> {
+        self.now_ms = at_ms;
+        if !self.mapping_buffer.is_empty() && self.mapping_expired() {
+            self.flush_mapping_buffer();
+        }
+        std::mem::take(&mut self.effects)
+    }
+
+    /// Current fake-clock time in milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
     }
 
     /// Feeds parsed keys. Returns effects produced.
@@ -546,6 +780,12 @@ impl VimState {
         std::mem::take(&mut self.effects)
     }
 
+    /// Feeds one key as of `at_ms` on the fake clock.
+    pub fn feed_key_at(&mut self, key: Key, at_ms: u64) -> Vec<VimEffect> {
+        self.now_ms = at_ms;
+        self.feed_key(key)
+    }
+
     fn feed_key_inner(&mut self, key: Key) {
         if self.key_budget == 0 {
             return;
@@ -558,18 +798,228 @@ impl VimState {
         // with nothing pending.
         let recording_terminates = self.recording.is_some()
             && self.macro_depth == 0
+            && self.mapping_depth == 0
             && self.mode == crate::Mode::Normal
             && key == Key::Char('q')
             && self.pending_search.is_none()
             && self.pending_ex.is_none()
             && self.insert_session.is_none();
-        if self.recording.is_some() && self.macro_depth == 0 && !recording_terminates {
+        if self.recording.is_some()
+            && self.macro_depth == 0
+            && self.mapping_depth == 0
+            && !recording_terminates
+        {
             if let Some(reg) = self.recording {
                 let buf = self.macros.entry(reg).or_default();
                 buf.push(key);
             }
         }
+        self.feed_mapped(key);
+    }
+
+    /// Whether mappings must not intercept this key: data-entry
+    /// pendings (search/ex input, register/macro/find/text-object
+    /// target chars, plugin operators, `<C-w>`/`z`/`gs` second chars)
+    /// consume keys literally.
+    fn mapping_bypass(&self) -> bool {
+        self.pending_search.is_some()
+            || self.pending_ex.is_some()
+            || self.pending_macro.is_some()
+            || self.pending_register_name
+            || self.pending_find.is_some()
+            || self.pending_textobj.is_some()
+            || self.pending_replace
+            || self.pending_g
+            || self.pending_plugin_op.is_some()
+            || self.pending_surround.is_some()
+            || self.pending_ctrl_w
+            || self.pending_z
+            || self.pending_gs
+            || self
+                .insert_session
+                .as_ref()
+                .is_some_and(|s| s.block.is_some())
+    }
+
+    fn current_scope(&self) -> u8 {
+        match self.mode {
+            crate::Mode::Insert | crate::Mode::Replace => SCOPE_INSERT,
+            crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => {
+                SCOPE_VISUAL
+            }
+            crate::Mode::Normal => {
+                if self.pending_operator.is_some() {
+                    SCOPE_OPERATOR
+                } else {
+                    SCOPE_NORMAL
+                }
+            }
+        }
+    }
+
+    fn effective_timeout(&self) -> bool {
+        match self.mode {
+            crate::Mode::Insert | crate::Mode::Replace => {
+                self.insert_timeout.unwrap_or(self.options.timeout)
+            }
+            _ => self.normal_timeout.unwrap_or(self.options.timeout),
+        }
+    }
+
+    fn mapping_expired(&self) -> bool {
+        self.effective_timeout()
+            && self.now_ms >= self.mapping_since_ms.saturating_add(self.options.timeoutlen)
+    }
+
+    fn flush_mapping_buffer(&mut self) {
+        let buffered = std::mem::take(&mut self.mapping_buffer);
+        if buffered.is_empty() {
+            return;
+        }
+        let scope = self.current_scope();
+        if let Some(mapping) = self.mapping_table.exact(scope, &buffered).cloned() {
+            self.execute_mapping(mapping);
+        } else {
+            for key in buffered {
+                self.dispatch(key);
+            }
+        }
+    }
+
+    /// Mapping-aware entry point: buffers keys that are a mapping
+    /// prefix, fires exact mappings, and on mismatch replays the
+    /// buffered keys unmapped followed by the current key as a
+    /// built-in continuation (so `dw`, `gg`, Insert `jx` all work
+    /// when `d`/`g`/`j` are also mapping prefixes).
+    fn feed_mapped(&mut self, key: Key) {
+        if self.mapping_table.is_empty() || self.mapping_bypass() {
+            self.dispatch(key);
+            return;
+        }
+        if !self.mapping_buffer.is_empty() && self.mapping_expired() {
+            self.flush_mapping_buffer();
+            if self.mapping_bypass() {
+                self.dispatch(key);
+                return;
+            }
+        }
+        let scope = self.current_scope();
+        let mut candidate = self.mapping_buffer.clone();
+        candidate.push(key);
+        if self.mapping_table.has_longer(scope, &candidate) {
+            self.mapping_buffer = candidate;
+            self.mapping_since_ms = self.now_ms;
+            return;
+        }
+        if let Some(mapping) = self.mapping_table.exact(scope, &candidate).cloned() {
+            self.mapping_buffer.clear();
+            self.execute_mapping(mapping);
+            return;
+        }
+        if self.mapping_buffer.is_empty() {
+            self.dispatch(key);
+            return;
+        }
+        if let Some(mapping) = self
+            .mapping_table
+            .exact(scope, &self.mapping_buffer.clone())
+            .cloned()
+        {
+            self.mapping_buffer.clear();
+            self.execute_mapping(mapping);
+            // The arriving key is fresh input after the exact
+            // mapping fired (it may now be data for a plugin/ex
+            // state the mapping opened; feed_mapped handles that).
+            self.feed_mapped(key);
+            return;
+        }
+        let buffered = std::mem::take(&mut self.mapping_buffer);
+        for buffered_key in buffered {
+            self.dispatch(buffered_key);
+        }
         self.dispatch(key);
+    }
+
+    fn execute_mapping(&mut self, mapping: Mapping) {
+        if self.mapping_depth > 50 {
+            self.effects
+                .push(VimEffect::Message("E223: recursive mapping".into()));
+            return;
+        }
+        self.mapping_depth += 1;
+        let tokens: Vec<RhsToken> = if let Some(expr) = &mapping.expr {
+            let count = self.count.or(self.op_count).unwrap_or(0);
+            let search_forward =
+                self.search.direction() == SearchDirection::Forward;
+            expr.evaluate(count, search_forward).to_vec()
+        } else {
+            mapping.rhs.clone()
+        };
+        for token in tokens {
+            match token {
+                RhsToken::Nop => {}
+                RhsToken::Action(id) => self.emit_action(&id),
+                RhsToken::Plug(name) => self.enter_plug(&name),
+                RhsToken::Key(k) => {
+                    if mapping.recursive {
+                        self.feed_key_inner(k);
+                    } else {
+                        self.dispatch(k);
+                    }
+                }
+            }
+        }
+        self.mapping_depth -= 1;
+    }
+
+    fn emit_action(&mut self, action_id: &str) {
+        match action_to_command(action_id) {
+            Some(info) if info.stub => {
+                self.effects
+                    .push(VimEffect::Message(format!("Not available yet: {}", info.title)));
+            }
+            Some(info) => {
+                self.effects
+                    .push(VimEffect::Command(info.command_id.to_string()));
+            }
+            None => {
+                self.effects.push(VimEffect::Message(format!(
+                    "Unknown IntelliJ action: {action_id}"
+                )));
+            }
+        }
+    }
+
+    fn enter_plug(&mut self, name: &str) {
+        match name {
+            "YSurround" => {
+                let count = self.count.take();
+                self.pending_surround = Some(SurroundPending::Motion { count });
+            }
+            "VSurround" => {
+                if matches!(
+                    self.mode,
+                    crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock
+                ) {
+                    self.pending_surround = Some(SurroundPending::VisualChar);
+                } else {
+                    self.effects.push(VimEffect::Message(
+                        "VSurround requires Visual mode".into(),
+                    ));
+                }
+            }
+            "DSurround" => {
+                self.pending_surround = Some(SurroundPending::DeleteChar);
+            }
+            "CSurround" => {
+                self.pending_surround = Some(SurroundPending::ChangeOld);
+            }
+            other => {
+                self.effects.push(VimEffect::Message(format!(
+                    "Unknown <Plug> mapping: <Plug>{other}"
+                )));
+            }
+        }
     }
 
     fn dispatch(&mut self, key: Key) {
@@ -581,6 +1031,53 @@ impl VimState {
         if self.pending_ex.is_some() {
             self.dispatch_ex_input(key);
             return;
+        }
+        if self.pending_ctrl_w {
+            self.pending_ctrl_w = false;
+            self.handle_ctrl_w(key);
+            return;
+        }
+        if self.pending_z {
+            // `z{char}` (zv opens a fold): the fold model is the
+            // shell's; consume the second char without moving.
+            self.pending_z = false;
+            return;
+        }
+        if self.pending_gs {
+            self.pending_gs = false;
+            self.handle_gs_alias(key);
+            return;
+        }
+        // Doubled commentary: `gcc` (the second c completes it).
+        if self.pending_plugin_op.is_some()
+            && self.mode == crate::Mode::Normal
+            && self.pending_operator.is_none()
+            && self.pending_find.is_none()
+            && self.pending_textobj.is_none()
+            && !self.pending_g
+            && key == Key::Char('c')
+        {
+            let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() else {
+                unreachable!()
+            };
+            let total = multiply_counts(op_count, self.count.take()).unwrap_or(1);
+            let range = linewise_range(&self.text, self.cursor, total);
+            self.execute_commentary(range, "gcc".into(), Some(total));
+            return;
+        }
+        if self.pending_surround.is_some() {
+            // Motion sub-states delegate to the find/text-object/g
+            // machinery, whose completion routes back here.
+            let delegate = matches!(
+                self.pending_surround,
+                Some(SurroundPending::Motion { .. })
+            ) && (self.pending_find.is_some()
+                || self.pending_textobj.is_some()
+                || self.pending_g);
+            if !delegate {
+                self.dispatch_surround(key);
+                return;
+            }
         }
         match self.mode {
             crate::Mode::Insert | crate::Mode::Replace => self.dispatch_insert(key),
@@ -670,7 +1167,7 @@ impl VimState {
                 // No cmdline completion in the core; ignore.
                 self.pending_search = Some(input);
             }
-            Key::Ctrl(_) => {
+            Key::Ctrl(_) | Key::Alt(_) => {
                 self.pending_search = Some(input);
             }
         }
@@ -691,13 +1188,104 @@ impl VimState {
                 buf.push(c);
                 self.pending_ex = Some(buf);
             }
-            Key::Tab | Key::Ctrl(_) => {
+            Key::Tab | Key::Ctrl(_) | Key::Alt(_) => {
                 self.pending_ex = Some(buf);
             }
         }
     }
 
+    /// Config-layer ex commands handled here (`:set`, `:bd`,
+    /// `:history`, `:registers`, `:jumps`, `:marks`, `:nmap`).
+    /// Returns true when the command was fully handled.
+    fn run_ex_config_command(&mut self, input: &str) -> bool {
+        let trimmed = input.trim();
+        if trimmed.is_empty() || trimmed.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '%' | '$' | '.')) {
+            return false;
+        }
+        let first_ws = input.find(char::is_whitespace);
+        let (name_part, after) = match first_ws {
+            Some(i) => (&input[..i], &input[i..]),
+            None => (input.trim_end(), ""),
+        };
+        let (name, _) = match name_part.strip_suffix('!') {
+            Some(n) => (n, true),
+            None => (name_part, false),
+        };
+        let args = after.trim();
+        match name {
+            "set" => {
+                if args.is_empty() {
+                    return false;
+                }
+                for token in args.split_whitespace() {
+                    let toggling = token.ends_with('!');
+                    if let Err(e) = self.options.apply_token(token) {
+                        self.effects.push(VimEffect::Message(e));
+                        return true;
+                    }
+                    if toggling {
+                        let base = token.strip_suffix('!').unwrap_or(token);
+                        let canon = crate::options::canonical(base);
+                        let id = match canon {
+                            "number" => Some("editor.toggleLineNumbers"),
+                            "relativenumber" => Some("editor.toggleRelativeLineNumbers"),
+                            "wrap" => Some("editor.toggleWrap"),
+                            _ => None,
+                        };
+                        if let Some(id) = id {
+                            self.effects.push(VimEffect::Command(id.to_string()));
+                        }
+                    }
+                }
+                self.sync_options();
+                true
+            }
+            "bd" | "bdelete" => {
+                self.effects
+                    .push(VimEffect::Command("buffer.close".to_string()));
+                true
+            }
+            "history" => {
+                let id = if args.starts_with('/') {
+                    "vim.searchHistory"
+                } else {
+                    "vim.commandHistory"
+                };
+                self.effects.push(VimEffect::Command(id.to_string()));
+                true
+            }
+            "registers" => {
+                self.effects
+                    .push(VimEffect::Command("vim.showRegisters".into()));
+                true
+            }
+            "jumps" => {
+                self.effects.push(VimEffect::Command("vim.showJumps".into()));
+                true
+            }
+            "marks" => {
+                self.effects.push(VimEffect::Command("vim.showMarks".into()));
+                true
+            }
+            "nmap" => {
+                // `:nmap <Space><CR>` arrives as "nmap " (a trailing
+                // space): that lists leader mappings.
+                let id = if !after.is_empty() {
+                    "vim.listLeaderMappings"
+                } else {
+                    "vim.listMappings"
+                };
+                self.effects.push(VimEffect::Command(id.to_string()));
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn run_ex(&mut self, input: &str) {
+        if self.run_ex_config_command(input) {
+            return;
+        }
         let cmd = match parse_ex(input) {
             Ok(c) => c,
             Err(e) => {
@@ -740,7 +1328,11 @@ impl VimState {
         }
         for fx in &out.effects {
             match fx {
-                ExEffect::ClearHighlight => {}
+                ExEffect::ClearHighlight => {
+                    self.effects.push(VimEffect::Command(
+                        "vim.clearSearchHighlight".into(),
+                    ));
+                }
                 other => self.effects.push(VimEffect::from(other)),
             }
         }
@@ -752,6 +1344,583 @@ impl VimState {
         }
         if let Some(msg) = out.message {
             self.effects.push(VimEffect::Message(msg));
+        }
+    }
+
+    // -- config-layer commands (window keys, gs aliases) -----------------
+
+    fn handle_ctrl_w(&mut self, key: Key) {
+        let Key::Char(c) = key else { return };
+        let id = match c {
+            'h' => "window.focusLeft",
+            'j' => "window.focusDown",
+            'k' => "window.focusUp",
+            'l' => "window.focusRight",
+            'c' => "window.close",
+            's' => "window.splitBelow",
+            'v' => "window.splitRight",
+            'w' => "window.cycleFocus",
+            _ => return,
+        };
+        self.cancel_pending();
+        self.effects.push(VimEffect::Command(id.to_string()));
+    }
+
+    fn handle_gs_alias(&mut self, key: Key) {
+        let Key::Char(c) = key else { return };
+        match c {
+            'a' => {
+                if matches!(
+                    self.mode,
+                    crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock
+                ) {
+                    self.enter_plug("VSurround");
+                } else {
+                    self.enter_plug("YSurround");
+                }
+            }
+            'd' => self.enter_plug("DSurround"),
+            'r' => self.enter_plug("CSurround"),
+            _ => {}
+        }
+    }
+
+    fn gate_text_object(&self, spec: TextObjectSpec) -> Option<TextObjectSpec> {
+        use crate::operator::TextObjectKind;
+        match spec.kind {
+            TextObjectKind::Argument if !self.options.argtextobj => None,
+            TextObjectKind::AnyQuote if !self.options.mini_ai => None,
+            TextObjectKind::AnyBracket if !self.options.mini_ai => Some(TextObjectSpec {
+                kind: TextObjectKind::Bracket('('),
+                outer: spec.outer,
+            }),
+            _ => Some(spec),
+        }
+    }
+
+    fn execute_commentary(&mut self, range: OpRange, dot_body: String, dot_count: Option<usize>) {
+        let chars = to_chars(&self.text);
+        let (first, last) = range.lines(&chars);
+        let syntax =
+            plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
+        let new_text = plugins::toggle_comment_lines(&self.text, first, last, syntax);
+        if new_text != self.text {
+            self.push_undo();
+            self.text = new_text;
+            self.modified = true;
+            self.last_change = Some(DotChange {
+                prefix: String::new(),
+                count: dot_count,
+                body: dot_body,
+                insert: String::new(),
+                enter_insert: false,
+            });
+        }
+        self.count = None;
+        self.clamp_cursor();
+        self.sync_goal();
+    }
+
+    fn do_visual_commentary(&mut self) {
+        let Some(v) = self.visual else { return };
+        let sel = v.selection(&self.text, self.cursor);
+        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        let chars = to_chars(&self.text);
+        let first = line_of(&chars, sel.ranges[0].start);
+        let last_pos = sel.ranges[sel.ranges.len() - 1].end.saturating_sub(1);
+        let last = line_of(&chars, last_pos);
+        let syntax =
+            plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
+        let new_text = plugins::toggle_comment_lines(&self.text, first, last, syntax);
+        if new_text != self.text {
+            self.push_undo();
+            self.text = new_text;
+            self.modified = true;
+        }
+        self.visual = None;
+        self.mode = crate::Mode::Normal;
+        self.count = None;
+        self.clamp_cursor();
+        self.sync_goal();
+    }
+
+    // -- surround ---------------------------------------------------------
+
+    fn dispatch_surround(&mut self, key: Key) {
+        let pending = self.pending_surround.clone().unwrap();
+        match pending {
+            SurroundPending::Motion { count } => match key {
+                Key::Esc | Key::Ctrl('c') => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+                Key::Char('s')
+                    if self.pending_find.is_none()
+                        && self.pending_textobj.is_none()
+                        && !self.pending_g =>
+                {
+                    // `yss`: wrap whole line(s).
+                    let total = multiply_counts(count, self.count.take()).unwrap_or(1);
+                    let range = linewise_range(&self.text, self.cursor, total);
+                    let dot = format!("yss");
+                    self.pending_surround = Some(SurroundPending::Char(SurroundJob::WrapRange {
+                        start: range.start,
+                        end: range.end,
+                        dot: Some(dot),
+                    }));
+                }
+                Key::Char(c @ ('i' | 'a')) => {
+                    self.pending_textobj = Some((c == 'a', None, self.count.take()));
+                }
+                Key::Char('g') if !self.pending_g => {
+                    self.pending_g = true;
+                }
+                Key::Char(c @ ('f' | 'F' | 't' | 'T')) => {
+                    let kind = match c {
+                        'f' => FindOf::ToNext,
+                        'F' => FindOf::ToPrev,
+                        't' => FindOf::TillNext,
+                        _ => FindOf::TillPrev,
+                    };
+                    self.pending_find = Some(PendingFind {
+                        kind,
+                        op: None,
+                        motion_count: self.count.take(),
+                    });
+                }
+                Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
+                    self.push_count_digit(c);
+                }
+                Key::Char(c) => {
+                    let total = multiply_counts(count, self.count.take());
+                    let digits = total.map(|n| n.to_string()).unwrap_or_default();
+                    match parse_motion(&format!("{digits}{c}")) {
+                        Some(parsed) => {
+                            self.pending_surround = None;
+                            self.complete_motion(parsed);
+                        }
+                        None => {
+                            self.pending_surround = None;
+                            self.cancel_pending_counts();
+                        }
+                    }
+                }
+                _ => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+            },
+            SurroundPending::Char(job) => match key {
+                Key::Esc | Key::Ctrl('c') => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+                Key::Char('t') => {
+                    self.pending_surround =
+                        Some(SurroundPending::Tag { job, buf: String::new() });
+                }
+                Key::Char(c) => self.finish_surround_char(job, c),
+                _ => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+            },
+            SurroundPending::Tag { job, mut buf } => match key {
+                Key::Esc | Key::Ctrl('c') => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+                Key::Char('>') | Key::Enter => {
+                    self.pending_surround = None;
+                    self.finish_surround_tag(job, &buf);
+                }
+                Key::Backspace => {
+                    buf.pop();
+                    self.pending_surround = Some(SurroundPending::Tag { job, buf });
+                }
+                Key::Char(c) => {
+                    buf.push(c);
+                    self.pending_surround = Some(SurroundPending::Tag { job, buf });
+                }
+                _ => {}
+            },
+            SurroundPending::VisualChar => match key {
+                Key::Esc | Key::Ctrl('c') => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+                Key::Char('t') => {
+                    self.pending_surround = Some(SurroundPending::VisualTag {
+                        buf: String::new(),
+                    });
+                }
+                Key::Char(c) => {
+                    self.pending_surround = None;
+                    self.wrap_visual_selection(&SurroundTarget::Single(c));
+                }
+                _ => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+            },
+            SurroundPending::VisualTag { mut buf } => match key {
+                Key::Esc | Key::Ctrl('c') => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+                Key::Char('>') | Key::Enter => {
+                    self.pending_surround = None;
+                    if plugins::valid_tag_name(&buf) {
+                        self.wrap_visual_selection(&SurroundTarget::Tag(buf));
+                    } else {
+                        self.effects.push(VimEffect::Message(format!(
+                            "Invalid tag name: {buf}"
+                        )));
+                    }
+                }
+                Key::Backspace => {
+                    buf.pop();
+                    self.pending_surround = Some(SurroundPending::VisualTag { buf });
+                }
+                Key::Char(c) => {
+                    buf.push(c);
+                    self.pending_surround = Some(SurroundPending::VisualTag { buf });
+                }
+                _ => {}
+            },
+            SurroundPending::DeleteChar => match key {
+                Key::Esc | Key::Ctrl('c') => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+                Key::Char(c) => {
+                    self.pending_surround = None;
+                    self.execute_surround_delete(c);
+                }
+                _ => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+            },
+            SurroundPending::ChangeOld => match key {
+                Key::Esc | Key::Ctrl('c') => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+                Key::Char(c) => {
+                    self.pending_surround = Some(SurroundPending::Char(
+                        SurroundJob::ChangeNew { old: c },
+                    ));
+                }
+                _ => {
+                    self.pending_surround = None;
+                    self.cancel_pending_counts();
+                }
+            },
+        }
+    }
+
+    fn surround_target_for_char(c: char) -> SurroundTarget {
+        if c == 't' {
+            SurroundTarget::Tag(String::new())
+        } else {
+            SurroundTarget::Single(c)
+        }
+    }
+
+    fn finish_surround_char(&mut self, job: SurroundJob, c: char) {
+        self.pending_surround = None;
+        match job {
+            SurroundJob::WrapRange { start, end, dot } => {
+                let dot_body = dot.map(|base| format!("{base}{c}"));
+                match plugins::wrap_range(
+                    &self.text,
+                    start,
+                    end,
+                    &SurroundTarget::Single(c),
+                ) {
+                    Some(new_text) => {
+                        self.apply_surround_text(new_text, dot_body);
+                        self.cursor = start;
+                        self.clamp_cursor();
+                        self.sync_goal();
+                    }
+                    None => {
+                        self.effects.push(VimEffect::Message(format!(
+                            "Invalid surround target: {c}"
+                        )));
+                    }
+                }
+            }
+            SurroundJob::ChangeNew { old } => {
+                let dot_body = format!("cs{old}{c}");
+                self.execute_surround_change(old, &SurroundTarget::Single(c), Some(dot_body));
+            }
+        }
+    }
+
+    fn finish_surround_tag(&mut self, job: SurroundJob, name: &str) {
+        if !plugins::valid_tag_name(name) {
+            self.effects
+                .push(VimEffect::Message(format!("Invalid tag name: {name}")));
+            return;
+        }
+        let target = SurroundTarget::Tag(name.to_string());
+        match job {
+            SurroundJob::WrapRange { start, end, dot } => {
+                let dot_body = dot.map(|base| format!("{base}t{name}>"));
+                match plugins::wrap_range(&self.text, start, end, &target) {
+                    Some(new_text) => {
+                        self.apply_surround_text(new_text, dot_body);
+                        self.cursor = start;
+                        self.clamp_cursor();
+                        self.sync_goal();
+                    }
+                    None => {
+                        self.effects.push(VimEffect::Message("Invalid tag".into()));
+                    }
+                }
+            }
+            SurroundJob::ChangeNew { old } => {
+                let dot_body = format!("cs{old}t{name}>");
+                self.execute_surround_change(old, &target, Some(dot_body));
+            }
+        }
+    }
+
+    fn execute_surround_delete(&mut self, c: char) {
+        let target = Self::surround_target_for_char(c);
+        let Some(pair) = plugins::find_surrounding(&self.text, self.cursor, &target) else {
+            self.effects
+                .push(VimEffect::Message(format!("No surrounding {c}")));
+            return;
+        };
+        let dot_body = format!("ds{c}");
+        match plugins::delete_surrounding(&self.text, self.cursor, &target) {
+            Some(new_text) => {
+                self.apply_surround_text(new_text, Some(dot_body));
+                self.cursor = pair.inner_start;
+                self.clamp_cursor();
+                self.sync_goal();
+            }
+            None => {
+                self.effects
+                    .push(VimEffect::Message(format!("No surrounding {c}")));
+            }
+        }
+    }
+
+    fn execute_surround_change(
+        &mut self,
+        old: char,
+        new_target: &SurroundTarget,
+        dot_body: Option<String>,
+    ) {
+        let old_target = Self::surround_target_for_char(old);
+        let Some(pair) = plugins::find_surrounding(&self.text, self.cursor, &old_target) else {
+            self.effects
+                .push(VimEffect::Message(format!("No surrounding {old}")));
+            return;
+        };
+        match plugins::change_surrounding(&self.text, self.cursor, &old_target, new_target) {
+            Some(new_text) => {
+                self.apply_surround_text(new_text, dot_body);
+                self.cursor = pair.inner_start;
+                self.clamp_cursor();
+                self.sync_goal();
+            }
+            None => {
+                self.effects
+                    .push(VimEffect::Message(format!("No surrounding {old}")));
+            }
+        }
+    }
+
+    fn wrap_visual_selection(&mut self, target: &SurroundTarget) {
+        let Some(v) = self.visual else { return };
+        let sel = v.selection(&self.text, self.cursor);
+        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        let start = sel.ranges[0].start;
+        let mut new_text = self.text.clone();
+        let mut ok = true;
+        if sel.is_block() {
+            for seg in sel.ranges.iter().rev() {
+                match plugins::wrap_range(&new_text, seg.start, seg.end, target) {
+                    Some(t) => new_text = t,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        } else {
+            match plugins::wrap_range(&new_text, sel.ranges[0].start.clone(), sel.ranges[0].end, target) {
+                Some(t) => new_text = t,
+                None => ok = false,
+            }
+        }
+        if !ok {
+            self.effects
+                .push(VimEffect::Message("Invalid surround target".into()));
+            return;
+        }
+        self.apply_surround_text(new_text, None);
+        self.cursor = start;
+        self.visual = None;
+        self.mode = crate::Mode::Normal;
+        self.clamp_cursor();
+        self.sync_goal();
+    }
+
+    fn apply_surround_text(&mut self, new_text: String, dot_body: Option<String>) {
+        if new_text != self.text {
+            self.push_undo();
+            self.text = new_text;
+            self.modified = true;
+            if let Some(body) = dot_body {
+                self.last_change = Some(DotChange {
+                    prefix: String::new(),
+                    count: None,
+                    body,
+                    insert: String::new(),
+                    enter_insert: false,
+                });
+            }
+        }
+        self.count = None;
+    }
+
+    // -- display-line motions (gj/gk) -------------------------------------
+
+    fn do_display_motion(&mut self, down: bool) {
+        let count = self.count.take().unwrap_or(1);
+        if !self.options.wrap || self.wrap_width == 0 {
+            let spec = MotionSpec {
+                motion: if down { Motion::Down } else { Motion::Up },
+                count: NonZeroUsize::new(count),
+            };
+            self.complete_motion(spec);
+            return;
+        }
+        let target = self.display_motion_offset(down, count);
+        if let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() {
+            let range = self.range_between_display(target);
+            let body = format!("gc{}", if down { "gj" } else { "gk" });
+            self.execute_commentary(range, body, op_count);
+            return;
+        }
+        if matches!(
+            self.pending_surround,
+            Some(SurroundPending::Motion { .. })
+        ) {
+            self.pending_surround = None;
+            let range = self.range_between_display(target);
+            self.pending_surround = Some(SurroundPending::Char(SurroundJob::WrapRange {
+                start: range.start,
+                end: range.end,
+                dot: None,
+            }));
+            return;
+        }
+        if let Some(op_ctx) = self.pending_operator.take() {
+            let range = self.range_between_display(target);
+            let body = format!(
+                "{}{}",
+                op_ctx.op.keys(),
+                if down { "gj" } else { "gk" }
+            );
+            self.execute_operator(
+                op_ctx.op,
+                range,
+                op_ctx.register,
+                DotParts {
+                    prefix: op_ctx.prefix_keys.clone(),
+                    count: op_ctx.op_count,
+                    body_after: body,
+                },
+            );
+            return;
+        }
+        self.cursor = target;
+        if let Some(v) = &mut self.visual {
+            if v.kind == VisualKind::Block {
+                v.to_eol = false;
+            }
+        }
+        self.clamp_cursor();
+        self.sync_goal();
+    }
+
+    fn display_segments(&self, chars: &[char]) -> Vec<(usize, usize)> {
+        let width = self.wrap_width.max(1);
+        let mut segs = Vec::new();
+        for &(ls, le) in &line_ranges(chars) {
+            if le - ls <= width {
+                segs.push((ls, le));
+            } else {
+                let mut s = ls;
+                while s < le {
+                    let e = (s + width).min(le);
+                    segs.push((s, e));
+                    s = e;
+                }
+            }
+        }
+        if segs.is_empty() {
+            segs.push((0, 0));
+        }
+        segs
+    }
+
+    fn display_motion_offset(&self, down: bool, count: usize) -> usize {
+        let chars = to_chars(&self.text);
+        let cursor = self.cursor.min(chars.len());
+        let segs = self.display_segments(&chars);
+        let idx = segs
+            .iter()
+            .position(|&(s, e)| cursor >= s && cursor < e)
+            .or_else(|| {
+                segs.iter()
+                    .rposition(|&(s, e)| cursor >= s && cursor <= e)
+            })
+            .unwrap_or(segs.len() - 1);
+        let (seg_start, _) = segs[idx];
+        let col = cursor - seg_start;
+        let target_idx = if down {
+            (idx + count).min(segs.len() - 1)
+        } else {
+            idx.saturating_sub(count)
+        };
+        let (ts, te) = segs[target_idx];
+        if te > ts {
+            (ts + col).min(te - 1)
+        } else {
+            ts
+        }
+    }
+
+    fn range_between_display(&self, target: usize) -> OpRange {
+        let chars = to_chars(&self.text);
+        let cursor = clamp_normal_cursor(chars.len(), self.cursor);
+        let target = clamp_normal_cursor(chars.len(), target);
+        if line_of(&chars, cursor) == line_of(&chars, target) {
+            let (lo, hi) = (cursor.min(target), cursor.max(target));
+            OpRange {
+                start: lo,
+                end: hi + 1,
+                kind: RangeKind::Charwise,
+            }
+        } else {
+            let (first, last) = (
+                line_of(&chars, cursor).min(line_of(&chars, target)),
+                line_of(&chars, cursor).max(line_of(&chars, target)),
+            );
+            let ranges = line_ranges(&chars);
+            OpRange {
+                start: ranges[first].0,
+                end: ranges[last].1,
+                kind: RangeKind::Linewise,
+            }
         }
     }
 
@@ -785,7 +1954,7 @@ impl VimState {
             }
             Key::Char(c) => self.insert_char(c, key),
             Key::Tab => self.insert_char('\t', key),
-            Key::Ctrl(_) => {
+            Key::Ctrl(_) | Key::Alt(_) => {
                 // Shell keys (completion etc.) are not core-inserted.
             }
         }
@@ -1030,6 +2199,15 @@ impl VimState {
             Key::Ctrl('f') => return self.do_page_full(true),
             Key::Ctrl('b') => return self.do_page_full(false),
             Key::Ctrl('v') => return self.enter_visual(VisualKind::Block),
+            Key::Ctrl('w') => {
+                self.pending_ctrl_w = true;
+                return;
+            }
+            Key::Ctrl('^') => {
+                self.effects
+                    .push(VimEffect::Command("buffer.alternate".into()));
+                return;
+            }
             _ => {}
         }
         // Operator-pending mode.
@@ -1160,6 +2338,9 @@ impl VimState {
             'N' => self.do_search_repeat(true),
             '*' => self.do_word_search(true, SearchDirection::Forward),
             '#' => self.do_word_search(true, SearchDirection::Backward),
+            'z' => {
+                self.pending_z = true;
+            }
             _ => {
                 if let Some(spec) = parse_motion(&format!("{}{c}", self.count_prefix())) {
                     let motion_count = self.count.take();
@@ -1187,6 +2368,47 @@ impl VimState {
             };
             self.begin_operator(op);
             return;
+        }
+        match c {
+            't' => {
+                self.pending_operator = None;
+                self.count = None;
+                self.effects
+                    .push(VimEffect::Command("buffer.nextTab".into()));
+                return;
+            }
+            'T' => {
+                self.pending_operator = None;
+                self.count = None;
+                self.effects
+                    .push(VimEffect::Command("buffer.previousTab".into()));
+                return;
+            }
+            'j' => {
+                self.do_display_motion(true);
+                return;
+            }
+            'k' => {
+                self.do_display_motion(false);
+                return;
+            }
+            'c' if self.pending_surround.is_none()
+                && self.pending_operator.is_none()
+                && self.options.commentary =>
+            {
+                self.pending_plugin_op = Some(PluginOp::Comment {
+                    op_count: self.count.take(),
+                });
+                return;
+            }
+            's' if self.options.surround
+                && self.pending_surround.is_none()
+                && self.pending_operator.is_none() =>
+            {
+                self.pending_gs = true;
+                return;
+            }
+            _ => {}
         }
         match c {
             'g' => {
@@ -1253,6 +2475,31 @@ impl VimState {
             Key::Char('i') | Key::Char('a') => {
                 let op = self.pending_operator.take();
                 self.pending_textobj = Some((key == Key::Char('a'), op, self.count.take()));
+            }
+            // Built-in surround fallback when no `cs`/`ds`/`ys`
+            // mapping shadowed the operator (plugin enabled only).
+            Key::Char('s')
+                if self.options.surround
+                    && matches!(
+                        self.pending_operator.as_ref().map(|c| c.op),
+                        Some(Operator::Yank | Operator::Delete | Operator::Change)
+                    ) =>
+            {
+                let op_ctx = self.pending_operator.take().unwrap();
+                let total = multiply_counts(op_ctx.op_count, self.count.take());
+                self.count = total;
+                let plug = match op_ctx.op {
+                    Operator::Yank => "YSurround",
+                    Operator::Delete => "DSurround",
+                    _ => "CSurround",
+                };
+                self.enter_plug(plug);
+            }
+            // Operator + search repeat (`dn`/`dN`, the onoremap
+            // LazyVim form): operate to the next match.
+            Key::Char(c @ ('n' | 'N')) if !self.search.pattern().is_empty() => {
+                let reverse = c == 'N';
+                self.do_operator_search(reverse);
             }
             Key::Char(c) => {
                 // Doubled operator?
@@ -1364,6 +2611,24 @@ impl VimState {
                         self.count = None;
                         self.do_gv();
                     }
+                    't' => {
+                        self.count = None;
+                        self.effects
+                            .push(VimEffect::Command("buffer.nextTab".into()));
+                    }
+                    'T' => {
+                        self.count = None;
+                        self.effects
+                            .push(VimEffect::Command("buffer.previousTab".into()));
+                    }
+                    'j' => self.do_display_motion(true),
+                    'k' => self.do_display_motion(false),
+                    'c' if self.options.commentary => {
+                        self.do_visual_commentary();
+                    }
+                    's' if self.options.surround => {
+                        self.pending_gs = true;
+                    }
                     _ => self.cancel_visual_pending(),
                 }
             }
@@ -1375,6 +2640,13 @@ impl VimState {
                 self.exit_visual();
                 self.pending_register_name = false;
                 self.cancel_pending_counts();
+            }
+            Key::Ctrl('w') => {
+                self.pending_ctrl_w = true;
+            }
+            Key::Ctrl('^') => {
+                self.effects
+                    .push(VimEffect::Command("buffer.alternate".into()));
             }
             Key::Ctrl('v') => {
                 if let Some(v) = &mut self.visual {
@@ -1462,6 +2734,12 @@ impl VimState {
             'i' | 'a' => {
                 self.pending_textobj = Some((c == 'a', None, self.count.take()));
             }
+            'S' if self.options.surround => {
+                self.pending_surround = Some(SurroundPending::VisualChar);
+            }
+            'z' => {
+                self.pending_z = true;
+            }
             'I' | 'A' => {
                 self.do_visual_block_insert(c == 'A');
             }
@@ -1496,6 +2774,45 @@ impl VimState {
     // -- completion helpers ------------------------------------------------
 
     fn complete_motion(&mut self, raw_spec: MotionSpec) {
+        // Commentary `gc{motion}`.
+        if let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() {
+            let motion_count_digits = raw_spec
+                .count
+                .map(|n| n.get().to_string())
+                .unwrap_or_default();
+            let body = format!("gc{}{}", motion_count_digits, motion_body_keys(raw_spec.motion));
+            let spec = effective_spec(raw_spec, op_count);
+            match range_for_motion(&self.text, self.cursor, spec, &mut self.motion_ctx) {
+                Some(range) => self.execute_commentary(range, body, op_count),
+                None => self.cancel_pending_counts(),
+            }
+            return;
+        }
+        // Surround `ys{motion}`: range known, delimiter still to come.
+        if matches!(
+            self.pending_surround,
+            Some(SurroundPending::Motion { .. })
+        ) {
+            // Recover the count typed before `ys`.
+            let count = match self.pending_surround.take() {
+                Some(SurroundPending::Motion { count }) => count,
+                _ => None,
+            };
+            let spec = effective_spec(raw_spec, count);
+            match range_for_motion(&self.text, self.cursor, spec, &mut self.motion_ctx) {
+                Some(range) => {
+                    self.pending_surround = Some(SurroundPending::Char(
+                        SurroundJob::WrapRange {
+                            start: range.start,
+                            end: range.end,
+                            dot: None,
+                        },
+                    ));
+                }
+                None => self.cancel_pending_counts(),
+            }
+            return;
+        }
         // Operator-pending?
         if let Some(op_ctx) = self.pending_operator.take() {
             // Vim quirk: `cw`/`cW` behave like `ce`/`cE` (change to the
@@ -1571,6 +2888,44 @@ impl VimState {
     }
 
     fn complete_text_object(&mut self, spec: TextObjectSpec) {
+        let Some(spec) = self.gate_text_object(spec) else {
+            self.cancel_pending_counts();
+            return;
+        };
+        // Commentary `gc{textobj}`.
+        if let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() {
+            let count = multiply_counts(op_count, self.take_op_motion_count).unwrap_or(1);
+            let body = format!("gc{}", text_object_keys(spec));
+            match range_for_text_object(&self.text, self.cursor, spec, count) {
+                Some(range) => self.execute_commentary(range, body, op_count),
+                None => self.cancel_pending_counts(),
+            }
+            return;
+        }
+        // Surround `ys{textobj}`.
+        if matches!(
+            self.pending_surround,
+            Some(SurroundPending::Motion { .. })
+        ) {
+            let count = match self.pending_surround.take() {
+                Some(SurroundPending::Motion { count }) => count,
+                _ => None,
+            };
+            let total = multiply_counts(count, self.take_op_motion_count).unwrap_or(1);
+            match range_for_text_object(&self.text, self.cursor, spec, total) {
+                Some(range) => {
+                    self.pending_surround = Some(SurroundPending::Char(
+                        SurroundJob::WrapRange {
+                            start: range.start,
+                            end: range.end,
+                            dot: None,
+                        },
+                    ));
+                }
+                None => self.cancel_pending_counts(),
+            }
+            return;
+        }
         if let Some(op_ctx) = self.pending_operator.take() {
             let count = multiply_counts(op_ctx.op_count, self.take_op_motion_count).unwrap_or(1);
             let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
@@ -1596,6 +2951,9 @@ impl VimState {
     }
 
     fn select_text_object(&mut self, spec: TextObjectSpec) {
+        let Some(spec) = self.gate_text_object(spec) else {
+            return;
+        };
         let count = self.take_op_motion_count.unwrap_or(1);
         let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
             return;
@@ -2060,6 +3418,53 @@ impl VimState {
         }
     }
 
+    fn do_operator_search(&mut self, reverse: bool) {
+        let Some(op_ctx) = self.pending_operator.take() else {
+            return;
+        };
+        let count = multiply_counts(op_ctx.op_count, self.count.take()).unwrap_or(1);
+        let dir = if reverse {
+            self.search.direction().opposite()
+        } else {
+            self.search.direction()
+        };
+        let Some((start, _)) = self.search.next_dir(&self.text, self.cursor, dir, count) else {
+            self.cancel_pending_counts();
+            self.effects.push(VimEffect::Message(format!(
+                "E486: Pattern not found: {}",
+                self.search.pattern()
+            )));
+            return;
+        };
+        let range = match dir {
+            SearchDirection::Forward => OpRange {
+                start: self.cursor,
+                end: start + 1,
+                kind: RangeKind::Charwise,
+            },
+            SearchDirection::Backward => OpRange {
+                start,
+                end: self.cursor,
+                kind: RangeKind::Charwise,
+            },
+        };
+        let body = format!(
+            "{}{}",
+            op_ctx.op.keys(),
+            if reverse { "N" } else { "n" }
+        );
+        self.execute_operator(
+            op_ctx.op,
+            range,
+            op_ctx.register,
+            DotParts {
+                prefix: op_ctx.prefix_keys.clone(),
+                count: op_ctx.op_count,
+                body_after: body,
+            },
+        );
+    }
+
     fn do_word_search(&mut self, anchored: bool, dir: SearchDirection) {
         let count = self.count.take().unwrap_or(1);
         let Some((_, _, word)) = word_at(&self.text, self.cursor) else {
@@ -2456,12 +3861,17 @@ impl VimState {
         self.pending_textobj = None;
         self.pending_replace = false;
         self.register_prefix = None;
+        self.pending_plugin_op = None;
+        self.pending_surround = None;
+        self.pending_gs = false;
+        self.pending_ctrl_w = false;
     }
 
     fn cancel_visual_pending(&mut self) {
         self.pending_find = None;
         self.pending_textobj = None;
         self.pending_g = false;
+        self.pending_gs = false;
         self.count = None;
     }
 
@@ -2657,6 +4067,9 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::Sentence => 's',
         crate::operator::TextObjectKind::Quote(q) => q,
         crate::operator::TextObjectKind::Bracket(o) => o,
+        crate::operator::TextObjectKind::AnyQuote => 'q',
+        crate::operator::TextObjectKind::AnyBracket => 'b',
+        crate::operator::TextObjectKind::Argument => 'a',
     };
     format!("{inner}{c}")
 }
