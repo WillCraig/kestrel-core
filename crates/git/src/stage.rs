@@ -379,7 +379,8 @@ impl Repository {
         let worktree_text = worktree_text(&abs, &rel)?;
         let new_text = discard_hunk_text(&index_text, &worktree_text, hunks)?;
         match abs.symlink_metadata() {
-            Ok(_) => write_atomic(&abs, &new_text).map_err(|e| io_err("writing worktree file", e)),
+            Ok(_) => write_atomic(&abs, new_text.as_bytes())
+                .map_err(|e| io_err("writing worktree file", e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if new_text.is_empty() {
                     return Ok(());
@@ -388,7 +389,8 @@ impl Repository {
                     fs::create_dir_all(parent)
                         .map_err(|e| io_err("creating parent directories", e))?;
                 }
-                write_atomic(&abs, &new_text).map_err(|e| io_err("writing worktree file", e))
+                write_atomic(&abs, new_text.as_bytes())
+                    .map_err(|e| io_err("writing worktree file", e))
             }
             Err(e) => Err(io_err("stat worktree file", e)),
         }
