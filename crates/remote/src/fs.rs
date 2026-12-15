@@ -1304,6 +1304,12 @@ struct WalkedPath {
     /// analogue of `LocalFs` #587/#608). A path that merely ends
     /// at the link leaves this false.
     through_dangling_symlink: bool,
+    /// A further component was consumed through a symlink to a
+    /// *non-directory* (issue #704): the OS refuses the traversal
+    /// (ENOTDIR), and popping the link name lexically would serve
+    /// the wrong sibling. A path that merely ends at the link
+    /// leaves this false.
+    through_file_symlink: bool,
 }
 
 impl WalkedPath {
@@ -1323,15 +1329,15 @@ impl WalkedPath {
 /// Walks `raw`'s components from `start` (a root, or `/` for
 /// absolute paths), tracking lexical and real paths in parallel.
 /// A symlinked *directory* prefix canonicalises the real path (and
-/// arms divergence for a following `..`); a symlinked file prefix
-/// does not — the OS would refuse to traverse through it at all,
-/// and the lexical candidate keeps the pre-existing behaviour for
-/// that corner. A *dangling* symlink prefix (canonicalise fails
-/// precisely because its target is missing) arms
-/// `through_dangling_symlink` for any further component instead:
-/// keeping the lexical path would let a following `..` pop the
-/// link name and serve/write the lexical sibling (issue #670,
-/// mirroring `LocalFs` #608).
+/// arms divergence for a following `..`); a symlinked
+/// *non-directory* prefix arms `through_file_symlink` for any
+/// further component instead (issue #704): the OS refuses to
+/// traverse through it at all (ENOTDIR), and keeping the lexical
+/// path would let a following `..` pop the link name and
+/// serve/write the lexical sibling. A *dangling* symlink prefix
+/// (canonicalise fails precisely because its target is missing)
+/// arms `through_dangling_symlink` for any further component
+/// instead (issue #670, mirroring `LocalFs` #608).
 fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
     use std::path::Component;
     let mut walked = WalkedPath {
@@ -1339,12 +1345,18 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
         real: start.canonicalize().unwrap_or_else(|_| start.to_path_buf()),
         diverged: false,
         through_dangling_symlink: false,
+        through_file_symlink: false,
     };
     let mut last_was_dir_symlink = false;
     let mut through_dangling_symlink = false;
+    let mut through_file_symlink = false;
     for component in raw.components() {
         if through_dangling_symlink {
             walked.through_dangling_symlink = true;
+            break;
+        }
+        if through_file_symlink {
+            walked.through_file_symlink = true;
             break;
         }
         match component {
@@ -1370,6 +1382,8 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
                                 if canonical.is_dir() {
                                     walked.real = canonical;
                                     last_was_dir_symlink = true;
+                                } else {
+                                    through_file_symlink = true;
                                 }
                             }
                             Err(_) => through_dangling_symlink = true,
@@ -1396,8 +1410,9 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
 /// lexical spelling would open a different file than the OS
 /// resolves the client's path to. A component past a *dangling*
 /// symlink refuses with [`ErrorCode::NotFound`] instead (issue
-/// #670, mirroring `LocalFs` #608); a path ending at the link
-/// still resolves.
+/// #670, mirroring `LocalFs` #608), as does a component past a
+/// symlink to a non-directory (issue #704, the OS's ENOTDIR); a
+/// path ending at the link still resolves.
 fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> {
     if raw_path.is_empty() {
         return Err((ErrorCode::InvalidInput, "path is empty".to_string()));
@@ -1411,19 +1426,33 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
             format!("path traverses a dangling symlink: {raw_path}"),
         )
     };
+    let file_symlink_error = || {
+        (
+            ErrorCode::NotFound,
+            format!("path traverses a symlinked non-directory: {raw_path}"),
+        )
+    };
     if raw.is_absolute() {
         let walked = walk_components(Path::new("/"), raw);
         if walked.through_dangling_symlink {
             return Err(dangling_error());
         }
+        if walked.through_file_symlink {
+            return Err(file_symlink_error());
+        }
         lexically_inside = roots.iter().any(|root| walked.lexical.starts_with(root));
         candidates.push(walked.return_path());
     } else {
         let mut traversed_dangling = false;
+        let mut traversed_file_symlink = false;
         for root in roots {
             let walked = walk_components(root, raw);
             if walked.through_dangling_symlink {
                 traversed_dangling = true;
+                continue;
+            }
+            if walked.through_file_symlink {
+                traversed_file_symlink = true;
                 continue;
             }
             if walked.lexical.starts_with(root) {
@@ -1437,6 +1466,9 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
         if candidates.is_empty() {
             if traversed_dangling {
                 return Err(dangling_error());
+            }
+            if traversed_file_symlink {
+                return Err(file_symlink_error());
             }
             return Err((
                 ErrorCode::Forbidden,
@@ -3062,6 +3094,64 @@ mod tests {
         assert_eq!(
             std::fs::read(root.0.join("secret.txt")).unwrap(),
             b"ROOT-SECRET"
+        );
+    }
+
+    /// Regression (issue #704): `..` (or any further component)
+    /// after a symlink to a *file* must refuse NotFound instead of
+    /// popping the link name lexically and serving the lexical
+    /// sibling (the OS refuses the traversal with ENOTDIR). A path
+    /// that merely ends at the link still resolves.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_through_symlinked_file_is_not_found() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        root.write("secret.txt", b"ROOT-SECRET");
+        root.write("sub/secret.txt", b"SUB-SECRET");
+        root.write("sub/real.txt", b"real");
+        symlink(root.0.join("sub/real.txt"), root.0.join("link.txt")).unwrap();
+
+        let fs = daemon(&root);
+        let base = root.path_string();
+
+        for raw in [
+            format!("{base}/link.txt/../secret.txt"),
+            format!("{base}/link.txt/child.txt"),
+        ] {
+            let (code, message) = fs.resolve(&raw).unwrap_err();
+            assert_eq!(code, ErrorCode::NotFound, "{raw:?} ({message})");
+            assert!(message.contains("non-directory"), "{raw:?}: {message}");
+        }
+        // Ending at the link still resolves to the link itself.
+        assert_eq!(
+            fs.resolve(&format!("{base}/link.txt")).unwrap(),
+            root.0.join("link.txt")
+        );
+
+        // Client parity: reads/writes through the symlinked file
+        // refuse and touch neither sibling.
+        let remote_fs = remote(&root);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("link.txt/../secret.txt")))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            block_on(remote_fs.write_atomic(Path::new("link.txt/../evil.txt"), b"pwned"))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.0.join("evil.txt").exists());
+        assert_eq!(
+            std::fs::read(root.0.join("secret.txt")).unwrap(),
+            b"ROOT-SECRET"
+        );
+        assert_eq!(
+            std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
+            b"SUB-SECRET"
         );
     }
 
