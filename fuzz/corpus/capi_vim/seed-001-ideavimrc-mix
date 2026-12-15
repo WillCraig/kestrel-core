@@ -1,0 +1,3 @@
+dw ciw bye %s/a/b/gc set number
+nmap <leader>ff :nohlsearch<CR>
+let mapleader = ","
