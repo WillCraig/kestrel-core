@@ -25,8 +25,11 @@
 //! a restore is a plain `Buffer::load`). The header carries the format
 //! version, id, key, target path, save time (unix millis), payload
 //! length and hash, the caller-supplied fingerprint of the target
-//! file at save time, and (`FORMAT_VERSION` 2) a digest over all of
-//! those fields. Length and hashes are verified on every read, and
+//! file at save time, a per-store monotonic save sequence
+//! (`FORMAT_VERSION` 3, issue #649 — cap pruning orders by this, not
+//! by the wall-clock save time, so a backward clock step cannot make
+//! the newest entry read as the oldest), and (`FORMAT_VERSION` 2+) a
+//! digest over all of those fields. Length and hashes are verified on every read, and
 //! the id must be the hash of the header key: a torn or tampered
 //! entry is a typed [`RecoveryError::Corrupt`], never a panic and
 //! never silently-trusted bytes. Format 1 entries (no header digest)
@@ -68,12 +71,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const ENTRY_SUFFIX: &str = ".kestrel-recovery";
 
 /// On-disk format version written by this build. Version 2 adds the
-/// `header_hash` digest (issue #646); version 1 entries have no
-/// digest field and are still read (with the id/key binding check).
-const FORMAT_VERSION: u32 = 2;
+/// `header_hash` digest (issue #646); version 3 adds the per-store
+/// save `seq` (issue #649) to the header and its digest. Versions 1
+/// (no digest) and 2 (digest without `seq`) are still read.
+const FORMAT_VERSION: u32 = 3;
+
+/// Format 2: digest present, but computed without `seq`.
+const FORMAT_VERSION_2: u32 = 2;
 
 /// Legacy format version without a header digest.
 const LEGACY_FORMAT_VERSION: u32 = 1;
+
+/// File name of the per-store sequence counter inside the recovery
+/// directory (issue #649): the last issued `seq`, as decimal text.
+/// It never matches [`ENTRY_SUFFIX`], so scans ignore it. Losing it
+/// is recoverable — the next save derives the sequence from the
+/// surviving entries (see [`RecoveryStore::next_seq`]).
+const SEQ_FILE: &str = ".kestrel-seq";
 
 /// Default cap on the number of recovery entries kept.
 pub const DEFAULT_MAX_ENTRIES: usize = 64;
@@ -239,6 +253,12 @@ struct EntryHeader {
     payload_len: u64,
     payload_hash: String,
     saved_fingerprint: Option<String>,
+    /// Monotonic per-store save sequence (issue #649): assigned from
+    /// the store counter at save time so prune order survives wall-
+    /// clock steps. Absent (0) in format 1/2 entries, which sort as
+    /// older than any sequenced save.
+    #[serde(default)]
+    seq: u64,
     /// Digest over every other header field (see [`header_digest`]);
     /// absent in format 1 entries written before issue #646.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,7 +272,7 @@ struct EntryHeader {
 /// entry copied under another entry's file name — without detection
 /// (issue #646). Length-prefixing keeps field boundaries
 /// unambiguous (`"ab"|"c"` never collides with `"a"|"bc"`).
-fn header_digest(header: &EntryHeader) -> String {
+fn header_digest(header: &EntryHeader, include_seq: bool) -> String {
     fn put(buf: &mut Vec<u8>, bytes: &[u8]) {
         buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         buf.extend_from_slice(bytes);
@@ -265,6 +285,11 @@ fn header_digest(header: &EntryHeader) -> String {
     put(&mut buf, &header.saved_at_ms.to_le_bytes());
     put(&mut buf, &header.payload_len.to_le_bytes());
     put(&mut buf, header.payload_hash.as_bytes());
+    // Format 2 digests predate `seq` (issue #649); including it there
+    // would make every surviving format-2 entry read as corrupt.
+    if include_seq {
+        put(&mut buf, &header.seq.to_le_bytes());
+    }
     match &header.saved_fingerprint {
         None => buf.push(0),
         Some(fingerprint) => {
@@ -297,7 +322,7 @@ fn encode_entry(
     source: &Path,
 ) -> Result<Vec<u8>, RecoveryError> {
     let mut header = header.clone();
-    header.header_hash = Some(header_digest(&header));
+    header.header_hash = Some(header_digest(&header, true));
     let mut out = serde_json::to_vec(&header)
         .map_err(|e| corrupt(source, format!("could not encode header: {e}")))?;
     out.push(b'\n');
@@ -313,7 +338,10 @@ fn parse_entry(bytes: &[u8], source: &Path) -> Result<ParsedEntry, RecoveryError
     };
     let header: EntryHeader = serde_json::from_slice(&bytes[..newline])
         .map_err(|e| corrupt(source, format!("invalid header JSON: {e}")))?;
-    if header.version != FORMAT_VERSION && header.version != LEGACY_FORMAT_VERSION {
+    if header.version != FORMAT_VERSION
+        && header.version != FORMAT_VERSION_2
+        && header.version != LEGACY_FORMAT_VERSION
+    {
         return Err(corrupt(
             source,
             format!("unsupported format version {}", header.version),
@@ -328,9 +356,11 @@ fn parse_entry(bytes: &[u8], source: &Path) -> Result<ParsedEntry, RecoveryError
     if id_for_key(&header.key) != header.id {
         return Err(corrupt(source, "header id does not match header key"));
     }
-    if header.version == FORMAT_VERSION {
+    if header.version == FORMAT_VERSION || header.version == FORMAT_VERSION_2 {
+        // Format 3 digests cover `seq`; format 2 digests predate it.
+        let expected = header_digest(&header, header.version == FORMAT_VERSION);
         match &header.header_hash {
-            Some(digest) if *digest == header_digest(&header) => {}
+            Some(digest) if *digest == expected => {}
             Some(_) => return Err(corrupt(source, "header hash mismatch")),
             None => return Err(corrupt(source, "missing header hash")),
         }
@@ -455,6 +485,8 @@ impl RecoveryStore {
             });
         }
         let id = id_for_key(key);
+        block_on(self.fs.create_dir_all(&self.dir))?;
+        let seq = self.next_seq()?;
         let header = EntryHeader {
             version: FORMAT_VERSION,
             id: id.clone(),
@@ -464,19 +496,61 @@ impl RecoveryStore {
             payload_len: payload.len() as u64,
             payload_hash: content_hash(payload),
             saved_fingerprint: saved_fingerprint.map(str::to_owned),
+            seq,
             // Filled in by encode_entry (see header_digest).
             header_hash: None,
         };
         let path = self.entry_path(&id);
         let bytes = encode_entry(&header, payload, &path)?;
-        block_on(self.fs.create_dir_all(&self.dir))?;
         block_on(self.fs.write_atomic(&path, &bytes))?;
+        // Best-effort counter bump: the entry above is the durable
+        // artefact. If this write fails, the next save re-derives the
+        // sequence from the surviving entries (see next_seq).
+        let _ = block_on(
+            self.fs
+                .write_atomic(&self.dir.join(SEQ_FILE), seq.to_string().as_bytes()),
+        );
         self.prune_excluding(Some(&id))?;
         Ok(id)
     }
 
+    /// The sequence number for the next save (issue #649): one past
+    /// the counter file's last issued value. A missing or corrupt
+    /// counter falls back to one past the largest `seq` among the
+    /// surviving entries, so losing the counter can duplicate a
+    /// sequence in a crash window but can never restart ordering
+    /// behind existing entries. Concurrent saves may still race the
+    /// read-modify-write and share a sequence; scan order then
+    /// tie-breaks on save time and id.
+    fn next_seq(&self) -> Result<u64, RecoveryError> {
+        match block_on(self.fs.read(&self.dir.join(SEQ_FILE))) {
+            Ok(bytes) => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if let Ok(last) = text.trim().parse::<u64>() {
+                        return Ok(last.saturating_add(1).max(1));
+                    }
+                }
+                self.seq_after_scan()
+            }
+            Err(e) if e.kind() == FsErrorKind::NotFound => self.seq_after_scan(),
+            Err(e) => Err(RecoveryError::Io(e)),
+        }
+    }
+
+    fn seq_after_scan(&self) -> Result<u64, RecoveryError> {
+        let max = self
+            .scan()?
+            .iter()
+            .map(|entry| entry.header.seq)
+            .max()
+            .unwrap_or(0);
+        Ok(max.saturating_add(1).max(1))
+    }
+
     /// Lists every valid entry in the store, oldest first (by save
-    /// time, then id).
+    /// sequence, then save time, then id — issue #649; the sequence,
+    /// not the wall-clock stamp, so a backward clock step cannot make
+    /// the newest entry read as the oldest).
     ///
     /// Files that do not parse or verify (bad header, truncated
     /// payload, hash mismatch, wrong suffix, malformed id) are skipped
@@ -631,10 +705,13 @@ impl RecoveryStore {
                 }
             }
         }
+        // Oldest first by save sequence (issue #649); the stamp and id
+        // only tie-break legacy (seq 0) and racing concurrent saves.
         parsed.sort_by(|a, b| {
             a.header
-                .saved_at_ms
-                .cmp(&b.header.saved_at_ms)
+                .seq
+                .cmp(&b.header.seq)
+                .then_with(|| a.header.saved_at_ms.cmp(&b.header.saved_at_ms))
                 .then_with(|| a.header.id.cmp(&b.header.id))
         });
         Ok(parsed)
@@ -875,6 +952,50 @@ mod tests {
     }
 
     #[test]
+    fn prune_orders_by_save_sequence_not_wall_clock() {
+        // Regression (issue #649): a backward clock step stamps the
+        // newest entry with the smallest saved_at_ms; ordering by
+        // stamp then prunes the newest entry as "oldest".
+        let (_fs, store) = fake_store_with(RecoveryConfig {
+            max_entries: 2,
+            max_total_bytes: u64::MAX,
+        });
+        store.save_at("a", "a", b"1", None, 300).unwrap();
+        store.save_at("b", "b", b"2", None, 100).unwrap(); // clock stepped back
+        store.save_at("c", "c", b"3", None, 200).unwrap();
+        // Save order is a, b, c: the oldest (a) is pruned, even though
+        // b carries the smallest stamp. list() follows save order too.
+        let keys: Vec<String> = store
+            .list()
+            .unwrap()
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
+        assert_eq!(keys, ["b", "c"]);
+    }
+
+    #[test]
+    fn sequence_recovers_when_counter_file_is_lost() {
+        let (fs, store) = fake_store_with(RecoveryConfig {
+            max_entries: 2,
+            max_total_bytes: u64::MAX,
+        });
+        store.save_at("a", "a", b"1", None, 300).unwrap();
+        store.save_at("b", "b", b"2", None, 100).unwrap();
+        // Lose the counter file; the next save must still sequence
+        // after b (derived from the surviving entries), not restart.
+        let _ = block_on(fs.remove(&Path::new("recovery").join(SEQ_FILE)));
+        store.save_at("c", "c", b"3", None, 200).unwrap();
+        let keys: Vec<String> = store
+            .list()
+            .unwrap()
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
+        assert_eq!(keys, ["b", "c"]);
+    }
+
+    #[test]
     fn prune_clean_only_removes_entries_matching_target_bytes() {
         let (_fs, store) = fake_store();
         store
@@ -975,7 +1096,7 @@ mod tests {
             let (fs, store) = fake_store();
             let id = corrupt_entry(&fs, &store, |bytes| {
                 let text = String::from_utf8(bytes.clone()).unwrap();
-                let bumped = text.replacen("\"version\":2", "\"version\":99", 1);
+                let bumped = text.replacen("\"version\":3", "\"version\":99", 1);
                 assert_ne!(bumped, text, "version field shape changed");
                 *bytes = bumped.into_bytes();
             });
@@ -1183,11 +1304,13 @@ mod tests {
 
         reopened.discard(&id).unwrap();
         assert!(reopened.list().unwrap().is_empty());
-        // No temp-file litter from the atomic writes.
+        // No temp-file litter from the atomic writes: only the
+        // sequence counter remains (issue #649).
         let names: Vec<String> = block_on(fs.read_dir(Path::new("recovery")))
             .unwrap()
             .iter()
             .map(|e| e.name.to_string_lossy().into_owned())
+            .filter(|name| name != SEQ_FILE)
             .collect();
         assert!(names.is_empty(), "leftovers: {names:?}");
     }
