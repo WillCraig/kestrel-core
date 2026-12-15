@@ -647,27 +647,6 @@ pub trait Fs: Send + Sync {
 // Shared path helpers
 // ---------------------------------------------------------------------------
 
-/// Lexically normalises an absolute path: `.` dropped, `..` pops one
-/// component (clamped at the filesystem root).
-fn normalize_absolute(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => out.push("/"),
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(name) => out.push(name),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push("/");
-    }
-    out
-}
-
 /// Splits `path` into components under a virtual root, resolving `.` and
 /// `..` lexically. A `..` that would escape the root is
 /// [`FsErrorKind::OutsideRoot`]; leading `/` is ignored (the root *is* `/`).
@@ -1264,10 +1243,12 @@ impl Fs for FakeFs {
 ///
 /// The root is canonicalised at construction and must already exist as a
 /// directory. Relative paths resolve under it; absolute paths must fall
-/// under it. Resolution is lexical first, then the longest existing
-/// ancestor is canonicalised and required to stay under the canonical
-/// root, so a symlink planted inside the root cannot smuggle reads or
-/// writes outside it.
+/// under it. Resolution walks components left to right,
+/// canonicalising each existing prefix (so `..` after a symlink
+/// component pops the real parent, matching OS semantics — issue
+/// #511), and the result must stay under the canonical root, so a
+/// symlink planted inside the root cannot smuggle reads or writes
+/// outside it.
 ///
 /// Atomic saves write a uniquely named sibling temp file
 /// (`.kestrel-tmp-<pid>-<counter>-<name>`), fsync it, copy the existing
@@ -1308,57 +1289,49 @@ impl LocalFs {
         } else {
             self.root.join(path)
         };
-        let normalized = normalize_absolute(&joined);
-        // Containment is decided on the canonicalised path, NOT by a
-        // lexical `starts_with` against the root: the root was
-        // canonicalised at construction, but a caller's absolute path may
-        // reach it through an alias (`/var/...` for `/private/var/...` on
-        // macOS/iPadOS, or any symlinked prefix). Canonicalising the
-        // longest existing ancestor maps such aliases back under the
-        // canonical root, while genuine escapes — lexical `..` past the
-        // root, absolute paths elsewhere, symlinks pointing out — still
-        // land outside it and are rejected below.
-        let mut ancestor = normalized.clone();
-        let mut suffix: Vec<OsString> = Vec::new();
-        loop {
-            match ancestor.canonicalize() {
-                Ok(canonical) => {
-                    if !canonical.starts_with(&self.root) {
-                        return Err(FsError::new(
-                            FsErrorKind::OutsideRoot,
-                            path,
-                            "path escapes the filesystem root",
-                        ));
-                    }
-                    let mut resolved = canonical;
-                    for part in suffix.iter().rev() {
-                        resolved.push(part);
-                    }
-                    if !resolved.starts_with(&self.root) {
-                        return Err(FsError::new(
-                            FsErrorKind::OutsideRoot,
-                            path,
-                            "path escapes the filesystem root",
-                        ));
-                    }
-                    return Ok(resolved);
+        // Walk components left to right, canonicalising each
+        // existing prefix as we go (issue #511). Lexically
+        // normalising first (the previous approach) pops `..`
+        // against the *spelled* component before it, but the OS
+        // pops against the symlink *target's* parent:
+        // `sub/linkout/../secret` with linkout -> root/outside
+        // resolves to root/secret, not root/sub/secret — a
+        // different file than every other program sees. Eager
+        // canonicalisation also maps aliases (`/var/...` for
+        // `/private/var/...` on macOS/iPadOS, any symlinked
+        // prefix) back under the canonical root, so containment
+        // is a plain prefix check once the walk finishes.
+        // Nonexistent tail components stay lexical: the OS would
+        // ENOENT on a `..` through them, and the lexical sibling
+        // is the lenient, write-friendly reading.
+        let mut cur = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                Component::RootDir => cur.push("/"),
+                Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    cur.pop();
                 }
-                Err(_) => {
-                    let Some(name) = ancestor.file_name() else {
-                        return Err(FsError::new(
-                            FsErrorKind::OutsideRoot,
-                            path,
-                            "path escapes the filesystem root",
-                        ));
-                    };
-                    suffix.push(name.to_os_string());
-                    ancestor = ancestor
-                        .parent()
-                        .expect("a named path has a parent")
-                        .to_path_buf();
+                Component::Normal(name) => {
+                    cur.push(name);
+                    if let Ok(canonical) = cur.canonicalize() {
+                        cur = canonical;
+                    }
                 }
             }
         }
+        if cur.as_os_str().is_empty() {
+            cur.push("/");
+        }
+        if !cur.starts_with(&self.root) {
+            return Err(FsError::new(
+                FsErrorKind::OutsideRoot,
+                path,
+                "path escapes the filesystem root",
+            ));
+        }
+        Ok(cur)
     }
 
     /// Like [`Self::resolve`], but a symlink in the final component
@@ -2190,6 +2163,62 @@ mod tests {
         assert_eq!(
             std::fs::read(outside.path().join("secret.txt")).unwrap(),
             b"secret"
+        );
+    }
+
+    /// Regression (issue #511): `..` following a symlink component
+    /// must pop the symlink *target's* parent (OS semantics), not
+    /// the spelled component's — the lexical walk used to read and
+    /// write a different file than the OS path denotes.
+    #[cfg(unix)]
+    #[test]
+    fn localfs_dotdot_after_symlink_uses_os_semantics() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        block_on(fs.create_dir_all(Path::new("sub"))).unwrap();
+        block_on(fs.create_dir_all(Path::new("outside"))).unwrap();
+        std::fs::write(temp.path().join("secret.txt"), b"ROOT-SECRET").unwrap();
+        std::fs::write(temp.path().join("sub/secret.txt"), b"SUB-SECRET").unwrap();
+        symlink(temp.path().join("outside"), temp.path().join("sub/linkout")).unwrap();
+
+        // OS: sub/linkout/../secret.txt == root/secret.txt.
+        assert_eq!(
+            block_on(fs.read(Path::new("sub/linkout/../secret.txt"))).unwrap(),
+            b"ROOT-SECRET"
+        );
+        // Writes land on the same file, not the lexical sibling.
+        block_on(fs.write_atomic(Path::new("sub/linkout/../written.txt"), b"w")).unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join("written.txt")).unwrap(),
+            b"w"
+        );
+        assert!(!temp.path().join("sub/written.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_dotdot_after_escaping_symlink_is_outside_root() {
+        // The same walk must still refuse escapes: linkout points
+        // outside the root, so linkout/../secret.txt really lands
+        // beside the root and is rejected.
+        let temp = TempDir::new();
+        let outside = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        block_on(fs.create_dir_all(Path::new("sub"))).unwrap();
+        symlink(outside.path(), temp.path().join("sub/linkout")).unwrap();
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(Path::new("sub/linkout/../secret.txt"))),
+                "dotdot after escaping symlink"
+            ),
+            FsErrorKind::OutsideRoot
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("sub/linkout/../secret.txt"), b"x")),
+                "write dotdot after escaping symlink"
+            ),
+            FsErrorKind::OutsideRoot
         );
     }
 
