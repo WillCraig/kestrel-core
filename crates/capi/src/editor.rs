@@ -2549,7 +2549,7 @@ pub unsafe extern "C" fn kestrel_editor_vim_set_shiftwidth(
 }
 
 /// Sets the commentstring used by commentary `gcc`/`gc{motion}`/
-/// Visual `gc`, e.g. `"// %s"` or `"/* %s */"`. An explicit value
+/// Visual `gc`, e.g. `"// %s"` or `"<!-- %s -->"`. An explicit value
 /// wins over the filename-derived one from
 /// [`kestrel_editor_vim_set_filename`]. Reports
 /// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled;
