@@ -67,6 +67,23 @@ fn buffer_benches(c: &mut Criterion) {
     c.bench_function("buffer/load_100k_lines", |b| {
         b.iter(|| Buffer::from_text(black_box(&text)))
     });
+    // Issue #454: UTF-16 save path. ~1 MiB of UTF-16LE text (mixed
+    // ASCII / BMP / astral), loaded once and re-encoded per iteration.
+    // The old path issued one `write_all` per char into the Vec.
+    let utf16_line = "fn add(a: i32, b: i32) -> i32 { a + b } // héllo 中文 😀\n";
+    let mut utf16_text = String::new();
+    while utf16_text.encode_utf16().count() < 512 * 1024 {
+        utf16_text.push_str(utf16_line);
+    }
+    let mut utf16_bytes = vec![0xFF, 0xFE];
+    for unit in utf16_text.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let utf16_buf = Buffer::load(Cursor::new(utf16_bytes)).unwrap();
+    debug_assert_eq!(utf16_buf.encoding(), kestrel_buffer::Encoding::Utf16Le);
+    c.bench_function("buffer/to_bytes_utf16_1mb", |b| {
+        b.iter(|| black_box(utf16_buf.to_bytes()))
+    });
 }
 
 /// Deterministic xorshift64* PRNG so bench offsets are stable run to run
