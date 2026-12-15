@@ -513,7 +513,10 @@ advertised.
   0-based line + UTF-16 column (measured against the resolved file's buffer
   when supplied), maps Error/Warning/Note → 1/2/3, and queues location-less
   problems at line/col 0; `push_response`/`push_run_summary` stream daemon
-  `Output` chunks and the exit notification as `TaskOutput` events.
+  `Output` chunks and the exit notification as `TaskOutput` events. From the
+  shell, runner problems reach the queue via `kestrel_editor_push_problems_json`
+  (issue #514; column measurement uses this editor's buffer when the resolved
+  path matches its Vim filename, else the char-column fallback).
   File bytes cross length-prefixed (issue #342): `kestrel_editor_open_bytes` loads through
   `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
@@ -657,7 +660,13 @@ a host running **`kestrel-remote`** (macOS or Linux).
   frames, and reports `Consumed` / `Next` (compile step succeeded — start the
   run step) / `Finished(RunSummary)`. `cancel()` issues `Request::Cancel` for the
   active id; `rerun_last()` re-issues the last task/plan with a fresh id. The
-  shell owns the connection and the send/feed loop.
+  shell owns the connection and the send/feed loop. The C API mirrors the whole
+  Cmd-R path (issue #513): `kestrel_tasks_run_plan_json` builds the plan for the
+  active file (`project_plan` preferred — `./gradlew run -Pday=<N>` for a Gradle
+  AoC tree — else the single-file plan, with `inputs/dayNN.txt` resolution;
+  existence comes from shell-supplied known paths for remote trees, or a real
+  filesystem probe when none are given) and `kestrel_task_runner_start_plan`
+  starts it with the puzzle-input stdin the shell read.
 - **`ProblemParser` turns streamed output into `Problem`s** (`file:line:col`,
   severity, rustc/tsc/clang codes, context lines) with auto-detecting matchers
   for cargo/rustc (incl. `panicked at` test failures; `could not compile`

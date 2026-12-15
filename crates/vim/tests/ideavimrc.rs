@@ -965,6 +965,113 @@ fn shipped_display_toggles_sync_to_editor_rendering() {
 }
 
 #[test]
+fn insert_ctrl_r_inserts_register_and_ctrl_o_runs_one_normal_command() {
+    // Issue #518: both keys used to fall through to literal text.
+
+    // <C-r>0 inserts the numbered yank register, inserts nothing else.
+    let mut s = shipped("hello world");
+    s.feed("yiw");
+    s.feed("A");
+    let fx = s.feed("<C-r>0");
+    assert_eq!(s.text(), "hello worldhello");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert!(fx.is_empty(), "consumed keys emit no UnconsumedKey: {fx:?}");
+    s.feed("<Esc>");
+
+    // <C-r>" inserts the unnamed register; named registers work too.
+    let mut s = shipped("alpha beta");
+    s.feed("\"ayiw");
+    s.feed("A");
+    s.feed("<C-r>a");
+    assert_eq!(s.text(), "alpha betaalpha");
+
+    // Linewise register inserts the line plus its newline verbatim.
+    let mut s = shipped("first\nsecond");
+    s.feed("yy");
+    s.feed("G");
+    s.feed("A");
+    s.feed("<C-r>0");
+    assert_eq!(s.text(), "first\nsecondfirst\n");
+
+    // Unknown register names insert nothing (and are consumed).
+    let mut s = shipped("abc");
+    s.feed("i");
+    let fx = s.feed("<C-r>~");
+    assert_eq!(s.text(), "abc");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert!(fx.is_empty(), "{fx:?}");
+    s.feed("<Esc>");
+
+    // <C-r> followed by <Esc> just leaves Insert, inserting nothing.
+    let mut s = shipped("abc");
+    s.feed("i");
+    s.feed("<C-r><Esc>");
+    assert_eq!(s.text(), "abc");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // <C-o> runs one Normal motion, then Insert resumes: no literal
+    // motion characters land in the buffer.
+    let mut s = shipped("hello world");
+    s.feed("i");
+    s.feed("<C-o>w");
+    assert_eq!(s.mode(), Mode::Insert, "<C-o>w resumes Insert");
+    assert_eq!(s.text(), "hello world", "the w was a motion, not text");
+    assert_eq!(s.cursor(), 6);
+    s.feed("X");
+    s.feed("<Esc>");
+    assert_eq!(s.text(), "hello Xworld");
+
+    // <C-o> with an operator: <C-o>dw deletes a word, resumes Insert.
+    let mut s = shipped("one two three");
+    s.feed("i");
+    s.feed("<C-o>dw");
+    assert_eq!(s.text(), "two three");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("X<Esc>");
+    assert_eq!(s.text(), "Xtwo three");
+
+    // <C-o>gg jumps to the top and resumes Insert.
+    let mut s = shipped("l1\nl2\nl3");
+    s.feed("G");
+    s.feed("i");
+    s.feed("<C-o>gg");
+    assert_eq!(s.cursor(), 0);
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("X<Esc>");
+    assert_eq!(s.text(), "Xl1\nl2\nl3");
+
+    // A <C-o> command that enters Insert itself (i) consumes the
+    // <C-o>: the next key is typed text, not another Normal motion.
+    let mut s = shipped("abc def");
+    s.feed("i");
+    s.feed("<C-o>");
+    assert_eq!(s.mode(), crate::Mode::Normal);
+    s.feed("i");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("w<Esc>");
+    assert_eq!(s.text(), "wabc def");
+
+    // <C-o><Esc> returns to Insert without side effects.
+    let mut s = shipped("abc");
+    s.feed("i");
+    s.feed("<C-o><Esc>");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert_eq!(s.text(), "abc");
+    s.feed("<Esc>");
+
+    // Undo: the <C-o> edit joins the surrounding insert session's
+    // undo unit (typing + <C-o>dw + typing undoes together).
+    let mut s = shipped("one two");
+    s.feed("i");
+    s.feed("X");
+    s.feed("<C-o>dw");
+    s.feed("Y<Esc>");
+    assert_eq!(s.text(), "XYtwo");
+    s.feed("u");
+    assert_eq!(s.text(), "one two");
+}
+
+#[test]
 fn ctrl_a_ctrl_x_increment_decrement_numbers() {
     // Issue #517: <C-a>/<C-x> were silent no-ops.
     let mut s = shipped("x = 41 + 1");

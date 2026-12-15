@@ -899,6 +899,30 @@ enum KestrelStatus kestrel_editor_set_selection_line_col(struct KestrelEditor *e
                                                          int32_t col);
 
 /**
+ * Queues runner problems as `Diagnostic` editor events (issue
+ * #514): `problems_json` is the JSON array
+ * [`kestrel_task_runner_problems`](crate::tasks::kestrel_task_runner_problems)
+ * writes (or a finished summary's `problems`), `root` the
+ * workspace root problem paths resolve against. Each problem
+ * becomes one `Diagnostic` event (see
+ * [`EditorState::push_problems`]): path resolved root-relative,
+ * 1-based line/char-column converted to 0-based line + UTF-16
+ * column — measured against this editor's buffer when the
+ * resolved path matches the editor's Vim filename, else the
+ * char-column fallback. Drain with
+ * [`kestrel_editor_next_event`]. Malformed JSON (not an array, a
+ * bad severity/coordinate) is `InvalidArgument` and queues
+ * nothing.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported); the strings
+ * must be valid NUL-terminated UTF-8 (or null, likewise reported).
+ */
+enum KestrelStatus kestrel_editor_push_problems_json(struct KestrelEditor *ed,
+                                                     const char *problems_json,
+                                                     const char *root);
+
+/**
  * Writes the editor's full text as a core-owned [`KestrelString`] to
  * `out` (save/export path). Same ownership and error rules as
  * `kestrel_buffer_text`: on entry `*out` is zeroed, and on success the
@@ -2783,6 +2807,35 @@ enum KestrelStatus kestrel_task_runner_start_task(struct KestrelTaskRunner *runn
                                                   uint64_t *id_out);
 
 /**
+ * Starts a run plan (issue #513): `plan_json` is one serialized
+ * `RunPlan` (`{"compile":{…}|null,"run":{…}}`, steps in
+ * `RunConfig` shape with `label`/`program`/`args` required — see
+ * [`kestrel_tasks_run_plan_json`], whose output feeds straight
+ * in). A compile step runs first and the
+ * run step is issued when it exits 0 (the `next` outcome of
+ * [`kestrel_task_runner_feed_frame`]); without one the run step
+ * starts immediately. `stdin` carries the puzzle-input contents
+ * when the run step names a `stdin_file` (the shell reads that
+ * file — typically `inputs/dayNN.txt` — and passes its text);
+ * it must be null when the plan carries no `stdin_file`.
+ * Missing/unexpected stdin, a malformed plan, or starting while
+ * a run is in flight is `InvalidArgument` (message in
+ * [`kestrel_task_runner_last_error`]) and changes nothing.
+ * Rerun ([`kestrel_task_runner_rerun_last`]) re-issues the plan
+ * with the same stdin.
+ *
+ * # Safety
+ * Same handle/out contract as [`kestrel_task_runner_start_task`];
+ * `stdin` must be valid NUL-terminated UTF-8 or null.
+ */
+enum KestrelStatus kestrel_task_runner_start_plan(struct KestrelTaskRunner *runner,
+                                                  const char *plan_json,
+                                                  const char *stdin,
+                                                  uint64_t now_ms,
+                                                  struct KestrelString *frame_out,
+                                                  uint64_t *id_out);
+
+/**
  * Re-issues the last started run (the same expanded task) with a
  * fresh request id, writing its frame to `frame_out`. When nothing
  * has run yet this is `Ok` with an empty frame and `id_out` (when
@@ -2933,6 +2986,49 @@ enum KestrelStatus kestrel_task_runner_capture(const struct KestrelTaskRunner *r
  */
 enum KestrelStatus kestrel_task_runner_output_text(const struct KestrelTaskRunner *runner,
                                                    struct KestrelString *out);
+
+/**
+ * Builds the run plan for the active file (issue #513, Cmd-R):
+ * the compatible project plan when one exists (for a Gradle AoC
+ * tree, `./gradlew run -Pday=<N>` with the day taken from the file
+ * name), else the single-file plan (`java <file>`, `python3 -u
+ * <file>`, compiled-language compile+run pairs, …), per
+ * `kestrel-tasks`' `run_plan`. Writes the serialized `RunPlan`
+ * JSON (`{"compile":{…}|null,"run":{…}}`, steps carrying
+ * `label`/`program`/`args` and optional `cwd`/`env`/`stdin_file`/
+ * `timeout_ms`) to `out` — feed it to
+ * [`kestrel_task_runner_start_plan`], supplying the `stdin_file`
+ * contents as its stdin when one is named — or JSON `null` when
+ * no plan exists (unknown/binary language, Blood).
+ *
+ * `file` (nullable) is the active editor file; with no file, only
+ * a project plan anchored at `root` is considered. `line` is the
+ * 1-based caret line (`-1` = none; `0` or below is
+ * `InvalidArgument`). `input_mode` selects how puzzle input
+ * reaches a single-file run: 0 = stdin (default), 1 = path
+ * argument, 2 = none (the program/project locates
+ * `inputs/dayNN.txt` itself, as Gradle AoC code does);
+ * `input_override` (nullable) names the input file explicitly.
+ * Existence probes (`gradlew`/`build.gradle` markers, input
+ * candidates) consult `known_paths_json` when given — a JSON
+ * array of path strings the shell has already confirmed (e.g.
+ * from its `fs_list`/`fs_stat` round trips; entries match either
+ * as written or resolved under `root` when relative) — and fall
+ * back to probing the real filesystem when it is null, which is
+ * only meaningful for local workspaces.
+ *
+ * # Safety
+ * `root` must be valid NUL-terminated UTF-8; `file`,
+ * `input_override`, and `known_paths_json` likewise or null;
+ * `out` must be writable (or null, reported).
+ */
+enum KestrelStatus kestrel_tasks_run_plan_json(const char *root,
+                                               const char *file,
+                                               int32_t line,
+                                               int32_t input_mode,
+                                               const char *input_override,
+                                               const char *known_paths_json,
+                                               struct KestrelString *out);
 
 /**
  * Parses a `.kestrel/tasks.json` document (`text`) and writes the

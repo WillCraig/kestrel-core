@@ -313,6 +313,38 @@ unsafe fn ed_head_utf16(ed: *mut KestrelEditor) -> usize {
     head
 }
 
+/// Drains the editor event queue, returning the `Diagnostic`
+/// events as (0-based line, UTF-16 column, path).
+unsafe fn ed_drain_diagnostics(ed: *mut KestrelEditor) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    loop {
+        let mut ev: KestrelEvent = unsafe { std::mem::zeroed() };
+        match unsafe { kestrel_editor_next_event(ed, &mut ev) } {
+            KestrelStatus::Ok => {
+                let path = if ev.path.len == 0 || ev.path.ptr.is_null() {
+                    String::new()
+                } else {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(ev.path.ptr.cast::<u8>(), ev.path.len)
+                    };
+                    String::from_utf8_lossy(bytes).into_owned()
+                };
+                if ev.kind == KestrelEventKind::Diagnostic {
+                    out.push((ev.line, ev.column_utf16, path));
+                }
+                assert_eq!(
+                    unsafe { kestrel_string_free(&ev.message) },
+                    KestrelStatus::Ok
+                );
+                assert_eq!(unsafe { kestrel_string_free(&ev.path) }, KestrelStatus::Ok);
+            }
+            KestrelStatus::NoEvent => break,
+            other => panic!("next_event {other:?}"),
+        }
+    }
+    out
+}
+
 /// The shell-side jump-to-problem computation Will's shell must do
 /// today: fetch the whole text, split lines, count chars then map
 /// the 1-based char column to a UTF-16 offset by hand.
@@ -408,16 +440,34 @@ fn walkthrough_new_day_from_template_run_fix_rerun() {
             let mut frame = KestrelString::EMPTY;
             let mut id = 0u64;
             let st = if first {
-                // The only run-plan construction the C API offers today:
-                // a hand-built TaskSpec JSON. There is no export of
-                // kestrel_tasks::project_plan (-Pday=N derivation) or of
-                // TaskRunner::start_plan.
-                kestrel_task_runner_start_task(
+                // Build the run plan through the core (#513): the
+                // Gradle project plan derives -Pday=15 from the file
+                // name; existence comes from the paths the shell
+                // already listed (known_paths), input mode None
+                // because the Java code reads inputs/day15.txt
+                // itself.
+                let mut plan_out = KestrelString::EMPTY;
+                assert_eq!(
+                    kestrel_tasks_run_plan_json(
+                        cs(&fx.root_str).as_ptr(),
+                        cs("src/main/java/Day15.java").as_ptr(),
+                        -1,
+                        2,
+                        std::ptr::null(),
+                        cs(r#"["gradlew","build.gradle"]"#).as_ptr(),
+                        &mut plan_out,
+                    ),
+                    KestrelStatus::Ok
+                );
+                let plan_json = take(&plan_out);
+                let plan: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+                assert_eq!(plan["run"]["program"], "./gradlew", "{plan_json}");
+                assert_eq!(plan["run"]["args"], serde_json::json!(["run", "-Pday=15"]));
+                assert_eq!(plan["compile"], serde_json::Value::Null);
+                kestrel_task_runner_start_plan(
                     runner,
-                    cs(r#"{"label":"Java: Run (Gradle)","command":"./gradlew","args":["run","-Pday=15"]}"#).as_ptr(),
-                    cs(&fx.root_str).as_ptr(),
-                    cs("src/main/java/Day15.java").as_ptr(),
-                    -1,
+                    cs(&plan_json).as_ptr(),
+                    std::ptr::null(),
                     now,
                     &mut frame,
                     &mut id,
@@ -459,12 +509,36 @@ fn walkthrough_new_day_from_template_run_fix_rerun() {
             kestrel_task_runner_problems(runner, &mut out),
             KestrelStatus::Ok
         );
-        let problems: serde_json::Value = serde_json::from_str(&take(&out)).unwrap();
+        let problems_json = take(&out);
+        let problems: serde_json::Value = serde_json::from_str(&problems_json).unwrap();
         eprintln!("[walk15] problems: {problems}");
         let p = &problems[0];
         assert_eq!(p["severity"], "error");
         let line = p["line"].as_u64().unwrap() as usize;
         let col = p["col"].as_u64().unwrap_or(1) as usize;
+
+        // --- the same problems as editor Diagnostic events (#514) ---
+        assert_eq!(
+            kestrel_editor_push_problems_json(
+                ed,
+                cs(&problems_json).as_ptr(),
+                cs(&fx.root_str).as_ptr()
+            ),
+            KestrelStatus::Ok
+        );
+        let diagnostics = ed_drain_diagnostics(ed);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].0, line - 1, "0-based line");
+        assert_eq!(
+            diagnostics[0].1,
+            col - 1,
+            "ASCII line: UTF-16 col = char col - 1"
+        );
+        assert!(
+            diagnostics[0].2.ends_with("src/main/java/Day15.java"),
+            "root-relative path: {}",
+            diagnostics[0].2
+        );
 
         // --- jump to the error via the line/col export (#512) ---
         // Cross-checked against the manual shell-side computation
