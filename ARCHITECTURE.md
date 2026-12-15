@@ -459,7 +459,10 @@ advertised.
 - Editor surface (`crates/capi/src/editor.rs`, issue #57): `kestrel_editor_open`/`close` own an
   `Editor` on the shell's thread; `kestrel_editor_handle_command` takes a `KestrelCommand`
   discriminant as `i32` (unknown codes report `InvalidArgument`, never UB) plus the text argument
-  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. IME composition is
+  for insert/paste, and `kestrel_editor_insert_text` is its typing shortcut. Language auto-indent for
+  `InsertNewline` is enabled with `kestrel_editor_set_indent_language` (stable language
+  codes 0–8, `-1` clears) or `..._set_indent_options` (tab unit vs language default;
+  issue #343) — without one of these, Enter only copies the current line's indent. IME composition is
   `kestrel_editor_set_marked_text` (UTF-16 location/length; an active composition is replaced
   wholesale, empty text clears it) + `kestrel_editor_commit_marked_text`; any explicit command,
   selection set, or close ends a composition with its text kept. Selections cross as single
@@ -478,6 +481,21 @@ advertised.
   when supplied), maps Error/Warning/Note → 1/2/3, and queues location-less
   problems at line/col 0; `push_response`/`push_run_summary` stream daemon
   `Output` chunks and the exit notification as `TaskOutput` events.
+  File bytes cross length-prefixed (issue #342): `kestrel_editor_open_bytes` loads through
+  `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
+  returns `Buffer::to_bytes` in the original encoding for save/save-as, and
+  `kestrel_editor_replace_bytes` reseeds an open editor after an external edit (selections
+  clamped, undo reset, `BufferChanged` iff the text changed).
+  Syntax highlighting crosses the same boundary (issue #329):
+  `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
+  display name for any builtin-registry grammar (Java first; JSON/Markdown/
+  Blood have no grammar and report `InvalidArgument` with prior highlights
+  untouched), parses + highlights in core against Kestrel Night on install
+  and after buffer-changing edits, and enables language-aware newline
+  indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
+  byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
+  chars in core; empty/reversed/stale spans dropped). Either install
+  replaces the other; `kestrel_frame` glyph runs then carry the colours.
 
 ## Remote protocol
 
@@ -560,6 +578,18 @@ a host running **`kestrel-remote`** (macOS or Linux).
   (`tasks/parse_problems_recorded_256kib`, `tasks/feed_problems_streaming_256kib`
   in `crates/bench/budgets.toml`); the terminal grid's own clickable-link
   detection remains the fallback for free-form output.
+- **Structured test results (`kestrel-tasks::test_results`, issue #316):**
+  `parse_junit_xml` (hand-rolled, total: malformed reports are a typed
+  `JUnitXmlError`, fuzzed `junit_xml` target) turns
+  `build/test-results/test/TEST-*.xml` into per-suite `TestResult`s
+  (passed/failed/error/skipped, duration, failure message/type/stack
+  anchored at the first non-framework frame), and
+  `parse_gradle_console_tests` reads the same shape off
+  `Class > method() PASSED|FAILED|SKIPPED` console events, enriching
+  `FAILED` lines from the printed exception/frames. Failing results
+  convert to the same `Problem`s the console matcher emits, so the
+  test list and problems panel agree. Bench-gated
+  (`tasks/parse_junit_xml_200_cases`, `tasks/parse_gradle_console_200_cases`).
 - **End to end:** the daemon side is `ExecManager` (issue #15, PR #76) behind
   the negotiated `exec` capability; a full remote build is
   `Hello` → `Exec` (compile) → `Output`… → `Exit 0` → `Exec` (run) → `Exit`,
@@ -719,7 +749,17 @@ configured commands stay verbatim). `LaunchPlan::initialize_params` turns a plan
 registration, and routes `publishDiagnostics` into `DiagnosticsStore` against buffers supplied
 by the shell — the production handler wiring for a remote jdtls session. Launch plans take `kestrel-settings` per-language overrides: a
 configured command takes its configured args verbatim, extra configured args append to the
-defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
+defaults, and `enabled: false` suppresses the launch. Availability on the daemon host is probed
+before spawn (issue #300): `ServerDefinition::probe_exec` is a pure `sh -c` invocation (candidates
+as argv, never interpolated) that echoes `available:<candidate>` per `command -v` hit and always
+exits 0, so the shell runs it over the capability-gated `Exec` channel (#293), parses stdout with
+`available_from_probe_output`, and launches via `build_launch_with_availability` /
+`launch_for_path_with_availability` — the first probed-available candidate wins and a
+probed-but-absent server (no `jdtls` on the host PATH) yields no plan at all instead of an opaque
+spawn failure. A settings-configured command skips the probe and always wins. The C API mirrors
+the choreography: `kestrel_lsp_probe_request` returns candidates + probe invocation (or JSON null
+when nothing can launch), and `kestrel_lsp_launch_plan_with_probe` takes the collected probe stdout
+(null = legacy blind default, non-null = constrained). Crash policy lives in `ServerHealthTracker`:
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
 60s window and then give up, and a run stable for 60s resets the budget.
 

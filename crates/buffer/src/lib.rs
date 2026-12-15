@@ -101,7 +101,11 @@ impl Buffer {
     /// by one — including for empty text, keeping one log entry per version.
     pub fn insert(&mut self, char_idx: usize, text: &str) {
         let len = text.chars().count();
+        // Count the line-ending delta before mutating (pure reads, so a
+        // panicking insert below leaves metadata untouched too).
+        let delta = self.line_ending_delta(char_idx..char_idx, text);
         self.rope.insert(char_idx, text);
+        self.apply_line_ending_delta(delta);
         self.log.record(Edit::Insert { at: char_idx, len });
         self.version += 1;
         self.maybe_prune_edit_log();
@@ -116,7 +120,9 @@ impl Buffer {
             start: range.start,
             end: range.end,
         };
+        let delta = self.line_ending_delta(range.clone(), "");
         self.rope.remove(range);
+        self.apply_line_ending_delta(delta);
         self.log.record(edit);
         self.version += 1;
         self.maybe_prune_edit_log();
@@ -137,6 +143,56 @@ impl Buffer {
         if !text.is_empty() {
             self.insert(start, text);
         }
+    }
+
+    /// Line-ending count delta for replacing `range` with `new_text`,
+    /// computed from a window of one char of context on each side of the
+    /// range so CRLF pairs split across the edit boundary (inserting
+    /// `\n` after a `\r`, deleting the `\n` of a `\r\n`, …) recount
+    /// correctly. Breaks entirely outside the window are untouched by
+    /// the edit, and the context chars themselves are counted the same
+    /// way before and after (a preceding `\n` whose `\r` sits outside
+    /// the window reads as a lone LF in both counts and cancels).
+    /// Cost is O(range + inserted), never O(buffer).
+    fn line_ending_delta(&self, range: Range<usize>, new_text: &str) -> (i64, i64, i64) {
+        let len = self.len_chars();
+        let prev = if range.start > 0 {
+            self.slice(range.start - 1..range.start)
+        } else {
+            String::new()
+        };
+        let next = if range.end < len {
+            self.slice(range.end..range.end + 1)
+        } else {
+            String::new()
+        };
+        let mut old_window = String::with_capacity(prev.len() + next.len());
+        old_window.push_str(&prev);
+        if !range.is_empty() {
+            old_window.push_str(&self.slice(range.clone()));
+        }
+        old_window.push_str(&next);
+        let mut new_window = String::with_capacity(prev.len() + new_text.len() + next.len());
+        new_window.push_str(&prev);
+        new_window.push_str(new_text);
+        new_window.push_str(&next);
+        let old = load::count_line_endings(&old_window);
+        let new = load::count_line_endings(&new_window);
+        (
+            new.lf as i64 - old.lf as i64,
+            new.crlf as i64 - old.crlf as i64,
+            new.cr as i64 - old.cr as i64,
+        )
+    }
+
+    fn apply_line_ending_delta(&mut self, delta: (i64, i64, i64)) {
+        let counts = &mut self.meta.line_ending_counts;
+        let apply = |value: &mut u64, delta: i64| {
+            *value = (*value as i64 + delta).max(0) as u64;
+        };
+        apply(&mut counts.lf, delta.0);
+        apply(&mut counts.crlf, delta.1);
+        apply(&mut counts.cr, delta.2);
     }
 
     /// Returns the chars in "range" as a String, without copying the whole
@@ -644,5 +700,140 @@ mod tests {
         // A pre-snapshot anchor resolved against the snapshot at the
         // same version is unchanged (no edits replayed past the rebase).
         assert_eq!(pre_snapshot_anchor.resolve(&b), 5);
+    }
+
+    /// Independent oracle for the live counts (deliberately not the
+    /// loader's counter, so the two implementations cross-check).
+    fn oracle_counts(text: &str) -> LineEndingCounts {
+        let (mut lf, mut crlf, mut cr) = (0u64, 0u64, 0u64);
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' if chars.peek() == Some(&'\n') => {
+                    crlf += 1;
+                    chars.next();
+                }
+                '\r' => cr += 1,
+                '\n' => lf += 1,
+                _ => {}
+            }
+        }
+        LineEndingCounts { lf, crlf, cr }
+    }
+
+    fn assert_counts_match_text(b: &Buffer) {
+        assert_eq!(
+            b.load_metadata().line_ending_counts,
+            oracle_counts(&b.text()),
+            "text {:?}",
+            b.text()
+        );
+        assert_eq!(
+            b.line_ending(),
+            b.load_metadata().line_ending_counts.classify()
+        );
+    }
+
+    #[test]
+    fn line_ending_counts_track_edits_including_boundaries() {
+        // Regression (#346): counts used to freeze at load time.
+        let mut b = Buffer::from_text("a\nb\n");
+        assert_counts_match_text(&b);
+        let at = b.len_chars();
+        b.insert(at, "c\r\nd\r\n");
+        assert_eq!(b.line_ending(), LineEnding::Mixed);
+        assert_counts_match_text(&b);
+
+        // CRLF buffer emptied and refilled with LF text.
+        let mut b = Buffer::from_text("a\r\nb\r\n");
+        b.delete(0..b.len_chars());
+        b.insert(0, "x\ny");
+        assert_eq!(b.line_ending(), LineEnding::Lf);
+        assert_counts_match_text(&b);
+
+        // CRLF pair split across the edit boundary, both directions.
+        let mut b = Buffer::from_text("a\rb");
+        b.insert(2, "\n"); // completes the pair after the existing CR
+        assert_eq!(b.text(), "a\r\nb");
+        assert_eq!(b.line_ending(), LineEnding::Crlf);
+        assert_counts_match_text(&b);
+        b.delete(2..3); // removes the \n, leaving a lone CR
+        assert_eq!(b.text(), "a\rb");
+        assert_eq!(b.line_ending(), LineEnding::Cr);
+        assert_counts_match_text(&b);
+
+        let mut b = Buffer::from_text("a\nb");
+        b.insert(1, "\r"); // pairs with the existing LF
+        assert_eq!(b.text(), "a\r\nb");
+        assert_eq!(b.line_ending(), LineEnding::Crlf);
+        assert_counts_match_text(&b);
+        b.delete(1..2);
+        assert_eq!(b.line_ending(), LineEnding::Lf);
+        assert_counts_match_text(&b);
+
+        // Trailing CR at EOF is CR until an LF lands after it.
+        let mut b = Buffer::from_text("a");
+        b.insert(1, "\r");
+        assert_eq!(b.line_ending(), LineEnding::Cr);
+        b.insert(2, "\n");
+        assert_eq!(b.line_ending(), LineEnding::Crlf);
+        assert_counts_match_text(&b);
+
+        // Empty buffer pasted CRLF text (the paste-then-Enter path).
+        let mut b = Buffer::from_text("");
+        b.insert(0, "x\r\ny");
+        assert_eq!(b.line_ending(), LineEnding::Crlf);
+        assert_counts_match_text(&b);
+
+        // Whole-document replace flips the style.
+        let mut b = Buffer::from_text("a\nb\n");
+        b.replace(0..b.len_chars(), "a\r\nb\r\n");
+        assert_eq!(b.line_ending(), LineEnding::Crlf);
+        assert_counts_match_text(&b);
+    }
+
+    mod proptest_cases {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// Random insert/delete/replace sequences over a CR/LF-heavy
+            /// alphabet keep the live counts equal to an independent
+            /// whole-text recount after every single edit (#346).
+            #[test]
+            fn line_ending_counts_survive_random_edits(
+                initial in "[a\\r\\n]{0,24}",
+                ops in prop::collection::vec(
+                    (0u8..3, 0u32..24, 0u32..8, "[a\\r\\n]{0,6}"),
+                    1..24,
+                ),
+            ) {
+                let mut b = Buffer::from_text(&initial);
+                prop_assert_eq!(
+                    b.load_metadata().line_ending_counts,
+                    oracle_counts(&b.text())
+                );
+                for (kind, pos, len, text) in ops {
+                    let n = b.len_chars() as u32;
+                    let start = pos.min(n) as usize;
+                    match kind {
+                        0 => b.insert(start, &text),
+                        1 => {
+                            let end = (start as u32 + len).min(n) as usize;
+                            b.delete(start..end);
+                        }
+                        _ => {
+                            let end = (start as u32 + len).min(n) as usize;
+                            b.replace(start..end, &text);
+                        }
+                    }
+                    prop_assert_eq!(
+                        b.load_metadata().line_ending_counts,
+                        oracle_counts(&b.text())
+                    );
+                    prop_assert_eq!(b.line_ending(), detect_line_endings(&b.text()));
+                }
+            }
+        }
     }
 }

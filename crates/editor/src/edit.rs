@@ -612,9 +612,12 @@ pub fn insert_newline(
 /// Like [`insert_newline`], but the indentation after each newline is
 /// decided by `indent_hook`.
 ///
-/// The inserted break uses the buffer's detected line ending
-/// ([`Buffer::line_ending`](crate::Buffer::line_ending); LF for mixed or
-/// break-less buffers), so Enter never mixes endings in a CRLF/CR file.
+/// The inserted break is the terminator of the line being split, so
+/// Enter on a CRLF line of a mixed-ending file inserts CRLF (not the
+/// LF mixed fallback). Only the last line, which may have no
+/// terminator, falls back to the buffer's detected line ending
+/// ([`Buffer::line_ending`](crate::Buffer::line_ending); LF for mixed
+/// or break-less buffers).
 /// The hook is called once per normalised selection, in ascending order,
 /// entirely before any edit is applied, so it always sees the pre-edit
 /// buffer and a `line` with no terminator (LF, CRLF and CR all stripped).
@@ -653,9 +656,18 @@ where
             column: offset - line_start,
         };
         let indent = indent_hook(&ctx);
-        // Use the buffer's detected line ending (LF fallback for
-        // mixed/no-break buffers) so Enter never mixes endings.
-        let newline = buffer.line_ending().newline_str();
+        // Prefer the split line's own terminator (mixed-ending files
+        // keep each line's style); the detected buffer ending is only
+        // the fallback for a terminator-less last line.
+        let newline = if raw_line.ends_with("\r\n") {
+            "\r\n"
+        } else if raw_line.ends_with('\n') {
+            "\n"
+        } else if raw_line.ends_with('\r') {
+            "\r"
+        } else {
+            buffer.line_ending().newline_str()
+        };
         let cursor_after = newline.chars().count() + indent.chars().count();
         planned.push(Planned {
             range: sel.start()..sel.end(),
@@ -956,6 +968,41 @@ mod tests {
         let outcome = insert_newline(&mut buffer, &cursors_at(&[1])).unwrap();
         assert_eq!(buffer.text(), "a\nb\ncd");
         assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+    }
+
+    #[test]
+    fn newline_in_mixed_file_uses_each_lines_own_terminator() {
+        // Regression (#345): the whole-buffer style is Mixed -> LF, so
+        // Enter used to insert LF even on CRLF/CR lines. Each cursor
+        // now inherits its own line's terminator.
+        // chars: a0 \r1 \n2 b3 \n4 c5 \r6 d7
+        let mut buffer = Buffer::from_text("a\r\nb\nc\rd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[1])).unwrap();
+        assert_eq!(buffer.text(), "a\r\n\r\nb\nc\rd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![3]);
+
+        let mut buffer = Buffer::from_text("a\r\nb\nc\rd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[4])).unwrap();
+        assert_eq!(buffer.text(), "a\r\nb\n\nc\rd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![5]);
+
+        let mut buffer = Buffer::from_text("a\r\nb\nc\rd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[6])).unwrap();
+        assert_eq!(buffer.text(), "a\r\nb\nc\r\rd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![7]);
+
+        // Multi-cursor: each site gets its own line's ending.
+        let mut buffer = Buffer::from_text("a\r\nb\nc\rd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[1, 4, 6])).unwrap();
+        assert_eq!(buffer.text(), "a\r\n\r\nb\n\nc\r\rd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![3, 7, 10]);
+
+        // The terminator-less last line still falls back to the
+        // buffer's detected ending (CRLF here).
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[6])).unwrap();
+        assert_eq!(buffer.text(), "ab\r\ncd\r\n");
+        assert_eq!(cursor_positions(&outcome.selections), vec![8]);
     }
 
     #[test]

@@ -405,6 +405,30 @@ fn buffer_insert_impl(
     insert_checked(buf, char_idx, bytes)
 }
 
+fn buffer_insert_bytes_impl(
+    buf: *mut KestrelBuffer,
+    char_idx: usize,
+    data: *const u8,
+    len: usize,
+) -> KestrelStatus {
+    if buf.is_null() {
+        return KestrelStatus::NullHandle;
+    }
+    if data.is_null() && len > 0 {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `len` readable bytes at `data` (or the
+    // null/zero-len empty case handled above).
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    // SAFETY: caller guarantees `buf` is a live handle.
+    let buf = unsafe { &mut (*buf).0 };
+    insert_checked(buf, char_idx, bytes)
+}
+
 fn buffer_len_chars_impl(buf: *const KestrelBuffer) -> usize {
     if buf.is_null() {
         0
@@ -510,6 +534,34 @@ pub unsafe extern "C" fn kestrel_buffer_insert(
     text: *const c_char,
 ) -> KestrelStatus {
     guard_status(|| buffer_insert_impl(buf, char_idx, text))
+}
+
+/// Inserts the `len` UTF-8 bytes at `data` at `char_idx` (issue
+/// #347): the length-prefixed counterpart of
+/// [`kestrel_buffer_insert`], for text that may contain interior
+/// NULs (a C string would truncate at the first one).
+///
+/// Returns [`KestrelStatus::Ok`] on success;
+/// [`KestrelStatus::NullHandle`] for a null `buf`;
+/// [`KestrelStatus::InvalidArgument`] for a null `data` with
+/// non-zero `len` (null with `len == 0` inserts nothing);
+/// [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes;
+/// [`KestrelStatus::OutOfRange`] for `char_idx` past the end; and
+/// [`KestrelStatus::Panic`] if core code panicked. On any error the
+/// buffer is unchanged.
+///
+/// # Safety
+/// `buf` must be a live handle from `kestrel_buffer_new` (or null,
+/// reported), and `data` must point at `len` readable bytes (or be
+/// null with `len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_buffer_insert_bytes(
+    buf: *mut KestrelBuffer,
+    char_idx: usize,
+    data: *const u8,
+    len: usize,
+) -> KestrelStatus {
+    guard_status(|| buffer_insert_bytes_impl(buf, char_idx, data, len))
 }
 
 /// Number of chars (Unicode scalar values) in the buffer, or 0 for a null
@@ -691,6 +743,53 @@ mod tests {
             assert_eq!(kestrel_string_free(std::ptr::null()), KestrelStatus::Ok);
             let empty = KestrelString::EMPTY;
             assert_eq!(kestrel_string_free(&empty), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn buffer_insert_bytes_carries_interior_nuls() {
+        // Regression (#347): kestrel_buffer_insert with "X\0Y"
+        // inserted only "X".
+        let b = kestrel_buffer_new();
+        unsafe {
+            let with_nul: [u8; 3] = [b'X', 0, b'Y'];
+            assert_eq!(
+                kestrel_buffer_insert_bytes(b, 0, with_nul.as_ptr(), with_nul.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_buffer_len_chars(b), 3);
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(kestrel_buffer_text(b, &mut out), KestrelStatus::Ok);
+            assert_eq!(
+                std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len),
+                b"X\0Y".as_slice()
+            );
+            assert_eq!(kestrel_string_free(&out), KestrelStatus::Ok);
+
+            // Errors leave the buffer untouched.
+            let invalid: [u8; 1] = [0xFF];
+            assert_eq!(
+                kestrel_buffer_insert_bytes(b, 3, invalid.as_ptr(), 1),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_buffer_insert_bytes(b, 99, with_nul.as_ptr(), with_nul.len()),
+                KestrelStatus::OutOfRange
+            );
+            assert_eq!(
+                kestrel_buffer_insert_bytes(b, 3, std::ptr::null(), 2),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_buffer_insert_bytes(std::ptr::null_mut(), 0, with_nul.as_ptr(), 3),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_buffer_insert_bytes(b, 3, std::ptr::null(), 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_buffer_len_chars(b), 3);
+            assert_eq!(kestrel_buffer_free(b), KestrelStatus::Ok);
         }
     }
 

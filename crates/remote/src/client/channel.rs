@@ -104,9 +104,21 @@ impl CommandOutput {
 /// `kestrel-remote --stdio`. Requests are multiplexed by the `id` inside
 /// each [`Request`]; use [`DaemonChannel::call`] for simple
 /// request/response, or `send`/`recv` directly for streamed features.
+/// Bound on daemon stderr retained for diagnostics (`call` surfaces it
+/// when the channel closes without a frame, e.g. the daemon exiting at
+/// startup with a bad `--root`).
+const MAX_DIAGNOSTIC_STDERR: usize = 16 * 1024;
+
 pub struct DaemonChannel {
     channel: russh::Channel<russh::client::Msg>,
     frames: FrameStream,
+    /// Daemon stderr seen on the channel (SSH extended data), bounded
+    /// to the most recent [`MAX_DIAGNOSTIC_STDERR`] bytes. The daemon
+    /// keeps stdout for the wire, so anything here is a diagnostic —
+    /// most importantly why it exited before answering.
+    stderr: Vec<u8>,
+    /// Exit status reported when the daemon channel closed, if any.
+    exit_status: Option<u32>,
 }
 
 /// Frames one outgoing request, failing with [`Error::Encode`]
@@ -123,6 +135,8 @@ impl DaemonChannel {
         DaemonChannel {
             channel,
             frames: FrameStream::new(),
+            stderr: Vec::new(),
+            exit_status: None,
         }
     }
 
@@ -142,9 +156,43 @@ impl DaemonChannel {
         Ok(())
     }
 
+    /// Daemon stderr captured so far (bounded; see
+    /// [`MAX_DIAGNOSTIC_STDERR`]), or empty when the daemon has said
+    /// nothing. When the channel closes, [`call`](DaemonChannel::call)
+    /// surfaces this text so startup failures (bad `--root`, corrupt
+    /// binary) are diagnosable instead of a bare `Closed`.
+    #[must_use]
+    pub fn stderr_so_far(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    /// Exit status the daemon reported when its channel closed, if any.
+    #[must_use]
+    pub fn exit_status(&self) -> Option<u32> {
+        self.exit_status
+    }
+
+    /// The error for a channel that closed without another frame:
+    /// a `RemoteCommand` carrying the daemon's exit status and stderr
+    /// when it reported either, else the plain `Closed`.
+    fn closed_error(&self) -> Error {
+        if self.exit_status.is_some() || !self.stderr.is_empty() {
+            Error::RemoteCommand {
+                command: "kestrel-remote --stdio".to_string(),
+                status: self.exit_status,
+                stderr: self.stderr_so_far(),
+            }
+        } else {
+            Error::Closed
+        }
+    }
+
     /// Awaits the next framed response from the daemon.
     ///
-    /// Returns `Ok(None)` when the daemon closes the channel.
+    /// Returns `Ok(None)` when the daemon closes the channel. Daemon
+    /// stderr and exit status received along the way are retained
+    /// (see [`stderr_so_far`](DaemonChannel::stderr_so_far)) instead of
+    /// being discarded.
     ///
     /// # Errors
     ///
@@ -157,6 +205,16 @@ impl DaemonChannel {
             match self.channel.wait().await {
                 Some(ChannelMsg::Data { data }) => {
                     self.frames.push(&data);
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    self.stderr.extend_from_slice(&data);
+                    if self.stderr.len() > MAX_DIAGNOSTIC_STDERR {
+                        let excess = self.stderr.len() - MAX_DIAGNOSTIC_STDERR;
+                        self.stderr.drain(..excess);
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    self.exit_status = Some(exit_status);
                 }
                 Some(ChannelMsg::Close) => return Ok(None),
                 Some(ChannelMsg::Eof) => {
@@ -177,13 +235,15 @@ impl DaemonChannel {
     ///
     /// # Errors
     ///
-    /// [`Error::Closed`] if the daemon closes the channel first,
+    /// [`Error::Closed`] if the daemon closes the channel first
+    /// (or [`Error::RemoteCommand`] carrying its exit status and
+    /// stderr when it reported either),
     /// [`Error::Protocol`] on a malformed frame.
     pub async fn call(&mut self, req: &Request) -> Result<Response> {
         self.send(req).await?;
         match self.recv().await? {
             Some(resp) => Ok(resp),
-            None => Err(Error::Closed),
+            None => Err(self.closed_error()),
         }
     }
 
