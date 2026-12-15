@@ -611,10 +611,12 @@ pub trait Fs: Send + Sync {
     /// Parent directories of both paths must exist; they are not created
     /// implicitly. Moving a directory into its own subtree fails with
     /// [`FsErrorKind::InvalidPath`]. Content and permissions travel with
-    /// the moved node.
+    /// the moved node. A symlink on either side is moved/replaced
+    /// itself, never followed to its target (issue #567).
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> FsFuture<'a, Result<(), FsError>>;
 
-    /// Removes the file, or empty directory, at `path`.
+    /// Removes the file, or empty directory, at `path`. A symlink at
+    /// `path` is removed itself; its target is untouched (issue #567).
     ///
     /// Fails with [`FsErrorKind::DirectoryNotEmpty`] for a non-empty
     /// directory, [`FsErrorKind::NotFound`] when missing, and
@@ -1359,6 +1361,23 @@ impl LocalFs {
         }
     }
 
+    /// Like [`Self::resolve`], but a symlink in the final component
+    /// is **not** followed: the parent resolves canonically (so
+    /// containment and `..` handling are identical) and the final
+    /// name is appended lexically. `remove`/`rename` use this so
+    /// they act on the link itself, like POSIX `unlink`/`rename` —
+    /// with plain `resolve` they deleted/moved the link's target
+    /// and left the link dangling (issue #567). Paths with no final
+    /// file name (the root, trailing `..`) fall back to `resolve`;
+    /// the root guards in the callers reject those.
+    fn resolve_no_follow_final(&self, path: &Path) -> Result<PathBuf, FsError> {
+        let Some(file_name) = path.file_name() else {
+            return self.resolve(path);
+        };
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        Ok(self.resolve(parent)?.join(file_name))
+    }
+
     fn read_inner(&self, path: &Path) -> Result<Vec<u8>, FsError> {
         let resolved = self.resolve(path)?;
         std::fs::read(&resolved).map_err(|e| FsError::with_path(e, path))
@@ -1496,8 +1515,11 @@ impl LocalFs {
     }
 
     fn rename_inner(&self, from: &Path, to: &Path) -> Result<(), FsError> {
-        let from_resolved = self.resolve(from)?;
-        let to_resolved = self.resolve(to)?;
+        // Final components stay lexical (issue #567): renaming a
+        // symlink moves the link, and renaming onto a symlink
+        // replaces the link — never the target on either side.
+        let from_resolved = self.resolve_no_follow_final(from)?;
+        let to_resolved = self.resolve_no_follow_final(to)?;
         if from_resolved == self.root || to_resolved == self.root {
             return Err(FsError::new(
                 FsErrorKind::InvalidPath,
@@ -1506,13 +1528,19 @@ impl LocalFs {
             ));
         }
         if from_resolved == to_resolved {
-            return self.metadata_inner(from).map(|_| ());
+            // Existence check without following the final link, so
+            // renaming a dangling symlink onto itself is a no-op.
+            return std::fs::symlink_metadata(&from_resolved)
+                .map(|_| ())
+                .map_err(|e| FsError::with_path(e, from));
         }
         std::fs::rename(&from_resolved, &to_resolved).map_err(|e| FsError::with_path(e, from))
     }
 
     fn remove_inner(&self, path: &Path) -> Result<(), FsError> {
-        let resolved = self.resolve(path)?;
+        // Final component stays lexical (issue #567): removing a
+        // symlink removes the link, not its target.
+        let resolved = self.resolve_no_follow_final(path)?;
         if resolved == self.root {
             return Err(FsError::new(
                 FsErrorKind::InvalidPath,
@@ -2208,6 +2236,85 @@ mod tests {
             "no target file may be created"
         );
         assert_eq!(entry_names(&fs, Path::new(".")), ["link.txt"]);
+    }
+
+    /// Regression (issue #567): `remove`/`rename` resolve that follows
+    /// the final symlink used to delete/move the link's *target* and
+    /// leave the link dangling. They now act on the link itself, like
+    /// POSIX `unlink`/`rename`, on both sides of a rename.
+    #[cfg(unix)]
+    #[test]
+    fn localfs_remove_and_rename_act_on_symlink_itself() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("real.txt"), b"real").unwrap();
+        symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
+        std::fs::create_dir(root.join("realdir")).unwrap();
+        symlink(root.join("realdir"), root.join("linkdir")).unwrap();
+        symlink("missing.txt", root.join("dangling.txt")).unwrap();
+
+        // Renaming a symlink moves the link; the target stays put.
+        block_on(fs.rename(Path::new("link.txt"), Path::new("moved.txt"))).unwrap();
+        assert_eq!(std::fs::read(root.join("real.txt")).unwrap(), b"real");
+        assert!(
+            root.join("moved.txt")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the moved node is still the link"
+        );
+        assert!(root.join("link.txt").symlink_metadata().is_err());
+
+        // Renaming onto a symlink replaces the link, not the target.
+        std::fs::write(root.join("src.txt"), b"src-data").unwrap();
+        symlink(root.join("real.txt"), root.join("dest.txt")).unwrap();
+        block_on(fs.rename(Path::new("src.txt"), Path::new("dest.txt"))).unwrap();
+        assert_eq!(std::fs::read(root.join("real.txt")).unwrap(), b"real");
+        assert_eq!(std::fs::read(root.join("dest.txt")).unwrap(), b"src-data");
+        assert!(
+            !root
+                .join("dest.txt")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "destination link was replaced by the moved file"
+        );
+
+        // Removing a symlink-to-directory removes the link; the
+        // (empty) target directory survives.
+        block_on(fs.remove(Path::new("linkdir"))).unwrap();
+        assert!(root.join("realdir").is_dir());
+        assert!(root.join("linkdir").symlink_metadata().is_err());
+
+        // Removing a dangling symlink removes the link.
+        block_on(fs.remove(Path::new("dangling.txt"))).unwrap();
+        assert!(root.join("dangling.txt").symlink_metadata().is_err());
+        assert!(!root.join("missing.txt").exists());
+
+        // Renaming a dangling symlink onto itself is a no-op.
+        symlink("missing.txt", root.join("self.txt")).unwrap();
+        block_on(fs.rename(Path::new("self.txt"), Path::new("self.txt"))).unwrap();
+        assert!(root
+            .join("self.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Removing a symlink that points *outside* the root removes
+        // only the link; the outside file is untouched.
+        let outside = TempDir::new();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        symlink(outside.path().join("secret.txt"), root.join("outlink.txt")).unwrap();
+        block_on(fs.remove(Path::new("outlink.txt"))).unwrap();
+        assert_eq!(
+            std::fs::read(outside.path().join("secret.txt")).unwrap(),
+            b"secret"
+        );
+        assert!(root.join("outlink.txt").symlink_metadata().is_err());
     }
 
     #[test]
