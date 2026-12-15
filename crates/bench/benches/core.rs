@@ -1,15 +1,43 @@
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
-use kestrel_bench::{mixed_width_lines, sample_text};
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
+};
+use kestrel_bench::{
+    generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_rust,
+    sample_text,
+};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
+use kestrel_capi::{
+    kestrel_buffer_free, kestrel_buffer_insert, kestrel_buffer_len_chars, kestrel_buffer_new,
+    kestrel_buffer_text, kestrel_string_free, KestrelStatus, KestrelString,
+};
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_lsp::{encode_message, FrameDecoder};
+use kestrel_project::{FileTree, ScanOptions};
 use kestrel_render::encode::{
     decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
 };
-use kestrel_search::fuzzy_score;
+use kestrel_search::finder::{FinderConfig, FinderIndex};
+use kestrel_search::project::{
+    collect_matches, search_streaming, CancellationToken, CaseSensitivity, SearchOptions,
+};
+use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
+use kestrel_settings::{jsonc, Settings, SettingsStack};
+use kestrel_syntax::{Language, LanguageRegistry, Parser};
+use kestrel_tasks::defaults::detect_kinds;
+use kestrel_tasks::spec::{parse_tasks_file, TaskContext, TaskGroup, TaskSpec, TasksFile};
+use kestrel_terminal::Terminal;
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
+use kestrel_theme::{Theme, MIN_CONTRAST_AA};
+use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
+use kestrel_vim::operator::{apply_operator_motion, Operator};
+use kestrel_vim::visual::{apply_visual_operator, VisualKind, VisualState};
+use std::ffi::CString;
 use std::io::Cursor;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Synthetic file contents of at least `target` bytes (repeated code lines).
 fn synthetic_file_bytes(target: usize) -> Vec<u8> {
@@ -133,12 +161,61 @@ fn search_benches(c: &mut Criterion) {
     let paths: Vec<String> = (0..10_000)
         .map(|i| format!("src/module_{i}/file_{i}.rs"))
         .collect();
+    // 100k candidates for the file-finder budget (16 ms per keystroke):
+    // a deterministic spread of directory depths and filenames, with a
+    // few strong matches for the benchmark queries mixed in.
+    let mut paths_100k: Vec<String> = (0..100_000)
+        .map(|i| match i % 97 {
+            0 => format!("src/module_{}/deep/nested/file_{}.rs", i % 1000, i),
+            1 => format!("crates/crate_{}/src/lib_{}.rs", i % 100, i),
+            _ => format!("src/module_{}/file_{}.rs", i % 1000, i),
+        })
+        .collect();
+    paths_100k[500] = "src/main.rs".to_string();
+    paths_100k[50_000] = "src/models.rs".to_string();
+    paths_100k[99_000] = "tests/main.rs".to_string();
+    let paths_100k_refs: Vec<&str> = paths_100k.iter().map(String::as_str).collect();
+
     c.bench_function("search/fuzzy_10k_paths", |b| {
         b.iter(|| {
             paths
                 .iter()
                 .filter_map(|p| fuzzy_score(black_box("modfile9"), p))
                 .count()
+        })
+    });
+    c.bench_function("search/fuzzy_match_src/main.rs", |b| {
+        b.iter(|| fuzzy_match(black_box("mrs"), black_box("src/main.rs")))
+    });
+    c.bench_function("search/fuzzy_top_k_100k_k10", |b| {
+        b.iter(|| fuzzy_top_k(black_box("mrs"), &paths_100k_refs, black_box(10)))
+    });
+    c.bench_function("search/fuzzy_top_k_100k_k100", |b| {
+        b.iter(|| fuzzy_top_k(black_box("modfile"), &paths_100k, black_box(100)))
+    });
+
+    // Incremental file finder (issue #56) over the same 100k paths: a
+    // few paths carry recency/open state, as in a live session. The
+    // per-keystroke query budget is 16 ms (ARCHITECTURE.md).
+    let mut finder = FinderIndex::from_paths(&paths_100k_refs, FinderConfig::default());
+    finder.record_access_at(Path::new("src/main.rs"), 1_000_000);
+    finder.set_open_at(Path::new("src/models.rs"), true, 1_000_500);
+    c.bench_function("search/finder_query_100k", |b| {
+        b.iter(|| finder.query_at(black_box("mrs"), black_box(10), black_box(1_000_000)))
+    });
+    c.bench_function("search/finder_query_empty_100k", |b| {
+        b.iter(|| finder.query_at(black_box(""), black_box(10), black_box(1_000_000)))
+    });
+    // One add + rename + remove cycle (net-zero, so the index is back
+    // to its initial state for the next iteration): the fs-event cost
+    // the index must absorb off the keystroke path.
+    c.bench_function("search/finder_update_100k", |b| {
+        let scratch = Path::new("src/__bench_scratch__.rs");
+        let renamed = Path::new("src/__bench_scratch_renamed__.rs");
+        b.iter(|| {
+            black_box(finder.add(black_box(scratch)));
+            black_box(finder.rename(black_box(scratch), black_box(renamed)));
+            black_box(finder.remove(black_box(renamed)));
         })
     });
 }
@@ -245,6 +322,17 @@ fn text_benches(c: &mut Criterion) {
         b.iter(|| {
             let col = char_offset_to_column(black_box(&long_line), probe_char, 4);
             column_to_char_offset(black_box(&long_line), col, 4)
+        })
+    });
+
+    // Same probe on a long ASCII line (~2k chars of code-like text):
+    // the overwhelmingly common caret-mapping case.
+    let ascii_line = sample_text(40).replace('\n', " ");
+    let ascii_probe = ascii_line.chars().count() * 9 / 10;
+    c.bench_function("text/column_mapping_ascii_line", |b| {
+        b.iter(|| {
+            let col = char_offset_to_column(black_box(&ascii_line), ascii_probe, 4);
+            column_to_char_offset(black_box(&ascii_line), col, 4)
         })
     });
 }
@@ -525,6 +613,513 @@ fn render_benches(c: &mut Criterion) {
     });
 }
 
+fn project_benches(c: &mut Criterion) {
+    // Generated once, outside the timed loops: 100 top-level dirs x
+    // 10 subdirs x 100 files = 100_000 files (101_100 entries with
+    // directories and the root).
+    let root = generated_tree_root("scan-100k");
+    let total = generate_file_tree(&root, 100, 10, 100);
+    assert_eq!(total, 100_000);
+    let options = ScanOptions {
+        respect_global_gitignore: false,
+        respect_parent_ignores: false,
+        ..ScanOptions::default()
+    };
+
+    let mut group = c.benchmark_group("project");
+    group.bench_function("scan_100k_files", |b| {
+        b.iter(|| FileTree::scan(black_box(&root), &options).unwrap())
+    });
+
+    let mut tree = FileTree::scan(&root, &options).unwrap();
+    group.bench_function("rescan_one_dir_100_files", |b| {
+        b.iter(|| {
+            tree.rescan_dir(black_box(Path::new("dir_000/sub_000")), &options)
+                .unwrap()
+        })
+    });
+    group.finish();
+
+    remove_generated_tree(&root);
+}
+
+fn theme_benches(c: &mut Criterion) {
+    let night = Theme::kestrel_night();
+    let scopes = [
+        "keyword.control",
+        "entity.name.type",
+        "entity.name.function",
+        "string.quoted.double",
+        "constant.numeric.decimal",
+        "constant.language",
+        "entity.name.constant.macro",
+        "variable.parameter",
+        "property.access",
+        "comment.line.double-slash",
+        "storage.type.rust",
+        "markup.heading.markdown",
+    ];
+    // Highlight path: resolve a screenful of representative scopes.
+    c.bench_function("theme/style_for_1k_scopes", |b| {
+        b.iter(|| {
+            let mut bold = 0;
+            for scope in scopes.iter().cycle().take(1_000) {
+                let style = night.style_for(black_box(scope));
+                bold += u32::from(style.bold);
+            }
+            black_box(bold)
+        })
+    });
+    c.bench_function("theme/load_kestrel_night_json", |b| {
+        b.iter(|| Theme::from_json_str(black_box(kestrel_theme::KESTREL_NIGHT_JSON)).unwrap())
+    });
+    c.bench_function("theme/contrast_audit_high_contrast", |b| {
+        let hc = Theme::kestrel_night_high_contrast();
+        b.iter(|| black_box(hc.contrast_violations(MIN_CONTRAST_AA).len()))
+    });
+}
+
+const SETTINGS_TEXT: &str = r#"{
+    // Kestrel user settings
+    "tab_width": 2,
+    "font_size": 15.5,
+    "theme": "Kestrel Night",
+    "vim_mode": false,
+    "soft_wrap": true,
+    "formatter": "prettier",
+    "lsp": {
+        "enabled": true,
+        "command": "typescript-language-server",
+        "args": ["--stdio", "--log-level", "off"],
+    },
+    "languages": {
+        "rust": { "tab_width": 4, "formatter": "rustfmt", "lsp": { "command": "rust-analyzer" } },
+        "swift": { "tab_width": 4, "formatter": "swift-format", "lsp": { "enabled": true } },
+        "python": { "tab_width": 4, "formatter": "ruff format" },
+        "c": { "tab_width": 4, "lsp": { "command": "clangd", "args": ["--background-index"] } },
+        "cpp": { "tab_width": 4, "lsp": { "command": "clangd" } },
+        "typescript": { "tab_width": 2, "formatter": "prettier --write" },
+    },
+}
+"#;
+
+const PROJECT_TEXT: &str = r#"{
+    /* per-worktree overrides */
+    "tab_width": 4,
+    "languages": {
+        "rust": { "formatter": "rustfmt --edition 2021" },
+        "python": { "lsp": { "command": "pyright" } },
+    },
+}
+"#;
+
+fn settings_benches(c: &mut Criterion) {
+    c.bench_function("settings/parse_jsonc", |b| {
+        b.iter(|| jsonc::parse(black_box(SETTINGS_TEXT)).unwrap())
+    });
+    c.bench_function("settings/resolve_layers", |b| {
+        let mut stack = SettingsStack::new();
+        stack.set_user_text(SETTINGS_TEXT).unwrap();
+        stack.set_project_text(PROJECT_TEXT).unwrap();
+        b.iter(|| stack.resolve().unwrap())
+    });
+    c.bench_function("settings/json_schema", |b| b.iter(Settings::json_schema));
+}
+
+fn project_search_tree_50k() -> &'static PathBuf {
+    static TREE: OnceLock<PathBuf> = OnceLock::new();
+    TREE.get_or_init(|| {
+        let root = std::env::temp_dir().join("kestrel-project-search-50k");
+        let marker = root.join(".kestrel-bench-complete");
+        if marker.exists() {
+            return root;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let mut dirs = Vec::new();
+        for group in 0..250 {
+            let dir = root.join(format!("src/group_{group}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dirs.push(dir);
+        }
+        for i in 0..50_000usize {
+            let contents = format!(
+                "fn function_{i}() {{}}\n\
+                 let needle_value = {i};\n\
+                 let other = compute_{i}(needle_value);\n\
+                 let filler_one = alpha_{i};\n\
+                 let filler_two = beta_{i};\n\
+                 let filler_three = gamma_{i};\n\
+                 let filler_four = delta_{i};\n\
+                 // end of file {i}\n",
+            );
+            std::fs::write(dirs[i % 250].join(format!("file_{i}.rs")), contents).unwrap();
+        }
+        std::fs::write(&marker, "50000").unwrap();
+        root
+    })
+}
+
+fn project_search_benches(c: &mut Criterion) {
+    let root = project_search_tree_50k();
+    let mut group = c.benchmark_group("search/project_50k_files");
+    // Each sample is a full 50k-file scan; 10 samples keep a measurement run
+    // bounded while still averaging out noise.
+    group.sample_size(10);
+
+    let literal = SearchOptions::literal("needle_value").with_case(CaseSensitivity::Sensitive);
+    group.bench_with_input(BenchmarkId::new("literal", 50_000), root, |b, root| {
+        b.iter(|| {
+            let (matches, stats) =
+                collect_matches(root, &literal, &CancellationToken::new()).unwrap();
+            black_box((matches.len(), stats.total_matches))
+        })
+    });
+
+    let regex = SearchOptions::regex(r"needle_value = \d+").with_case(CaseSensitivity::Sensitive);
+    group.bench_with_input(BenchmarkId::new("regex", 50_000), root, |b, root| {
+        b.iter(|| {
+            let (matches, stats) =
+                collect_matches(root, &regex, &CancellationToken::new()).unwrap();
+            black_box((matches.len(), stats.total_matches))
+        })
+    });
+
+    group.bench_with_input(
+        BenchmarkId::new("streaming_parallel", 50_000),
+        root,
+        |b, root| {
+            b.iter(|| {
+                let stream = search_streaming(root, &literal, &CancellationToken::new()).unwrap();
+                let lines: usize = stream.receiver.iter().count();
+                let stats = stream.join().unwrap();
+                black_box((lines, stats.total_matches))
+            })
+        },
+    );
+    group.finish();
+}
+
+fn syntax_benches(c: &mut Criterion) {
+    let source = sample_rust(10_000);
+    let registry = LanguageRegistry::builtin();
+    let definition = registry.get(Language::Rust).unwrap();
+    let highlighter = definition.highlighter().unwrap();
+
+    c.bench_function("syntax/parse_10k_lines", |b| {
+        b.iter_batched(
+            || Parser::new(*definition).unwrap(),
+            |mut parser| parser.parse(black_box(source.as_bytes()), None).unwrap(),
+            BatchSize::SmallInput,
+        )
+    });
+
+    c.bench_function("syntax/parse_highlight_10k_lines", |b| {
+        b.iter_batched(
+            || Parser::new(*definition).unwrap(),
+            |mut parser| {
+                let tree = parser.parse(black_box(source.as_bytes()), None).unwrap();
+                highlighter.highlight_all(&tree, source.as_bytes())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    // Viewport-limited highlighting: parse once, highlight ~50 lines.
+    let mut parser = Parser::new(*definition).unwrap();
+    let tree = parser.parse(source.as_bytes(), None).unwrap();
+    let viewport_end = source
+        .match_indices('\n')
+        .nth(49)
+        .map(|(index, _)| index + 1)
+        .unwrap_or(source.len());
+    c.bench_function("syntax/highlight_viewport_50_lines", |b| {
+        b.iter(|| {
+            highlighter.highlight(
+                &tree,
+                black_box(source.as_bytes()),
+                black_box(0..viewport_end),
+            )
+        })
+    });
+}
+
+fn lsp_benches(c: &mut Criterion) {
+    // ~1 KiB completion-shaped payload, the common hot frame size.
+    let body = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"items\":[{}]}}}}",
+        (0..40)
+            .map(|i| format!("{{\"label\":\"symbol_{i}\",\"kind\":6}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let framed = encode_message(&body);
+    let framed8: Vec<u8> = framed
+        .iter()
+        .copied()
+        .cycle()
+        .take(framed.len() * 8)
+        .collect();
+
+    c.bench_function("lsp/encode_1kb", |b| {
+        b.iter(|| encode_message(black_box(&body)))
+    });
+    c.bench_function("lsp/decode_1kb", |b| {
+        b.iter(|| kestrel_lsp::decode_message(black_box(&framed)))
+    });
+    c.bench_function("lsp/decode_stream_8_frames", |b| {
+        b.iter(|| {
+            let mut dec = FrameDecoder::new();
+            dec.feed(black_box(&framed8)).unwrap_or_default().len()
+        })
+    });
+}
+
+fn vim_benches(c: &mut Criterion) {
+    let text = sample_text(100_000);
+    let spec = |motion: Motion, count: usize| MotionSpec::new(motion, NonZeroUsize::new(count));
+    let mut ctx = MotionContext::new(GoalColumn::Column(20));
+    c.bench_function("vim/word_forward_100k_lines", |b| {
+        b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::WordForward, 0), &mut ctx))
+    });
+    c.bench_function("vim/word_forward_count10_100k_lines", |b| {
+        b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::WordForward, 10), &mut ctx))
+    });
+    c.bench_function("vim/down_100k_lines", |b| {
+        b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::Down, 0), &mut ctx))
+    });
+    c.bench_function("vim/find_char_100k_lines", |b| {
+        b.iter(|| {
+            apply_motion(
+                black_box(&text),
+                0,
+                spec(Motion::FindChar('('), 0),
+                &mut ctx,
+            )
+        })
+    });
+    c.bench_function("vim/goto_last_line_100k_lines", |b| {
+        b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::LastLine, 0), &mut ctx))
+    });
+    c.bench_function("vim/percent_count_100k_lines", |b| {
+        b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::Percent, 50), &mut ctx))
+    });
+    // Operator/visual layers (issue #52) on short, realistic lines.
+    let small = "hello world\nfoo bar baz\nthe quick brown fox\njumps over\n".repeat(4);
+    c.bench_function("vim/operator_delete_word", |b| {
+        b.iter(|| {
+            let mut op_ctx = MotionContext::default();
+            apply_operator_motion(
+                black_box(&small),
+                0,
+                Operator::Delete,
+                spec(Motion::WordForward, 0),
+                &mut op_ctx,
+                4,
+            )
+        })
+    });
+    c.bench_function("vim/visual_block_delete", |b| {
+        b.iter(|| {
+            let state = VisualState::new(VisualKind::Block, 0);
+            let sel = state.selection(black_box(&small), 30);
+            apply_visual_operator(&small, &sel, Operator::Delete, 4)
+        })
+    });
+}
+
+fn commands_benches(c: &mut Criterion) {
+    use kestrel_commands::{Binding, Context, Dispatcher, KeySequence, Keymap, Keystroke};
+    // A realistic keymap: 256 single-stroke bindings plus a chord.
+    let mut keymap = Keymap::new();
+    for i in 0..256 {
+        keymap.bind(Binding::new(
+            KeySequence::parse(&format!("cmd-f{i}")).unwrap(),
+            format!("bench.cmd{i}"),
+        ));
+    }
+    keymap.bind(Binding::new(
+        KeySequence::parse("cmd-k cmd-s").unwrap(),
+        "bench.chord",
+    ));
+    let ctx = Context::with("editor");
+    let bound = Keystroke::parse("cmd-f42").unwrap();
+    let first = Keystroke::parse("cmd-k").unwrap();
+    let second = Keystroke::parse("cmd-s").unwrap();
+
+    let mut dispatcher = Dispatcher::new(&keymap);
+    c.bench_function("commands/dispatch_bound", |b| {
+        b.iter(|| {
+            let out = dispatcher.dispatch(black_box(&bound), black_box(&ctx));
+            black_box(out);
+        })
+    });
+
+    let mut second_turn = false;
+    c.bench_function("commands/dispatch_chord", |b| {
+        b.iter(|| {
+            let stroke = if second_turn {
+                black_box(&second)
+            } else {
+                black_box(&first)
+            };
+            second_turn = !second_turn;
+            let out = dispatcher.dispatch(stroke, black_box(&ctx));
+            black_box(out);
+        })
+    });
+
+    c.bench_function("commands/parse_sequence", |b| {
+        b.iter(|| black_box(KeySequence::parse(black_box("cmd-k cmd-s"))))
+    });
+}
+
+fn capi_benches(c: &mut Criterion) {
+    let text = sample_text(100_000);
+    let whole = CString::new(text.clone()).unwrap();
+    let one = CString::new("x").unwrap();
+
+    // One handle per bench closure; the setup insert is outside the timing.
+    let buf = kestrel_buffer_new();
+    assert!(!buf.is_null());
+    assert_eq!(
+        unsafe { kestrel_buffer_insert(buf, 0, whole.as_ptr()) },
+        KestrelStatus::Ok
+    );
+    let mid = unsafe { kestrel_buffer_len_chars(buf) } / 2;
+
+    c.bench_function("capi/insert_1char_100k_lines", |b| {
+        b.iter(|| {
+            assert_eq!(
+                unsafe { kestrel_buffer_insert(black_box(buf), black_box(mid), one.as_ptr()) },
+                KestrelStatus::Ok
+            )
+        });
+    });
+    c.bench_function("capi/len_chars_100k_lines", |b| {
+        b.iter(|| black_box(unsafe { kestrel_buffer_len_chars(black_box(buf)) }));
+    });
+    c.bench_function("capi/text_out_100k_lines", |b| {
+        b.iter(|| {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe { kestrel_buffer_text(black_box(buf), &mut out) },
+                KestrelStatus::Ok
+            );
+            let len = black_box(out.len);
+            assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+            len
+        });
+    });
+
+    assert_eq!(unsafe { kestrel_buffer_free(buf) }, KestrelStatus::Ok);
+}
+
+fn tasks_benches(c: &mut Criterion) {
+    // A hand-grown project tasks file: 50 tasks carrying $FILE/$ROOT/$LINE
+    // variables, like a real .kestrel/tasks.json.
+    let groups = [TaskGroup::Build, TaskGroup::Run, TaskGroup::Test];
+    let tasks: Vec<TaskSpec> = (0..50)
+        .map(|i| {
+            let mut t = TaskSpec::new(format!("Task {i}"), "cargo");
+            t.args = vec![
+                "build".to_string(),
+                "--file=$FILE".to_string(),
+                "${ROOT}/out:$LINE".to_string(),
+            ];
+            t.cwd = Some("$ROOT".to_string());
+            t.env.insert("TARGET".to_string(), "$FILE".to_string());
+            t.group = Some(groups[i % groups.len()]);
+            t
+        })
+        .collect();
+    let file = TasksFile::new(tasks);
+    let json = file.to_json();
+    let ctx = TaskContext::new("/workspaces/demo")
+        .with_file("src/main.rs")
+        .with_line(128);
+
+    c.bench_function("tasks/parse_50_tasks", |b| {
+        b.iter(|| parse_tasks_file(black_box(&json)))
+    });
+    c.bench_function("tasks/expand_50_tasks", |b| {
+        b.iter(|| {
+            file.tasks.iter().for_each(|t| {
+                black_box(t.expand(&ctx));
+            });
+        })
+    });
+
+    // Detection over a large directory listing, markers buried at the end.
+    let mut paths: Vec<PathBuf> = (0..10_000)
+        .map(|i| PathBuf::from(format!("src/module_{i}/file_{i}.rs")))
+        .collect();
+    paths.push(PathBuf::from("Cargo.toml"));
+    paths.push(PathBuf::from("package.json"));
+    c.bench_function("tasks/detect_10k_paths", |b| {
+        b.iter(|| black_box(detect_kinds(paths.iter().map(PathBuf::as_path))))
+    });
+}
+
+fn cargo_build_output_10mb() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(10_500_000);
+    let mut i = 0u32;
+    while out.len() < 10_000_000 {
+        out.extend_from_slice(
+            format!(
+                "\x1b[1m\x1b[36m   Compiling\x1b[0m demo_crate_{} v0.1.{}\r\n",
+                i % 500,
+                i % 97
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(
+            format!(
+                "\x1b[1m\x1b[33mwarning\x1b[0m: unused variable `value_{i}`\r\n \
+                 \x1b[1m\x1b[94m-->\x1b[0m src/module_{}/file_{}.rs:{}:{}\r\n",
+                i % 500,
+                i % 500,
+                (i % 4000) + 1,
+                (i % 120) + 1
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(
+            format!(
+                "\x1b[38;5;196merror[E0308]\x1b[0m: mismatched types in \
+                 src/lib.rs:{}:{} (expected u32, found String)\r\n",
+                (i % 9000) + 1,
+                (i % 80) + 1
+            )
+            .as_bytes(),
+        );
+        // Progress-bar style carriage-return overwrites.
+        for pct in [3, 17, 42, 68, 100] {
+            out.extend_from_slice(
+                format!("\r  Building {i} [{pct:>3}%] ##########          ").as_bytes(),
+            );
+        }
+        out.extend_from_slice(b"\r\n\x1b[38;2;20;200;120m    Finished\x1b[0m in 12.34s\r\n");
+        i += 1;
+    }
+    out
+}
+
+fn terminal_benches(c: &mut Criterion) {
+    let data = cargo_build_output_10mb();
+    let mut group = c.benchmark_group("terminal");
+    group.throughput(Throughput::Bytes(data.len() as u64));
+    // 10 MB per sample is already expensive; 10 samples bound bench time.
+    group.sample_size(10);
+    group.bench_function("ingest_10mb_cargo_output", |b| {
+        b.iter(|| {
+            let mut t = Terminal::with_scrollback(120, 40, 10_000);
+            t.feed(black_box(&data));
+            black_box(t.grid().scrollback_len())
+        })
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -536,6 +1131,17 @@ criterion_group!(
     layout_benches,
     editor_benches,
     undo_benches,
-    render_benches
+    render_benches,
+    project_benches,
+    theme_benches,
+    settings_benches,
+    project_search_benches,
+    syntax_benches,
+    lsp_benches,
+    vim_benches,
+    commands_benches,
+    capi_benches,
+    tasks_benches,
+    terminal_benches
 );
 criterion_main!(benches);

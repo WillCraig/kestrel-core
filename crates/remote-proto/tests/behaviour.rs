@@ -156,6 +156,8 @@ fn capability_intersection_gates_features() {
                 args: vec![],
                 cwd: None,
                 env: vec![],
+                stdin: None,
+                timeout_ms: None,
             },
             Some(Capability::Exec),
         ),

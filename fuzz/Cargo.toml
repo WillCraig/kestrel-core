@@ -14,6 +14,21 @@ kestrel-text = { path = "../crates/text" }
 kestrel-render = { path = "../crates/render" }
 kestrel-remote-proto = { path = "../crates/remote-proto" }
 kestrel-buffer = { path = "../crates/buffer" }
+kestrel-theme = { path = "../crates/theme" }
+arbitrary = { version = "1", features = ["derive"] }
+kestrel-settings = { path = "../crates/settings" }
+kestrel-remote = { path = "../crates/remote" }
+kestrel-search = { path = "../crates/search" }
+kestrel-syntax = { path = "../crates/syntax" }
+kestrel-lsp = { path = "../crates/lsp" }
+serde_json = "1"
+kestrel-git = { path = "../crates/git" }
+kestrel-vim = { path = "../crates/vim" }
+kestrel-commands = { path = "../crates/commands" }
+kestrel-capi = { path = "../crates/capi" }
+kestrel-tasks = { path = "../crates/tasks" }
+kestrel-terminal = { path = "../crates/terminal" }
+serde = "1"
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -48,5 +63,127 @@ path = "fuzz_targets/decode_response.rs"
 [[bin]]
 name = "load"
 path = "fuzz_targets/load.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "theme_json"
+path = "fuzz_targets/theme_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_hex"
+path = "fuzz_targets/parse_hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsonc_parse"
+path = "fuzz_targets/jsonc_parse.rs"
+
+[[bin]]
+name = "settings_layers"
+path = "fuzz_targets/settings_layers.rs"
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+
+[[bin]]
+name = "host_info"
+path = "fuzz_targets/host_info.rs"
+
+[[bin]]
+name = "project_search"
+path = "fuzz_targets/project_search.rs"
+
+[[bin]]
+name = "replace_preview"
+path = "fuzz_targets/replace_preview.rs"
+
+[[bin]]
+name = "pty_output"
+path = "fuzz_targets/pty_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "finder"
+path = "fuzz_targets/finder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syntax_parse_highlight"
+path = "fuzz_targets/syntax_parse_highlight.rs"
+
+[[bin]]
+name = "syntax_incremental"
+path = "fuzz_targets/syntax_incremental.rs"
+
+[[bin]]
+name = "syntax_blood"
+path = "fuzz_targets/syntax_blood.rs"
+
+[[bin]]
+name = "lsp_framing"
+path = "fuzz_targets/lsp_framing.rs"
+
+[[bin]]
+name = "diff_lines"
+path = "fuzz_targets/diff_lines.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "motion"
+path = "fuzz_targets/motion.rs"
+
+[[bin]]
+name = "vim_visual"
+path = "fuzz_targets/vim_visual.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "keymap_json"
+path = "targets/keymap_json.rs"
+
+[[bin]]
+name = "capi_insert"
+path = "fuzz_targets/capi_insert.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_tasks_file"
+path = "fuzz_targets/parse_tasks_file.rs"
+
+[[bin]]
+name = "terminal"
+path = "fuzz_targets/terminal.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rope_edits"
+path = "fuzz_targets/rope_edits.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lsp_decode"
+path = "fuzz_targets/lsp_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "remote_decode"
+path = "fuzz_targets/remote_decode.rs"
 test = false
 doc = false
