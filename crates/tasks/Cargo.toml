@@ -12,6 +12,9 @@ kestrel-remote-proto = { path = "../remote-proto" }
 kestrel-terminal = { path = "../terminal" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Display widths for the gcc/clang column conversion (#683): gcc prints
+# display columns, so mapping one back to a char column needs wcwidth.
+unicode-width = { workspace = true }
 
 [dev-dependencies]
 # Pinned: proptest 1.12+ needs Rust 1.88 (edition 2024); 1.5 is the newest

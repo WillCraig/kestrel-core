@@ -10,8 +10,8 @@
 //! |---|---|
 //! | Rust ([`MatcherKind::Rust`]) | cargo/rustc blocks (`error[E0308]: …` then `--> src/main.rs:4:13`), `panicked at …` test failures, location-less summaries suppressed |
 //! | Swift ([`MatcherKind::Swift`]) | `file.swift:12:34: error: …` (swiftc and xcodebuild share the shape) |
-//! | Clang/GCC ([`MatcherKind::Clang`]) | `file.c:3:5: error: … [-W…]`, `fatal error:`, GCC `In function` prelude lines ignored, `collect2: error: …` location-less link failures |
-//! | TypeScript ([`MatcherKind::Tsc`]) | `src/main.ts(3,5): error TS2322: …`, the `file:3:5 - error TS…` form, and `--pretty` location-then-message blocks |
+//! | Clang/GCC ([`MatcherKind::Clang`]) | `file.c:3:5: error: … [-W…]`, `fatal error:`, GCC `In function` prelude lines ignored, `collect2: error: …` location-less link failures; the printed column is converted to a char column over the following snippet/caret lines (#683) |
+//! | TypeScript ([`MatcherKind::Tsc`]) | `src/main.ts(3,5): error TS2322: …`, the `file:3:5 - error TS…` form, and `--pretty` location-then-message blocks (`--pretty` snippets convert tsc's UTF-16 column to chars, #683) |
 //! | Python ([`MatcherKind::Python`]) | tracebacks anchored at the innermost frame with the exception line as the message, pytest `test.py:12: SomeError` lines |
 //! | Java ([`MatcherKind::Java`]) | javac `file.java:14: error: …` (the following source/caret lines supply the column and snippet context, #397), Gradle runtime stack traces anchored at the throw site (first frame; bare `printStackTrace()` headers included, #398), Gradle `* What went wrong:` failure blocks, Kotlin `e:`/`w:` diagnostics and DSL `Line N:` script errors, Groovy `build.gradle: N: …` errors (including the quoted `build file '…': N: … @ line N, column C` form and `* Where:` headers), JUnit 5 failures anchored at the first non-framework frame, plus Gradle's short console form (`<Exception> at File.java:N`, no frames) |
 //!
@@ -194,6 +194,25 @@ pub struct Problem {
     /// it from the caret line that follows, #397 — javac aligns the
     /// caret in UTF-16 code units, which the parser converts to
     /// chars against the snippet line, #681).
+    ///
+    /// Toolchains print columns in their own units, which the parser
+    /// normalises to chars against the snippet line where the stream
+    /// carries one (#683, ground-truthed per toolchain): gcc prints
+    /// *display* columns (tabstop 8, wide chars 2, combining marks
+    /// 0), clang prints *byte* columns (`SourceManager::
+    /// getColumnNumber` is a byte offset + 1) and tsc prints *UTF-16*
+    /// columns. Where no snippet follows — clang/gcc with caret
+    /// diagnostics off, tsc's piped non-pretty form (its default when
+    /// captured) — the printed column is carried verbatim, so those
+    /// streams keep the toolchain's units (gcc/clang then still
+    /// overshoot on tab/wide-char lines; the information needed to
+    /// convert is simply not in the stream). Both gcc and clang also
+    /// expand tabs to spaces in printed snippets, so a gcc
+    /// tab-indented line cannot be fully recovered either (the
+    /// expanded snippet is indistinguishable from genuine spaces);
+    /// clang's byte columns survive that expansion on ASCII lines.
+    /// Swift and Kotlin printed columns are taken as-is (their units
+    /// are unverified).
     pub col: Option<u32>,
     /// Machine code when present: rustc `E0308`, tsc `TS2322`,
     /// clang `-Wunused-variable`.
@@ -424,6 +443,175 @@ fn javac_caret_char_col(snippet: &str, caret_line: &str) -> Option<u32> {
     Some(char_len as u32 + 1)
 }
 
+/// The unit a toolchain printed its column in (#683). rustc already
+/// prints char columns (verified); the colon-diag toolchains do not:
+/// gcc prints display columns, clang byte columns, tsc UTF-16
+/// columns (all ground-truthed — see [`Problem::col`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrintedColUnit {
+    /// gcc: tabstop-8 display cells (wide = 2, combining = 0).
+    Display,
+    /// clang: UTF-8 bytes from the line start.
+    Byte,
+    /// tsc: UTF-16 code units from the line start.
+    Utf16,
+}
+
+/// Display width of one char at display offset `before` (0-based):
+/// tabs advance to the next multiple of 8 (gcc's tabstop), other
+/// chars use wcwidth via `unicode-width` (wide/fullwidth and most
+/// emoji = 2, combining/zero-width = 0, control = 0). This is the
+/// per-char sum gcc's own column computation effectively performs;
+/// grapheme-cluster shaping (ZWJ emoji sequences) is not modelled,
+/// matching glibc `wcwidth` iteration.
+fn display_char_width(c: char, before: usize) -> usize {
+    if c == '\t' {
+        return 8 - (before % 8);
+    }
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+}
+
+/// Maps a 1-based printed column in `unit` over `source` to the
+/// 1-based char column of the same position (#683). A printed
+/// offset landing *inside* a multi-unit char (the second cell of a
+/// wide char, a trailing UTF-8 byte, the second half of a surrogate
+/// pair) snaps down to that char, and a printed offset at/past the
+/// source end clamps to `char_len + 1` — the same rules as
+/// [`javac_caret_char_col`].
+fn printed_col_to_char_col(source: &str, printed: u32, unit: PrintedColUnit) -> u32 {
+    let target = printed.saturating_sub(1) as usize;
+    let mut acc = 0usize;
+    for (index, c) in source.chars().enumerate() {
+        if acc >= target {
+            return index as u32 + 1;
+        }
+        acc += match unit {
+            PrintedColUnit::Display => display_char_width(c, acc),
+            PrintedColUnit::Byte => c.len_utf8(),
+            PrintedColUnit::Utf16 => c.len_utf16(),
+        };
+        if acc > target {
+            return index as u32 + 1;
+        }
+    }
+    source.chars().count() as u32 + 1
+}
+
+/// Extracts the source text from a gcc snippet line
+/// (`    7 |     return x;` → `    return x;`), when the line has
+/// gcc's `<line#> |` gutter. Clang never prints a gutter, so its
+/// presence also identifies the display-column shape (#683). The
+/// separator space after `|` is stripped (further spaces are the
+/// source line's own indentation); gcc has already expanded tabs in
+/// the source to spaces by the time it prints it.
+fn parse_gcc_gutter_source(line: &str) -> Option<String> {
+    let rest = line.trim_start_matches([' ', '\t']);
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let after = rest[digits..].trim_start_matches(' ');
+    let after = after.strip_prefix('|')?;
+    let source = after.strip_prefix(' ').unwrap_or(after);
+    Some(source.trim_end().to_string())
+}
+
+/// Whether a line is a snippet caret line: `^`-led (clang and javac
+/// style, optionally `^~~~` ranges) or gcc's gutter caret
+/// (`      | ^~~~`). Used to confirm a held gcc/clang diagnostic's
+/// snippet actually belongs to it (#683), mirroring the javac hold.
+fn is_caret_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('^') {
+        return true;
+    }
+    trimmed
+        .strip_prefix('|')
+        .is_some_and(|rest| rest.trim_start().starts_with('^'))
+}
+
+/// Extracts the source text from a tsc `--pretty` snippet line
+/// (`7 foo();` → `foo();`), when the line carries tsc's
+/// `<line#> ` gutter (no pipe). One separator space is stripped;
+/// tsc replaces tabs in the printed source with a single space,
+/// which is one char there just as a tab is one char in the file,
+/// so UTF-16 → char mapping over the result stays exact (#683).
+fn parse_tsc_snippet_source(line: &str) -> Option<String> {
+    let rest = line.trim_start_matches(' ');
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let source = rest[digits..].strip_prefix(' ')?;
+    Some(source.trim_end().to_string())
+}
+
+/// Whether `line` could be a clang-style verbatim snippet line for
+/// a held diagnostic (#683): anything that would itself open a
+/// multi-line state or match a diagnostic below in the pipeline
+/// disqualifies it, so the hold flushes and the line is processed
+/// normally instead of being buffered as a snippet.
+fn could_be_verbatim_snippet(line: &str, trimmed: &str) -> bool {
+    if trimmed.is_empty() || is_caret_line(line) {
+        return false;
+    }
+    if parse_colon_diag(line).is_some()
+        || parse_bare_severity_line(trimmed).is_some()
+        || parse_rust_header(trimmed).is_some()
+        || parse_arrow_location(trimmed).is_some()
+        || is_java_exception_header(line)
+        || is_bare_java_exception_header(line)
+        || line.starts_with("Traceback (most recent call last):")
+        || trimmed == "* What went wrong:"
+        || parse_gradle_where(trimmed).is_some()
+        || parse_script_line(trimmed).is_some()
+        || parse_junit_header(line, trimmed).is_some()
+        || parse_tsc_location_only(trimmed).is_some()
+        || parse_tsc_error_line(trimmed).is_some()
+        || parse_tsc_paren(line).is_some()
+        || parse_tsc_dash(line).is_some()
+    {
+        return false;
+    }
+    true
+}
+
+/// A gcc/clang colon diagnostic held for its snippet/caret lines:
+/// the header's printed column is in the toolchain's own units, so
+/// emission waits until the lines that follow identify the unit
+/// and supply the source to map over (#683, the javac hold applied
+/// to a header that *does* carry a column).
+struct PendingClang {
+    problem: Problem,
+    /// The printed column, verbatim from the header.
+    printed_col: u32,
+    /// gcc gutter source (`<line#> | …`), once seen. Trusted
+    /// without the caret line: the gutter shape cannot be ordinary
+    /// output, and gcc prints no snippet at all when caret
+    /// diagnostics are off.
+    gutter_source: Option<String>,
+    /// The raw gutter line, for `context`.
+    gutter_raw: Option<String>,
+    /// A verbatim (clang-shaped) candidate source line, awaiting
+    /// its caret line for confirmation. Unconfirmed candidates are
+    /// reprocessed as ordinary lines when the hold flushes, so
+    /// buffering one can never swallow a real diagnostic.
+    candidate: Option<String>,
+}
+
+/// A tsc `--pretty` diagnostic held for its snippet/tilde lines:
+/// tsc's printed column is UTF-16-based, convertible only against
+/// the source line pretty mode prints after a blank (#683).
+struct PendingTscSnippet {
+    problem: Problem,
+    /// The printed (UTF-16) column, verbatim from the header.
+    printed_col: u32,
+    /// Snippet source (gutter stripped), once seen.
+    snippet: Option<String>,
+    /// The raw snippet line, for `context`.
+    snippet_raw: Option<String>,
+}
+
 /// An in-flight Gradle `* What went wrong:` block.
 struct GradleBlock {
     /// Trimmed block lines (the problem message joins them).
@@ -464,6 +652,12 @@ pub struct ProblemParser {
     rust_context: Option<usize>,
     /// A column-less javac diagnostic awaiting its caret line (#397).
     pending_javac: Option<PendingJavac>,
+    /// A gcc/clang diagnostic awaiting its snippet/caret lines so
+    /// its printed column can be converted to chars (#683).
+    pending_clang: Option<PendingClang>,
+    /// A tsc `--pretty` diagnostic awaiting its snippet/tilde
+    /// lines for the same conversion (#683).
+    pending_tsc_snippet: Option<PendingTscSnippet>,
     problems: Vec<Problem>,
 }
 
@@ -496,6 +690,8 @@ impl ProblemParser {
             gradle_where: None,
             rust_context: None,
             pending_javac: None,
+            pending_clang: None,
+            pending_tsc_snippet: None,
             problems: Vec::new(),
         }
     }
@@ -531,6 +727,8 @@ impl ProblemParser {
         self.gradle_where = None;
         self.rust_context = None;
         self.pending_javac = None;
+        self.pending_clang = None;
+        self.pending_tsc_snippet = None;
         self.problems.clear();
     }
 
@@ -576,6 +774,8 @@ impl ProblemParser {
         }
         self.flush_pending(&mut done);
         self.flush_javac(&mut done);
+        self.flush_clang(&mut done);
+        self.flush_tsc_snippet(&mut done);
         if let Some(trace) = self.python.take() {
             self.emit_python(trace, None, &mut done);
         }
@@ -672,6 +872,114 @@ impl ProblemParser {
     /// arrived, or the stream ended first).
     fn flush_javac(&mut self, done: &mut Vec<Problem>) {
         if let Some(held) = self.pending_javac.take() {
+            self.emit(held.problem, done);
+        }
+    }
+
+    /// Holds a gcc/clang colon diagnostic for its snippet/caret
+    /// lines (#683): the printed column is in the toolchain's own
+    /// units, so the char column can only be computed once the
+    /// source line arrives. Only located Clang-kind problems with
+    /// a column are held; everything else emits at once.
+    fn hold_clang(&mut self, problem: Problem) {
+        let printed_col = problem.col.unwrap_or(0);
+        self.pending_clang = Some(PendingClang {
+            problem,
+            printed_col,
+            gutter_source: None,
+            gutter_raw: None,
+            candidate: None,
+        });
+    }
+
+    /// Emits a held gcc/clang diagnostic without (or before) its
+    /// caret line. A gcc gutter snippet is a trusted shape, so it
+    /// still converts (display units) and rides along as context;
+    /// a merely-buffered verbatim candidate was never confirmed as
+    /// the snippet, so the printed column stands and the candidate
+    /// is reprocessed as an ordinary line (it may be the next
+    /// diagnostic or plain output — buffering must not swallow it).
+    /// Reprocessing is safe: candidates exclude every line shape
+    /// that could re-enter this hold.
+    fn flush_clang(&mut self, done: &mut Vec<Problem>) {
+        let Some(held) = self.pending_clang.take() else {
+            return;
+        };
+        let mut prob = held.problem;
+        let candidate = if let Some(source) = &held.gutter_source {
+            prob.col = Some(printed_col_to_char_col(
+                source,
+                held.printed_col,
+                PrintedColUnit::Display,
+            ));
+            prob.context = vec![held.gutter_raw.clone().unwrap_or_default()];
+            None
+        } else {
+            held.candidate.clone()
+        };
+        self.emit(prob, done);
+        if let Some(candidate) = candidate {
+            self.process_line(&candidate, done);
+        }
+    }
+
+    /// Emits a held gcc/clang diagnostic at its caret line,
+    /// converting the printed column over the confirmed snippet
+    /// (#683). Gutter snippets are gcc's (display columns);
+    /// verbatim snippets are clang's (byte columns) — except a
+    /// snippet still containing tabs, which neither gcc nor clang
+    /// ever prints (both expand tabs before printing): such a
+    /// tab-preserving shape carries display columns by the only
+    /// documented assumption for it, so it converts as display.
+    fn emit_clang_at_caret(&mut self, caret_line: &str, done: &mut Vec<Problem>) {
+        let Some(held) = self.pending_clang.take() else {
+            return;
+        };
+        let mut prob = held.problem;
+        let (source, raw, unit) = if let Some(source) = &held.gutter_source {
+            (
+                source.clone(),
+                held.gutter_raw.clone().unwrap_or_default(),
+                PrintedColUnit::Display,
+            )
+        } else {
+            let candidate = held.candidate.clone().unwrap_or_default();
+            let unit = if candidate.contains('\t') {
+                PrintedColUnit::Display
+            } else {
+                PrintedColUnit::Byte
+            };
+            let raw = candidate.clone();
+            (candidate, raw, unit)
+        };
+        prob.col = Some(printed_col_to_char_col(&source, held.printed_col, unit));
+        prob.context = vec![raw, caret_line.trim_end().to_string()];
+        self.emit(prob, done);
+    }
+
+    /// Holds a tsc `--pretty` diagnostic for its snippet/tilde
+    /// lines (#683), or emits it at once when it carries no
+    /// column to convert.
+    fn hold_or_emit_tsc(&mut self, problem: Problem, done: &mut Vec<Problem>) {
+        match problem.col {
+            Some(printed_col) => {
+                self.pending_tsc_snippet = Some(PendingTscSnippet {
+                    problem,
+                    printed_col,
+                    snippet: None,
+                    snippet_raw: None,
+                });
+            }
+            None => self.emit(problem, done),
+        }
+    }
+
+    /// Emits a held tsc diagnostic unchanged: its snippet/tilde
+    /// pair never completed (non-pretty-shaped stream, or EOF), so
+    /// the printed UTF-16 column stands as documented on
+    /// [`Problem::col`].
+    fn flush_tsc_snippet(&mut self, done: &mut Vec<Problem>) {
+        if let Some(held) = self.pending_tsc_snippet.take() {
             self.emit(held.problem, done);
         }
     }
@@ -791,6 +1099,18 @@ impl ProblemParser {
         if trimmed.is_empty() {
             self.flush_pending(done);
             self.flush_javac(done);
+            self.flush_clang(done);
+            // tsc `--pretty` prints a blank between the diagnostic
+            // header and its snippet (#683): a hold still waiting
+            // for its snippet survives blanks; one whose snippet
+            // arrived but whose tilde line did not flushes here.
+            let tsc_awaiting_snippet = self
+                .pending_tsc_snippet
+                .as_ref()
+                .is_some_and(|p| p.snippet.is_none());
+            if !tsc_awaiting_snippet {
+                self.flush_tsc_snippet(done);
+            }
             if let Some(trace) = self.java.take() {
                 let has_frames = !trace.frames.is_empty();
                 if has_frames {
@@ -1033,6 +1353,75 @@ impl ProblemParser {
             self.flush_javac(done);
         }
 
+        // --- held gcc/clang diagnostic awaiting snippet/caret (#683) ----
+        if self.pending_clang.is_some() {
+            let awaiting_caret = self
+                .pending_clang
+                .as_ref()
+                .is_some_and(|p| p.gutter_source.is_some() || p.candidate.is_some());
+            if !awaiting_caret {
+                if let Some(source) = parse_gcc_gutter_source(line) {
+                    let held = self.pending_clang.as_mut().unwrap();
+                    held.gutter_raw = Some(line.trim_end().to_string());
+                    held.gutter_source = Some(source);
+                    return;
+                }
+                if could_be_verbatim_snippet(line, trimmed) {
+                    self.pending_clang.as_mut().unwrap().candidate =
+                        Some(line.trim_end().to_string());
+                    return;
+                }
+                // No snippet is coming (caret diagnostics off, or
+                // back-to-back diagnostics): emit unchanged and
+                // process this line normally below.
+                self.flush_clang(done);
+            } else if is_caret_line(line) {
+                self.emit_clang_at_caret(line, done);
+                return;
+            } else {
+                // Snippet seen but no caret follows: gutter shapes
+                // still convert; a verbatim candidate flushes
+                // unchanged and is reprocessed (see `flush_clang`).
+                self.flush_clang(done);
+            }
+        }
+
+        // --- held tsc `--pretty` diagnostic awaiting snippet/tilde (#683)
+        if self.pending_tsc_snippet.is_some() {
+            let have_snippet = self
+                .pending_tsc_snippet
+                .as_ref()
+                .is_some_and(|p| p.snippet.is_some());
+            if !have_snippet {
+                if let Some(source) = parse_tsc_snippet_source(line) {
+                    let held = self.pending_tsc_snippet.as_mut().unwrap();
+                    held.snippet_raw = Some(line.trim_end().to_string());
+                    held.snippet = Some(source);
+                    return;
+                }
+                self.flush_tsc_snippet(done);
+            } else if trimmed.starts_with('~') {
+                let held = self.pending_tsc_snippet.take().unwrap();
+                let mut prob = held.problem;
+                prob.col = Some(printed_col_to_char_col(
+                    held.snippet.as_deref().unwrap_or_default(),
+                    held.printed_col,
+                    PrintedColUnit::Utf16,
+                ));
+                prob.context = vec![
+                    held.snippet_raw.unwrap_or_default(),
+                    line.trim_end().to_string(),
+                ];
+                self.emit(prob, done);
+                return;
+            } else {
+                // Snippet without its tilde line: emit unchanged
+                // (the snippet line itself matched nothing below,
+                // so consuming it loses no diagnostic).
+                self.flush_tsc_snippet(done);
+            }
+        }
+
         // --- states that open a multi-line diagnostic -------------------
         if line.starts_with("Traceback (most recent call last):")
             && self.enabled_kind(MatcherKind::Python)
@@ -1110,7 +1499,9 @@ impl ProblemParser {
                 let (file, ln, col) = self.pending_tsc.take().unwrap();
                 let mut prob = Problem::located(sev, msg, MatcherKind::Tsc, file, ln, col);
                 prob.code = Some(code);
-                self.emit(prob, done);
+                // `--pretty` tails (blank/snippet/tilde) may follow
+                // (#683); hold so the UTF-16 column can convert.
+                self.hold_or_emit_tsc(prob, done);
                 return;
             }
             self.pending_tsc = None;
@@ -1182,7 +1573,11 @@ impl ProblemParser {
                 return;
             }
             if let Some(prob) = parse_tsc_dash(line) {
-                self.emit(prob, done);
+                // The dash form is tsc's `--pretty` header: a
+                // blank, snippet and tilde lines follow (#683).
+                // Held for conversion; streams without that tail
+                // flush the problem unchanged (UTF-16 column).
+                self.hold_or_emit_tsc(prob, done);
                 return;
             }
             if let Some(loc) = parse_tsc_location_only(trimmed) {
@@ -1218,7 +1613,16 @@ impl ProblemParser {
                 };
                 prob.code = colon.code.clone();
                 if !is_summary(&colon.message) {
-                    self.hold_or_emit_javac(prob, done);
+                    // gcc/clang print the column in their own units
+                    // (#683): hold located Clang problems for the
+                    // snippet/caret lines that identify the unit.
+                    // Column-less and other kinds keep the javac
+                    // hold / immediate-emit behaviour.
+                    if prob.kind == MatcherKind::Clang && prob.col.is_some() {
+                        self.hold_clang(prob);
+                    } else {
+                        self.hold_or_emit_javac(prob, done);
+                    }
                 }
             }
             return;
@@ -3110,6 +3514,369 @@ BUILD FAILED in 1s
     }
 
     #[test]
+    fn printed_col_conversion_units() {
+        // Direct walks (#683): display (tabstop 8, wide = 2,
+        // combining = 0), byte and UTF-16 units all land on the
+        // same char semantics — snap down inside a multi-unit
+        // char, clamp past the end (the javac caret rules).
+        let d = PrintedColUnit::Display;
+        let b = PrintedColUnit::Byte;
+        let u = PrintedColUnit::Utf16;
+        // Tabs: `\t\tx` — x is char 3 at display col 17 (two
+        // tabstop advance of 8); display col 9 is the second tab.
+        assert_eq!(printed_col_to_char_col("\t\tx", 17, d), 3);
+        assert_eq!(printed_col_to_char_col("\t\tx", 9, d), 2);
+        assert_eq!(printed_col_to_char_col("\t\tx", 1, d), 1);
+        // Wide char: `a中b` — 中 is char 2 spanning display 2..=3.
+        assert_eq!(printed_col_to_char_col("a\u{4e2d}b", 2, d), 2);
+        assert_eq!(
+            printed_col_to_char_col("a\u{4e2d}b", 3, d),
+            2,
+            "inside the wide char snaps down"
+        );
+        assert_eq!(printed_col_to_char_col("a\u{4e2d}b", 4, d), 3);
+        // Combining mark is zero-width: `e` + mark share display
+        // cell 1, so x is display col 2. A printed col at that
+        // cell snaps down to the first char starting there (the
+        // mark, char 2 — zero-width boundaries are ambiguous in
+        // the source, and no separator can intervene in real
+        // code); display col 3 is past `x`, clamped to len + 1.
+        assert_eq!(printed_col_to_char_col("e\u{301}x", 2, d), 2);
+        assert_eq!(printed_col_to_char_col("e\u{301}x", 3, d), 4);
+        // Byte: `aéx` — é is bytes 2..=3 in 1-based byte cols.
+        assert_eq!(
+            printed_col_to_char_col("a\u{e9}x", 3, b),
+            2,
+            "trailing byte snaps down"
+        );
+        assert_eq!(printed_col_to_char_col("a\u{e9}x", 4, b), 3);
+        assert_eq!(
+            printed_col_to_char_col("\treturn totl;", 9, b),
+            9,
+            "tab is one byte"
+        );
+        // UTF-16: `a😀x` — emoji is the second surrogate pair unit.
+        assert_eq!(
+            printed_col_to_char_col("a\u{1f600}x", 3, u),
+            2,
+            "inside the pair snaps down"
+        );
+        assert_eq!(printed_col_to_char_col("a\u{1f600}x", 4, u), 3);
+        // Past the end clamps to char_len + 1; empty source is 1.
+        assert_eq!(printed_col_to_char_col("ab", 99, d), 3);
+        assert_eq!(printed_col_to_char_col("ab", 3, d), 3);
+        assert_eq!(printed_col_to_char_col("", 5, u), 1);
+        assert_eq!(printed_col_to_char_col("", 1, b), 1);
+    }
+
+    #[test]
+    fn gcc_display_cols_convert_to_char_cols_over_the_snippet() {
+        // Real gcc 16 output shapes (#683; gcc 13 ground truth in
+        // the issue agrees): the header carries the *display*
+        // column, the gutter snippet the source. CJK prefix:
+        // char 35, byte 39, display 37 — gcc prints 37.
+        let cjk_snippet = "    const char *s = \"\u{4e2d}\u{6587}x\"; return totl;";
+        let gutter = format!("    3 | {cjk_snippet}");
+        let gutter_caret = format!("      |{}^~~~", " ".repeat(37));
+        let text = format!(
+            "src/main.c: In function \u{2018}main\u{2019}:\n\
+             src/main.c:3:37: error: \u{2018}totl\u{2019} undeclared (first use in this function)\n\
+             {gutter}\n{gutter_caret}\n\
+             src/main.c:3:37: note: each undeclared identifier is reported only once for each function it appears in\n",
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(
+            (problems[0].line, problems[0].col),
+            (Some(3), Some(35)),
+            "{problems:?}"
+        );
+        assert_eq!(problems[0].kind, MatcherKind::Clang);
+        assert_eq!(
+            problems[0].context.len(),
+            2,
+            "snippet + caret kept as context"
+        );
+        assert!(
+            problems[0].context[0].contains("\u{4e2d}\u{6587}x"),
+            "{problems:?}"
+        );
+        // The note (no snippet of its own in the stream) flushes
+        // with its printed column unchanged.
+        assert_eq!(problems[1].severity, Severity::Note);
+        assert_eq!(problems[1].col, Some(37));
+
+        // Combining marks are zero-width for gcc: char 37 but
+        // display 35 — the conversion can also move *forward*.
+        let comb_snippet = "    const char *s = \"e\u{301}e\u{301}x\"; return totl;";
+        let gutter = format!("    2 | {comb_snippet}");
+        let gutter_caret = format!("      |{}^~~~", " ".repeat(35));
+        let text = format!(
+            "src/main.c:2:35: error: \u{2018}totl\u{2019} undeclared\n\
+             {gutter}\n{gutter_caret}\n",
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(37), "{problems:?}");
+
+        // A gutter snippet whose caret line never arrives (the
+        // next diagnostic intervenes) still converts: the shape
+        // alone identifies gcc's display units.
+        let gutter = format!("    3 | {cjk_snippet}");
+        let text = format!(
+            "src/main.c:3:37: error: \u{2018}totl\u{2019} undeclared\n\
+             {gutter}\n\
+             src/main.c:4:1: error: next thing broke\n",
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].col, Some(35), "{problems:?}");
+        assert_eq!(
+            problems[0].context.len(),
+            1,
+            "gutter line only, no caret seen"
+        );
+        assert_eq!(problems[1].col, Some(1));
+    }
+
+    #[test]
+    fn gcc_tab_indented_line_keeps_display_col_documented_limitation() {
+        // Real gcc output for a tab-indented line (#683): `totl`
+        // is char 9 in the file, gcc prints display 16, and the
+        // snippet it prints has the tab *expanded* to 8 spaces.
+        // That expanded snippet is byte-identical to the output
+        // for a genuinely space-indented line (char 16, also
+        // printed 16), so the original char column is not
+        // recoverable from the stream — the display column
+        // stands, as documented on `Problem::col`.
+        let text = "\
+src/main.c:2:16: error: \u{2018}totl\u{2019} undeclared (first use in this function)\n\
+    2 |         return totl;\n\
+      |                ^~~~\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(16), "{problems:?}");
+    }
+
+    #[test]
+    fn clang_byte_cols_convert_to_char_cols_over_the_snippet() {
+        // Clang prints *byte* columns (`SourceManager::
+        // getColumnNumber` = byte offset + 1) over a verbatim
+        // snippet — so the conversion unit follows the snippet
+        // shape, not the matcher (#683). CJK prefix: char 35,
+        // display 37, byte 39 — a clang header carries 39.
+        let caret = format!("{}^~~~", " ".repeat(36));
+        let text = format!(
+            "src/main.c:3:39: error: use of undeclared identifier 'totl'\n\
+             {snippet}\n{caret}\n",
+            snippet = "    const char *s = \"\u{4e2d}\u{6587}x\"; return totl;",
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(35), "{problems:?}");
+        assert!(
+            problems[0].context[0].contains("\u{4e2d}\u{6587}x"),
+            "{problems:?}"
+        );
+
+        // Narrow multibyte discriminator: é is char/display 35
+        // but byte 37 — clang prints 37 and conversion must give
+        // 35 (a display walk would wrongly land on 37).
+        let caret = format!("{}^~~~", " ".repeat(34));
+        let text = format!(
+            "src/main.c:2:37: error: use of undeclared identifier 'totl'\n\
+             {snippet}\n{caret}\n",
+            snippet = "    const char *s = \"\u{e9}\u{e9}x\"; return totl;",
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(35), "{problems:?}");
+
+        // Tab-indented ASCII line: clang's byte column counts the
+        // tab as 1 (char 9), and its snippet expands the tab to
+        // spaces — byte-walking the expanded ASCII snippet still
+        // yields the original char column (byte offset == char
+        // index on both rulers), unlike gcc's display column.
+        let caret = format!("{}^~~~", " ".repeat(15));
+        let text = format!(
+            "src/main.c:2:9: error: use of undeclared identifier 'totl'\n\
+             {snippet}\n{caret}\n",
+            snippet = "        return totl;",
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(9), "{problems:?}");
+    }
+
+    #[test]
+    fn verbatim_snippet_with_tabs_converts_as_display_col() {
+        // A snippet still containing a real tab was not printed
+        // by gcc or clang (both expand tabs before printing):
+        // the tab-preserving shape assumed by the #683 sketch
+        // carries display columns, and converts over the tab
+        // (char 9, display 16) exactly.
+        let text = "src/main.c:2:16: error: use of undeclared identifier 'totl'\n\
+\treturn totl;\n\
+               ^~~~\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(9), "{problems:?}");
+        assert_eq!(problems[0].context[0], "\treturn totl;");
+    }
+
+    #[test]
+    fn clang_diagnostic_without_snippet_flushes_unchanged() {
+        // No snippet lines at all (caret diagnostics off, or a
+        // bare summary next): the held problem flushes with its
+        // printed column, and following lines process normally.
+        let text = "\
+src/main.c:3:5: warning: unused variable 'y' [-Wunused-variable]\n\
+src/main.c:5:9: error: use of undeclared identifier 'z'\n\
+1 error generated.\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].col, Some(5));
+        assert_eq!(problems[1].col, Some(9));
+        assert!(
+            problems.iter().all(|p| p.context.is_empty()),
+            "{problems:?}"
+        );
+
+        // A buffered ordinary line that turns out not to be a
+        // snippet is reprocessed, never swallowed: the bare
+        // linker error after it still surfaces.
+        let text = "\
+src/main.c:5:9: error: first boom\n\
+ld: error: ld returned 1 exit status\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].col, Some(9));
+        assert!(!problems[1].has_location(), "{problems:?}");
+        assert!(problems[1].message.contains("ld returned"), "{problems:?}");
+
+        let text = "\
+src/main.c:5:9: error: first boom\n\
+error: link command failed with exit code 1\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].col, Some(9));
+        assert!(!problems[1].has_location(), "{problems:?}");
+        assert!(
+            problems[1].message.starts_with("link command failed"),
+            "{problems:?}"
+        );
+
+        // EOF immediately after the header: finish() flushes.
+        let problems = parse_problems("src/main.c:5:9: error: first boom\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(9));
+    }
+
+    #[test]
+    fn held_clang_survives_arbitrary_chunk_splits() {
+        // The held diagnostic completes only at the caret line,
+        // however the stream was chunked (#683 streaming
+        // invariant, gcc shape).
+        let snippet = "    const char *s = \"\u{4e2d}\u{6587}x\"; return totl;";
+        let gutter = format!("    3 | {snippet}");
+        let gutter_caret = format!("      |{}^~~~", " ".repeat(37));
+        let text = format!(
+            "src/main.c:3:37: error: \u{2018}totl\u{2019} undeclared\n\
+             {gutter}\n{gutter_caret}\n",
+        );
+        let mut parser = ProblemParser::for_program("gcc");
+        let mut got = Vec::new();
+        let mut idx = 0;
+        for ch in text.chars() {
+            got.extend(parser.feed(&text[idx..idx + ch.len_utf8()]));
+            idx += ch.len_utf8();
+        }
+        got.extend(parser.finish());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].col, Some(35));
+        assert_eq!(got, parse_problems(&text));
+    }
+
+    #[test]
+    fn tsc_pretty_utf16_cols_convert_to_char_cols_over_the_snippet() {
+        // Real tsc 5.9 `--pretty` output (ANSI stripped): header
+        // col 38 is UTF-16 (two emoji before `totl`: char 36),
+        // snippet verbatim, tilde line confirms. The blank
+        // between header and snippet must not flush the hold.
+        let tilde = format!("{}~~~~", " ".repeat(39));
+        let text = format!(
+            "emoji.ts:1:38 - error TS2304: Cannot find name 'totl'.\n\
+             \n\
+             1 const s = \"\u{1f600}\u{1f600}x\"; const y: number = totl;\n\
+             {tilde}\n\
+             \n\
+             Found 1 error in emoji.ts:1\n",
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(
+            (problems[0].line, problems[0].col),
+            (Some(1), Some(36)),
+            "{problems:?}"
+        );
+        assert_eq!(problems[0].kind, MatcherKind::Tsc);
+        assert_eq!(problems[0].code.as_deref(), Some("TS2304"));
+        assert_eq!(
+            problems[0].context.len(),
+            2,
+            "snippet + tilde kept as context"
+        );
+
+        // Tab-indented tsc line: the tab is one UTF-16 unit and
+        // tsc prints it as one space in the snippet, so char ==
+        // UTF-16 == 20 and the conversion is exact.
+        let tilde = format!("{}~~~~", " ".repeat(21));
+        let text = format!(
+            "tab.ts:1:20 - error TS2304: Cannot find name 'totl'.\n\
+             \n\
+             1  const x: number = totl;\n\
+             {tilde}\n",
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(20), "{problems:?}");
+    }
+
+    #[test]
+    fn tsc_dash_without_pretty_tail_flushes_unchanged() {
+        // Dash form with no blank/snippet/tilde after it: held
+        // problem flushes unchanged when the next diagnostic
+        // arrives (UTF-16 column carried, per `Problem::col`).
+        let text = "\
+src/main.ts:7:3 - error TS2552: Cannot find name 'foo'.\n\
+src/main.ts:9:1 - error TS2304: Cannot find name 'baz'.\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].col, Some(3));
+        assert_eq!(problems[1].col, Some(1));
+        assert!(
+            problems.iter().all(|p| p.context.is_empty()),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn tsc_nonpretty_paren_col_is_utf16_and_carried_verbatim() {
+        // Verified against tsc 5.9.3 (#683 audit): piped (the
+        // daemon case) tsc prints only the paren form with a
+        // UTF-16 column — emoji prefix: char 36, UTF-16 38, and
+        // 38 is what it prints — and no snippet follows to
+        // convert against. The paren form therefore emits at
+        // once carrying UTF-16 units, as documented on
+        // `Problem::col`; only `--pretty` streams convert.
+        let text = "emoji.ts(1,38): error TS2304: Cannot find name 'totl'.\n";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(38), "{problems:?}");
+        assert!(problems[0].context.is_empty());
+    }
+
+    #[test]
     fn kotlin_script_line_and_caret_parse() {
         let problems = parse_problems(KOTLIN_SCRIPT);
         assert_eq!(problems.len(), 2, "{problems:?}");
@@ -3318,7 +4085,10 @@ BUILD FAILED in 3s
         for fixture in [
             CARGO_RUSTC,
             SWIFT,
+            CLANG,
+            GCC,
             PYTHON_TRACEBACK,
+            TSC_PAREN,
             TSC_PRETTY,
             JAVA_TRACE,
             GRADLE_COMPILE_FAILURE,
