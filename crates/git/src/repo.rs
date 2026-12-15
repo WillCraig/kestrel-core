@@ -11,11 +11,16 @@
 //! [`Repository::spawn_status`] (in the `status` module), which runs on its
 //! own thread and can be cancelled through a [`CancelToken`](crate::status::CancelToken).
 
+use std::ffi::OsString;
 use std::fmt;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use crate::status::CancelToken;
 
@@ -483,6 +488,71 @@ pub(crate) fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     }
 }
 
+/// Counter making [`write_atomic`]'s sibling temp names unique within
+/// the process (the pid component covers cross-process collisions).
+static WRITE_ATOMIC_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically replaces the worktree file at `path` with `data`
+/// (issue #453): writes a uniquely named sibling temp file
+/// (`.kestrel-git-tmp-<pid>-<counter>-<name>`), fsyncs it, copies an
+/// existing regular file's permissions onto it (Unix), renames it over
+/// `path`, then fsyncs the parent directory. Readers therefore see
+/// either the complete old file or the complete new file — never a
+/// torn write — and a failure before the rename leaves the original
+/// untouched and removes the temp file.
+///
+/// The parent directory must already exist. Callers must not pass a
+/// symlink path they intend to write *through*: the rename replaces
+/// the link itself (the discard path refuses symlinks outright).
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    #[cfg(unix)]
+    let existing_mode = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|md| md.file_type().is_file())
+        .map(|md| md.permissions().mode() & 0o7777);
+    let file_name = path
+        .file_name()
+        .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
+    let temp_name = format!(
+        ".kestrel-git-tmp-{}-{}-{}",
+        std::process::id(),
+        WRITE_ATOMIC_COUNTER.fetch_add(1, Ordering::Relaxed),
+        file_name.to_string_lossy()
+    );
+    let temp = parent.join(temp_name);
+    let write_result: std::io::Result<()> = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    match write_result {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +584,97 @@ mod tests {
             raw.to_vec(),
             "non-UTF-8 bytes must survive the conversion"
         );
+    }
+
+    /// Minimal unique tempdir for write_atomic tests (removed on drop).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let candidate = std::env::temp_dir().join(format!(
+                    "kestrel-git-atomic-test-{}-{}",
+                    std::process::id(),
+                    COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Self(candidate),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create tempdir: {e}"),
+                }
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn write_atomic_creates_replaces_exactly_and_leaves_no_temp() {
+        let temp = TempDir::new();
+        let file = temp.path().join("f.txt");
+        write_atomic(&file, b"hello\r\n").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello\r\n");
+        // A shorter overwrite replaces exactly — no trailing stale bytes.
+        write_atomic(&file, b"x").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        assert_eq!(temp.names(), ["f.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_existing_mode() {
+        let temp = TempDir::new();
+        let file = temp.path().join("script.sh");
+        write_atomic(&file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        write_atomic(&file, b"#!/bin/sh\nexit 0\n").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+    }
+
+    #[test]
+    fn write_atomic_missing_parent_errors_without_litter() {
+        let temp = TempDir::new();
+        let file = temp.path().join("nope/f.txt");
+        assert!(write_atomic(&file, b"x").is_err());
+        assert_eq!(temp.names(), Vec::<String>::new());
+    }
+
+    /// A failed save (here: the parent directory rejects the temp
+    /// file) must leave the original bytes intact — the property the
+    /// old truncate-and-write lacked. Skipped where the test process
+    /// can write anyway (e.g. running as root).
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_failure_leaves_original_intact() {
+        let temp = TempDir::new();
+        let file = temp.path().join("keep.txt");
+        write_atomic(&file, b"original").unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = write_atomic(&file, b"replacement");
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if result.is_ok() {
+            return;
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        assert_eq!(temp.names(), ["keep.txt"]);
     }
 }

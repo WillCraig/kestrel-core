@@ -2213,14 +2213,16 @@ fn vim_feed_at_impl(ed: *mut KestrelEditor, notation: *const c_char, at_ms: u64)
     // A Vim feed is an explicit command: it ends any IME composition
     // the same way apply_command does (the composed text stays).
     state.marked = None;
-    let before = state.editor.buffer().text();
+    // Change detection via the editor buffer version, exactly as in
+    // `vim_feed_impl` (#326/#410): no whole-document snapshots.
+    let version_before = state.editor.buffer().version();
     // Disjoint field borrows: the bridge and the editor it drives.
     // Retained for kestrel_editor_vim_effects (#306), like vim_feed.
     let effects = bridge.feed_at(&mut state.editor, &notation, at_ms);
     // Unconsumed-key signal (#352), as in `vim_feed_impl`.
     let unconsumed = bridge.last_unconsumed_key();
     state.vim_effects = effects;
-    if state.editor.buffer().text() != before {
+    if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
     }
@@ -2238,12 +2240,14 @@ fn vim_poll_at_impl(ed: *mut KestrelEditor, at_ms: u64) -> KestrelStatus {
     let Some(bridge) = state.vim.as_mut() else {
         return KestrelStatus::InvalidArgument;
     };
-    let before = state.editor.buffer().text();
+    // Change detection via the editor buffer version, exactly as in
+    // `vim_feed_impl` (#326/#410): no whole-document snapshots.
+    let version_before = state.editor.buffer().version();
     // Disjoint field borrows: the bridge and the editor it drives.
     // Expiry effects append to any undrained feed effects (#306).
     let effects = bridge.poll_at(&mut state.editor, at_ms);
     state.vim_effects.extend(effects);
-    if state.editor.buffer().text() != before {
+    if state.editor.buffer().version() != version_before {
         state.highlights_dirty = true;
         state.push_buffer_changed();
     }
@@ -5054,6 +5058,46 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_vim_poll_at(ed, 2000), KestrelStatus::Ok);
             assert_eq!(ffi_editor_text(ed), "x = 1");
             assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_feed_at_motion_queues_no_buffer_changed() {
+        // #410: feed_at/poll_at detect changes by buffer-version
+        // delta (like vim_feed, #326), not whole-document
+        // snapshots. A motion-only feed_at must queue no
+        // BufferChanged; a text-changing feed_at must queue one;
+        // poll_at with nothing expiring queues none.
+        let ed = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            while ffi_next_event(ed).is_some() {}
+
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c"G".as_ptr(), 0),
+                KestrelStatus::Ok
+            );
+            assert!(
+                ffi_next_event(ed).is_none(),
+                "motion-only feed_at queues no BufferChanged"
+            );
+
+            assert_eq!(
+                kestrel_editor_vim_feed_at(ed, c"dw".as_ptr(), 50),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "world");
+            let ev = ffi_next_event(ed).expect("dw via feed_at queues BufferChanged");
+            assert_eq!(ev.0, KestrelEventKind::BufferChanged);
+            assert!(ffi_next_event(ed).is_none());
+
+            assert_eq!(kestrel_editor_vim_poll_at(ed, 100), KestrelStatus::Ok);
+            assert!(
+                ffi_next_event(ed).is_none(),
+                "idle poll_at queues no BufferChanged"
+            );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
