@@ -183,6 +183,13 @@ pub struct Editor {
     /// for the indentation instead of copying the current line's.
     /// `None` (the default) preserves the plain copy behaviour.
     indent_language: Option<(Language, IndentOptions)>,
+    /// Whole-document text cached for `apply_move` (#328): motions
+    /// are pure over `&str`, and materializing it per move command
+    /// made every arrow key O(document). Keyed by
+    /// `Buffer::version` (bumps on every mutation), so held-arrow
+    /// repeats — no edits between moves — reuse it; the first move
+    /// after an edit re-materializes once.
+    text_cache: Option<(u64, String)>,
     goal_column: Option<usize>,
     moved_since_edit: bool,
     started: Instant,
@@ -213,6 +220,7 @@ impl Editor {
             wrap_text_width: 0.0,
             highlights: Vec::new(),
             indent_language: None,
+            text_cache: None,
             goal_column: None,
             moved_since_edit: false,
             started: Instant::now(),
@@ -333,24 +341,104 @@ impl Editor {
                 match self.indent_language.clone() {
                     None => self.apply_edit(edit::insert_newline, false, span),
                     Some((language, options)) => {
-                        // Snapshot the pre-edit text + char→byte map
-                        // once; the hook runs per selection before
-                        // any edit is applied (see
-                        // `insert_newline_with_hook`).
-                        let text = self.buffer.text();
-                        let byte_of_char: Vec<usize> = text
-                            .char_indices()
-                            .map(|(byte, _)| byte)
-                            .chain(std::iter::once(text.len()))
-                            .collect();
+                        if language == Language::Python {
+                            // Python keeps the whole-document path:
+                            // suggest_indent builds a BracketIndex
+                            // prefix over the source, whose lexical
+                            // state (strings/comments) at a window
+                            // boundary need not match the document's.
+                            let text = self.buffer.text();
+                            let byte_of_char: Vec<usize> = text
+                                .char_indices()
+                                .map(|(byte, _)| byte)
+                                .chain(std::iter::once(text.len()))
+                                .collect();
+                            return self.apply_edit(
+                                move |buffer, selections| {
+                                    edit::insert_newline_with_hook(buffer, selections, |ctx| {
+                                        let byte = byte_of_char
+                                            .get(ctx.offset)
+                                            .copied()
+                                            .unwrap_or(text.len());
+                                        kestrel_syntax::indent::suggest_indent(
+                                            &text, byte, language, &options,
+                                        )
+                                    })
+                                },
+                                false,
+                                span,
+                            );
+                        }
+                        // Non-Python (#328): suggest_indent reads
+                        // only the cursor line and the previous
+                        // non-blank line, so per-selection windows
+                        // (cursor line ±2) are exact — unless the
+                        // search for a non-blank line would run past
+                        // the window, which falls back to the
+                        // whole-document snapshot for that selection.
+                        let mut plans: Vec<(usize, Option<(String, usize)>)> =
+                            Vec::with_capacity(self.selections.as_slice().len());
+                        let mut needs_full = false;
+                        for sel in self.selections.as_slice() {
+                            let offset = sel.start();
+                            let line_idx = self.buffer.line_of_char(offset);
+                            let start_line = line_idx.saturating_sub(2);
+                            let win_start = self.buffer.line_start_char(start_line);
+                            let win_end = if line_idx + 1 < self.buffer.line_count() {
+                                self.buffer.line_start_char(line_idx + 1)
+                            } else {
+                                self.buffer.len_chars()
+                            };
+                            let fragment = self
+                                .buffer
+                                .slice(self.buffer.line_start_char(line_idx)..offset);
+                            let prev_nonblank_in_window = (start_line..line_idx)
+                                .any(|l| !self.buffer.line(l).trim().is_empty());
+                            if fragment.trim().is_empty() && !prev_nonblank_in_window {
+                                needs_full = true;
+                                plans.push((offset, None));
+                                continue;
+                            }
+                            let window = self.buffer.slice(win_start..win_end);
+                            let byte = self.buffer.char_to_byte(offset)
+                                - self.buffer.char_to_byte(win_start);
+                            plans.push((offset, Some((window, byte))));
+                        }
+                        let full: Option<(String, Vec<usize>)> = if needs_full {
+                            let text = self.buffer.text();
+                            let byte_of_char: Vec<usize> = text
+                                .char_indices()
+                                .map(|(byte, _)| byte)
+                                .chain(std::iter::once(text.len()))
+                                .collect();
+                            Some((text, byte_of_char))
+                        } else {
+                            None
+                        };
                         self.apply_edit(
                             move |buffer, selections| {
                                 edit::insert_newline_with_hook(buffer, selections, |ctx| {
-                                    let byte =
-                                        byte_of_char.get(ctx.offset).copied().unwrap_or(text.len());
-                                    kestrel_syntax::indent::suggest_indent(
-                                        &text, byte, language, &options,
-                                    )
+                                    if let Some(Some((window, byte))) = plans
+                                        .iter()
+                                        .find(|(o, _)| *o == ctx.offset)
+                                        .map(|(_, plan)| plan)
+                                    {
+                                        return kestrel_syntax::indent::suggest_indent(
+                                            window, *byte, language, &options,
+                                        );
+                                    }
+                                    match &full {
+                                        Some((text, byte_of_char)) => {
+                                            let byte = byte_of_char
+                                                .get(ctx.offset)
+                                                .copied()
+                                                .unwrap_or(text.len());
+                                            kestrel_syntax::indent::suggest_indent(
+                                                text, byte, language, &options,
+                                            )
+                                        }
+                                        None => String::new(),
+                                    }
                                 })
                             },
                             false,
@@ -523,18 +611,27 @@ impl Editor {
     fn apply_move(&mut self, motion: Motion) -> HandleOutcome {
         // Movement functions are pure over &str and O(distance) after
         // one char<->byte conversion from the window start; the editor
-        // passes the whole document (correctness first — the frame
-        // path, not movement, carries the 8 ms budget, and movement
-        // benches cover the line-window case). This allocates the
-        // document text once per move command.
-        let text = self.buffer.text();
+        // passes the whole document. The text is cached by buffer
+        // version (#328) so repeated moves (held arrow keys) don't
+        // re-materialize it per command; the first move after an
+        // edit pays one whole-document copy.
+        let version = self.buffer.version();
+        let text: &str = match &self.text_cache {
+            Some((cached_version, cached)) if *cached_version == version => cached.as_str(),
+            _ => {
+                let fresh = self.buffer.text();
+                self.text_cache = Some((version, fresh));
+                &self.text_cache.as_ref().expect("just stored").1
+            }
+        };
+        let len_chars = self.buffer.len_chars();
         let incoming_goal = self.goal_column;
         let mut set = SelectionSet::default();
         let mut goal = incoming_goal;
         for sel in self.selections.as_slice() {
-            let (pos, new_goal) = apply_motion(&text, sel.head, motion, incoming_goal);
+            let (pos, new_goal) = apply_motion(text, sel.head, motion, incoming_goal);
             goal = new_goal;
-            set.add(Selection::cursor(pos.min(text.chars().count())));
+            set.add(Selection::cursor(pos.min(len_chars)));
         }
         if set.is_empty() {
             set.add(Selection::cursor(0));
@@ -1074,6 +1171,49 @@ mod tests {
         assert_eq!(editor.buffer().text(), "abc");
         editor.handle(EditorCommand::Undo).unwrap();
         assert_eq!(editor.buffer().text(), "");
+    }
+
+    #[test]
+    fn move_text_cache_invalidates_on_edit() {
+        // #328: the cached whole-document text for motions must not
+        // go stale across an edit between moves.
+        let mut editor = Editor::from_text("ab cd");
+        editor
+            .handle(EditorCommand::Move(Motion::GraphemeRight))
+            .unwrap();
+        assert_eq!(cursors(&editor), vec![1]);
+        // Edit at the cursor bumps the buffer version: the next
+        // move re-materializes and lands after the inserted text.
+        editor
+            .handle(EditorCommand::InsertText("x".to_owned()))
+            .unwrap();
+        assert_eq!(editor.buffer().text(), "axb cd");
+        editor
+            .handle(EditorCommand::Move(Motion::GraphemeRight))
+            .unwrap();
+        assert_eq!(cursors(&editor), vec![3]);
+        // Repeated moves with no edit between them stay correct.
+        editor
+            .handle(EditorCommand::Move(Motion::WordForward(
+                crate::movement::WordKind::Word,
+            )))
+            .unwrap();
+        assert_eq!(cursors(&editor), vec![4]);
+    }
+
+    #[test]
+    fn newline_indent_window_falls_back_past_blank_run() {
+        // #328: with only blank lines above the cursor, the
+        // windowed path must fall back to the whole document so
+        // suggest_indent still finds `class A {` two blank lines up
+        // and indents one level.
+        let mut editor = Editor::from_text("class A {\n\n\n");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(editor.buffer().len_chars()));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.set_indent_language(Some(Language::Java));
+        editor.handle(EditorCommand::InsertNewline).unwrap();
+        assert_eq!(editor.buffer().text(), "class A {\n\n\n\n    ");
     }
 
     #[test]

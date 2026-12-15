@@ -725,3 +725,17 @@ frame_path = true
 name = "e2e/editor_highlight_frame_java10k"
 max_ns_per_iter = 4_000_000 # measured ~0.30ms; thread bar <4ms
 frame_path = true
+
+# Movement + auto-indented newline keystroke-to-frame legs (#328;
+# criterion --quick, cloud VM, fresh-pattern newline bench):
+# move 103us -> ~59us (version-cached text), newline 506us -> ~138us
+# (windowed indent hook; suggest_indent itself ~114ns either way).
+[[bench]]
+name = "e2e/capi_move_to_frame_java10k"
+max_ns_per_iter = 4_000_000
+frame_path = true
+
+[[bench]]
+name = "e2e/editor_newline_indent_java10k"
+max_ns_per_iter = 4_000_000
+frame_path = true
