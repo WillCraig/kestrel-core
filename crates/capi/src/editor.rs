@@ -70,7 +70,11 @@
 //! `clipboard=unnamedplus` to the shell pasteboard (#350).
 //! Cursor/visual selections are readable through the ordinary
 //! selection exports. While Vim is enabled, undo goes through Vim
-//! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
+//! (`u`) — including [`KestrelCommand::Undo`] / `Redo` via
+//! `kestrel_editor_handle_command`, which route to the bridge as
+//! `u` / `<C-r>` so the Vim undo/redo stacks are never discarded by
+//! an editor-tree undo + reseed (issue #467); see
+//! `kestrel-vim::bridge` for the reconciliation rules.
 //!
 //! # Files (bytes, issue #342)
 //!
@@ -1589,6 +1593,23 @@ fn handle_command_impl(
         // Movement/edit commands ignore the text argument entirely.
         String::new()
     };
+    // While Vim is enabled, undo/redo belong to the Vim engine
+    // (issue #467): bridge-applied transactions also land in the
+    // editor undo tree, so an editor-tree Undo would restore the
+    // text but the next Vim feed would reseed the bridge snapshot
+    // and silently discard Vim's undo/redo stacks. Route through
+    // the bridge like `kestrel_editor_vim_feed` instead.
+    if state.vim.is_some() {
+        let notation = match command {
+            KestrelCommand::Undo => Some("u"),
+            KestrelCommand::Redo => Some("<C-r>"),
+            _ => None,
+        };
+        if let Some(notation) = notation {
+            let _ = vim_feed_state(state, notation);
+            return KestrelStatus::Ok;
+        }
+    }
     apply_command(state, command.to_editor_command(owned_text))
 }
 
@@ -1934,6 +1955,17 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     if state.vim.is_none() {
         return KestrelStatus::InvalidArgument;
     }
+    vim_feed_state(state, &notation)
+}
+
+/// Runs one notation feed through the attached bridge: ends any IME
+/// composition (the composed text stays), retains the effects for
+/// `kestrel_editor_vim_effects`, and queues `BufferChanged` iff the
+/// editor buffer version moved. Shared by `kestrel_editor_vim_feed`
+/// and the Undo/Redo command routing (issue #467). Caller guarantees
+/// a bridge is attached. Returns `Unconsumed` when the feed's last
+/// key was not consumed by the engine (#352).
+fn vim_feed_state(state: &mut EditorState, notation: &str) -> KestrelStatus {
     // A Vim feed is an explicit command: it ends any IME composition
     // the same way apply_command does (the composed text stays).
     state.marked = None;
@@ -1950,9 +1982,9 @@ fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStat
     // (`finder.show`, `editor.saveAll`, …), stub messages and ex
     // file effects the shell must act on.
     let (effects, unconsumed) = {
-        // Checked above; this cannot be None.
+        // Caller checked a bridge is attached; this cannot be None.
         let bridge = state.vim.as_mut().unwrap();
-        let effects = bridge.feed(&mut state.editor, &notation);
+        let effects = bridge.feed(&mut state.editor, notation);
         let unconsumed = bridge.last_unconsumed_key();
         (effects, unconsumed)
     };
@@ -2368,6 +2400,8 @@ pub unsafe extern "C" fn kestrel_editor_close(ed: *mut KestrelEditor) -> Kestrel
 /// and changes nothing. On success a [`KestrelEventKind::BufferChanged`]
 /// event is queued iff the command changed the text. Any explicit
 /// command ends an IME composition (the composed text stays).
+/// While Vim is enabled, Undo/Redo route through the Vim bridge
+/// (`u` / `<C-r>`, issue #467) instead of the editor undo tree.
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported); `text` must be a
@@ -4485,6 +4519,69 @@ BUILD FAILED in 2s\n";
                 kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
                 KestrelStatus::InvalidArgument
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    /// Issue #467: while Vim is enabled, the Undo/Redo *commands*
+    /// route through the bridge (`u` / `<C-r>`), so Vim's redo stack
+    /// survives a command undo. (Pre-fix: editor-tree undo restored
+    /// the text, the next feed reseeded the bridge, and `<C-r>` was
+    /// lost.) With Vim disabled the commands keep editor-tree
+    /// semantics (covered by `handle_command_moves_edits...`).
+    #[test]
+    fn undo_redo_commands_route_through_vim_bridge() {
+        let ed = unsafe { kestrel_editor_open(c"one two three\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "two three\n");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "three\n");
+
+            // Command Undo goes through Vim: text restored AND the
+            // redo stack intact.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "two three\n");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<C-r>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                ffi_editor_text(ed),
+                "three\n",
+                "Vim redo survives command undo"
+            );
+
+            // Command Redo likewise routes through the bridge.
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Redo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "three\n");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "one two three\n");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
