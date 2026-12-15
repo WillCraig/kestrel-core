@@ -10,7 +10,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kestrel_remote_proto::{decode, encode, Request, Response, PROTOCOL_VERSION};
+use kestrel_remote_proto::{
+    decode, encode, negotiate_capabilities, Capabilities, Request, Response, PROTOCOL_VERSION,
+};
 use russh::keys::PublicKey;
 use russh::server::{self, Auth, ChannelOpenHandle, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
@@ -38,6 +40,13 @@ struct FakeState {
     installed_version: Option<String>,
     protocol: u32,
     daemon_version: String,
+    /// When true, `uname -sm` is accepted but never answered, like a
+    /// wedged host that completes auth then stalls.
+    hang_uname: bool,
+    /// When set, the `--stdio` channel immediately reports this
+    /// (stderr, exit status) and closes, like a daemon that failed
+    /// startup validation (e.g. a bad `--root`).
+    daemon_startup_failure: Option<(String, u32)>,
     uploaded: Arc<Mutex<Vec<u8>>>,
     commands: Arc<Mutex<Vec<String>>>,
 }
@@ -50,6 +59,8 @@ fn test_state() -> FakeState {
         installed_version: None,
         protocol: PROTOCOL_VERSION,
         daemon_version: "0.2.0".to_string(),
+        hang_uname: false,
+        daemon_startup_failure: None,
         uploaded: Arc::new(Mutex::new(Vec::new())),
         commands: Arc::new(Mutex::new(Vec::new())),
     }
@@ -126,7 +137,10 @@ impl server::Handler for FakeHandler {
         let cmd = String::from_utf8_lossy(data).into_owned();
         self.state.commands.lock().unwrap().push(cmd.clone());
         let _ = session.channel_success(channel);
-        if cmd.contains("uname -sm") {
+        if cmd.contains("uname -sm") && self.state.hang_uname {
+            // Accept the channel, then stall forever: the client must
+            // stop waiting via its bootstrap command timeout.
+        } else if cmd.contains("uname -sm") {
             reply_and_close(session, channel, Some(self.state.uname.clone()), 0);
         } else if cmd.contains("printf %s") {
             reply_and_close(session, channel, Some(self.state.home.clone()), 0);
@@ -138,7 +152,14 @@ impl server::Handler for FakeHandler {
                 None => reply_and_close(session, channel, None, 127),
             }
         } else if cmd.contains("--stdio") {
-            self.modes.insert(channel, Mode::Daemon);
+            if let Some((stderr, status)) = &self.state.daemon_startup_failure {
+                let _ = session.extended_data(channel, 1, stderr.clone().into_bytes());
+                let _ = session.exit_status_request(channel, *status);
+                let _ = session.eof(channel);
+                let _ = session.close(channel);
+            } else {
+                self.modes.insert(channel, Mode::Daemon);
+            }
         } else if cmd.contains("cat >") {
             self.modes.insert(channel, Mode::Upload);
         } else {
@@ -162,13 +183,23 @@ impl server::Handler for FakeHandler {
                 buf.extend_from_slice(data);
                 loop {
                     match decode::<Request>(buf) {
-                        Ok(Some((Request::Hello { id, .. }, used))) => {
+                        Ok(Some((
+                            Request::Hello {
+                                id, capabilities, ..
+                            },
+                            used,
+                        ))) => {
                             buf.drain(..used);
+                            // Negotiate like the real daemon: intersect
+                            // the client's set with everything we offer.
                             let pong = Response::Pong {
                                 id,
                                 protocol: self.state.protocol,
                                 version: self.state.daemon_version.clone(),
-                                capabilities: Default::default(),
+                                capabilities: negotiate_capabilities(
+                                    &capabilities,
+                                    &Capabilities::all(),
+                                ),
                             };
                             let _ = session.data(channel, encode(&pong));
                         }
@@ -491,6 +522,10 @@ async fn ensure_daemon_uploads_missing_binary_then_handshakes() {
     assert_eq!(daemon.host_info.os, HostOs::Linux);
     assert_eq!(daemon.host_info.arch, HostArch::X86_64);
     assert_eq!(daemon.daemon_version, "0.2.0");
+    // Bootstrap must advertise every capability: the daemon enables
+    // only the intersection, so an empty advertisement would leave
+    // Fs/Search permanently Forbidden on the returned channel (#320).
+    assert_eq!(daemon.capabilities, Capabilities::all());
     assert_eq!(
         state.uploaded.lock().unwrap().as_slice(),
         b"REPLACEMENT-BINARY"
@@ -628,6 +663,75 @@ async fn ensure_daemon_rejects_protocol_mismatch() {
 }
 
 #[tokio::test]
+async fn ensure_daemon_times_out_when_host_stalls() {
+    // Host completes auth, accepts the uname channel, then never
+    // answers. The connect timeout does not cover this step, so the
+    // bootstrap command timeout must turn it into Error::Timeout.
+    let mut state = test_state();
+    state.hang_uname = true;
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let binaries = [linux_binary()];
+    let config = BootstrapConfig {
+        command_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    match ensure_daemon(&conn, &binaries, &config).await {
+        Err(Error::Timeout) => {}
+        Err(e) => panic!("expected Timeout, got {e:?}"),
+        Ok(_) => panic!("expected Timeout, bootstrapped"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bootstrap hung past its command timeout: {:?}",
+        started.elapsed()
+    );
+    conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn ensure_daemon_surfaces_daemon_startup_stderr() {
+    // A daemon that exits at startup (here: a bad --root, exit 2)
+    // must fail bootstrap with its own diagnostic, not a bare Closed.
+    let mut state = test_state();
+    state.installed_version = Some("0.2.0".to_string());
+    state.daemon_startup_failure = Some((
+        "kestrel-remote: --root /definitely/not/a/root: no such directory\n".to_string(),
+        2,
+    ));
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let binaries = [linux_binary()];
+    match ensure_daemon(&conn, &binaries, &BootstrapConfig::default()).await {
+        Err(Error::RemoteCommand { status, stderr, .. }) => {
+            assert_eq!(status, Some(2));
+            assert!(
+                stderr.contains("no such directory"),
+                "daemon stderr surfaced: {stderr:?}"
+            );
+        }
+        Err(e) => panic!("expected RemoteCommand with daemon stderr, got {e:?}"),
+        Ok(_) => panic!("expected startup failure, bootstrapped"),
+    }
+    conn.disconnect().await;
+}
+
+#[tokio::test]
 async fn ensure_daemon_reports_no_matching_binary() {
     let mut state = test_state();
     state.uname = "Darwin arm64\n".to_string();
@@ -706,6 +810,74 @@ async fn connect_with_backoff_succeeds_on_first_attempt() {
         .await
         .unwrap();
     conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn connect_with_backoff_fails_fast_on_auth_rejection() {
+    // A rejected key is permanent: with a slow policy, retrying to
+    // max_attempts would sleep 400ms + 800ms + 1600ms first. Fail-fast
+    // returns AuthFailed well under the first backoff interval sum.
+    let mut state = test_state();
+    state.accept_auth = false;
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let config = config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    );
+    let slow = BackoffPolicy {
+        initial: Duration::from_millis(400),
+        max: Duration::from_secs(30),
+        multiplier: 2.0,
+        jitter: 0.0,
+    };
+    let started = Instant::now();
+    let result = connect_with_backoff(&config, &slow, 4).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(Error::AuthFailed)),
+        "expected AuthFailed, got {result:?}",
+        result = result.map(|_| "connected")
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "auth rejection was retried (elapsed {elapsed:?}); expected fail-fast"
+    );
+}
+
+#[tokio::test]
+async fn connect_with_backoff_fails_fast_on_changed_host_key() {
+    let (addr, _state, host_pub) = start_fake_server(test_state()).await;
+    let tmp = TempDir::new();
+    let path = tmp.known_hosts();
+    // Pre-seed known_hosts with a *different* key for this host:port.
+    let other = Identity::generate_ed25519().unwrap().public_key();
+    russh::keys::known_hosts::learn_known_hosts_path("127.0.0.1", addr.port(), &other, &path)
+        .unwrap();
+    let _ = host_pub;
+    let config = config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        Arc::new(KnownHostsVerifier::strict(path)),
+    );
+    let slow = BackoffPolicy {
+        initial: Duration::from_millis(400),
+        max: Duration::from_secs(30),
+        multiplier: 2.0,
+        jitter: 0.0,
+    };
+    let started = Instant::now();
+    let result = connect_with_backoff(&config, &slow, 4).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(Error::HostKeyChanged { .. })),
+        "expected HostKeyChanged, got {result:?}",
+        result = result.map(|_| "connected")
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "changed host key was retried (elapsed {elapsed:?}); expected fail-fast"
+    );
 }
 
 #[tokio::test]

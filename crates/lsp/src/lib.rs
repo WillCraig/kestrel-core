@@ -75,8 +75,8 @@ pub use navigation::{
     PrepareRenameInfo, WorkspaceEditPlan, WorkspaceSymbolInfo,
 };
 pub use registry::{
-    find_root, LaunchPlan, RestartDecision, RestartPolicy, ServerAvailability, ServerDefinition,
-    ServerHealth, ServerHealthTracker, ServerRegistry,
+    find_root, LaunchPlan, ProbeRequest, RestartDecision, RestartPolicy, ServerAvailability,
+    ServerDefinition, ServerHealth, ServerHealthTracker, ServerRegistry, PROBE_OUTPUT_PREFIX,
 };
 pub use remote::{
     file_uri_to_path, path_to_file_uri, RemoteLspChannel, RemoteLspOptions, RemoteLspTransport,

@@ -183,7 +183,7 @@ fn operator_name(operator: Operator) -> &'static str {
     }
 }
 
-fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
+pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
     serde_json::json!(effects
         .iter()
         .map(|effect| match effect {
@@ -212,7 +212,9 @@ fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
         .collect::<Vec<_>>())
 }
 
-fn diagnostics_value(diagnostics: &[kestrel_vim::config::Diagnostic]) -> serde_json::Value {
+pub(crate) fn diagnostics_value(
+    diagnostics: &[kestrel_vim::config::Diagnostic],
+) -> serde_json::Value {
     serde_json::json!(diagnostics
         .iter()
         .map(|d| serde_json::json!({"line": d.line, "message": d.message}))

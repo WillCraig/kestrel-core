@@ -570,6 +570,18 @@ a host running **`kestrel-remote`** (macOS or Linux).
   (`tasks/parse_problems_recorded_256kib`, `tasks/feed_problems_streaming_256kib`
   in `crates/bench/budgets.toml`); the terminal grid's own clickable-link
   detection remains the fallback for free-form output.
+- **Structured test results (`kestrel-tasks::test_results`, issue #316):**
+  `parse_junit_xml` (hand-rolled, total: malformed reports are a typed
+  `JUnitXmlError`, fuzzed `junit_xml` target) turns
+  `build/test-results/test/TEST-*.xml` into per-suite `TestResult`s
+  (passed/failed/error/skipped, duration, failure message/type/stack
+  anchored at the first non-framework frame), and
+  `parse_gradle_console_tests` reads the same shape off
+  `Class > method() PASSED|FAILED|SKIPPED` console events, enriching
+  `FAILED` lines from the printed exception/frames. Failing results
+  convert to the same `Problem`s the console matcher emits, so the
+  test list and problems panel agree. Bench-gated
+  (`tasks/parse_junit_xml_200_cases`, `tasks/parse_gradle_console_200_cases`).
 - **End to end:** the daemon side is `ExecManager` (issue #15, PR #76) behind
   the negotiated `exec` capability; a full remote build is
   `Hello` → `Exec` (compile) → `Output`… → `Exit 0` → `Exec` (run) → `Exit`,
@@ -729,7 +741,17 @@ configured commands stay verbatim). `LaunchPlan::initialize_params` turns a plan
 registration, and routes `publishDiagnostics` into `DiagnosticsStore` against buffers supplied
 by the shell — the production handler wiring for a remote jdtls session. Launch plans take `kestrel-settings` per-language overrides: a
 configured command takes its configured args verbatim, extra configured args append to the
-defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
+defaults, and `enabled: false` suppresses the launch. Availability on the daemon host is probed
+before spawn (issue #300): `ServerDefinition::probe_exec` is a pure `sh -c` invocation (candidates
+as argv, never interpolated) that echoes `available:<candidate>` per `command -v` hit and always
+exits 0, so the shell runs it over the capability-gated `Exec` channel (#293), parses stdout with
+`available_from_probe_output`, and launches via `build_launch_with_availability` /
+`launch_for_path_with_availability` — the first probed-available candidate wins and a
+probed-but-absent server (no `jdtls` on the host PATH) yields no plan at all instead of an opaque
+spawn failure. A settings-configured command skips the probe and always wins. The C API mirrors
+the choreography: `kestrel_lsp_probe_request` returns candidates + probe invocation (or JSON null
+when nothing can launch), and `kestrel_lsp_launch_plan_with_probe` takes the collected probe stdout
+(null = legacy blind default, non-null = constrained). Crash policy lives in `ServerHealthTracker`:
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
 60s window and then give up, and a run stable for 60s resets the budget.
 
