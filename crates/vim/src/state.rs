@@ -2657,6 +2657,8 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::Sentence => 's',
         crate::operator::TextObjectKind::Quote(q) => q,
         crate::operator::TextObjectKind::Bracket(o) => o,
+        crate::operator::TextObjectKind::AnyQuote => 'q',
+        crate::operator::TextObjectKind::AnyBracket => 'b',
     };
     format!("{inner}{c}")
 }
@@ -2903,6 +2905,41 @@ mod tests {
         let mut s = st("f(a, b) g");
         s.feed("f(da(");
         assert_eq!(s.text(), "f g");
+    }
+
+    #[test]
+    fn replay_mini_ai_text_objects() {
+        // `iq` picks the quote pair of any quote character (#98).
+        let mut s = st("x = \"hello\" + 'world' end");
+        s.set_cursor(6);
+        s.feed("diq");
+        assert_eq!(s.text(), "x = \"\" + 'world' end");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "hello"
+        );
+        // Between pairs, `iq` takes the nearest forward pair.
+        let mut s = st("x = \"hello\" + 'world' end");
+        s.set_cursor(12);
+        s.feed("diq");
+        assert_eq!(s.text(), "x = \"hello\" + '' end");
+        // `ib` picks the innermost bracket pair of any type.
+        let mut s = st("cfg = {key: [1, 2], other: 3}");
+        s.set_cursor(16);
+        s.feed("dib");
+        assert_eq!(s.text(), "cfg = {key: [], other: 3}");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "1, 2"
+        );
+        // Visual `iq` selects without an operator.
+        let mut s = st("run `make build` now");
+        s.set_cursor(6);
+        s.feed("viq");
+        assert_eq!(s.mode(), crate::Mode::Visual);
+        assert_eq!(s.visual_selections(), vec![5..15]);
+        s.feed("d");
+        assert_eq!(s.text(), "run `` now");
     }
 
     #[test]
