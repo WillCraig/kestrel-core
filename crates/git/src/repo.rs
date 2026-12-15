@@ -528,14 +528,40 @@ fn atomic_temp_name(file_name: &OsString) -> String {
 /// symlink path they intend to write *through*: the rename replaces
 /// the link itself (the discard path refuses symlinks outright).
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, None)
+}
+
+/// [`write_atomic`] with an explicit permission override (issue
+/// #757): when `mode_override` is `Some`, the temp file receives
+/// exactly that mode (Unix permission bits) *before* any content
+/// lands, instead of preserving the destination's current mode.
+/// Checkout's snapshot restore knows the mode the restored file
+/// must end with (captured with the bytes), while the destination
+/// at restore time carries the checked-out blob's mode — applying
+/// the snapshot mode after the write briefly left restored bytes
+/// at the wrong (possibly world-readable) mode, the class #506
+/// fixed for the preserve-existing case.
+///
+/// Non-Unix platforms apply no modes at all, matching
+/// [`write_atomic`].
+pub(crate) fn write_atomic_with_mode(
+    path: &Path,
+    data: &[u8],
+    mode_override: Option<u32>,
+) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
     })?;
     #[cfg(unix)]
-    let existing_mode = std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|md| md.file_type().is_file())
-        .map(|md| md.permissions().mode() & 0o7777);
+    let existing_mode = match mode_override {
+        Some(mode) => Some(mode & 0o7777),
+        None => std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|md| md.file_type().is_file())
+            .map(|md| md.permissions().mode() & 0o7777),
+    };
+    #[cfg(not(unix))]
+    let _ = mode_override;
     let file_name = path
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
@@ -736,6 +762,35 @@ mod tests {
                 "stale temp {name} must be left untouched"
             );
         }
+    }
+
+    /// Issue #757: an explicit mode override replaces (not
+    /// preserves) the destination's mode, so the new contents
+    /// never sit at the old file's permissions in between.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_mode_applies_override() {
+        let temp = TempDir::new();
+        let file = temp.path().join("f.txt");
+        write_atomic(&file, b"hello").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_with_mode(&file, b"secret", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"secret");
+        let mode = std::fs::symlink_metadata(&file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+        // A fresh path with an override gets exactly that mode too.
+        let fresh = temp.path().join("fresh.txt");
+        write_atomic_with_mode(&fresh, b"x", Some(0o640)).unwrap();
+        let mode = std::fs::symlink_metadata(&fresh)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o640);
     }
 
     #[test]
