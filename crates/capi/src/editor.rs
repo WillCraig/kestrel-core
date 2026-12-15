@@ -30,16 +30,30 @@
 //! [`kestrel_editor_next_event`] pops one [`KestrelEvent`] FIFO, or
 //! returns [`KestrelStatus::NoEvent`] when the queue is empty. An event
 //! whose command changed the buffer ([`KestrelEventKind::BufferChanged`])
-//! is queued by the editor itself; diagnostics, task output and git
-//! status kinds are produced by the crate-side producer helpers
-//! (`push_diagnostic` / `push_task_output` / `push_git_status` on the
-//! internal state) as those integrations land in this crate. The queue
+//! is queued by the editor itself; diagnostics are produced by
+//! `push_diagnostic` (LSP publishes) and `push_problems` (task
+//! problem-matcher hits, issue #206), task output by
+//! `push_task_output` / `push_response` / `push_run_summary`, and git
+//! status by `push_git_status` once that layer lands. The queue
 //! is capped at [`MAX_PENDING_EVENTS`]; past the cap the oldest event is
 //! dropped so a shell that stops polling cannot grow memory without
 //! bound. Every event's `message` is core-owned (possibly empty) and
 //! must be released exactly once with [`kestrel_string_free`] after
 //! consumption; queued-but-unconsumed messages are freed by
 //! [`kestrel_editor_close`].
+//!
+//! # Vim mode
+//!
+//! [`kestrel_editor_set_vim_enabled`] attaches the `kestrel-vim`
+//! bridge (issue #205) to the editor; while enabled,
+//! [`kestrel_editor_vim_feed`] applies notation sequences (`"dw"`,
+//! `"ciwbye<Esc>"`, `"."`) onto the editor as one undo transaction
+//! per feed (insert-mode typing fed key by key groups like typed
+//! input), queues a buffer-changed event when the text changed, and
+//! [`kestrel_editor_vim_mode`] reports the engine mode for the status line.
+//! Cursor/visual selections are readable through the ordinary
+//! selection exports. While Vim is enabled, undo goes through Vim
+//! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
 //!
 //! # Example
 //!
@@ -71,9 +85,15 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, CStr};
 use std::ops::Range;
+use std::path::PathBuf;
 
+use kestrel_buffer::{Buffer, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{Editor, EditorCommand, Selection, SelectionSet, Viewport};
+use kestrel_remote_proto::{Response, Stream};
+use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
+use kestrel_tasks::RunSummary;
+use kestrel_vim::bridge::VimBridge;
 
 use crate::{
     guard, guard_status, owned_string, string_free_impl, text_checked, KestrelStatus, KestrelString,
@@ -95,6 +115,8 @@ pub struct KestrelEditor {
 struct EditorState {
     editor: Editor,
     events: VecDeque<KestrelEvent>,
+    /// Live Vim bridge when Vim mode is enabled (issue #205).
+    vim: Option<VimBridge>,
     /// Char range of the current IME composition, if any.
     marked: Option<Range<usize>>,
     /// Reused encode buffer for [`kestrel_frame`]; the blob handed out
@@ -104,10 +126,11 @@ struct EditorState {
 
 impl Drop for EditorState {
     fn drop(&mut self) {
-        // Queued events own their message allocations; the shell never
-        // saw them, so releasing them is our job.
+        // Queued events own their message/path allocations; the shell
+        // never saw them, so releasing them is our job.
         for event in &self.events {
             let _ = string_free_impl(&event.message);
+            let _ = string_free_impl(&event.path);
         }
     }
 }
@@ -267,7 +290,8 @@ pub enum KestrelEventKind {
     BufferChanged = 0,
     /// A diagnostic (`value` = severity: 1 error, 2 warning, 3 info,
     /// 4 hint). `line` is zero-based, `column_utf16` a UTF-16 column,
-    /// `message` the diagnostic text.
+    /// `message` the diagnostic text, `path` the resolved
+    /// workspace-relative file (empty when location-less).
     Diagnostic = 1,
     /// Streamed task output. `value` = stream (0 stdout, 1 stderr,
     /// 2 exit notification); `code` carries the exit code when
@@ -308,11 +332,11 @@ impl KestrelEventKind {
 
 /// One queued event, handed out by [`kestrel_editor_next_event`].
 ///
-/// Ownership of `message`'s bytes passes to the caller, who must
-/// release them exactly once with [`kestrel_string_free`] (an empty
-/// message is a freeable no-op). All other fields are plain values.
-/// After any error return from `kestrel_editor_next_event` the
-/// out-struct holds the zeroed event and owns nothing.
+/// Ownership of `message`'s and `path`'s bytes passes to the caller,
+/// who must release each exactly once with [`kestrel_string_free`]
+/// (an empty string is a freeable no-op). All other fields are plain
+/// values. After any error return from `kestrel_editor_next_event`
+/// the out-struct holds the zeroed event and owns nothing.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct KestrelEvent {
@@ -330,13 +354,19 @@ pub struct KestrelEvent {
     /// Core-owned message bytes (not NUL-terminated); release with
     /// [`kestrel_string_free`] exactly once.
     pub message: KestrelString,
+    /// Core-owned workspace-relative file path for located
+    /// diagnostics (`/`-separated, resolved by
+    /// [`EditorState::push_problems`]); empty for every other kind
+    /// and for location-less problems. Release exactly like
+    /// `message`. Appended in issue #206 (pre-release ABI).
+    pub path: KestrelString,
 }
 
 impl KestrelEvent {
     /// The zeroed event: `BufferChanged` kind, all fields 0, empty
-    /// message. Safe to pass to [`kestrel_string_free`] via its message.
-    /// Private on purpose: a public const makes cbindgen emit a broken
-    /// `KestrelEvent_EMPTY` macro in the header.
+    /// message/path. Safe to pass to [`kestrel_string_free`] via its
+    /// message/path. Private on purpose: a public const makes
+    /// cbindgen emit a broken `KestrelEvent_EMPTY` macro in the header.
     const EMPTY: Self = Self {
         kind: KestrelEventKind::BufferChanged,
         value: 0,
@@ -344,6 +374,7 @@ impl KestrelEvent {
         line: 0,
         column_utf16: 0,
         message: KestrelString::EMPTY,
+        path: KestrelString::EMPTY,
     };
 }
 
@@ -351,11 +382,17 @@ impl KestrelEvent {
 // Inner state helpers (crate-side producers + command application).
 // ---------------------------------------------------------------------------
 
+// Producer methods below are the crate-side wiring surface for the
+// LSP/task layers in this crate (issue #206); in the rlib build they
+// have no production caller yet, so dead_code is allowed — tests
+// exercise them through the C ABI event queue.
+#[allow(dead_code)]
 impl EditorState {
     fn push_event(&mut self, event: KestrelEvent) {
         if self.events.len() >= MAX_PENDING_EVENTS {
             let dropped = self.events.pop_front().expect("full queue is non-empty");
             let _ = string_free_impl(&dropped.message);
+            let _ = string_free_impl(&dropped.path);
         }
         self.events.push_back(event);
     }
@@ -375,19 +412,34 @@ impl EditorState {
             line: point.line,
             column_utf16: point.col,
             message: owned_string(b""),
+            path: owned_string(b""),
         });
     }
 
-    /// Queues a diagnostic. Producer entry point for the LSP layer in
-    /// this crate; `severity` uses the [`KestrelEventKind::Diagnostic`]
-    /// numbering.
-    #[allow(dead_code)] // producer wiring lands with the LSP/task/git capi layer
+    /// Queues a diagnostic. Producer entry point for the LSP layer
+    /// in this crate; `severity` uses the
+    /// [`KestrelEventKind::Diagnostic`] numbering (1 error, 2
+    /// warning, 3 info, 4 hint) and `line`/`column_utf16` are
+    /// already 0-based UTF-16 coordinates. Task problems should use
+    /// [`push_problems`](Self::push_problems), which converts
+    /// 1-based toolchain positions and fills `path`.
     pub(crate) fn push_diagnostic(
         &mut self,
         severity: u32,
         line: usize,
         column_utf16: usize,
         message: &str,
+    ) {
+        self.push_diagnostic_path(severity, line, column_utf16, message, "");
+    }
+
+    fn push_diagnostic_path(
+        &mut self,
+        severity: u32,
+        line: usize,
+        column_utf16: usize,
+        message: &str,
+        path: &str,
     ) {
         self.push_event(KestrelEvent {
             kind: KestrelEventKind::Diagnostic,
@@ -396,12 +448,71 @@ impl EditorState {
             line,
             column_utf16,
             message: owned_string(message.as_bytes()),
+            path: owned_string(path.as_bytes()),
         });
+    }
+
+    /// Queues every problem as a [`KestrelEventKind::Diagnostic`]
+    /// event (issue #206) and returns how many were queued.
+    ///
+    /// Conversion per problem:
+    ///
+    /// * severity: [`ProblemSeverity::Error`] → 1, `Warning` → 2,
+    ///   `Note` → 3 (see [`problem_severity_code`]);
+    /// * line: 1-based `Problem::line` → 0-based event line
+    ///   (location-less problems queue at line 0);
+    /// * column: 1-based char column → UTF-16 column. When
+    ///   `buffer_for` yields the resolved file's buffer, the column
+    ///   is measured against that buffer's actual line text;
+    ///   otherwise it falls back to `col - 1` (exact for ASCII,
+    ///   which covers the javac/rustc/tsc shapes);
+    /// * path: [`resolve_problem_path`] against `root` (workspace
+    ///   root on the daemon host, `/`-separated) and `known_files`
+    ///   (workspace files for bare stack-frame filenames such as
+    ///   `Day01Test.java`). Unresolved files queue with an empty
+    ///   path — the event is still located by line/column.
+    ///
+    /// `buffer_for` receives the resolved workspace-relative path
+    /// and returns that file's buffer when the caller has it open.
+    pub(crate) fn push_problems(
+        &mut self,
+        problems: &[Problem],
+        root: &str,
+        known_files: &[PathBuf],
+        buffer_for: &dyn Fn(&str) -> Option<Buffer>,
+    ) -> usize {
+        let mut queued = 0;
+        for problem in problems {
+            let path = problem
+                .file
+                .as_deref()
+                .and_then(|f| resolve_problem_path(f, root, known_files));
+            let line = problem
+                .line
+                .map_or(0, |l| usize::try_from(l.saturating_sub(1)).unwrap_or(0));
+            let column_utf16 = match (problem.line, problem.col) {
+                (Some(_), Some(col)) => {
+                    let by_chars = usize::try_from(col.saturating_sub(1)).unwrap_or(0);
+                    path.as_deref()
+                        .and_then(buffer_for)
+                        .map_or(by_chars, |buffer| char_col_to_utf16(&buffer, line, col))
+                }
+                _ => 0,
+            };
+            self.push_diagnostic_path(
+                problem_severity_code(problem.severity),
+                line,
+                column_utf16,
+                &problem.message,
+                path.as_deref().unwrap_or(""),
+            );
+            queued += 1;
+        }
+        queued
     }
 
     /// Queues one chunk of task output (`stream`: 0 stdout, 1 stderr,
     /// 2 exit — with the exit code in `code`).
-    #[allow(dead_code)] // producer wiring lands with the LSP/task/git capi layer
     pub(crate) fn push_task_output(&mut self, stream: u32, code: i32, message: &str) {
         self.push_event(KestrelEvent {
             kind: KestrelEventKind::TaskOutput,
@@ -410,12 +521,68 @@ impl EditorState {
             line: 0,
             column_utf16: 0,
             message: owned_string(message.as_bytes()),
+            path: owned_string(b""),
         });
+    }
+
+    /// Streams one daemon [`Response`] from a task run into the
+    /// event queue (issue #206): `Output` becomes a stdout (0) or
+    /// stderr (1) [`KestrelEventKind::TaskOutput`] chunk, `Exit`
+    /// becomes the exit notification (2, code, empty message), and
+    /// `Error` becomes (2, -1, message) — -1 is the no-exit-code
+    /// sentinel for runs that never started or were cancelled.
+    /// Every other variant queues nothing. Returns whether an event
+    /// was queued. Pair with `TaskRunner::apply` on the same frame:
+    /// the runner owns capture/parsing, this queue owns surfacing.
+    pub(crate) fn push_response(&mut self, resp: &Response) -> bool {
+        match resp {
+            Response::Output { stream, data, .. } => {
+                let code = match stream {
+                    Stream::Stdout => 0,
+                    Stream::Stderr => 1,
+                };
+                self.push_task_output(code, 0, data);
+                true
+            }
+            Response::Exit { code, .. } => {
+                self.push_task_output(2, *code, "");
+                true
+            }
+            Response::Error { message, .. } => {
+                self.push_task_output(2, -1, message);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Queues a finished run's outcome (issue #206): first every
+    /// problem in `summary` via [`push_problems`](Self::push_problems),
+    /// then the terminal `TaskOutput` exit notification (2, exit
+    /// code or -1 for failed runs, failure message when failed).
+    /// Returns how many diagnostic events were queued.
+    pub(crate) fn push_run_summary(
+        &mut self,
+        summary: &RunSummary,
+        root: &str,
+        known_files: &[PathBuf],
+        buffer_for: &dyn Fn(&str) -> Option<Buffer>,
+    ) -> usize {
+        let queued = self.push_problems(&summary.problems, root, known_files, buffer_for);
+        match &summary.outcome {
+            kestrel_tasks::RunOutcome::Exited(code) => {
+                self.push_task_output(2, *code, "");
+            }
+            kestrel_tasks::RunOutcome::Failed(_, message) => {
+                self.push_task_output(2, -1, message);
+            }
+        }
+        queued
     }
 
     /// Queues one path's git status (`status` uses the
     /// [`KestrelEventKind::GitStatus`] numbering).
-    #[allow(dead_code)] // producer wiring lands with the LSP/task/git capi layer
+    #[allow(dead_code)] // producer wiring lands with the git capi layer
     pub(crate) fn push_git_status(&mut self, status: u32, path: &str) {
         self.push_event(KestrelEvent {
             kind: KestrelEventKind::GitStatus,
@@ -424,8 +591,103 @@ impl EditorState {
             line: 0,
             column_utf16: 0,
             message: owned_string(path.as_bytes()),
+            path: owned_string(b""),
         });
     }
+}
+
+/// Maps a task [`ProblemSeverity`] onto the
+/// [`KestrelEventKind::Diagnostic`] numbering (issue #206).
+pub fn problem_severity_code(severity: ProblemSeverity) -> u32 {
+    match severity {
+        ProblemSeverity::Error => 1,
+        ProblemSeverity::Warning => 2,
+        ProblemSeverity::Note => 3,
+    }
+}
+
+/// Resolves a problem's as-written `file` to a workspace-relative,
+/// `/`-separated path (issue #206), mirroring the AoC shell wiring:
+///
+/// * absolute paths under `root` strip the prefix; absolute paths
+///   elsewhere pass through unchanged;
+/// * relative paths containing `/` are root-relative as written
+///   (a leading `./` is dropped);
+/// * bare filenames (`Day01Test.java` from a stack frame) are found
+///   in `known_files` by file-name match (first match wins),
+///   returned in the candidate's own form.
+///
+/// Returns `None` for empty input or a bare filename no known file
+/// matches. `\\` separators normalize to `/` (daemon hosts are
+/// Unix, but Gradle/javac output on some setups uses both).
+pub fn resolve_problem_path(file: &str, root: &str, known_files: &[PathBuf]) -> Option<String> {
+    let file = file.replace('\\', "/");
+    if file.is_empty() {
+        return None;
+    }
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    if file.starts_with('/') {
+        return Some(strip_root(&file, root));
+    }
+    if file.contains('/') {
+        return Some(file.trim_start_matches("./").to_string());
+    }
+    known_files
+        .iter()
+        .find(|candidate| {
+            candidate
+                .file_name()
+                .is_some_and(|name| name == file.as_str())
+        })
+        .map(|candidate| {
+            let text = candidate.to_string_lossy().replace('\\', "/");
+            if text.starts_with('/') {
+                strip_root(&text, root)
+            } else {
+                text
+            }
+        })
+}
+
+fn strip_root(file: &str, root: &str) -> String {
+    if !root.is_empty() {
+        if let Some(rest) = file.strip_prefix(root) {
+            if let Some(rel) = rest.strip_prefix('/') {
+                return rel.to_string();
+            }
+        }
+    }
+    file.to_string()
+}
+
+/// Converts a 1-based char column on 0-based `line` of `buffer` to
+/// a UTF-16 column, measuring the buffer's own line text (clamped
+/// to the line). Out-of-range lines fall back to `col - 1`.
+#[allow(dead_code)] // only called from the producer API above (see impl note)
+fn char_col_to_utf16(buffer: &Buffer, line: usize, col1: u32) -> usize {
+    let by_chars = usize::try_from(col1.saturating_sub(1)).unwrap_or(0);
+    if col1 <= 1 {
+        return 0;
+    }
+    if line >= buffer.line_count() {
+        return by_chars;
+    }
+    let start = buffer.point_to_char(Point { line, col: 0 });
+    let end = if line + 1 < buffer.line_count() {
+        buffer.point_to_char(Point {
+            line: line + 1,
+            col: 0,
+        })
+    } else {
+        buffer.len_chars()
+    };
+    buffer
+        .slice(start..end)
+        .chars()
+        .take(by_chars)
+        .map(|c| c.len_utf16())
+        .sum()
 }
 
 /// Applies one explicit command: ends any IME composition (the composed
@@ -481,6 +743,7 @@ fn open_impl(text: *const c_char) -> *mut KestrelEditor {
         inner: EditorState {
             editor,
             events: VecDeque::new(),
+            vim: None,
             marked: None,
             frame_blob: Vec::new(),
         },
@@ -694,6 +957,68 @@ fn text_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelStatus
     let text = text_checked(state.editor.buffer());
     // SAFETY: `out` checked non-null above and writable per the contract.
     unsafe { *out = text };
+    KestrelStatus::Ok
+}
+
+fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    if enabled != 0 {
+        if state.vim.is_none() {
+            state.vim = Some(VimBridge::new(&state.editor));
+        }
+    } else {
+        state.vim = None;
+    }
+    KestrelStatus::Ok
+}
+
+fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `notation` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(notation) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let notation = valid.to_owned();
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // A Vim feed is an explicit command: it ends any IME composition
+    // the same way apply_command does (the composed text stays).
+    state.marked = None;
+    let before = bridge.vim().text().to_owned();
+    // Disjoint field borrows: the bridge and the editor it drives.
+    let _effects = bridge.feed(&mut state.editor, &notation);
+    let changed = bridge.vim().text() != before;
+    if changed {
+        state.push_buffer_changed();
+    }
+    KestrelStatus::Ok
+}
+
+fn vim_mode_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one i32.
+    unsafe { *out = 0 };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_ref() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { *out = bridge.mode().as_i32() };
     KestrelStatus::Ok
 }
 
@@ -977,6 +1302,82 @@ pub unsafe extern "C" fn kestrel_editor_len_utf16(ed: *const KestrelEditor) -> u
     .unwrap_or(0)
 }
 
+/// Enables (`enabled != 0`) or disables Vim mode on an editor
+/// (issue #205). Enabling seeds the Vim engine from the editor's
+/// current text + primary cursor; enabling an already-enabled
+/// editor is a no-op (engine state is kept). Disabling drops the
+/// engine; the editor text/selections already reflect every feed.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_vim_enabled(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| vim_set_enabled_impl(ed, enabled))
+}
+
+/// Whether Vim mode is currently enabled on the editor (1/0); 0 for
+/// a null handle or on panic.
+///
+/// # Safety
+/// `ed` must be a live handle from `kestrel_editor_open`, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_enabled(ed: *const KestrelEditor) -> i32 {
+    guard(|| {
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        unsafe { state_ref(ed) }.map_or(0, |s| i32::from(s.vim.is_some()))
+    })
+    .unwrap_or(0)
+}
+
+/// Feeds one Vim notation sequence (`"dw"`, `"ciwbye<Esc>"`, `"."`)
+/// through the bridge onto the editor (issue #205): the resulting
+/// text change is applied as one undo transaction per feed
+/// (insert-mode typing fed key by key groups like typed input),
+/// selections follow the Vim cursor/visual segments, and a
+/// [`KestrelEventKind::BufferChanged`] event is queued iff the text
+/// changed. Feeding ends any IME composition (its text stays).
+///
+/// Engine effects (`:w`, messages, shell commands) are not surfaced
+/// through the event queue yet; the shell reads mode/cursor through
+/// [`kestrel_editor_vim_mode`] and the selection exports.
+///
+/// Returns [`KestrelStatus::InvalidArgument`] when Vim mode is
+/// disabled, [`KestrelStatus::NullString`] for a null `notation`,
+/// and [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any
+/// error the editor is untouched.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `notation` a
+/// valid NUL-terminated string (or null, likewise reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_feed(
+    ed: *mut KestrelEditor,
+    notation: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| vim_feed_impl(ed, notation))
+}
+
+/// Writes the current Vim mode code (see `kestrel_vim::Mode::as_i32`:
+/// 0 normal, 1 insert, 2 visual, 3 visual-line, 4 visual-block,
+/// 5 select, 6 select-line, 7 select-block, 8 replace) to `out`.
+/// `*out` is zeroed first, so on error it holds 0. Reports
+/// [`KestrelStatus::InvalidArgument`] for a null `out` or when Vim
+/// mode is disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out`
+/// writable for one `i32` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_mode(
+    ed: *const KestrelEditor,
+    out: *mut i32,
+) -> KestrelStatus {
+    guard_status(|| vim_mode_impl(ed, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,35 +1403,38 @@ mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
-    /// Pops one event through the C ABI; `message` is freed by a
-    /// [`FreeEvent`] guard drop unless taken. Simpler: returns
-    /// (kind, value, code, line, column_utf16, message-string).
+    /// Pops one event through the C ABI and frees both owned
+    /// strings. Returns (kind, value, code, line, column_utf16,
+    /// message, path).
     /// # Safety-caller: `ed` must be live.
     unsafe fn ffi_next_event(
         ed: *mut KestrelEditor,
-    ) -> Option<(KestrelEventKind, u32, i32, usize, usize, String)> {
+    ) -> Option<(KestrelEventKind, u32, i32, usize, usize, String, String)> {
         let mut ev = KestrelEvent::EMPTY;
         match unsafe { kestrel_editor_next_event(ed, &mut ev) } {
             KestrelStatus::Ok => {
-                let bytes = if ev.message.len == 0 {
-                    Vec::new()
-                } else {
-                    unsafe {
-                        std::slice::from_raw_parts(ev.message.ptr.cast::<u8>(), ev.message.len)
+                let read = |s: &KestrelString| {
+                    if s.len == 0 {
+                        Vec::new()
+                    } else {
+                        unsafe { std::slice::from_raw_parts(s.ptr.cast::<u8>(), s.len) }.to_vec()
                     }
-                    .to_vec()
                 };
+                let message = String::from_utf8(read(&ev.message)).unwrap();
+                let path = String::from_utf8(read(&ev.path)).unwrap();
                 assert_eq!(
                     unsafe { kestrel_string_free(&ev.message) },
                     KestrelStatus::Ok
                 );
+                assert_eq!(unsafe { kestrel_string_free(&ev.path) }, KestrelStatus::Ok);
                 Some((
                     ev.kind,
                     ev.value,
                     ev.code,
                     ev.line,
                     ev.column_utf16,
-                    String::from_utf8(bytes).unwrap(),
+                    message,
+                    path,
                 ))
             }
             KestrelStatus::NoEvent => None,
@@ -1265,6 +1669,10 @@ mod tests {
                     ptr: b"stale!".as_ptr().cast(),
                     len: 6,
                 },
+                path: KestrelString {
+                    ptr: b"stale!".as_ptr().cast(),
+                    len: 6,
+                },
             };
             assert_eq!(
                 kestrel_editor_next_event(ed, &mut ev),
@@ -1272,6 +1680,7 @@ mod tests {
             );
             assert_eq!(ev.value, 0);
             assert!(ev.message.ptr.is_null() && ev.message.len == 0);
+            assert!(ev.path.ptr.is_null() && ev.path.len == 0);
             assert_eq!(
                 kestrel_editor_next_event(std::ptr::null_mut(), &mut ev),
                 KestrelStatus::NullHandle
@@ -1298,7 +1707,8 @@ mod tests {
                     0,
                     3,
                     5,
-                    "expected `;`".to_owned()
+                    "expected `;`".to_owned(),
+                    String::new()
                 )
             );
             let task = ffi_next_event(ed).unwrap();
@@ -1310,13 +1720,22 @@ mod tests {
                     0,
                     0,
                     0,
-                    "warning: unused".to_owned()
+                    "warning: unused".to_owned(),
+                    String::new()
                 )
             );
             let exit = ffi_next_event(ed).unwrap();
             assert_eq!(
                 exit,
-                (KestrelEventKind::TaskOutput, 2, 42, 0, 0, String::new())
+                (
+                    KestrelEventKind::TaskOutput,
+                    2,
+                    42,
+                    0,
+                    0,
+                    String::new(),
+                    String::new()
+                )
             );
             let git = ffi_next_event(ed).unwrap();
             assert_eq!(
@@ -1327,7 +1746,8 @@ mod tests {
                     0,
                     0,
                     0,
-                    "src/main.rs".to_owned()
+                    "src/main.rs".to_owned(),
+                    String::new()
                 )
             );
             assert!(ffi_next_event(ed).is_none());
@@ -1377,6 +1797,364 @@ mod tests {
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
             assert_eq!(kestrel_editor_pending_events(std::ptr::null()), 0);
             assert_eq!(kestrel_editor_len_utf16(std::ptr::null()), 0);
+        }
+    }
+
+    #[test]
+    fn resolve_problem_path_covers_aoc_shapes() {
+        let known = vec![
+            PathBuf::from("src/test/java/aoc/day01/Day01Test.java"),
+            PathBuf::from("src/main/java/aoc/day01/Day01.java"),
+        ];
+        let root = "/home/dev/aoc";
+        // Absolute under root strips.
+        assert_eq!(
+            resolve_problem_path(
+                "/home/dev/aoc/src/main/java/aoc/day01/Day01.java",
+                root,
+                &known
+            ),
+            Some("src/main/java/aoc/day01/Day01.java".to_string())
+        );
+        // Absolute elsewhere passes through.
+        assert_eq!(
+            resolve_problem_path("/elsewhere/X.java", root, &known),
+            Some("/elsewhere/X.java".to_string())
+        );
+        // Root-relative as written; leading ./ dropped.
+        assert_eq!(
+            resolve_problem_path("src/main.rs", root, &known),
+            Some("src/main.rs".to_string())
+        );
+        assert_eq!(
+            resolve_problem_path("./src/main.rs", root, &known),
+            Some("src/main.rs".to_string())
+        );
+        // Bare stack-frame filename found via known files.
+        assert_eq!(
+            resolve_problem_path("Day01Test.java", root, &known),
+            Some("src/test/java/aoc/day01/Day01Test.java".to_string())
+        );
+        // Bare and unknown: unresolved.
+        assert_eq!(resolve_problem_path("Nope.java", root, &known), None);
+        assert_eq!(resolve_problem_path("", root, &known), None);
+        // Trailing-slash root and backslash separators normalize.
+        assert_eq!(
+            resolve_problem_path("/home/dev/aoc/src\\main.rs", "/home/dev/aoc/", &known),
+            Some("src/main.rs".to_string())
+        );
+    }
+
+    #[test]
+    fn aoc_gradle_failure_replays_through_capi_events() {
+        // JUnit failure output in the shape ./gradlew test prints
+        // (mirrors crates/tasks/tests/aoc_e2e.rs fixtures).
+        let output = "\
+> Task :test\n\
+Day01Test > part1() FAILED\n\
+    org.opentest4j.AssertionFailedError: expected: <42> but was: <41>\n\
+        at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)\n\
+        at aoc.day01.Day01Test.part1(Day01Test.java:10)\n\
+\n\
+1 test completed, 1 failed\n\
+\n\
+> Task :test FAILED\n\
+FAILURE: Build failed with an exception.\n\
+\n\
+* What went wrong:\n\
+Execution failed for task ':test'.\n\
+> There were failing tests. See the report.\n\
+\n\
+* Try:\n\
+> Run with --stacktrace option to get the stack trace.\n\
+\n\
+BUILD FAILED in 2s\n";
+        let problems = kestrel_tasks::parse_problems(output);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+
+        let test_text = "package aoc.day01;\n\nclass Day01Test {\n    void part1() {\n        assertEquals(41, Day01.solve(\"42\\n\"));\n    }\n}\n";
+        let ed = unsafe { kestrel_editor_open(CString::new(test_text).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let test_buffer = Buffer::from_text(test_text);
+            let known = vec![
+                PathBuf::from("src/test/java/aoc/day01/Day01Test.java"),
+                PathBuf::from("src/main/java/aoc/day01/Day01.java"),
+            ];
+            let queued = (*ed)
+                .inner
+                .push_problems(&problems, "/home/dev/aoc", &known, &|path| {
+                    if path == "src/test/java/aoc/day01/Day01Test.java" {
+                        Some(test_buffer.clone())
+                    } else {
+                        None
+                    }
+                });
+            assert_eq!(queued, 2);
+            assert_eq!(kestrel_editor_pending_events(ed), 2);
+
+            // Located JUnit diagnostic: bare Day01Test.java resolved,
+            // line 10 (1-based) -> 9 (0-based), no column -> 0.
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!(ev.0, KestrelEventKind::Diagnostic);
+            assert_eq!(ev.1, 1, "error severity");
+            assert_eq!(ev.3, 9);
+            assert_eq!(ev.4, 0);
+            assert!(ev.5.contains("expected: <42> but was: <41>"), "{}", ev.5);
+            assert_eq!(ev.6, "src/test/java/aoc/day01/Day01Test.java");
+
+            // Location-less Gradle block: empty path, line/col 0.
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!(ev.0, KestrelEventKind::Diagnostic);
+            assert_eq!(ev.1, 1);
+            assert_eq!((ev.3, ev.4), (0, 0));
+            assert!(ev.5.contains("Execution failed for task"), "{}", ev.5);
+            assert_eq!(ev.6, "");
+
+            assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn push_problems_converts_char_columns_to_utf16() {
+        let ed = unsafe { kestrel_editor_open(c"x".as_ptr()) };
+        unsafe {
+            // Line: a(0) 👍(1) b(2) space(3) c(4). Char col 5 (1-based
+            // `c`) is UTF-16 offset 5 (👍 counts twice).
+            let buffer = Buffer::from_text("a\u{1F44D}b c\nsecond\n");
+            let problem = Problem {
+                severity: ProblemSeverity::Error,
+                message: "boom".into(),
+                file: Some("f.txt".into()),
+                line: Some(1),
+                col: Some(5),
+                code: None,
+                kind: kestrel_tasks::MatcherKind::Rust,
+                context: Vec::new(),
+            };
+            let no_col = Problem {
+                severity: ProblemSeverity::Note,
+                message: "note".into(),
+                file: None,
+                line: None,
+                col: None,
+                code: None,
+                kind: kestrel_tasks::MatcherKind::Rust,
+                context: Vec::new(),
+            };
+            let queued = (*ed).inner.push_problems(
+                &[problem, no_col],
+                "",
+                &[PathBuf::from("f.txt")],
+                &|path| (path == "f.txt").then(|| buffer.clone()),
+            );
+            assert_eq!(queued, 2);
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!((ev.1, ev.3, ev.4, ev.6.as_str()), (1, 0, 5, "f.txt"));
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!((ev.1, ev.3, ev.4, ev.6.as_str()), (3, 0, 0, ""));
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn push_response_and_run_summary_stream_task_output_events() {
+        let ed = unsafe { kestrel_editor_open(c"x".as_ptr()) };
+        unsafe {
+            let state = &mut (*ed).inner;
+            assert!(state.push_response(&Response::Output {
+                id: 7,
+                stream: Stream::Stdout,
+                data: "out\n".into(),
+            }));
+            assert!(state.push_response(&Response::Output {
+                id: 7,
+                stream: Stream::Stderr,
+                data: "err\n".into(),
+            }));
+            assert!(state.push_response(&Response::Exit { id: 7, code: 101 }));
+            assert!(state.push_response(&Response::Error {
+                id: 8,
+                code: kestrel_remote_proto::ErrorCode::Io,
+                message: "spawn failed".into(),
+            }));
+            // Non-output/non-terminal frames queue nothing.
+            assert!(!state.push_response(&Response::Ack { id: 9 }));
+            assert_eq!(kestrel_editor_pending_events(ed), 4);
+
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!(
+                (ev.0, ev.1, ev.2, ev.5.as_str()),
+                (KestrelEventKind::TaskOutput, 0, 0, "out\n")
+            );
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!((ev.1, ev.5.as_str()), (1, "err\n"));
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!((ev.1, ev.2), (2, 101));
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!((ev.1, ev.2, ev.5.as_str()), (2, -1, "spawn failed"));
+
+            // Finished summary: problems first, exit notification last.
+            let summary = RunSummary {
+                label: "test".into(),
+                outcome: kestrel_tasks::RunOutcome::Exited(1),
+                problems: vec![Problem {
+                    severity: ProblemSeverity::Warning,
+                    message: "careful".into(),
+                    file: Some("src/main.rs".into()),
+                    line: Some(3),
+                    col: Some(2),
+                    code: None,
+                    kind: kestrel_tasks::MatcherKind::Rust,
+                    context: Vec::new(),
+                }],
+                elapsed_ms: 10,
+                line_count: 1,
+            };
+            let queued = state.push_run_summary(&summary, "/w", &[], &|_| None);
+            assert_eq!(queued, 1);
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!(
+                (ev.0, ev.1, ev.3, ev.4, ev.6.as_str()),
+                (KestrelEventKind::Diagnostic, 2, 2, 1, "src/main.rs")
+            );
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!((ev.0, ev.1, ev.2), (KestrelEventKind::TaskOutput, 2, 1));
+            assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn event_queue_cap_still_drops_oldest_with_problems() {
+        let ed = unsafe { kestrel_editor_open(c"x".as_ptr()) };
+        unsafe {
+            for i in 0..(MAX_PENDING_EVENTS + 5) {
+                (*ed).inner.push_diagnostic(1, i, 0, "flood");
+            }
+            assert_eq!(kestrel_editor_pending_events(ed), MAX_PENDING_EVENTS);
+            // Oldest 5 dropped: first drained event is line 5.
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!(ev.3, 5);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_feed_through_c_abi_applies_mode_cursor_and_one_undo_step() {
+        let ed = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Disabled: feed/mode report InvalidArgument, mode out
+            // is zeroed, text untouched.
+            let mut mode = 99;
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_mode(ed, &mut mode),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(mode, 0);
+            assert_eq!(kestrel_editor_vim_enabled(ed), 0);
+            assert_eq!(ffi_editor_text(ed), "hello world");
+
+            // Null handle / null notation / invalid UTF-8 errors.
+            assert_eq!(
+                kestrel_editor_set_vim_enabled(std::ptr::null_mut(), 1),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(std::ptr::null_mut(), c"dw".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_vim_mode(std::ptr::null(), &mut mode),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_editor_vim_enabled(std::ptr::null()), 0);
+
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_vim_enabled(ed), 1);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            let invalid: [u8; 2] = [0xFF, 0x00];
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, invalid.as_ptr().cast()),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_editor_vim_mode(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+
+            // One feed = one undo transaction + one BufferChanged.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "world");
+            assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
+            assert_eq!(mode, 0, "normal mode");
+            assert_eq!(kestrel_editor_pending_events(ed), 1);
+            assert_eq!(
+                ffi_next_event(ed).map(|ev| ev.0),
+                Some(KestrelEventKind::BufferChanged)
+            );
+
+            // Visual feed: mode + head readable, Esc returns normal.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"vll".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
+            assert_eq!(mode, 2, "visual mode");
+            let (mut anchor, mut head) = (9, 9);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (0, 2));
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<Esc>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
+            assert_eq!(mode, 0);
+
+            // Insert feed applies text; each feed was its own
+            // transaction, so two undos walk both feeds back.
+            // Cursor sits at offset 2 after the visual feed, so the
+            // insert lands mid-word.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"iX<Esc>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "woXrld");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "world", "insert feed undone");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hello world", "`dw` feed undone");
+            while ffi_next_event(ed).is_some() {}
+
+            // Disabling drops the engine: feeds/mode refuse again.
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 0), KestrelStatus::Ok);
+            assert_eq!(kestrel_editor_vim_enabled(ed), 0);
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
 

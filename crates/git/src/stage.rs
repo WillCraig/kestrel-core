@@ -514,17 +514,40 @@ impl Repository {
     pub(crate) fn load_index_state(&self) -> Result<gix::index::State, GitError> {
         // Read the index fresh from disk on every operation instead
         // of using gix's shared snapshot (`index_or_empty`): the
-        // snapshot's staleness check can miss our own atomic rename
-        // when it lands in the same mtime tick with the same file
-        // size (the common case for a same-paths index rewrite),
-        // which would silently resurrect the pre-write index for the
-        // next operation on this handle. Staging/committing is a
-        // cold path; correctness beats the saved decode.
+        // snapshot's staleness check is mtime-only, so our own atomic
+        // rename landing in the same mtime tick as the snapshot was
+        // taken is missed, silently resurrecting the pre-write index
+        // for the next operation on this handle. Staging/committing
+        // is a cold path; correctness beats the saved decode.
         match self.inner().open_index() {
             Ok(file) => Ok((*file).clone()),
             Err(_err) if !self.inner().index_path().exists() => {
                 Ok(gix::index::State::new(self.inner().object_hash()))
             }
+            Err(err) => Err(GitError::Index(Box::new(err))),
+        }
+    }
+
+    /// Freshly-read index for consumers that take gix's
+    /// [`IndexPersistedOrInMemory`][gix::worktree::IndexPersistedOrInMemory]
+    /// (the status platform): same fresh-read policy as
+    /// [`load_index_state`](Self::load_index_state) — see its
+    /// rationale. A missing index file yields an empty in-memory
+    /// index associated with the natural index path, mirroring
+    /// `index_or_empty`.
+    pub(crate) fn fresh_index(&self) -> Result<gix::worktree::IndexPersistedOrInMemory, GitError> {
+        match self.inner().open_index() {
+            // `InMemory` (a privately owned, freshly-read index)
+            // rather than `Persisted` (gix's shared snapshot): the
+            // snapshot is exactly what we are avoiding. The file
+            // already carries the natural index path association.
+            Ok(file) => Ok(gix::worktree::IndexPersistedOrInMemory::InMemory(file)),
+            Err(_err) if !self.inner().index_path().exists() => Ok(
+                gix::worktree::IndexPersistedOrInMemory::InMemory(gix::index::File::from_state(
+                    gix::index::State::new(self.inner().object_hash()),
+                    self.inner().index_path(),
+                )),
+            ),
             Err(err) => Err(GitError::Index(Box::new(err))),
         }
     }

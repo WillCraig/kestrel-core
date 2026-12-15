@@ -2709,7 +2709,12 @@ dependencies = [
  "kestrel-buffer",
  "kestrel-editor",
  "kestrel-git",
+ "kestrel-lsp",
+ "kestrel-remote",
+ "kestrel-remote-proto",
  "kestrel-render",
+ "kestrel-tasks",
+ "kestrel-vim",
  "proptest",
  "serde_json",
 ]
@@ -2899,6 +2904,7 @@ dependencies = [
 name = "kestrel-vim"
 version = "0.1.0"
 dependencies = [
+ "kestrel-editor",
  "proptest",
  "regex",
 ]

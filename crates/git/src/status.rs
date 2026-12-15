@@ -419,6 +419,10 @@ impl Repository {
         } else {
             platform
         };
+        // The platform otherwise falls back to gix's shared index
+        // snapshot, whose mtime-only staleness check can miss our
+        // own same-tick index rewrites (see `staged_entries`).
+        let platform = platform.index(self.fresh_index()?);
         let iter = platform.into_index_worktree_iter(Vec::<gix::bstr::BString>::new())?;
 
         for item in iter {
@@ -444,8 +448,9 @@ impl Repository {
         cancel: &CancelToken,
         entries: &mut BTreeMap<PathBuf, FileStatusEntry>,
     ) -> Result<(), GitError> {
-        let index = inner.index_or_empty()?;
-        let state: &gix::index::State = &index;
+        // Fresh read (see `staged_entries`): never gix's snapshot.
+        let owned_state = self.load_index_state()?;
+        let state: &gix::index::State = &owned_state;
 
         let dirwalk_options = match options.untracked {
             UntrackedFiles::None => None,
@@ -522,7 +527,11 @@ impl Repository {
 
         cancel.check()?;
 
-        let index = collect_index(inner, cancel)?;
+        // Fresh read, not gix's mtime-validated snapshot: our own
+        // index rewrites (stage/commit/checkout) can land in the
+        // same mtime tick and would otherwise be invisible here.
+        let index_state = self.load_index_state()?;
+        let index = collect_index(&index_state, cancel)?;
 
         Ok((compute_staged(&head, &index), head_born))
     }
@@ -595,11 +604,9 @@ struct IndexEntryInfo {
 /// directory entries (mode without a tree equivalent) are skipped: they
 /// denote directory cones, not files.
 fn collect_index(
-    repo: &gix::Repository,
+    state: &gix::index::State,
     cancel: &CancelToken,
 ) -> Result<BTreeMap<PathBuf, IndexEntryInfo>, GitError> {
-    let index = repo.index_or_empty()?;
-    let state: &gix::index::State = &index;
     let mut out: BTreeMap<PathBuf, IndexEntryInfo> = BTreeMap::new();
     for (path, (oid, mode, stage)) in state.entries_with_paths_by_filter_map(|_path, entry| {
         Some((

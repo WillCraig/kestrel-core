@@ -503,6 +503,17 @@ pub fn from_task_spec(
             .map(|a| crate::substitute(a, &refs))
             .collect(),
     );
+    // `step` hardcodes cwd=root/env={} for built-in plans; a named
+    // spec's own cwd/env (variable-expanded, mirroring
+    // `TaskSpec::expand`) must override them.
+    if let Some(cwd) = &spec.cwd {
+        run.cwd = Some(PathBuf::from(crate::substitute(cwd, &refs)));
+    }
+    run.env = spec
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), crate::substitute(v, &refs)))
+        .collect();
     apply_input(ctx, exists, &mut run);
     run
 }
@@ -739,6 +750,32 @@ mod tests {
         assert_eq!(run.args, ["/w/day01.py"]);
         assert_eq!(run.stdin_file, Some(PathBuf::from("/w/inputs/day01.txt")));
         assert_eq!(run.timeout_ms, Some(DEFAULT_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn from_task_spec_applies_cwd_and_env() {
+        let never = |_: &Path| false;
+        let spec = crate::TaskSpec {
+            label: "Mine".to_string(),
+            command: "python3".to_string(),
+            args: vec!["$FILE".to_string()],
+            cwd: Some("$ROOT/sub".to_string()),
+            env: [
+                ("INPUT".to_string(), "$FILE".to_string()),
+                ("PLAIN".to_string(), "x".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            group: None,
+        };
+        let ctx = RunContext::new("/w", "/w/day01.py");
+        let run = from_task_spec(&spec, &ctx, &never);
+        assert_eq!(run.cwd, Some(PathBuf::from("/w/sub")));
+        assert_eq!(
+            run.env.get("INPUT").map(String::as_str),
+            Some("/w/day01.py")
+        );
+        assert_eq!(run.env.get("PLAIN").map(String::as_str), Some("x"));
     }
 
     #[test]

@@ -1,0 +1,2501 @@
+//! Remote workspace C ABI for the Swift shell (issue #202).
+//!
+//! A frame-bridge over `kestrel-remote-proto` for everything the
+//! shell does against a remote workspace over one framed connection:
+//! the `Hello` handshake, `FsRead`/`FsWrite`/`FsList`/`FsStat`,
+//! `FsWatch` subscriptions, host-side `Search`, `Cancel`, and the
+//! language-server pipe primitives (`LspSpawn`/`LspData`/
+//! `LspClose`). Like [`crate::tasks`], the engine performs no I/O:
+//! builders allocate a request id and return the encoded frame to
+//! send; [`kestrel_remote_feed_frame`] routes each incoming frame by
+//! id, drops stale/foreign frames, and queues typed events. Paths
+//! are daemon-side strings, exactly as the protocol carries them.
+//!
+//! All exports follow the crate contract in [`crate`]: panic-guarded,
+//! [`KestrelStatus`] errors, core-owned [`KestrelString`] bytes out
+//! freed with [`kestrel_string_free`](crate::kestrel_string_free),
+//! outs zeroed on error. Handles are not thread-safe; drive one
+//! workspace from the shell's connection thread.
+//!
+//! # Ids and pending requests
+//!
+//! Ids are allocated from 1 upward and never reused while pending
+//! (the counter wraps past `u64::MAX` skipping 0). A frame whose id
+//! is not pending — stale after completion, a foreign session's —
+//! is `ignored`: no events, no state change. Unary requests
+//! (`FsRead`, …) leave the pending set on their terminal reply;
+//! watches, searches, and LSP sessions stay pending until their
+//! `Exit`/`Error`. [`kestrel_remote_status`] lists what is pending.
+//! [`kestrel_remote_cancel`] takes any target id; cancelling an
+//! unknown id is not an error (the daemon ignores it too).
+//!
+//! # Events
+//!
+//! JSON objects, delivered like the task surface: poll with
+//! [`kestrel_remote_next_event`] (`NoEvent` = drained, 1024-event cap
+//! dropping oldest) and/or register the synchronous
+//! [`kestrel_remote_set_event_callback`] (invoked on the feeding
+//! thread during `feed_frame`; must not re-enter the same handle).
+//! Kinds:
+//!
+//! - `{"kind":"pong","id":…,"protocol":…,"version":…,"capabilities":{…}}`
+//! - `{"kind":"ack","id":…}` (also answers `Cancel`)
+//! - `{"kind":"fs_read","id":…,"path":…,"data":…,"eof":bool}`
+//! - `{"kind":"fs_list","id":…,"path":…,"entries":[{name,path,kind,size,modified_unix_secs}]}`
+//! - `{"kind":"fs_stat","id":…,"stat":{path,kind,size,modified_unix_secs,readonly}}`
+//! - `{"kind":"fs_watch","id":…,"event":{"type":"created"|"modified"|"removed","path":…}|{"type":"renamed","from":…,"to":…}}`
+//! - `{"kind":"search_hit","id":…,"hit":{path,line,column,text}}`
+//! - `{"kind":"lsp_spawned","id":…}` / `{"kind":"lsp_data","id":…,"data":…}`
+//! - `{"kind":"exit","id":…,"code":…}` /
+//!   `{"kind":"error","id":…,"code":"not_found"|…,"message":…}`
+//! - `{"kind":"output",…}` / `{"kind":"pty_opened",…}` /
+//!   `{"kind":"pty_output",…}` — generic pass-throughs for ids this
+//!   handle happens to track (PTY/Exec are owned by other surfaces).
+//!
+//! `kind` on entries is `file|directory|symlink|other`;
+//! `size`/`modified_unix_secs`/`column` are numbers or null.
+//!
+//! # LSP launch plans
+//!
+//! [`kestrel_lsp_launch_plan`] is the pure half of remote LSP: given
+//! a daemon-side file path it returns the builtin registry's launch
+//! plan (server, command, args, root, `initializationOptions`,
+//! `workspace/configuration` document, language ids) as JSON, or
+//! JSON null for unknown extensions. Root detection needs a
+//! filesystem probe on the daemon host, which this process cannot
+//! do for remote paths — pass the workspace `root` explicitly, or
+//! null to use the file's parent directory. Hosting an
+//! `LspClient` over the pipe (tokio) is deliberately not done here:
+//! the shell feeds `lsp_data` event bytes to its client of choice
+//! and sends client output back via [`kestrel_remote_lsp_data`].
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_capi::remote::*;
+//! use kestrel_capi::{kestrel_string_free, KestrelStatus, KestrelString};
+//! use kestrel_remote_proto::{decode, encode, Request, Response};
+//!
+//! unsafe {
+//!     let ws = kestrel_remote_workspace_new();
+//!     assert!(!ws.is_null());
+//!     let mut frame = KestrelString::EMPTY;
+//!     let mut id = 0u64;
+//!     assert_eq!(
+//!         kestrel_remote_fs_read(ws, c"/work/app/main.rs".as_ptr(), -1, -1, &mut frame, &mut id),
+//!         KestrelStatus::Ok
+//!     );
+//!     let bytes = std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len);
+//!     let (req, _): (Request, usize) = decode(bytes).unwrap().unwrap();
+//!     assert_eq!(req.id(), id);
+//!     assert_eq!(kestrel_string_free(&frame), KestrelStatus::Ok);
+//!
+//!     let reply = encode(&Response::FsReadResult {
+//!         id,
+//!         path: "/work/app/main.rs".into(),
+//!         data: "fn main() {}\n".into(),
+//!         eof: true,
+//!     });
+//!     let mut effects = KestrelString::EMPTY;
+//!     assert_eq!(
+//!         kestrel_remote_feed_frame(ws, reply.as_ptr(), reply.len(), &mut effects),
+//!         KestrelStatus::Ok
+//!     );
+//!     assert_eq!(kestrel_string_free(&effects), KestrelStatus::Ok);
+//!     let mut event = KestrelString::EMPTY;
+//!     assert_eq!(kestrel_remote_next_event(ws, &mut event), KestrelStatus::Ok);
+//!     let event_text = std::str::from_utf8(std::slice::from_raw_parts(event.ptr.cast::<u8>(), event.len)).unwrap();
+//!     assert!(event_text.contains("\"fs_read\""), "{event_text}");
+//!     assert_eq!(kestrel_string_free(&event), KestrelStatus::Ok);
+//!     assert_eq!(kestrel_remote_workspace_close(ws), KestrelStatus::Ok);
+//! }
+//! ```
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{c_char, c_void};
+use std::path::Path;
+
+use kestrel_lsp::registry::{LaunchPlan, ServerRegistry};
+use kestrel_remote_proto::{
+    Capabilities, EnvEntry, FsEntry, FsKind, FsStat, Request, Response, SearchHit, WatchEvent,
+    PROTOCOL_VERSION,
+};
+use serde_json::{json, Value};
+
+use crate::{
+    guard, guard_status, json_out, optional_string, required_string, string_out, KestrelStatus,
+    KestrelString,
+};
+
+/// What sort of request an allocated id is waiting on. Only used
+/// for routing/cleanup and the `lsp_data`/`lsp_close` session check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    Unary,
+    Watch,
+    Search,
+    Lsp,
+}
+
+/// Opaque remote-workspace handle. Created by
+/// [`kestrel_remote_workspace_new`], released by
+/// [`kestrel_remote_workspace_close`]; never construct or inspect one
+/// directly.
+pub struct KestrelRemoteWorkspace {
+    next_id: u64,
+    pending: HashMap<u64, PendingKind>,
+    last_error: String,
+    events: VecDeque<Value>,
+    event_callback: KestrelRemoteEventCallback,
+    event_user_data: *mut c_void,
+}
+
+/// Receives one queued event's JSON bytes synchronously on the
+/// thread calling [`kestrel_remote_feed_frame`], before that call
+/// writes its effects JSON. Bytes are valid only for the call
+/// duration. Must not call back into the same workspace handle.
+/// Polling [`kestrel_remote_next_event`] sees the same events.
+pub type KestrelRemoteEventCallback = Option<unsafe extern "C" fn(*mut c_void, *const u8, usize)>;
+
+/// Cap on queued (unpolled) events; oldest are dropped beyond it,
+/// mirroring the editor/task queues.
+const MAX_QUEUED_EVENTS: usize = 1024;
+
+// ---------------------------------------------------------------------------
+// Inner helpers.
+// ---------------------------------------------------------------------------
+
+unsafe fn state_mut<'a>(
+    ws: *mut KestrelRemoteWorkspace,
+) -> Result<&'a mut KestrelRemoteWorkspace, KestrelStatus> {
+    if ws.is_null() {
+        return Err(KestrelStatus::NullHandle);
+    }
+    // SAFETY: caller guarantees a live handle.
+    Ok(unsafe { &mut *ws })
+}
+
+unsafe fn state_ref<'a>(
+    ws: *const KestrelRemoteWorkspace,
+) -> Result<&'a KestrelRemoteWorkspace, KestrelStatus> {
+    if ws.is_null() {
+        return Err(KestrelStatus::NullHandle);
+    }
+    // SAFETY: caller guarantees a live handle.
+    Ok(unsafe { &*ws })
+}
+
+/// Zeroes a string out-parameter.
+///
+/// # Safety
+/// `out` must be writable for one `KestrelString` (checked by caller).
+unsafe fn zero_out(out: *mut KestrelString) {
+    unsafe { *out = KestrelString::EMPTY };
+}
+
+/// Records `message` as the handle's sticky error and returns
+/// `status`.
+fn fail(
+    state: &mut KestrelRemoteWorkspace,
+    status: KestrelStatus,
+    message: impl Into<String>,
+) -> KestrelStatus {
+    state.last_error = message.into();
+    status
+}
+
+/// Maps a 0/1 i32 argument to a bool; anything else is `None`
+/// (callers report `InvalidArgument`).
+fn bool_arg(value: i32) -> Option<bool> {
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Writes a builder's frame (and id) out, recording the request as
+/// pending on success. `kind` is the pending classification.
+fn build_frame(
+    state: &mut KestrelRemoteWorkspace,
+    request: Request,
+    kind: PendingKind,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    match kestrel_remote_proto::try_encode(&request) {
+        Ok(frame) => {
+            let id = request.id();
+            state.pending.insert(id, kind);
+            if !id_out.is_null() {
+                // SAFETY: `id_out` writable per the export contract.
+                unsafe { *id_out = id };
+            }
+            state.last_error.clear();
+            // SAFETY: `frame_out` checked non-null by callers.
+            unsafe { string_out(frame_out, &frame) }
+        }
+        Err(e) => fail(state, KestrelStatus::InvalidArgument, e.to_string()),
+    }
+}
+
+fn alloc_id(state: &mut KestrelRemoteWorkspace) -> u64 {
+    let id = state.next_id;
+    state.next_id = state.next_id.wrapping_add(1);
+    if state.next_id == 0 {
+        state.next_id = 1;
+    }
+    id
+}
+
+/// Queues `event` for polling and invokes the synchronous callback,
+/// if any, with its serialized JSON bytes.
+fn push_event(state: &mut KestrelRemoteWorkspace, event: Value) {
+    if state.events.len() >= MAX_QUEUED_EVENTS {
+        state.events.pop_front();
+    }
+    state.events.push_back(event.clone());
+    if let Some(callback) = state.event_callback {
+        if let Ok(text) = serde_json::to_string(&event) {
+            // SAFETY: callback contract — `text` outlives the call,
+            // `event_user_data` is caller-owned per the setter docs.
+            unsafe { callback(state.event_user_data, text.as_ptr(), text.len()) };
+        }
+    }
+}
+
+fn fs_kind_name(kind: FsKind) -> &'static str {
+    match kind {
+        FsKind::File => "file",
+        FsKind::Directory => "directory",
+        FsKind::Symlink => "symlink",
+        FsKind::Other => "other",
+    }
+}
+
+fn fs_entry_value(entry: &FsEntry) -> Value {
+    json!({
+        "name": entry.name,
+        "path": entry.path,
+        "kind": fs_kind_name(entry.kind),
+        "size": entry.size,
+        "modified_unix_secs": entry.modified_unix_secs,
+    })
+}
+
+fn fs_stat_value(stat: &FsStat) -> Value {
+    json!({
+        "path": stat.path,
+        "kind": fs_kind_name(stat.kind),
+        "size": stat.size,
+        "modified_unix_secs": stat.modified_unix_secs,
+        "readonly": stat.readonly,
+    })
+}
+
+fn search_hit_value(hit: &SearchHit) -> Value {
+    json!({
+        "path": hit.path,
+        "line": hit.line,
+        "column": hit.column,
+        "text": hit.text,
+    })
+}
+
+fn watch_event_value(event: &WatchEvent) -> Value {
+    match event {
+        WatchEvent::Created { path } => json!({"type": "created", "path": path}),
+        WatchEvent::Modified { path } => json!({"type": "modified", "path": path}),
+        WatchEvent::Removed { path } => json!({"type": "removed", "path": path}),
+        WatchEvent::Renamed { from, to } => json!({"type": "renamed", "from": from, "to": to}),
+    }
+}
+
+fn capabilities_value(caps: &Capabilities) -> Value {
+    json!({
+        "exec": caps.exec,
+        "pty": caps.pty,
+        "lsp": caps.lsp,
+        "fs_read": caps.fs_read,
+        "fs_write": caps.fs_write,
+        "fs_watch": caps.fs_watch,
+        "search": caps.search,
+    })
+}
+
+/// Leniently reads a capabilities JSON object: missing or non-bool
+/// fields are false. A non-object is an error.
+fn parse_capabilities(text: &str) -> Result<Capabilities, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid capabilities json: {e}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err("capabilities must be a JSON object".to_string());
+    };
+    let flag = |key: &str| obj.get(key).and_then(Value::as_bool).unwrap_or(false);
+    Ok(Capabilities {
+        exec: flag("exec"),
+        pty: flag("pty"),
+        lsp: flag("lsp"),
+        fs_read: flag("fs_read"),
+        fs_write: flag("fs_write"),
+        fs_watch: flag("fs_watch"),
+        search: flag("search"),
+    })
+}
+
+/// Parses a JSON array of strings (LSP spawn args).
+fn parse_string_array(text: &str) -> Result<Vec<String>, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid json array: {e}"))?;
+    let Some(items) = value.as_array() else {
+        return Err("expected a JSON array of strings".to_string());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item.as_str() {
+            Some(s) => out.push(s.to_string()),
+            None => return Err("expected a JSON array of strings".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a JSON object of string→string (LSP spawn env) into wire
+/// entries sorted by key.
+fn parse_env_object(text: &str) -> Result<Vec<EnvEntry>, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid json object: {e}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err("expected a JSON object of strings".to_string());
+    };
+    let mut entries = Vec::with_capacity(obj.len());
+    for (key, val) in obj {
+        match val.as_str() {
+            Some(s) => entries.push(EnvEntry {
+                key: key.clone(),
+                value: s.to_string(),
+            }),
+            None => return Err("expected a JSON object of strings".to_string()),
+        }
+    }
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(entries)
+}
+
+/// Common builder prologue: validates `frame_out`, zeroes it, and
+/// resolves the handle. On `Err(status)` the caller returns it
+/// directly (with `state` when the handle was live, so the sticky
+/// error can be set by the caller).
+enum Prologue<'a> {
+    Ready(&'a mut KestrelRemoteWorkspace),
+    /// No live handle; status already final (outs zeroed).
+    Done(KestrelStatus),
+}
+
+/// # Safety
+/// `frame_out` writable or null (reported); `ws` a live handle or
+/// null (reported).
+unsafe fn builder_prologue<'a>(
+    ws: *mut KestrelRemoteWorkspace,
+    frame_out: *mut KestrelString,
+) -> Prologue<'a> {
+    if frame_out.is_null() {
+        return Prologue::Done(KestrelStatus::InvalidArgument);
+    }
+    // SAFETY: caller guarantees `frame_out` writable.
+    unsafe { zero_out(frame_out) };
+    match unsafe { state_mut(ws) } {
+        Ok(state) => Prologue::Ready(state),
+        Err(status) => Prologue::Done(status),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle.
+// ---------------------------------------------------------------------------
+
+/// Creates a remote-workspace handle (no requests pending).
+///
+/// # Safety
+/// No pointer arguments; the returned handle must be released with
+/// [`kestrel_remote_workspace_close`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_workspace_new() -> *mut KestrelRemoteWorkspace {
+    guard(|| {
+        Box::into_raw(Box::new(KestrelRemoteWorkspace {
+            next_id: 1,
+            pending: HashMap::new(),
+            last_error: String::new(),
+            events: VecDeque::new(),
+            event_callback: None,
+            event_user_data: std::ptr::null_mut(),
+        }))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Frees a remote-workspace handle, dropping pending state and
+/// queued events. Null is a no-op returning `Ok`. (Pending daemon
+/// operations are abandoned; the connection close ends them.)
+///
+/// # Safety
+/// `ws` must come from [`kestrel_remote_workspace_new`] and must not
+/// be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_workspace_close(
+    ws: *mut KestrelRemoteWorkspace,
+) -> KestrelStatus {
+    guard_status(|| {
+        if ws.is_null() {
+            return KestrelStatus::Ok;
+        }
+        // SAFETY: caller guarantees a live handle, unused afterwards.
+        drop(unsafe { Box::from_raw(ws) });
+        KestrelStatus::Ok
+    })
+}
+
+/// Writes the handle's last error message (empty after success) to
+/// `out`.
+///
+/// # Safety
+/// `ws` must be a live handle (or null, reported), and `out`
+/// writable for one `KestrelString` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_workspace_last_error(
+    ws: *const KestrelRemoteWorkspace,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: null handle reported by state_ref.
+        let Ok(state) = (unsafe { state_ref(ws) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: `out` checked non-null and writable per contract.
+        unsafe { string_out(out, state.last_error.as_bytes()) }
+    })
+}
+
+/// Registers (or, with a null callback, clears) the synchronous
+/// event callback. `user_data` is caller-owned and must stay valid
+/// while the callback is registered.
+///
+/// # Safety
+/// `ws` must be a live handle (or null, reported). `user_data` must
+/// be valid for the callback's duration of use (the core never
+/// dereferences it).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_set_event_callback(
+    ws: *mut KestrelRemoteWorkspace,
+    callback: KestrelRemoteEventCallback,
+    user_data: *mut c_void,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(ws) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        state.event_callback = callback;
+        state.event_user_data = user_data;
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Frame builders.
+// ---------------------------------------------------------------------------
+
+/// Builds the session-opening `Hello` frame. `version` is the
+/// client implementation string (for daemon logs). `capabilities`
+/// is a JSON object (`exec`, `pty`, `lsp`, `fs_read`, `fs_write`,
+/// `fs_watch`, `search`; missing/non-bool fields are false) or null
+/// for this surface's set: exec, lsp, fs_read, fs_write, fs_watch,
+/// search (pty is owned by the terminal surface, not advertised).
+///
+/// # Safety
+/// `ws` must be a live handle (or null, reported); string arguments
+/// must be valid NUL-terminated UTF-8 or null (`capabilities`
+/// only); `frame_out` must be writable (or null, reported);
+/// `id_out` must be writable or null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_hello(
+    ws: *mut KestrelRemoteWorkspace,
+    version: *const c_char,
+    capabilities: *const c_char,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(version) = (unsafe { required_string(version) }) else {
+            state.last_error = "version is null or not UTF-8".to_string();
+            return if version.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let capabilities_text = match unsafe { optional_string(capabilities) } {
+            Ok(text) => text,
+            Err(_) => {
+                state.last_error = "capabilities is not UTF-8".to_string();
+                return KestrelStatus::InvalidUtf8;
+            }
+        };
+        let caps = match capabilities_text {
+            Some(text) => match parse_capabilities(&text) {
+                Ok(caps) => caps,
+                Err(message) => return fail(state, KestrelStatus::InvalidArgument, message),
+            },
+            None => Capabilities {
+                exec: true,
+                pty: false,
+                lsp: true,
+                fs_read: true,
+                fs_write: true,
+                fs_watch: true,
+                search: true,
+            },
+        };
+        let id = alloc_id(state);
+        let request = Request::Hello {
+            id,
+            protocol: PROTOCOL_VERSION,
+            version,
+            capabilities: caps,
+        };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds an `FsRead` frame for `path` (daemon-side). `offset` and
+/// `max_bytes` are `-1` for "from start" / "to end", otherwise ≥ 0.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_read(
+    ws: *mut KestrelRemoteWorkspace,
+    path: *const c_char,
+    offset: i64,
+    max_bytes: i64,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            state.last_error = "path is null or not UTF-8".to_string();
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        if offset < -1 || max_bytes < -1 {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "offset/max_bytes must be -1 (none) or >= 0",
+            );
+        }
+        let id = alloc_id(state);
+        let request = Request::FsRead {
+            id,
+            path,
+            offset: (offset >= 0).then_some(offset as u64),
+            max_bytes: (max_bytes >= 0).then_some(max_bytes as usize),
+        };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds an `FsWrite` frame replacing `path` with `data` (text;
+/// the protocol carries strings). `atomic` (0/1) asks the daemon
+/// for temp-file+rename.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_write(
+    ws: *mut KestrelRemoteWorkspace,
+    path: *const c_char,
+    data: *const c_char,
+    atomic: i32,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            state.last_error = "path is null or not UTF-8".to_string();
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(data) = (unsafe { required_string(data) }) else {
+            state.last_error = "data is null or not UTF-8".to_string();
+            return if data.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let Some(atomic) = bool_arg(atomic) else {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "atomic must be 0 or 1",
+            );
+        };
+        let id = alloc_id(state);
+        let request = Request::FsWrite {
+            id,
+            path,
+            data,
+            atomic,
+        };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds an `FsList` frame for directory `path`. `include_hidden`
+/// is 0/1.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_list(
+    ws: *mut KestrelRemoteWorkspace,
+    path: *const c_char,
+    include_hidden: i32,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            state.last_error = "path is null or not UTF-8".to_string();
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let Some(include_hidden) = bool_arg(include_hidden) else {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "include_hidden must be 0 or 1",
+            );
+        };
+        let id = alloc_id(state);
+        let request = Request::FsList {
+            id,
+            path,
+            include_hidden,
+        };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds an `FsStat` frame for `path` (symlinks not followed).
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_stat(
+    ws: *mut KestrelRemoteWorkspace,
+    path: *const c_char,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            state.last_error = "path is null or not UTF-8".to_string();
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let id = alloc_id(state);
+        let request = Request::FsStat { id, path };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds an `FsWatch` subscription frame for `path`; its id is the
+/// subscription id echoed by every `fs_watch` event until cancelled
+/// or the daemon ends it with `exit`/`error`. `recursive` is 0/1.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_fs_watch(
+    ws: *mut KestrelRemoteWorkspace,
+    path: *const c_char,
+    recursive: i32,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            state.last_error = "path is null or not UTF-8".to_string();
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let Some(recursive) = bool_arg(recursive) else {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "recursive must be 0 or 1",
+            );
+        };
+        let id = alloc_id(state);
+        let request = Request::FsWatch {
+            id,
+            path,
+            recursive,
+        };
+        build_frame(state, request, PendingKind::Watch, frame_out, id_out)
+    })
+}
+
+/// Builds a host-side `Search` frame under `root` for `pattern`.
+/// `regex`/`case_sensitive` are 0/1; `glob` is nullable;
+/// `max_results` is `-1` for unbounded, otherwise ≥ 0. Hits stream
+/// as `search_hit` events until `exit`/`error`.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kestrel_remote_search(
+    ws: *mut KestrelRemoteWorkspace,
+    root: *const c_char,
+    pattern: *const c_char,
+    regex: i32,
+    case_sensitive: i32,
+    glob: *const c_char,
+    max_results: i64,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(root) = (unsafe { required_string(root) }) else {
+            state.last_error = "root is null or not UTF-8".to_string();
+            return if root.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(pattern) = (unsafe { required_string(pattern) }) else {
+            state.last_error = "pattern is null or not UTF-8".to_string();
+            return if pattern.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let glob = match unsafe { optional_string(glob) } {
+            Ok(glob) => glob,
+            Err(_) => {
+                state.last_error = "glob is not UTF-8".to_string();
+                return KestrelStatus::InvalidUtf8;
+            }
+        };
+        let (Some(regex), Some(case_sensitive)) = (bool_arg(regex), bool_arg(case_sensitive))
+        else {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "regex/case_sensitive must be 0 or 1",
+            );
+        };
+        if max_results < -1 {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "max_results must be -1 (unbounded) or >= 0",
+            );
+        }
+        let id = alloc_id(state);
+        let request = Request::Search {
+            id,
+            root,
+            pattern,
+            regex,
+            case_sensitive,
+            glob,
+            max_results: (max_results >= 0).then_some(max_results as usize),
+        };
+        build_frame(state, request, PendingKind::Search, frame_out, id_out)
+    })
+}
+
+/// Builds a `Cancel` frame targeting `target_id` (a watch, search,
+/// LSP session, or any in-flight op). The cancel carries its own
+/// fresh id (written to `id_out`, answered by an `ack` event); the
+/// target's stream ends with `error` code `cancelled` unless it
+/// already finished.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_cancel(
+    ws: *mut KestrelRemoteWorkspace,
+    target_id: u64,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        let id = alloc_id(state);
+        let request = Request::Cancel {
+            id,
+            target: target_id,
+        };
+        build_frame(state, request, PendingKind::Unary, frame_out, id_out)
+    })
+}
+
+/// Builds an `LspSpawn` frame. `args_json` is a JSON array of
+/// strings; `env_json` is a nullable JSON object of string→string;
+/// `cwd` is nullable. The allocated id (written to `id_out`) is the
+/// LSP session id for [`kestrel_remote_lsp_data`] /
+/// [`kestrel_remote_lsp_close`] and the `lsp_data` events. An empty
+/// (or whitespace) `program` is `InvalidArgument`.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_lsp_spawn(
+    ws: *mut KestrelRemoteWorkspace,
+    program: *const c_char,
+    args_json: *const c_char,
+    cwd: *const c_char,
+    env_json: *const c_char,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(program) = (unsafe { required_string(program) }) else {
+            state.last_error = "program is null or not UTF-8".to_string();
+            return if program.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(args_text) = (unsafe { required_string(args_json) }) else {
+            state.last_error = "args_json is null or not UTF-8".to_string();
+            return if args_json.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let cwd = match unsafe { optional_string(cwd) } {
+            Ok(cwd) => cwd,
+            Err(_) => {
+                state.last_error = "cwd is not UTF-8".to_string();
+                return KestrelStatus::InvalidUtf8;
+            }
+        };
+        // SAFETY: caller guarantees the string contract.
+        let env_text = match unsafe { optional_string(env_json) } {
+            Ok(text) => text,
+            Err(_) => {
+                state.last_error = "env_json is not UTF-8".to_string();
+                return KestrelStatus::InvalidUtf8;
+            }
+        };
+        if program.trim().is_empty() {
+            return fail(state, KestrelStatus::InvalidArgument, "program is empty");
+        }
+        let args = match parse_string_array(&args_text) {
+            Ok(args) => args,
+            Err(message) => return fail(state, KestrelStatus::InvalidArgument, message),
+        };
+        let env = match env_text {
+            Some(text) => match parse_env_object(&text) {
+                Ok(env) => env,
+                Err(message) => return fail(state, KestrelStatus::InvalidArgument, message),
+            },
+            None => Vec::new(),
+        };
+        let id = alloc_id(state);
+        let request = Request::LspSpawn {
+            id,
+            program,
+            args,
+            cwd,
+            env,
+        };
+        build_frame(state, request, PendingKind::Lsp, frame_out, id_out)
+    })
+}
+
+/// Builds an `LspData` frame writing `data` to the server session's
+/// stdin. `session_id` must be a pending LSP session (from
+/// [`kestrel_remote_lsp_spawn`]); unknown ids are `InvalidArgument`.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_lsp_data(
+    ws: *mut KestrelRemoteWorkspace,
+    session_id: u64,
+    data: *const c_char,
+    frame_out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        // SAFETY: caller guarantees the string contract.
+        let Ok(data) = (unsafe { required_string(data) }) else {
+            state.last_error = "data is null or not UTF-8".to_string();
+            return if data.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        if state.pending.get(&session_id) != Some(&PendingKind::Lsp) {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                format!("no pending LSP session {session_id}"),
+            );
+        }
+        let request = Request::LspData {
+            id: session_id,
+            data,
+        };
+        // Not pending-tracked: the session id is already pending.
+        match kestrel_remote_proto::try_encode(&request) {
+            Ok(frame) => {
+                state.last_error.clear();
+                // SAFETY: `frame_out` checked non-null above.
+                unsafe { string_out(frame_out, &frame) }
+            }
+            Err(e) => fail(state, KestrelStatus::InvalidArgument, e.to_string()),
+        }
+    })
+}
+
+/// Builds an `LspClose` frame ending the session. The session
+/// leaves the pending set when its terminal `exit`/`error` frame is
+/// fed back.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_lsp_close(
+    ws: *mut KestrelRemoteWorkspace,
+    session_id: u64,
+    frame_out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: string/out contract per the export docs.
+        let state = match unsafe { builder_prologue(ws, frame_out) } {
+            Prologue::Ready(state) => state,
+            Prologue::Done(status) => return status,
+        };
+        if state.pending.get(&session_id) != Some(&PendingKind::Lsp) {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                format!("no pending LSP session {session_id}"),
+            );
+        }
+        let request = Request::LspClose { id: session_id };
+        match kestrel_remote_proto::try_encode(&request) {
+            Ok(frame) => {
+                state.last_error.clear();
+                // SAFETY: `frame_out` checked non-null above.
+                unsafe { string_out(frame_out, &frame) }
+            }
+            Err(e) => fail(state, KestrelStatus::InvalidArgument, e.to_string()),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Feeding daemon frames.
+// ---------------------------------------------------------------------------
+
+/// Feeds exactly one daemon frame (`bytes`/`len` = one
+/// `kestrel-remote-proto` frame, prefix included) and writes the
+/// effects JSON `{"outcome":"consumed"|"ignored","id":…}` to
+/// `effects_out`. Consumed frames queue their typed event (see the
+/// module docs) and update pending state; frames for unknown ids
+/// are `ignored`. Malformed input is `InvalidArgument` with the
+/// handle untouched.
+///
+/// # Safety
+/// `ws` must be a live handle (or null, reported); `bytes` must
+/// point to `len` readable bytes; `effects_out` must be writable
+/// (or null, reported — validated before the frame is consumed).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_feed_frame(
+    ws: *mut KestrelRemoteWorkspace,
+    bytes: *const u8,
+    len: usize,
+    effects_out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if effects_out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `effects_out` writable.
+        unsafe { zero_out(effects_out) };
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(ws) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        if len == 0 || bytes.is_null() {
+            return fail(
+                state,
+                KestrelStatus::InvalidArgument,
+                "frame bytes are empty",
+            );
+        }
+        // SAFETY: caller guarantees `len` readable bytes at `bytes`.
+        let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+        let response: Response = match kestrel_remote_proto::decode(slice) {
+            Ok(Some((response, used))) if used == len => response,
+            Ok(Some((_, used))) => {
+                return fail(
+                    state,
+                    KestrelStatus::InvalidArgument,
+                    format!("frame has {used} of {len} bytes consumed; pass exactly one frame"),
+                )
+            }
+            Ok(None) => return fail(state, KestrelStatus::InvalidArgument, "incomplete frame"),
+            Err(e) => return fail(state, KestrelStatus::InvalidArgument, e.to_string()),
+        };
+
+        let id = response.id();
+        if !state.pending.contains_key(&id) {
+            let effects = json!({"outcome": "ignored", "id": id});
+            state.last_error.clear();
+            // SAFETY: `effects_out` checked non-null above.
+            return unsafe { json_out(effects_out, &effects) };
+        }
+
+        state.last_error.clear();
+        let terminal = response.is_terminal();
+        let event = match &response {
+            Response::Pong {
+                protocol,
+                version,
+                capabilities,
+                ..
+            } => json!({
+                "kind": "pong", "id": id,
+                "protocol": protocol, "version": version,
+                "capabilities": capabilities_value(capabilities),
+            }),
+            Response::Ack { .. } => json!({"kind": "ack", "id": id}),
+            Response::Output { stream, data, .. } => json!({
+                "kind": "output", "id": id,
+                "stream": match stream {
+                    kestrel_remote_proto::Stream::Stdout => "stdout",
+                    kestrel_remote_proto::Stream::Stderr => "stderr",
+                },
+                "data": data,
+            }),
+            Response::Exit { code, .. } => json!({"kind": "exit", "id": id, "code": code}),
+            Response::Error { code, message, .. } => json!({
+                "kind": "error", "id": id, "code": code.as_str(), "message": message,
+            }),
+            Response::PtyOpened { .. } => json!({"kind": "pty_opened", "id": id}),
+            Response::PtyOutput { data, .. } => {
+                json!({"kind": "pty_output", "id": id, "data": data})
+            }
+            Response::LspSpawned { .. } => json!({"kind": "lsp_spawned", "id": id}),
+            Response::LspData { data, .. } => {
+                json!({"kind": "lsp_data", "id": id, "data": data})
+            }
+            Response::FsReadResult {
+                path, data, eof, ..
+            } => json!({
+                "kind": "fs_read", "id": id, "path": path, "data": data, "eof": eof,
+            }),
+            Response::FsListResult { path, entries, .. } => json!({
+                "kind": "fs_list", "id": id, "path": path,
+                "entries": entries.iter().map(fs_entry_value).collect::<Vec<_>>(),
+            }),
+            Response::FsStatResult { stat, .. } => {
+                json!({"kind": "fs_stat", "id": id, "stat": fs_stat_value(stat)})
+            }
+            Response::FsWatchEvent { event, .. } => json!({
+                "kind": "fs_watch", "id": id, "event": watch_event_value(event),
+            }),
+            Response::SearchResult { hit, .. } => json!({
+                "kind": "search_hit", "id": id, "hit": search_hit_value(hit),
+            }),
+        };
+        push_event(state, event);
+        if terminal {
+            state.pending.remove(&id);
+        }
+        let effects = json!({"outcome": "consumed", "id": id});
+        // SAFETY: `effects_out` checked non-null above.
+        unsafe { json_out(effects_out, &effects) }
+    })
+}
+
+/// Pops the oldest queued event as JSON to `out`. Returns `NoEvent`
+/// (with `out` zeroed) when the queue is drained.
+///
+/// # Safety
+/// Same out contract as [`kestrel_remote_workspace_last_error`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_next_event(
+    ws: *mut KestrelRemoteWorkspace,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(ws) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        match state.events.pop_front() {
+            Some(event) => {
+                state.last_error.clear();
+                // SAFETY: `out` checked non-null above.
+                unsafe { json_out(out, &event) }
+            }
+            None => KestrelStatus::NoEvent,
+        }
+    })
+}
+
+/// Writes pending-request status JSON to `out`:
+/// `{"pending_count":…,"next_id":…,"watch_ids":[…],
+/// "search_ids":[…],"lsp_ids":[…],"queued_events":…}`
+/// (id arrays sorted ascending).
+///
+/// # Safety
+/// Same out contract as [`kestrel_remote_workspace_last_error`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_status(
+    ws: *const KestrelRemoteWorkspace,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: null handle reported by state_ref.
+        let Ok(state) = (unsafe { state_ref(ws) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        let ids_of = |kind: PendingKind| {
+            let mut ids: Vec<u64> = state
+                .pending
+                .iter()
+                .filter(|(_, k)| **k == kind)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let value = json!({
+            "pending_count": state.pending.len(),
+            "next_id": state.next_id,
+            "watch_ids": ids_of(PendingKind::Watch),
+            "search_ids": ids_of(PendingKind::Search),
+            "lsp_ids": ids_of(PendingKind::Lsp),
+            "queued_events": state.events.len(),
+        });
+        // SAFETY: `out` checked non-null above.
+        unsafe { json_out(out, &value) }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// LSP launch plan (pure helper, no handle).
+// ---------------------------------------------------------------------------
+
+fn launch_plan_value(plan: &LaunchPlan) -> Value {
+    json!({
+        "server_id": plan.server_id,
+        "language": plan.language.name(),
+        "command": plan.command,
+        "args": plan.args,
+        "root_path": plan.root_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "initialization_options": plan.initialization_options,
+        "configuration": plan.configuration,
+        "language_ids": plan.language_ids,
+    })
+}
+
+/// Writes the builtin registry's launch plan for the daemon-side
+/// file at `path` as JSON to `out`: `{server_id, language, command,
+/// args, root_path|null, initialization_options, configuration,
+/// language_ids}`, or JSON `null` when no server serves the path's
+/// extension. `root` (nullable) overrides root detection; null
+/// uses the file's parent directory (see the module docs for why no
+/// marker probe is possible here). Pure defaults: no settings
+/// layer is consulted. `language` is the engine's
+/// `Language::name` spelling (e.g. `Rust`, `C++`, `Swift`).
+///
+/// # Safety
+/// `path`/`root` must be valid NUL-terminated UTF-8 or null
+/// (`root` only); `out` must be writable (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_lsp_launch_plan(
+    path: *const c_char,
+    root: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: caller guarantees `path` NUL-terminated or null.
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        // SAFETY: caller guarantees `root` NUL-terminated or null.
+        let root_text = match unsafe { optional_string(root) } {
+            Ok(root) => root,
+            Err(_) => return KestrelStatus::InvalidUtf8,
+        };
+        let path_ref = Path::new(&path);
+        let registry = ServerRegistry::builtin();
+        let value = match registry.for_path(path_ref) {
+            Some(definition) => {
+                let root_path = match &root_text {
+                    Some(root) => root.clone(),
+                    None => path_ref
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                };
+                match definition.build_launch(None, Some(Path::new(&root_path))) {
+                    Some(plan) => launch_plan_value(&plan),
+                    None => Value::Null,
+                }
+            }
+            None => Value::Null,
+        };
+        // SAFETY: `out` checked non-null above.
+        unsafe { json_out(out, &value) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_remote_proto::{decode, encode, ErrorCode, FsKind};
+    use std::ffi::CString;
+    use std::sync::mpsc::{sync_channel, Receiver};
+    use std::time::{Duration, Instant};
+
+    fn read(out: &KestrelString) -> String {
+        if out.len == 0 {
+            return String::new();
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) };
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn read_json(out: &KestrelString) -> Value {
+        serde_json::from_str(&read(out)).unwrap()
+    }
+
+    fn free(out: &KestrelString) {
+        // SAFETY: `out` came from a capi export above.
+        assert_eq!(
+            unsafe { crate::kestrel_string_free(out) },
+            KestrelStatus::Ok
+        );
+    }
+
+    fn c(text: &str) -> CString {
+        CString::new(text).unwrap()
+    }
+
+    fn new_ws() -> *mut KestrelRemoteWorkspace {
+        // SAFETY: no pointer arguments.
+        let ws = unsafe { kestrel_remote_workspace_new() };
+        assert!(!ws.is_null());
+        ws
+    }
+
+    fn close_ws(ws: *mut KestrelRemoteWorkspace) {
+        // SAFETY: live handle from new_ws.
+        assert_eq!(
+            unsafe { kestrel_remote_workspace_close(ws) },
+            KestrelStatus::Ok
+        );
+    }
+
+    /// Decodes a builder frame out-string into a `Request`.
+    fn decode_frame(out: &KestrelString) -> Request {
+        let bytes = unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) };
+        let (req, used): (Request, usize) = decode(bytes).unwrap().unwrap();
+        assert_eq!(used, bytes.len());
+        req
+    }
+
+    fn feed(ws: *mut KestrelRemoteWorkspace, resp: &Response) -> (KestrelStatus, Value) {
+        let frame = encode(resp);
+        let mut effects = KestrelString::EMPTY;
+        let status =
+            unsafe { kestrel_remote_feed_frame(ws, frame.as_ptr(), frame.len(), &mut effects) };
+        let value = if effects.len == 0 {
+            Value::Null
+        } else {
+            read_json(&effects)
+        };
+        free(&effects);
+        (status, value)
+    }
+
+    fn drain(ws: *mut KestrelRemoteWorkspace) -> Vec<Value> {
+        let mut events = Vec::new();
+        loop {
+            let mut out = KestrelString::EMPTY;
+            let status = unsafe { kestrel_remote_next_event(ws, &mut out) };
+            if status == KestrelStatus::NoEvent {
+                assert_eq!(out.len, 0);
+                break;
+            }
+            assert_eq!(status, KestrelStatus::Ok);
+            events.push(read_json(&out));
+            free(&out);
+        }
+        events
+    }
+
+    fn status_json(ws: *mut KestrelRemoteWorkspace) -> Value {
+        let mut out = KestrelString::EMPTY;
+        let status = unsafe { kestrel_remote_status(ws, &mut out) };
+        assert_eq!(status, KestrelStatus::Ok);
+        let value = read_json(&out);
+        free(&out);
+        value
+    }
+
+    #[test]
+    fn builders_encode_expected_requests_with_fresh_ids() {
+        let ws = new_ws();
+        let mut last_id = 0u64;
+        let mut check_id = |id: u64| {
+            assert!(
+                id > last_id,
+                "ids must increase, never reuse: {id} <= {last_id}"
+            );
+            last_id = id;
+        };
+
+        // Hello with explicit (partial) capabilities — lenient parse.
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_hello(
+                    ws,
+                    c("kestrel-ios/1.0").as_ptr(),
+                    c(r#"{"fs_read":true,"search":true}"#).as_ptr(),
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        match decode_frame(&frame) {
+            Request::Hello {
+                id: hello_id,
+                protocol,
+                version,
+                capabilities,
+            } => {
+                assert_eq!(hello_id, id);
+                assert_eq!(protocol, PROTOCOL_VERSION);
+                assert_eq!(version, "kestrel-ios/1.0");
+                assert!(capabilities.fs_read && capabilities.search);
+                assert!(!capabilities.fs_write && !capabilities.exec);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        free(&frame);
+
+        // Hello with null capabilities → this surface's default set.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_hello(ws, c("v").as_ptr(), std::ptr::null(), &mut frame, &mut id)
+            },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        match decode_frame(&frame) {
+            Request::Hello { capabilities, .. } => {
+                assert!(capabilities.fs_read && capabilities.fs_write && capabilities.fs_watch);
+                assert!(capabilities.search && capabilities.lsp && capabilities.exec);
+                assert!(!capabilities.pty);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        free(&frame);
+
+        // FsRead with offset/max.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_read(ws, c("/w/main.rs").as_ptr(), 100, 512, &mut frame, &mut id)
+            },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        match decode_frame(&frame) {
+            Request::FsRead {
+                path,
+                offset,
+                max_bytes,
+                ..
+            } => {
+                assert_eq!(path, "/w/main.rs");
+                assert_eq!(offset, Some(100));
+                assert_eq!(max_bytes, Some(512));
+            }
+            other => panic!("expected FsRead, got {other:?}"),
+        }
+        free(&frame);
+
+        // FsWrite atomic.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_write(
+                    ws,
+                    c("/w/main.rs").as_ptr(),
+                    c("fn main() {}\n").as_ptr(),
+                    1,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        match decode_frame(&frame) {
+            Request::FsWrite { data, atomic, .. } => {
+                assert_eq!(data, "fn main() {}\n");
+                assert!(atomic);
+            }
+            other => panic!("expected FsWrite, got {other:?}"),
+        }
+        free(&frame);
+
+        // FsList / FsStat / FsWatch.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_list(ws, c("/w").as_ptr(), 0, &mut frame, &mut id) },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        assert!(matches!(decode_frame(&frame), Request::FsList { .. }));
+        free(&frame);
+
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_stat(ws, c("/w/main.rs").as_ptr(), &mut frame, &mut id) },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        assert!(matches!(decode_frame(&frame), Request::FsStat { .. }));
+        free(&frame);
+
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_watch(ws, c("/w").as_ptr(), 1, &mut frame, &mut id) },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        match decode_frame(&frame) {
+            Request::FsWatch { recursive, .. } => assert!(recursive),
+            other => panic!("expected FsWatch, got {other:?}"),
+        }
+        free(&frame);
+        let watch_id = id;
+
+        // Search with all knobs.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_search(
+                    ws,
+                    c("/w").as_ptr(),
+                    c("needle\\d+").as_ptr(),
+                    1,
+                    1,
+                    c("*.rs").as_ptr(),
+                    25,
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        match decode_frame(&frame) {
+            Request::Search {
+                regex,
+                case_sensitive,
+                glob,
+                max_results,
+                ..
+            } => {
+                assert!(regex && case_sensitive);
+                assert_eq!(glob.as_deref(), Some("*.rs"));
+                assert_eq!(max_results, Some(25));
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
+        free(&frame);
+
+        // Cancel targets the watch under its own fresh id.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_cancel(ws, watch_id, &mut frame, &mut id) },
+            KestrelStatus::Ok
+        );
+        check_id(id);
+        match decode_frame(&frame) {
+            Request::Cancel {
+                id: cancel_id,
+                target,
+            } => {
+                assert_eq!(cancel_id, id);
+                assert_eq!(target, watch_id);
+            }
+            other => panic!("expected Cancel, got {other:?}"),
+        }
+        free(&frame);
+
+        // LSP spawn with args/env JSON.
+        let mut frame = KestrelString::EMPTY;
+        let mut session_id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_lsp_spawn(
+                    ws,
+                    c("rust-analyzer").as_ptr(),
+                    c(r#"["--stdio"]"#).as_ptr(),
+                    c("/w").as_ptr(),
+                    c(r#"{"ZED":"last","ALPHA":"first"}"#).as_ptr(),
+                    &mut frame,
+                    &mut session_id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        check_id(session_id);
+        match decode_frame(&frame) {
+            Request::LspSpawn {
+                program,
+                args,
+                cwd,
+                env,
+                ..
+            } => {
+                assert_eq!(program, "rust-analyzer");
+                assert_eq!(args, ["--stdio"]);
+                assert_eq!(cwd.as_deref(), Some("/w"));
+                assert_eq!(env[0].key, "ALPHA");
+                assert_eq!(env[1].key, "ZED");
+            }
+            other => panic!("expected LspSpawn, got {other:?}"),
+        }
+        free(&frame);
+
+        // Status reflects the pending mix.
+        let status = status_json(ws);
+        assert_eq!(status["watch_ids"], json!([watch_id]));
+        assert_eq!(status["lsp_ids"], json!([session_id]));
+        assert_eq!(status["search_ids"].as_array().unwrap().len(), 1);
+        close_ws(ws);
+    }
+
+    #[test]
+    fn builder_validation_errors_leave_no_pending() {
+        let ws = new_ws();
+        let pending_before = status_json(ws)["pending_count"].clone();
+
+        // Bad bool args.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_list(ws, c("/w").as_ptr(), 2, &mut frame, std::ptr::null_mut())
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(frame.len, 0);
+        free(&frame);
+
+        // Negative offset beyond -1.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_read(
+                    ws,
+                    c("/w/a").as_ptr(),
+                    -2,
+                    -1,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        free(&frame);
+
+        // Null path.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_stat(ws, std::ptr::null(), &mut frame, std::ptr::null_mut())
+            },
+            KestrelStatus::NullString
+        );
+        free(&frame);
+
+        // Malformed capabilities JSON (non-object).
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_hello(
+                    ws,
+                    c("v").as_ptr(),
+                    c("[1,2]").as_ptr(),
+                    &mut frame,
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        free(&frame);
+
+        // LSP spawn: empty program, non-array args, non-string env values.
+        for (program, args, env) in [
+            ("", "[]", "{}"),
+            ("rust-analyzer", "{}", "{}"),
+            ("rust-analyzer", "[]", r#"{"A":1}"#),
+        ] {
+            let mut frame = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe {
+                    kestrel_remote_lsp_spawn(
+                        ws,
+                        c(program).as_ptr(),
+                        c(args).as_ptr(),
+                        std::ptr::null(),
+                        c(env).as_ptr(),
+                        &mut frame,
+                        std::ptr::null_mut(),
+                    )
+                },
+                KestrelStatus::InvalidArgument,
+                "program={program} args={args} env={env}"
+            );
+            assert_eq!(frame.len, 0);
+            free(&frame);
+        }
+
+        // LSP data/close for unknown sessions.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_lsp_data(ws, 999, c("{}").as_ptr(), &mut frame) },
+            KestrelStatus::InvalidArgument
+        );
+        free(&frame);
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_lsp_close(ws, 999, &mut frame) },
+            KestrelStatus::InvalidArgument
+        );
+        free(&frame);
+
+        assert_eq!(status_json(ws)["pending_count"], pending_before);
+        close_ws(ws);
+        assert_eq!(
+            unsafe { kestrel_remote_workspace_close(std::ptr::null_mut()) },
+            KestrelStatus::Ok
+        );
+    }
+
+    #[test]
+    fn feed_routes_events_and_clears_pending() {
+        let ws = new_ws();
+
+        // Hello → Pong.
+        let mut frame = KestrelString::EMPTY;
+        let mut hello_id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_hello(
+                    ws,
+                    c("v").as_ptr(),
+                    std::ptr::null(),
+                    &mut frame,
+                    &mut hello_id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let (status, effects) = feed(
+            ws,
+            &Response::Pong {
+                id: hello_id,
+                protocol: 1,
+                version: "kestrel-remote/1.0".into(),
+                capabilities: Capabilities::all(),
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "consumed");
+
+        // FsRead result.
+        let mut frame = KestrelString::EMPTY;
+        let mut read_id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_read(ws, c("/w/a.rs").as_ptr(), -1, -1, &mut frame, &mut read_id)
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let (status, _) = feed(
+            ws,
+            &Response::FsReadResult {
+                id: read_id,
+                path: "/w/a.rs".into(),
+                data: "fn main() {}\n".into(),
+                eof: true,
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        // Terminal reply cleared it: a replay is stale → ignored.
+        let (status, effects) = feed(
+            ws,
+            &Response::FsReadResult {
+                id: read_id,
+                path: "/w/a.rs".into(),
+                data: "again".into(),
+                eof: true,
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "ignored");
+
+        // Foreign id ignored.
+        let (status, effects) = feed(ws, &Response::Ack { id: 424242 });
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "ignored");
+        assert_eq!(effects["id"], 424242);
+
+        // Error clears a unary request and carries the wire code.
+        let mut frame = KestrelString::EMPTY;
+        let mut stat_id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_stat(ws, c("/w/nope").as_ptr(), &mut frame, &mut stat_id) },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let (status, _) = feed(
+            ws,
+            &Response::Error {
+                id: stat_id,
+                code: ErrorCode::NotFound,
+                message: "no such file".into(),
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+
+        let events = drain(ws);
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["pong", "fs_read", "error"]);
+        assert_eq!(events[0]["capabilities"]["search"], true);
+        assert_eq!(events[1]["data"], "fn main() {}\n");
+        assert_eq!(events[1]["eof"], true);
+        assert_eq!(events[2]["code"], "not_found");
+        assert_eq!(status_json(ws)["pending_count"], 0);
+        close_ws(ws);
+    }
+
+    #[test]
+    fn watch_search_and_lsp_stream_until_terminal() {
+        let ws = new_ws();
+
+        // Watch: two events, then daemon ends it with Exit.
+        let mut frame = KestrelString::EMPTY;
+        let mut watch_id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_watch(ws, c("/w").as_ptr(), 1, &mut frame, &mut watch_id) },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        for resp in [
+            Response::FsWatchEvent {
+                id: watch_id,
+                event: WatchEvent::Created {
+                    path: "/w/new.rs".into(),
+                },
+            },
+            Response::FsWatchEvent {
+                id: watch_id,
+                event: WatchEvent::Renamed {
+                    from: "/w/new.rs".into(),
+                    to: "/w/renamed.rs".into(),
+                },
+            },
+            Response::Exit {
+                id: watch_id,
+                code: 0,
+            },
+        ] {
+            let (status, effects) = feed(ws, &resp);
+            assert_eq!(status, KestrelStatus::Ok);
+            assert_eq!(effects["outcome"], "consumed");
+        }
+        let events = drain(ws);
+        assert_eq!(
+            events[0]["event"],
+            json!({"type": "created", "path": "/w/new.rs"})
+        );
+        assert_eq!(
+            events[1]["event"],
+            json!({"type": "renamed", "from": "/w/new.rs", "to": "/w/renamed.rs"})
+        );
+        assert_eq!(events[2]["kind"], "exit");
+        assert!(status_json(ws)["watch_ids"].as_array().unwrap().is_empty());
+
+        // Search: hits stream, Exit terminates.
+        let mut frame = KestrelString::EMPTY;
+        let mut search_id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_search(
+                    ws,
+                    c("/w").as_ptr(),
+                    c("needle").as_ptr(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    -1,
+                    &mut frame,
+                    &mut search_id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let hit = SearchHit {
+            path: "/w/a.rs".into(),
+            line: 12,
+            column: Some(5),
+            text: "let needle = 1;".into(),
+        };
+        for resp in [
+            Response::SearchResult { id: search_id, hit },
+            Response::Exit {
+                id: search_id,
+                code: 0,
+            },
+        ] {
+            let (status, _) = feed(ws, &resp);
+            assert_eq!(status, KestrelStatus::Ok);
+        }
+        let events = drain(ws);
+        assert_eq!(events[0]["kind"], "search_hit");
+        assert_eq!(events[0]["hit"]["line"], 12);
+        assert_eq!(events[0]["hit"]["column"], 5);
+        assert_eq!(events[0]["hit"]["text"], "let needle = 1;");
+        assert_eq!(events[1]["kind"], "exit");
+
+        // LSP session lifecycle.
+        let mut frame = KestrelString::EMPTY;
+        let mut session_id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_lsp_spawn(
+                    ws,
+                    c("rust-analyzer").as_ptr(),
+                    c("[]").as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut frame,
+                    &mut session_id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let (status, _) = feed(ws, &Response::LspSpawned { id: session_id });
+        assert_eq!(status, KestrelStatus::Ok);
+
+        // Data frames carry the session id and are not re-tracked.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_lsp_data(
+                    ws,
+                    session_id,
+                    c(r#"{"jsonrpc":"2.0"}"#).as_ptr(),
+                    &mut frame,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        match decode_frame(&frame) {
+            Request::LspData { id, data } => {
+                assert_eq!(id, session_id);
+                assert_eq!(data, r#"{"jsonrpc":"2.0"}"#);
+            }
+            other => panic!("expected LspData, got {other:?}"),
+        }
+        free(&frame);
+
+        let (status, _) = feed(
+            ws,
+            &Response::LspData {
+                id: session_id,
+                data: "Content-Length: 2\r\n\r\n{}".into(),
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_lsp_close(ws, session_id, &mut frame) },
+            KestrelStatus::Ok
+        );
+        assert!(matches!(decode_frame(&frame), Request::LspClose { id } if id == session_id));
+        free(&frame);
+
+        let (status, _) = feed(
+            ws,
+            &Response::Exit {
+                id: session_id,
+                code: 0,
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        // Session ended: further data frames are refused.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_lsp_data(ws, session_id, c("x").as_ptr(), &mut frame) },
+            KestrelStatus::InvalidArgument
+        );
+        free(&frame);
+
+        let events = drain(ws);
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["lsp_spawned", "lsp_data", "exit"]);
+        assert!(events[1]["data"]
+            .as_str()
+            .unwrap()
+            .contains("Content-Length"));
+        close_ws(ws);
+    }
+
+    unsafe extern "C" fn record_event(user_data: *mut c_void, ptr: *const u8, len: usize) {
+        let recorded = unsafe { &mut *(user_data.cast::<Vec<String>>()) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        recorded.push(String::from_utf8_lossy(bytes).into_owned());
+    }
+
+    #[test]
+    fn callback_receives_same_events_as_queue() {
+        let ws = new_ws();
+        let mut recorded: Vec<String> = Vec::new();
+        assert_eq!(
+            unsafe {
+                kestrel_remote_set_event_callback(
+                    ws,
+                    Some(record_event),
+                    (&mut recorded as *mut Vec<String>).cast(),
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let mut frame = KestrelString::EMPTY;
+        let mut stat_id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_stat(ws, c("/w/a.rs").as_ptr(), &mut frame, &mut stat_id) },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let (status, _) = feed(
+            ws,
+            &Response::FsStatResult {
+                id: stat_id,
+                stat: FsStat {
+                    path: "/w/a.rs".into(),
+                    kind: FsKind::File,
+                    size: Some(42),
+                    modified_unix_secs: Some(1_700_000_000),
+                    readonly: false,
+                },
+            },
+        );
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(recorded.len(), 1);
+        let events = drain(ws);
+        assert_eq!(serde_json::to_string(&events[0]).unwrap(), recorded[0]);
+        assert_eq!(events[0]["stat"]["kind"], "file");
+        assert_eq!(events[0]["stat"]["size"], 42);
+        close_ws(ws);
+    }
+
+    #[test]
+    fn feed_frame_validation_errors_zero_outs() {
+        let ws = new_ws();
+        let mut frame = KestrelString::EMPTY;
+        let mut stat_id = 0u64;
+        assert_eq!(
+            unsafe { kestrel_remote_fs_stat(ws, c("/w/a.rs").as_ptr(), &mut frame, &mut stat_id) },
+            KestrelStatus::Ok
+        );
+        free(&frame);
+        let good = encode(&Response::Ack { id: stat_id });
+
+        // Null effects_out: refused before consuming.
+        assert_eq!(
+            unsafe {
+                kestrel_remote_feed_frame(ws, good.as_ptr(), good.len(), std::ptr::null_mut())
+            },
+            KestrelStatus::InvalidArgument
+        );
+        // Empty bytes.
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_remote_feed_frame(ws, good.as_ptr(), 0, &mut effects) },
+            KestrelStatus::InvalidArgument
+        );
+        assert_eq!(effects.len, 0);
+        free(&effects);
+        // Garbage + trailing bytes.
+        for bad in [b"junk".to_vec(), {
+            let mut v = good.clone();
+            v.push(b'x');
+            v
+        }] {
+            let mut effects = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe { kestrel_remote_feed_frame(ws, bad.as_ptr(), bad.len(), &mut effects) },
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(effects.len, 0);
+            free(&effects);
+        }
+        // Still pending after every rejection; the good frame lands.
+        assert_eq!(status_json(ws)["pending_count"], 1);
+        let (status, effects) = feed(ws, &Response::Ack { id: stat_id });
+        assert_eq!(status, KestrelStatus::Ok);
+        assert_eq!(effects["outcome"], "consumed");
+        assert_eq!(status_json(ws)["pending_count"], 0);
+
+        // Null handle.
+        let mut effects = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_feed_frame(
+                    std::ptr::null_mut(),
+                    good.as_ptr(),
+                    good.len(),
+                    &mut effects,
+                )
+            },
+            KestrelStatus::NullHandle
+        );
+        free(&effects);
+        close_ws(ws);
+    }
+
+    #[test]
+    fn lsp_launch_plan_helper() {
+        // Rust file with explicit root.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan(
+                    c("/work/app/src/main.rs").as_ptr(),
+                    c("/work/app").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let plan = read_json(&out);
+        free(&out);
+        assert_eq!(plan["server_id"], "rust-analyzer");
+        // Language::name() spellings (display names), engine-canonical.
+        assert_eq!(plan["language"], "Rust");
+        assert_eq!(plan["command"], "rust-analyzer");
+        assert_eq!(plan["root_path"], "/work/app");
+        assert!(plan["language_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rust")));
+
+        // Null root → parent directory.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan(
+                    c("/work/app/src/main.swift").as_ptr(),
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let plan = read_json(&out);
+        free(&out);
+        assert_eq!(plan["server_id"], "sourcekit-lsp");
+        assert_eq!(plan["root_path"], "/work/app/src");
+
+        // Unknown extension → JSON null, still Ok.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_launch_plan(c("/w/data.zzz").as_ptr(), std::ptr::null(), &mut out)
+            },
+            KestrelStatus::Ok
+        );
+        assert_eq!(read_json(&out), Value::Null);
+        free(&out);
+
+        // Null path reported, out zeroed.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_lsp_launch_plan(std::ptr::null(), std::ptr::null(), &mut out) },
+            KestrelStatus::NullString
+        );
+        assert_eq!(out.len, 0);
+        free(&out);
+    }
+
+    // -----------------------------------------------------------------
+    // Daemon shuttle: builder frames → real `DaemonFs` → feed back.
+    // -----------------------------------------------------------------
+
+    /// Unique temp directory under the system temp dir.
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-capi-remote-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn daemon_shuttle_write_read_list_stat_search_and_watch() {
+        use kestrel_remote::DaemonFs;
+
+        let root = temp_root("shuttle");
+        let root_str = root.to_string_lossy().into_owned();
+        let daemon = DaemonFs::new([root.clone()]).unwrap();
+        let (tx, rx) = sync_channel::<Response>(64);
+        let ws = new_ws();
+
+        // Helper: run one unary builder frame through the daemon and
+        // feed all replies back into the handle.
+        fn roundtrip(
+            ws: *mut KestrelRemoteWorkspace,
+            daemon: &DaemonFs,
+            tx: &std::sync::mpsc::SyncSender<Response>,
+            rx: &Receiver<Response>,
+            frame: Vec<u8>,
+        ) -> Vec<Value> {
+            let (req, _): (Request, usize) = decode(&frame).unwrap().unwrap();
+            assert!(
+                daemon.handle(&req, tx),
+                "daemon must consume unary/fs requests"
+            );
+            // Unary replies are sent synchronously by handle().
+            while let Ok(resp) = rx.try_recv() {
+                let (status, _) = feed(ws, &resp);
+                assert_eq!(status, KestrelStatus::Ok);
+            }
+            drain(ws)
+        }
+
+        // FsWrite (atomic) → Ack; file lands on disk.
+        let target = format!("{root_str}/hello.rs");
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_write(
+                    ws,
+                    c(&target).as_ptr(),
+                    c("let needle = 42;\nsecond line\n").as_ptr(),
+                    1,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let frame_bytes =
+            unsafe { std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len) }.to_vec();
+        free(&frame);
+        let events = roundtrip(ws, &daemon, &tx, &rx, frame_bytes);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "ack");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "let needle = 42;\nsecond line\n"
+        );
+
+        // FsRead → fs_read event with the contents.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_read(
+                    ws,
+                    c(&target).as_ptr(),
+                    -1,
+                    -1,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let frame_bytes =
+            unsafe { std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len) }.to_vec();
+        free(&frame);
+        let events = roundtrip(ws, &daemon, &tx, &rx, frame_bytes);
+        assert_eq!(events[0]["kind"], "fs_read");
+        assert_eq!(events[0]["data"], "let needle = 42;\nsecond line\n");
+        assert_eq!(events[0]["eof"], true);
+
+        // FsList → our file shows up.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_list(
+                    ws,
+                    c(&root_str).as_ptr(),
+                    0,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let frame_bytes =
+            unsafe { std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len) }.to_vec();
+        free(&frame);
+        let events = roundtrip(ws, &daemon, &tx, &rx, frame_bytes);
+        assert_eq!(events[0]["kind"], "fs_list");
+        let names: Vec<&str> = events[0]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"hello.rs"), "{names:?}");
+
+        // FsStat → file kind + size.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_stat(ws, c(&target).as_ptr(), &mut frame, std::ptr::null_mut())
+            },
+            KestrelStatus::Ok
+        );
+        let frame_bytes =
+            unsafe { std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len) }.to_vec();
+        free(&frame);
+        let events = roundtrip(ws, &daemon, &tx, &rx, frame_bytes);
+        assert_eq!(events[0]["kind"], "fs_stat");
+        assert_eq!(events[0]["stat"]["kind"], "file");
+        assert_eq!(events[0]["stat"]["size"], 29);
+
+        // Search (literal) streams hits then Exit on a daemon thread.
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_search(
+                    ws,
+                    c(&root_str).as_ptr(),
+                    c("needle").as_ptr(),
+                    0,
+                    1,
+                    std::ptr::null(),
+                    -1,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let frame_bytes =
+            unsafe { std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len) }.to_vec();
+        free(&frame);
+        let (req, _): (Request, usize) = decode(&frame_bytes).unwrap().unwrap();
+        assert!(daemon.handle(&req, &tx));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut saw_hit = false;
+        let mut saw_exit = false;
+        while Instant::now() < deadline && !saw_exit {
+            if let Ok(resp) = rx.recv_timeout(Duration::from_millis(250)) {
+                let is_exit = resp.is_terminal();
+                let (status, _) = feed(ws, &resp);
+                assert_eq!(status, KestrelStatus::Ok);
+                saw_exit = is_exit;
+            }
+        }
+        assert!(saw_exit, "search must terminate");
+        let events = drain(ws);
+        for event in &events {
+            if event["kind"] == "search_hit" {
+                saw_hit = true;
+                assert_eq!(event["hit"]["text"], "let needle = 42;");
+                assert_eq!(event["hit"]["line"], 1);
+            }
+        }
+        assert!(saw_hit, "expected at least one search_hit, got {events:?}");
+        assert_eq!(events.last().unwrap()["kind"], "exit");
+        assert_eq!(status_json(ws)["pending_count"], 0);
+
+        // Watch: subscribe through the daemon, then mutate a file
+        // until an event arrives (registration is synchronous, but
+        // allow a few write rounds for the OS watcher to settle).
+        let mut frame = KestrelString::EMPTY;
+        let mut watch_id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_fs_watch(ws, c(&root_str).as_ptr(), 0, &mut frame, &mut watch_id)
+            },
+            KestrelStatus::Ok
+        );
+        let frame_bytes =
+            unsafe { std::slice::from_raw_parts(frame.ptr.cast::<u8>(), frame.len) }.to_vec();
+        free(&frame);
+        let (req, _): (Request, usize) = decode(&frame_bytes).unwrap().unwrap();
+        assert!(daemon.handle(&req, &tx));
+
+        let watched_path = root.join("watched.txt");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut saw_watch_event = false;
+        let mut round = 0u32;
+        while Instant::now() < deadline && !saw_watch_event {
+            std::fs::write(&watched_path, format!("v{round}\n")).unwrap();
+            round += 1;
+            if let Ok(resp) = rx.recv_timeout(Duration::from_millis(500)) {
+                let (status, _) = feed(ws, &resp);
+                assert_eq!(status, KestrelStatus::Ok);
+                saw_watch_event = drain(ws)
+                    .iter()
+                    .any(|e| e["kind"] == "fs_watch" && e["id"] == watch_id);
+            }
+        }
+        assert!(
+            saw_watch_event,
+            "daemon watch must deliver at least one fs_watch event"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        close_ws(ws);
+    }
+}

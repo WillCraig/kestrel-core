@@ -18,6 +18,17 @@ kestrel-editor = { path = "../editor" }
 # Git panel surface: status/diff/stage/commit/branch/log over gitoxide.
 # kestrel-git's own tree (MIT/Apache-2.0 via gix); see LICENSING.md.
 kestrel-git = { path = "../git" }
+# Vim mode UI surface: VimState feed/status/config/which-key (#199).
+kestrel-vim = { path = "../vim" }
+# Remote task surface: TaskRunner frame bridge + problem matchers (#201).
+# kestrel-tasks dev-depends on kestrel-capi for its AoC journey test; the
+# dev-dependency cycle is legal and long-standing.
+kestrel-tasks = { path = "../tasks" }
+kestrel-remote-proto = { path = "../remote-proto" }
+# Remote workspace surface: frame builders/routing plus the LSP launch
+# registry (#202). The daemon itself (kestrel-remote) is dev-only, for
+# shuttle tests that run builder frames through a real DaemonFs.
+kestrel-lsp = { path = "../lsp" }
 # JSON payloads for panel-shaped results (status, branches, log, diff):
 # serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
 serde_json = { workspace = true }
@@ -27,6 +38,8 @@ serde_json = { workspace = true }
 proptest = { workspace = true }
 # Test-only: decode KDL1 frame blobs produced through the C ABI.
 kestrel-render = { path = "../render" }
+# Test-only: shuttle builder frames through a real in-process daemon.
+kestrel-remote = { path = "../remote" }
 
 [lints]
 workspace = true

@@ -79,6 +79,13 @@ exceptions = [
     # rather than silently inheriting the exception. Its dependency
     # notify-types is MIT OR Apache-2.0 and needs no exception.
     { name = "notify", version = "=8.2.2", allow = ["CC0-1.0"] },
+    # webpki-root-certs (pulled in transitively by reqwest's
+    # rustls-platform-verifier for HTTPS fetch/push, #46): the crate is a
+    # data bundle of Mozilla CA root certificates under
+    # CDLA-Permissive-2.0, a BSD-like permissive licence with no copyleft
+    # or source-disclosure obligation. Version-pinned so an upgrade is
+    # re-reviewed here.
+    { name = "webpki-root-certs", version = "=1.0.12", allow = ["CDLA-Permissive-2.0"] },
 ]
 # name = "example-crate"
 # version = "=0.1.0"
