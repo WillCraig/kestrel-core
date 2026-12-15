@@ -12,6 +12,8 @@ use kestrel_capi::{
 };
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_git::Repository;
+use kestrel_lsp::completion::{expand_snippet, CompletionSession, TriggerPolicy};
 use kestrel_lsp::{encode_message, FrameDecoder};
 use kestrel_project::{FileTree, ScanOptions};
 use kestrel_render::encode::{
@@ -33,10 +35,12 @@ use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use kestrel_vim::operator::{apply_operator_motion, Operator};
 use kestrel_vim::visual::{apply_visual_operator, VisualKind, VisualState};
+use lsp_types::CompletionItem;
 use std::ffi::CString;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 /// Synthetic file contents of at least `target` bytes (repeated code lines).
@@ -872,6 +876,26 @@ fn lsp_benches(c: &mut Criterion) {
             dec.feed(black_box(&framed8)).unwrap_or_default().len()
         })
     });
+
+    // Completion local re-filter (issue #38): 5,000 server items, query
+    // matches every one (worst case for scoring + sorting), top 100
+    // kept. The acceptance budget is < 2 ms per keystroke.
+    let items: Vec<CompletionItem> = (0..5_000)
+        .map(|i| CompletionItem {
+            label: format!("symbol_{i}"),
+            ..Default::default()
+        })
+        .collect();
+    let session = CompletionSession::from_items(TriggerPolicy::default(), items, false);
+    c.bench_function("lsp/completion_refilter_5k", |b| {
+        b.iter(|| session.refilter(black_box("symb"), black_box(100)).len())
+    });
+
+    // Snippet expansion on a realistic function-signature snippet.
+    let snippet = "fn ${1:name}(${2:args: ${3:&self}}) -> ${4:void} { $0 }";
+    c.bench_function("lsp/snippet_expand", |b| {
+        b.iter(|| expand_snippet(black_box(snippet)).text.len())
+    });
 }
 
 fn vim_benches(c: &mut Criterion) {
@@ -1120,6 +1144,43 @@ fn terminal_benches(c: &mut Criterion) {
     group.finish();
 }
 
+fn build_10k_repo() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kestrel-bench-status-10k-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("bench fixture requires the git CLI");
+        assert!(status.success(), "git {args:?} failed in bench setup");
+    };
+
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "kestrel-bench@example.com"]);
+    git(&["config", "user.name", "Kestrel Bench"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    for i in 0..10_000 {
+        let sub = dir.join(format!("dir_{}", i / 100));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(format!("file_{i}.txt")), format!("content {i}\n")).unwrap();
+    }
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "bench seed"]);
+    dir
+}
+
+fn git_benches(c: &mut Criterion) {
+    let dir = build_10k_repo();
+    let repo = Repository::open(&dir).expect("open 10k-file bench repo");
+    c.bench_function("git/status_10k_files", |b| {
+        b.iter(|| black_box(repo.status().unwrap().len()));
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -1142,6 +1203,7 @@ criterion_group!(
     commands_benches,
     capi_benches,
     tasks_benches,
-    terminal_benches
+    terminal_benches,
+    git_benches
 );
 criterion_main!(benches);

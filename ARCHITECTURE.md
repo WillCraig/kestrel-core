@@ -212,6 +212,31 @@ file leaves the old settings in place, reporting the effective keys that changed
 `Settings::json_schema()` emits the JSON Schema editors use to complete a
 settings file.
 
+### Completion contract (`kestrel-lsp::completion`)
+
+`CompletionSession` owns one popup's worth of state (issue #38):
+
+- **Trigger.** A `TriggerPolicy` transcribed from the server's
+  `CompletionOptions` (trigger characters, resolve provider) decides
+  when typing auto-triggers; manual invocation is always available.
+  The policy is built through the `CompletionOptionsProvider` trait —
+  implemented for the negotiated capabilities now, and for registry
+  entries (issue #41) when that lands.
+- **Local re-filter.** After the single `textDocument/completion`
+  request, every further keystroke re-ranks the held items locally
+  with the `kestrel-search` fuzzy scorer over each item's
+  `filterText` (or label): < 2 ms for 5,000 items
+  (`lsp/completion_refilter_5k` bench), with matched indices computed
+  only for displayed items. Servers that mark the list `isIncomplete`
+  are re-asked with trigger kind 3 instead. Responses are
+  generation-guarded so stale results drop.
+- **Resolve + snippets.** `completionItem/resolve` runs lazily on
+  selection, only when the server advertised a resolve provider.
+  Snippet insert text is parsed by a total, fuzzed parser
+  (`kestrel_lsp::completion::snippet`, tabstops/placeholders/choices/
+  variables, mirrored indices, `$0` final stop) and expanded to plain
+  text plus byte-range tabstops before insertion.
+
 ### Text layout contract (`kestrel-text::layout`)
 
 - `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
@@ -307,6 +332,32 @@ file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
   `SelectionSet`s for the same multi-cursor edit path. Regex replacement
   expansion (`$1`, `${name}`, `$$`) re-matches with one char of context
   per side so boundary-sensitive patterns expand correctly.
+
+### LSP navigation contract (`kestrel-lsp::navigation`)
+
+`NavigationService<T: LspRequester>` implements go-to definition /
+declaration / typeDefinition / implementation, references, hover,
+signature help, document/workspace symbols, and rename
+(`prepareRename` + `rename`) over any request transport — the
+production `LspClient`, or a fake in tests. It does not depend on the
+language-server registry (#41): callers supply the transport plus the
+`ServerCapabilities` negotiated at `initialize`, and features the
+server did not advertise fail locally as `NavigationError::Unsupported`
+(a `-32601` reply maps to the same outcome). Results are normalized
+for the UI: all go-to shapes become `Vec<NavigationTarget>`, hover
+becomes markdown (`HoverInfo`), and both document-symbol wire shapes
+become one tree (`DocumentSymbolNode`, with a depth-first `flatten()`
+for outline lists). Rename returns a `WorkspaceEditPlan`: the server's
+edit validated (well-formed, non-overlapping ranges; annotation ids
+resolvable — read from the wire JSON directly, because `lsp-types`'
+untagged `OneOf<TextEdit, AnnotatedTextEdit>` drops `annotationId`),
+with per-document edits sorted into reverse document order and the
+expected document version carried for the editor to check before
+applying. `default_client_capabilities()` advertises these features
+(markdown-first hover/signature help, `LocationLink`, hierarchical
+document symbols, `prepareRename`, versioned `documentChanges` with
+resource operations); `workspace/applyEdit` is deliberately not
+advertised.
 
 ## Threading model
 
@@ -433,6 +484,20 @@ configured command takes its configured args verbatim, extra configured args app
 defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
 60s window and then give up, and a run stable for 60s resets the budget.
+
+### Diagnostics store (`kestrel-lsp::diagnostics`)
+
+`DiagnosticsStore` collects `publishDiagnostics` pushes and `textDocument/diagnostic` pull reports
+per URI. Incoming UTF-16 ranges are converted to char offsets against the buffer they were reported
+for (clamping/snapping per buffer-index rules) and stored as anchors that stick to the flagged
+characters (start `Bias::Right`, end `Bias::Left`, so text typed at a boundary is not absorbed) —
+so diagnostics survive arbitrary later edits and resolve on query. A publish whose
+version is older than the stored version for that URI is discarded as stale; unversioned publishes
+always apply. Pull `full` reports replace and remember their `resultId`; `unchanged` reports keep
+the diagnostics. Queries cover the whole document, overlap with a char range (zero-width
+diagnostics count as points at range edges), the caret point, and strict next/previous by
+diagnostic start, plus per-file and project severity counts (an omitted severity counts as an
+error, an unrecognised one as information). At most 10,000 diagnostics are kept per document.
 
 ## Large files
 

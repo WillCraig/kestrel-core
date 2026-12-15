@@ -1030,6 +1030,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-editor"
+version = "0.1.0"
+dependencies = [
+ "kestrel-buffer",
+ "kestrel-render",
+ "kestrel-syntax",
+ "kestrel-text",
+ "kestrel-theme",
+ "regex",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "kestrel-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -1037,6 +1050,7 @@ dependencies = [
  "kestrel-buffer",
  "kestrel-capi",
  "kestrel-commands",
+ "kestrel-editor",
  "kestrel-git",
  "kestrel-lsp",
  "kestrel-remote",
@@ -1067,6 +1081,8 @@ dependencies = [
 name = "kestrel-lsp"
 version = "0.1.0"
 dependencies = [
+ "kestrel-settings",
+ "kestrel-syntax",
  "lsp-types",
  "serde",
  "serde_json",
