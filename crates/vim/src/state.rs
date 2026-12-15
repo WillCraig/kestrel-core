@@ -7847,7 +7847,11 @@ fn add_subtract_edit(
         let magnitude = i128::from_str_radix(&digits, radix).ok()?;
         let value = if negative { -magnitude } else { magnitude };
         let new = value.checked_add(delta)?;
-        let body = format_radix(new.unsigned_abs(), radix, width);
+        // Vim pads octal results to the original width; decimal
+        // results print plain — including invalid-octal tokens
+        // parsed as decimal (`008` + 1 = `9`, not `009`) and
+        // shrinking values (`100` - 1 = `99`; #697).
+        let body = format_radix(new.unsigned_abs(), radix, if octal { width } else { 0 });
         let mut replacement: Vec<char> = Vec::new();
         if new < 0 {
             replacement.push('-');
@@ -8284,6 +8288,42 @@ mod tests {
         assert_eq!(s.text(), "");
         s.feed("vp");
         assert_eq!(s.text(), "xy");
+    }
+
+    #[test]
+    fn replay_add_subtract_decimal_not_padded() {
+        // #697 (probed against Vim 9.1): only octal results keep
+        // the original zero-padded width; decimal results print
+        // plain, including invalid-octal tokens containing 8/9.
+        let mut s = st("v 008 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 9 x");
+
+        let mut s = st("v 019 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 20 x");
+
+        let mut s = st("v 008 x");
+        s.set_cursor(2);
+        s.feed("<C-x>");
+        assert_eq!(s.text(), "v 7 x");
+
+        let mut s = st("v 100 x");
+        s.set_cursor(2);
+        s.feed("<C-x>");
+        assert_eq!(s.text(), "v 99 x");
+
+        // Valid octal keeps its padding; hex is unchanged.
+        let mut s = st("v 007 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 010 x");
+        let mut s = st("v 0x1f x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 0x20 x");
     }
 
     #[test]
