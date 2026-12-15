@@ -533,6 +533,10 @@ pub struct ReparseJob {
     source: Arc<[u8]>,
     base_version: u64,
     target_version: u64,
+    /// Session incarnation this job belongs to (issue #640): bumped
+    /// every time the session is reopened on a new document, whose
+    /// version numbering restarts from 0.
+    epoch: u64,
     viewport: Option<Range<usize>>,
     timeout: Option<Duration>,
     exact_changed_ranges: bool,
@@ -553,6 +557,13 @@ impl ReparseJob {
     /// The source snapshot to parse.
     pub fn source(&self) -> &[u8] {
         &self.source
+    }
+
+    /// The session incarnation this job belongs to. Jobs from an
+    /// earlier incarnation (a previous document on the same session)
+    /// commit as stale (issue #640).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Caps the parse at roughly `timeout` from when
@@ -619,6 +630,7 @@ impl ReparseJob {
             source: Arc::clone(&self.source),
             base_version: self.base_version,
             target_version: self.target_version,
+            epoch: self.epoch,
             changed_ranges,
             fell_back_full_parse,
             viewport: self.viewport.clone(),
@@ -652,6 +664,7 @@ pub struct ReparseResult {
     source: Arc<[u8]>,
     base_version: u64,
     target_version: u64,
+    epoch: u64,
     changed_ranges: Vec<Range<usize>>,
     fell_back_full_parse: bool,
     viewport: Option<Range<usize>>,
@@ -677,6 +690,12 @@ impl ReparseResult {
     /// Buffer version of the source this result describes.
     pub fn target_version(&self) -> u64 {
         self.target_version
+    }
+
+    /// The session incarnation this result belongs to (see
+    /// [`ReparseJob::epoch`]).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Byte ranges (new-source coordinates) to invalidate in the
@@ -707,7 +726,8 @@ pub enum CommitOutcome {
     Applied,
     /// The result was not newer than the committed tree (a later
     /// version already committed, or the same version committed
-    /// twice) and was dropped without touching session state.
+    /// twice), or it belongs to an earlier session incarnation
+    /// (issue #640), and was dropped without touching session state.
     StaleDropped,
 }
 
@@ -733,6 +753,12 @@ pub struct IncrementalSession {
     head_source: Option<Arc<[u8]>>,
     head_version: Option<u64>,
     cache: HighlightCache,
+    /// Incarnation counter, bumped by every reopen
+    /// ([`initial_job`](Self::initial_job) /
+    /// [`parse_initial`](Self::parse_initial)): a reopened document's
+    /// versions restart at 0, so version numbers alone cannot reject
+    /// a previous document's held result (issue #640).
+    epoch: u64,
 }
 
 impl IncrementalSession {
@@ -752,6 +778,7 @@ impl IncrementalSession {
             head_source: None,
             head_version: None,
             cache: HighlightCache::new(),
+            epoch: 0,
         })
     }
 
@@ -778,6 +805,13 @@ impl IncrementalSession {
     /// Newest buffer version an edit has been issued for, if any.
     pub fn latest_version(&self) -> Option<u64> {
         self.head_version
+    }
+
+    /// The current session incarnation: bumped on every reopen
+    /// ([`initial_job`](Self::initial_job)). Results carrying any
+    /// other epoch commit as stale (issue #640).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// The highlight cache (spans + coverage for the committed tree).
@@ -823,15 +857,24 @@ impl IncrementalSession {
     /// and a reopened document's version numbering starts fresh.
     pub fn initial_job(&mut self, source: Arc<[u8]>, version: u64) -> ReparseJob {
         self.head_tree = None;
+        // The previous document's committed tree/source must go too
+        // (issue #638): leaving them in place made `committed_tree()`
+        // hand back the old document (with `committed_version() ==
+        // None`) and `highlight_viewport` fill the new document's
+        // cache from the old tree before the initial job commits.
+        self.committed_tree = None;
+        self.committed_source = None;
         self.committed_version = None;
         self.cache.clear();
         self.head_source = Some(Arc::clone(&source));
         self.head_version = Some(version);
+        self.epoch = self.epoch.wrapping_add(1);
         ReparseJob {
             old_tree: None,
             source,
             base_version: version,
             target_version: version,
+            epoch: self.epoch,
             viewport: None,
             timeout: None,
             exact_changed_ranges: false,
@@ -884,6 +927,7 @@ impl IncrementalSession {
             source: new_source,
             base_version,
             target_version: new_version,
+            epoch: self.epoch,
             viewport,
             timeout: None,
             exact_changed_ranges: false,
@@ -896,6 +940,12 @@ impl IncrementalSession {
     /// result's changed ranges are invalidated and viewport spans from
     /// the job replace whatever was cached there.
     pub fn commit(&mut self, result: ReparseResult) -> CommitOutcome {
+        if result.epoch != self.epoch {
+            // Produced for a previous document on this session
+            // (issue #640): its version numbers restart-collide with
+            // the current document's, so only the epoch separates them.
+            return CommitOutcome::StaleDropped;
+        }
         if let Some(committed) = self.committed_version {
             if result.target_version <= committed {
                 return CommitOutcome::StaleDropped;
@@ -936,6 +986,16 @@ impl IncrementalSession {
     /// from the committed tree and serving the rest from the cache.
     /// Returns clipped, sorted spans. Empty when nothing has been
     /// committed yet. Ranges clamp to the committed source.
+    ///
+    /// While an edit is uncommitted (`head_version !=
+    /// committed_version`) the cache lives in head coordinates —
+    /// `apply_edit` shifted it for serving the current buffer — so
+    /// this method bypasses it entirely and highlights the committed
+    /// range fresh from the committed tree, leaving the cache
+    /// untouched (issue #641). Inserting committed-coordinate spans
+    /// into the head cache (or serving head-shifted spans as
+    /// committed) would poison both coordinate systems; the same
+    /// applies right after a behind-head commit cleared the cache.
     pub fn highlight_viewport(&mut self, range: Range<usize>) -> Vec<HighlightSpan> {
         let (Some(tree), Some(source)) = (&self.committed_tree, &self.committed_source) else {
             return Vec::new();
@@ -944,6 +1004,9 @@ impl IncrementalSession {
         let end = range.end.min(source.len());
         if start >= end {
             return Vec::new();
+        }
+        if self.head_version != self.committed_version {
+            return self.highlighter.highlight(tree, source, start..end);
         }
         let gaps = self.cache.uncovered(start..end);
         for gap in gaps {
@@ -1218,6 +1281,78 @@ mod tests {
     }
 
     #[test]
+    fn held_result_from_previous_document_cannot_commit_over_new_one() {
+        // Regression (issue #640): versions restart at 0 for a reopened
+        // document, so a result produced for document A (target
+        // version 1) held across the reopen would otherwise commit
+        // over document B (version 0) and wedge it — B's own edits at
+        // version <= A's would all drop as stale.
+        let doc_a = "fn a() { let x = 1; }";
+        let (mut session, mut parser) = session_with(doc_a);
+        let edit = ByteEdit::new(17..18, b"2".to_vec());
+        let src_a: Arc<[u8]> = Arc::from(edit.apply_to(doc_a.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&src_a), 1, None);
+        let token = CancellationToken::new();
+        let held_a = job.run(&mut parser, session.highlighter(), &token).unwrap();
+
+        let doc_b = "fn bbbbb() { let yyyyy = \"hello\"; }";
+        session
+            .parse_initial(&mut parser, Arc::from(doc_b.as_bytes()), 0)
+            .unwrap();
+
+        assert_eq!(session.commit(held_a), CommitOutcome::StaleDropped);
+        assert_eq!(session.committed_version(), Some(0));
+        assert_eq!(session.committed_source().unwrap(), doc_b.as_bytes());
+        let fresh_b = parser.parse_str(doc_b, None).unwrap();
+        assert_eq!(
+            session.committed_tree().unwrap().to_sexp(),
+            fresh_b.to_sexp()
+        );
+
+        // And the same hold across an uncommitted initial_job(B):
+        // nothing from A may land while B has no committed tree.
+        let (mut session, mut parser) = session_with(doc_a);
+        let edit = ByteEdit::new(17..18, b"2".to_vec());
+        let src_a: Arc<[u8]> = Arc::from(edit.apply_to(doc_a.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&src_a), 1, None);
+        let held_a = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        let _initial_b = session.initial_job(Arc::from(doc_b.as_bytes()), 0);
+        assert_eq!(session.commit(held_a), CommitOutcome::StaleDropped);
+        assert_eq!(session.committed_version(), None);
+        assert!(session.committed_tree().is_none());
+    }
+
+    #[test]
+    fn initial_job_drops_previous_committed_tree_and_source() {
+        // Regression (issue #638): `initial_job` reset the version
+        // and head tree but left the previous document's committed
+        // tree/source installed, so between issuing the initial job
+        // and committing it, `highlight_viewport` filled the new
+        // document's cache from the old document's tree.
+        let doc_a = "fn a() { let x = 1; }";
+        let (mut session, _parser) = session_with(doc_a);
+        let filled = session.highlight_viewport(0..doc_a.len());
+        assert!(!filled.is_empty(), "fixture: doc A highlights");
+
+        let doc_b = "fn bbbbb() { let yyyyy = \"hello\"; let z = 2; }";
+        let _initial = session.initial_job(Arc::from(doc_b.as_bytes()), 0);
+        assert_eq!(session.committed_version(), None);
+        assert!(
+            session.committed_tree().is_none(),
+            "doc A's tree must not survive initial_job for doc B"
+        );
+        assert!(
+            session.committed_source().is_none(),
+            "doc A's source must not survive initial_job for doc B"
+        );
+        assert!(
+            session.highlight_viewport(0..doc_b.len()).is_empty(),
+            "nothing committed for doc B yet: no spans may be served from doc A"
+        );
+        assert!(session.cache().all().is_empty());
+    }
+
+    #[test]
     fn exact_changed_ranges_are_opt_in_and_cover_the_edit() {
         let source = "fn main() { let x = 1; }";
         let (mut session, mut parser) = session_with(source);
@@ -1280,6 +1415,111 @@ mod tests {
         let fresh = parser.parse(&new_source, None).unwrap();
         assert_eq!(result.tree().to_sexp(), fresh.to_sexp());
         assert_eq!(session.commit(result), CommitOutcome::Applied);
+    }
+
+    #[test]
+    fn highlight_viewport_while_edit_pending_serves_committed_without_poisoning_cache() {
+        // Regression (issue #641): after apply_edit the cache lives
+        // in head coordinates (invalidated/shifted for serving), but
+        // highlight_viewport speaks committed coordinates. While an
+        // edit is uncommitted it must serve committed spans WITHOUT
+        // inserting them into the head-coordinate cache (or serving
+        // head-shifted spans as committed ones).
+        let source = "fn main() { let x = 1; }";
+        let (mut session, mut parser) = session_with(source);
+        let committed_spans = session.highlight_viewport(0..source.len());
+        assert!(!committed_spans.is_empty());
+
+        // Edit issued, reparse not yet run/committed: insert at 0.
+        let edit = ByteEdit::new(0..0, b"zz".to_vec());
+        let new_source: Arc<[u8]> = Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let _job = session.apply_edit(edit, Arc::clone(&new_source), 1, None);
+        let cache_after_edit: Vec<HighlightSpan> = session.cache().all().to_vec();
+        let coverage_after_edit: Vec<Range<usize>> = session.cache().covered_ranges().to_vec();
+
+        // Documented contract: highlight_viewport highlights the
+        // committed source. The answer must equal a fresh highlight
+        // of the committed tree/source…
+        let served = session.highlight_viewport(0..source.len());
+        let expected = session
+            .highlighter()
+            .highlight_all(session.committed_tree().unwrap(), source.as_bytes());
+        assert_eq!(served, expected);
+        assert_eq!(served, committed_spans);
+        // …and the head-coordinate cache must be byte-identical:
+        // nothing committed-coordinate was inserted, nothing shifted.
+        assert_eq!(session.cache().all(), cache_after_edit.as_slice());
+        assert_eq!(
+            session.cache().covered_ranges(),
+            coverage_after_edit.as_slice()
+        );
+        invariants(session.cache());
+
+        // Once the pending edit commits, the cache path resumes and
+        // serves the new source's spans exactly.
+        let job = {
+            // Re-issue a job for the same head state is not possible
+            // (apply_edit already consumed it), so drive a fresh
+            // edit + job + commit instead.
+            let edit = ByteEdit::new(0..0, b"q".to_vec());
+            let src2: Arc<[u8]> = Arc::from(edit.apply_to(&new_source).as_slice());
+            session.apply_edit(edit, Arc::clone(&src2), 2, None)
+        };
+        let token = CancellationToken::new();
+        let result = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        assert_eq!(session.commit(result), CommitOutcome::Applied);
+        let committed_now = session.committed_source().unwrap().to_vec();
+        let served = session.highlight_viewport(0..committed_now.len());
+        let expected = session
+            .highlighter()
+            .highlight_all(session.committed_tree().unwrap(), &committed_now);
+        assert_eq!(served, expected);
+        invariants(session.cache());
+    }
+
+    #[test]
+    fn highlight_viewport_after_behind_head_commit_does_not_refill_cache() {
+        // Issue #641, second half: committing job A while edit B is
+        // already issued clears the cache (#499). The next
+        // highlight_viewport must serve A's committed spans fresh
+        // WITHOUT refilling the (head-coordinate) cache with them —
+        // head (B) != committed (A) still holds.
+        let source = "fn alpha() {} fn beta() {}";
+        let (mut session, mut parser) = session_with(source);
+        assert!(!session.highlight_viewport(0..source.len()).is_empty());
+
+        let src_a = format!("x{source}");
+        let job_a = session.apply_edit(
+            ByteEdit::new(0..0, b"x".to_vec()),
+            Arc::from(src_a.as_bytes()),
+            1,
+            Some(0..src_a.len()),
+        );
+        let token = CancellationToken::new();
+        let result_a = job_a
+            .run(&mut parser, session.highlighter(), &token)
+            .unwrap();
+        let src_b = format!("yy{src_a}");
+        let _job_b = session.apply_edit(
+            ByteEdit::new(0..0, b"yy".to_vec()),
+            Arc::from(src_b.as_bytes()),
+            2,
+            None,
+        );
+        assert_eq!(session.commit(result_a), CommitOutcome::Applied);
+        assert_eq!(session.committed_version(), Some(1));
+        assert!(session.cache().all().is_empty());
+
+        let served = session.highlight_viewport(0..src_a.len());
+        let expected = session
+            .highlighter()
+            .highlight_all(session.committed_tree().unwrap(), src_a.as_bytes());
+        assert_eq!(served, expected);
+        assert!(
+            session.cache().all().is_empty() && session.cache().covered_ranges().is_empty(),
+            "committed spans must not refill the head-coordinate cache"
+        );
+        invariants(session.cache());
     }
 
     #[test]

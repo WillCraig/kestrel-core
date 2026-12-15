@@ -32,14 +32,25 @@
 //!
 //! [`kestrel_vim_feed`] / [`kestrel_vim_feed_at`] /
 //! [`kestrel_vim_poll_at`] write a JSON array of effects:
-//! `{"kind":"write","path":string|null}`,
+//! `{"kind":"write","path":string|null,"range":[first,last]|null}`
+//! (`range` is the 0-based inclusive line range of a ranged write
+//! like `:1,2w`, #645; `null` = whole buffer),
 //! `{"kind":"quit"}`,
-//! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null}`,
+//! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null,"range":[first,last]|null}`,
 //! `{"kind":"edit","path":string|null,"force":bool}`,
+//! `{"kind":"open_file","path":string,"raw":string}` (`gf` on the
+//! file name under the cursor, #531: `path` is resolved against
+//! the current file's directory, else the workspace root set via
+//! [`kestrel_vim_set_workspace_root`]; `raw` is the name as
+//! written, for the shell's own workspace-root fallback),
 //! `{"kind":"message","text":string}`, and
 //! `{"kind":"command","id":string}` (a Kestrel command-registry id
 //! for the shell to run: tab/window switching, `<Action>`
-//! translations, `:bd`, history listings, …), and
+//! translations, history listings, …; `:bd` also encodes this way
+//! — plain `:bd` is exactly `{"kind":"command","id":"buffer.close"}`,
+//! while `:2bd`/`:bd name`/`:bd!` add `"buffer":n` / `"range":…` /
+//! `"name":…` / `"force":true` target fields, #532 — a shell must
+//! honour those fields instead of closing the current buffer), and
 //! `{"kind":"unconsumed_key","key":string}` (a key the engine did
 //! not consume — an unmapped Insert-mode Ctrl key, #352 — which
 //! the shell may handle itself; `key` is its notation, e.g.
@@ -115,6 +126,7 @@
 use std::ffi::{c_char, c_void, CString};
 
 use kestrel_vim::easymotion::{valid_target, EasymotionKind};
+use kestrel_vim::ex::{AddressRange, LineBase, LineExpr};
 use kestrel_vim::operator::Operator;
 use kestrel_vim::register::{Clipboard, RegisterContent, RegisterKind, RegisterName};
 use kestrel_vim::search::SearchDirection;
@@ -202,27 +214,115 @@ fn operator_name(operator: Operator) -> &'static str {
     }
 }
 
+/// One ex address (`LineExpr`) as JSON for `:bd` ranges (#532):
+/// `{"absolute":n,"offset":o}` / `{"dollar":true,"offset":o}` /
+/// `{"dot":true,"offset":o}` / `{"mark":"a","offset":o}` /
+/// `{"pattern":p,"backward":bool,"offset":o}`. For `:bd` the shell
+/// resolves these against its buffer list (buffer numbers, not
+/// lines), so the base kind must survive the crossing verbatim.
+fn line_expr_value(expr: &LineExpr) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    match &expr.base {
+        LineBase::Absolute(n) => {
+            obj.insert("absolute".to_string(), serde_json::json!(n));
+        }
+        LineBase::Dollar => {
+            obj.insert("dollar".to_string(), serde_json::json!(true));
+        }
+        LineBase::Dot => {
+            obj.insert("dot".to_string(), serde_json::json!(true));
+        }
+        LineBase::Mark(c) => {
+            obj.insert("mark".to_string(), serde_json::json!(c.to_string()));
+        }
+        LineBase::Pattern { pattern, backward } => {
+            obj.insert("pattern".to_string(), serde_json::json!(pattern));
+            obj.insert("backward".to_string(), serde_json::json!(backward));
+        }
+    }
+    obj.insert("offset".to_string(), serde_json::json!(expr.offset));
+    serde_json::Value::Object(obj)
+}
+
+/// `:bd[elete]` effect JSON (#532): the shell-facing shape stays
+/// `{"kind":"command","id":"buffer.close"}` (exactly what plain
+/// `:bd` emitted before #532, so existing shell handling keeps
+/// working) with additive target fields when typed: `"buffer":n`
+/// for a single absolute count (`:2bd`), `"range":{start,end}` for
+/// any other leading address (`:1,3bd`, `:%bd`), `"name":…` for the
+/// buffer-name argument, and `"force":true` for `:bd!`. A `name`
+/// present means *that* buffer, never the current one — shells
+/// must prefer the target fields over the bare `buffer.close` id.
+fn buffer_delete_value(
+    range: Option<&AddressRange>,
+    name: Option<&str>,
+    force: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("kind".to_string(), serde_json::json!("command"));
+    obj.insert("id".to_string(), serde_json::json!("buffer.close"));
+    if let Some(range) = range {
+        let single_absolute = if range.start == range.end {
+            match range.start.base {
+                LineBase::Absolute(n) if range.start.offset == 0 => Some(n),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match single_absolute {
+            Some(n) => {
+                obj.insert("buffer".to_string(), serde_json::json!(n));
+            }
+            None => {
+                obj.insert(
+                    "range".to_string(),
+                    serde_json::json!({
+                        "start": line_expr_value(&range.start),
+                        "end": line_expr_value(&range.end),
+                    }),
+                );
+            }
+        }
+    }
+    if let Some(name) = name {
+        obj.insert("name".to_string(), serde_json::json!(name));
+    }
+    if force {
+        obj.insert("force".to_string(), serde_json::json!(true));
+    }
+    serde_json::Value::Object(obj)
+}
+
 pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
     serde_json::json!(effects
         .iter()
         .map(|effect| match effect {
-            VimEffect::Write { path } => {
-                serde_json::json!({"kind": "write", "path": path})
+            VimEffect::Write { path, range } => {
+                serde_json::json!({"kind": "write", "path": path, "range": range})
             }
             VimEffect::Quit => serde_json::json!({"kind": "quit"}),
             VimEffect::WriteQuit {
                 only_if_modified,
                 force,
                 path,
+                range,
             } => serde_json::json!({
                 "kind": "write_quit",
                 "only_if_modified": only_if_modified,
                 "force": force,
                 "path": path,
+                "range": range,
             }),
             VimEffect::Edit { path, force } => serde_json::json!({
                 "kind": "edit", "path": path, "force": force,
             }),
+            VimEffect::OpenFile { path, raw } => serde_json::json!({
+                "kind": "open_file", "path": path, "raw": raw,
+            }),
+            VimEffect::BufferDelete { range, name, force } => {
+                buffer_delete_value(range.as_ref(), name.as_deref(), *force)
+            }
             VimEffect::Message(text) => {
                 serde_json::json!({"kind": "message", "text": text})
             }
@@ -906,6 +1006,38 @@ pub unsafe extern "C" fn kestrel_vim_set_filename(
     })
 }
 
+/// Sets the workspace root used to resolve `gf` file names when
+/// the current file has no directory component (#531). An empty
+/// string clears it.
+///
+/// # Safety
+/// `vim` must be a live handle (or null, reported); `root` must be
+/// a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_set_workspace_root(
+    vim: *mut KestrelVim,
+    root: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(vim) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `root` NUL-terminated or null.
+        let Ok(root) = (unsafe { required_string(root) }) else {
+            state.last_error = "workspace root is null or not UTF-8".to_string();
+            return if root.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        state.state.set_workspace_root(root);
+        state.last_error.clear();
+        KestrelStatus::Ok
+    })
+}
+
 /// Sets the `>`/`<` shift width in columns (engine clamps to ≥ 1).
 ///
 /// # Safety
@@ -1243,6 +1375,58 @@ mod tests {
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("bad JSON {text:?}: {e}"))
     }
 
+    #[test]
+    fn gf_emits_open_file_effect_through_c_abi() {
+        // #531: `gf` carries the file name under the cursor as an
+        // `open_file` effect, resolved against the current file's
+        // directory; the workspace-root setter is the fallback
+        // when the buffer has no filename.
+        let vim = unsafe { kestrel_vim_new(c"see Main.java here".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_vim_set_workspace_root(std::ptr::null_mut(), c"/aoc".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_vim_set_workspace_root(vim, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            assert_eq!(
+                kestrel_vim_set_filename(vim, c"/aoc/src/Day01.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            feed_json(vim, "w");
+            assert_eq!(
+                feed_json(vim, "gf"),
+                serde_json::json!([{
+                    "kind": "open_file",
+                    "path": "/aoc/src/Main.java",
+                    "raw": "Main.java",
+                }])
+            );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+
+        let vim = unsafe { kestrel_vim_new(c"inputs/day15.txt".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_vim_set_workspace_root(vim, c"/aoc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                feed_json(vim, "gf"),
+                serde_json::json!([{
+                    "kind": "open_file",
+                    "path": "/aoc/inputs/day15.txt",
+                    "raw": "inputs/day15.txt",
+                }])
+            );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
     fn feed_json(vim: *mut KestrelVim, notation: &str) -> serde_json::Value {
         let c = CString::new(notation).unwrap();
         let mut out = KestrelString::EMPTY;
@@ -1269,6 +1453,39 @@ mod tests {
             KestrelStatus::Ok
         );
         unsafe { take_string(&out) }
+    }
+
+    #[test]
+    fn ranged_write_effect_json_carries_range() {
+        // Issue #645: `:1,2w` must tell the shell WHICH lines to
+        // write; a bare :w carries range:null (whole buffer).
+        let vim = unsafe { kestrel_vim_new(c"a\nb\nc".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            let effects = feed_json(vim, ":2,3w<CR>");
+            assert_eq!(
+                effects,
+                serde_json::json!([{"kind": "write", "path": null, "range": [1, 2]}])
+            );
+            let effects = feed_json(vim, ":1,2wq<CR>");
+            assert_eq!(
+                effects,
+                serde_json::json!([{
+                    "kind": "write_quit",
+                    "only_if_modified": false,
+                    "force": false,
+                    "path": null,
+                    "range": [0, 1],
+                }])
+            );
+            // E481 over the wire: :2noh errors and clears nothing.
+            let effects = feed_json(vim, ":2noh<CR>");
+            assert_eq!(
+                effects,
+                serde_json::json!([{"kind": "message", "text": "E481: No range allowed"}])
+            );
+            let _ = kestrel_vim_close(vim);
+        }
     }
 
     #[test]
@@ -1319,7 +1536,7 @@ mod tests {
             let effects = feed_json(vim, ":w<CR>");
             assert_eq!(
                 effects,
-                serde_json::json!([{"kind": "write", "path": null}])
+                serde_json::json!([{"kind": "write", "path": null, "range": null}])
             );
             assert_eq!(kestrel_vim_mark_saved(vim), KestrelStatus::Ok);
             assert_eq!(status_json(vim)["modified"], false);
@@ -1343,6 +1560,60 @@ mod tests {
             );
             assert_eq!(json_of(&out), serde_json::Value::Null);
 
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn bd_effects_carry_count_name_and_force() {
+        // #532: plain :bd keeps the pre-existing shell shape
+        // byte-for-byte; targeted forms add fields instead of
+        // silently closing the current buffer or erroring E492.
+        let vim = unsafe { kestrel_vim_new(c"hello".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                feed_json(vim, ":bd<CR>"),
+                serde_json::json!([{"kind": "command", "id": "buffer.close"}])
+            );
+            assert_eq!(
+                feed_json(vim, ":2bd<CR>"),
+                serde_json::json!([{
+                    "kind": "command", "id": "buffer.close", "buffer": 2,
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":bdelete!<CR>"),
+                serde_json::json!([{
+                    "kind": "command", "id": "buffer.close", "force": true,
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":bd foo.txt<CR>"),
+                serde_json::json!([{
+                    "kind": "command", "id": "buffer.close", "name": "foo.txt",
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":2bdelete! foo.txt<CR>"),
+                serde_json::json!([{
+                    "kind": "command", "id": "buffer.close", "buffer": 2,
+                    "name": "foo.txt", "force": true,
+                }])
+            );
+            // A buffer-number range keeps both ends (shell resolves
+            // non-absolute bases against its buffer list).
+            assert_eq!(
+                feed_json(vim, ":1,3bd<CR>"),
+                serde_json::json!([{
+                    "kind": "command",
+                    "id": "buffer.close",
+                    "range": {
+                        "start": {"absolute": 1, "offset": 0},
+                        "end": {"absolute": 3, "offset": 0},
+                    },
+                }])
+            );
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }

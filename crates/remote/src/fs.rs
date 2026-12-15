@@ -233,6 +233,44 @@ fn mode_of(metadata: &std::fs::Metadata) -> u32 {
     metadata.permissions().mode() & 0o7777
 }
 
+/// Best-effort fsync of a directory (issue #648, mirroring
+/// `LocalFs`): makes a namespace change (created/removed/renamed
+/// entry) durable against power loss. Errors are ignored, exactly
+/// like `write_atomic`'s post-rename sync — the operation itself
+/// has already succeeded and durability must not flip it to a
+/// reported failure.
+#[cfg(unix)]
+fn sync_dir(path: &Path) {
+    if let Ok(dir) = std::fs::File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) {}
+
+/// Directories a `create_dir_all` of `path` would create, deepest
+/// first, plus the pre-existing ancestor that will name them
+/// (issue #648). Empty-ish (just `path` itself) when `path`
+/// already exists as a directory.
+fn created_dirs_to_sync(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        if cursor.is_dir() {
+            dirs.push(cursor);
+            return dirs;
+        }
+        match cursor.parent() {
+            Some(parent) => {
+                dirs.push(cursor.clone());
+                cursor = parent.to_path_buf();
+            }
+            None => return dirs,
+        }
+    }
+}
+
 /// Whether `path`'s final component is one of the daemon's own
 /// atomic-save temp files (see [`ATOMIC_TEMP_PREFIX`]).
 fn is_temp_name(path: &Path) -> bool {
@@ -504,6 +542,17 @@ impl DaemonFs {
                 format!("path is a directory: {raw_path}"),
             );
         }
+        if !metadata.is_file() {
+            // Refuse before `File::open` (issue #653): opening a
+            // FIFO blocks until a writer appears, wedging this
+            // handler thread; `LocalFs::read` refuses the same way
+            // (issue #651).
+            return error_response(
+                id,
+                ErrorCode::InvalidInput,
+                format!("path is not a regular file: {raw_path}"),
+            );
+        }
         // Serve only the requested slice (seek + read_exact) rather
         // than loading the whole file to slice it — and check the
         // slice bound BEFORE allocating. Edges are then moved to
@@ -601,6 +650,17 @@ impl DaemonFs {
                     id,
                     ErrorCode::InvalidInput,
                     format!("path is a directory: {raw_path}"),
+                );
+            }
+            if !metadata.is_file() {
+                // Refuse FIFO/socket/device targets for both write
+                // flavours (issue #653): the atomic path would
+                // rename-replace the node, the plain `fs::write`
+                // path would block opening it.
+                return error_response(
+                    id,
+                    ErrorCode::InvalidInput,
+                    format!("path is not a regular file: {raw_path}"),
                 );
             }
         }
@@ -851,7 +911,14 @@ impl DaemonFs {
         // existing destination, keeping its permissions; a read-only
         // destination fails with PermissionDenied for non-root users.
         match std::fs::copy(&from, &to) {
-            Ok(_) => Response::Ack { id },
+            Ok(_) => {
+                // Issue #648: sync the destination parent so a
+                // newly created entry is crash-durable.
+                if let Some(parent) = to.parent() {
+                    sync_dir(parent);
+                }
+                Response::Ack { id }
+            }
             Err(error) => io_error_response_v2(id, &error),
         }
     }
@@ -944,7 +1011,19 @@ impl DaemonFs {
             Err(error) => return io_error_response_v2(id, &error),
         }
         match std::fs::rename(&from, &to) {
-            Ok(()) => Response::Ack { id },
+            Ok(()) => {
+                // Issue #648: sync both parents so the move itself
+                // (both entries) is crash-durable.
+                if let Some(parent) = from.parent() {
+                    sync_dir(parent);
+                }
+                if let Some(parent) = to.parent() {
+                    if Some(parent) != from.parent() {
+                        sync_dir(parent);
+                    }
+                }
+                Response::Ack { id }
+            }
             Err(error) => io_error_response_v2(id, &error),
         }
     }
@@ -967,8 +1046,17 @@ impl DaemonFs {
                     format!("path is not a directory: {raw_path}"),
                 );
             }
+            let to_sync = created_dirs_to_sync(&resolved);
             return match std::fs::create_dir_all(&resolved) {
-                Ok(()) => Response::Ack { id },
+                Ok(()) => {
+                    // Issue #648: sync created dirs + their ancestor.
+                    if to_sync.len() > 1 || to_sync.first().is_some_and(|d| d != &resolved) {
+                        for dir in &to_sync {
+                            sync_dir(dir);
+                        }
+                    }
+                    Response::Ack { id }
+                }
                 Err(error) => io_error_response_v2(id, &error),
             };
         }
@@ -983,7 +1071,12 @@ impl DaemonFs {
             return error;
         }
         match std::fs::create_dir(&resolved) {
-            Ok(()) => Response::Ack { id },
+            Ok(()) => {
+                if let Some(parent) = resolved.parent() {
+                    sync_dir(parent);
+                }
+                Response::Ack { id }
+            }
             Err(error) => io_error_response_v2(id, &error),
         }
     }
@@ -1022,7 +1115,14 @@ impl DaemonFs {
             std::fs::remove_file(&resolved)
         };
         match result {
-            Ok(()) => Response::Ack { id },
+            Ok(()) => {
+                // Issue #648: sync the parent so the removal is
+                // crash-durable and cannot resurrect.
+                if let Some(parent) = resolved.parent() {
+                    sync_dir(parent);
+                }
+                Response::Ack { id }
+            }
             Err(error) => io_error_response_v2(id, &error),
         }
     }
@@ -1197,6 +1297,13 @@ struct WalkedPath {
     lexical: PathBuf,
     real: PathBuf,
     diverged: bool,
+    /// A further component was consumed through a *dangling*
+    /// symlink (canonicalise failed because its target is
+    /// missing): the OS would ENOENT, so resolution must refuse
+    /// rather than keep the lexical path (issue #670, the daemon
+    /// analogue of `LocalFs` #587/#608). A path that merely ends
+    /// at the link leaves this false.
+    through_dangling_symlink: bool,
 }
 
 impl WalkedPath {
@@ -1219,16 +1326,27 @@ impl WalkedPath {
 /// arms divergence for a following `..`); a symlinked file prefix
 /// does not — the OS would refuse to traverse through it at all,
 /// and the lexical candidate keeps the pre-existing behaviour for
-/// that corner.
+/// that corner. A *dangling* symlink prefix (canonicalise fails
+/// precisely because its target is missing) arms
+/// `through_dangling_symlink` for any further component instead:
+/// keeping the lexical path would let a following `..` pop the
+/// link name and serve/write the lexical sibling (issue #670,
+/// mirroring `LocalFs` #608).
 fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
     use std::path::Component;
     let mut walked = WalkedPath {
         lexical: start.to_path_buf(),
         real: start.canonicalize().unwrap_or_else(|_| start.to_path_buf()),
         diverged: false,
+        through_dangling_symlink: false,
     };
     let mut last_was_dir_symlink = false;
+    let mut through_dangling_symlink = false;
     for component in raw.components() {
+        if through_dangling_symlink {
+            walked.through_dangling_symlink = true;
+            break;
+        }
         match component {
             Component::RootDir | Component::Prefix(_) | Component::CurDir => {
                 last_was_dir_symlink = false;
@@ -1247,11 +1365,14 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
                 last_was_dir_symlink = false;
                 if let Ok(md) = std::fs::symlink_metadata(&walked.real) {
                     if md.file_type().is_symlink() {
-                        if let Ok(canonical) = walked.real.canonicalize() {
-                            if canonical.is_dir() {
-                                walked.real = canonical;
-                                last_was_dir_symlink = true;
+                        match walked.real.canonicalize() {
+                            Ok(canonical) => {
+                                if canonical.is_dir() {
+                                    walked.real = canonical;
+                                    last_was_dir_symlink = true;
+                                }
                             }
+                            Err(_) => through_dangling_symlink = true,
                         }
                     }
                 }
@@ -1273,7 +1394,10 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
 /// exception is a `..` that pops a symlink component (issue
 /// #569): there the real walked path is returned, because the
 /// lexical spelling would open a different file than the OS
-/// resolves the client's path to.
+/// resolves the client's path to. A component past a *dangling*
+/// symlink refuses with [`ErrorCode::NotFound`] instead (issue
+/// #670, mirroring `LocalFs` #608); a path ending at the link
+/// still resolves.
 fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> {
     if raw_path.is_empty() {
         return Err((ErrorCode::InvalidInput, "path is empty".to_string()));
@@ -1281,13 +1405,27 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
     let raw = Path::new(raw_path);
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut lexically_inside = false;
+    let dangling_error = || {
+        (
+            ErrorCode::NotFound,
+            format!("path traverses a dangling symlink: {raw_path}"),
+        )
+    };
     if raw.is_absolute() {
         let walked = walk_components(Path::new("/"), raw);
+        if walked.through_dangling_symlink {
+            return Err(dangling_error());
+        }
         lexically_inside = roots.iter().any(|root| walked.lexical.starts_with(root));
         candidates.push(walked.return_path());
     } else {
+        let mut traversed_dangling = false;
         for root in roots {
             let walked = walk_components(root, raw);
+            if walked.through_dangling_symlink {
+                traversed_dangling = true;
+                continue;
+            }
             if walked.lexical.starts_with(root) {
                 lexically_inside = true;
             }
@@ -1297,6 +1435,9 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
             }
         }
         if candidates.is_empty() {
+            if traversed_dangling {
+                return Err(dangling_error());
+            }
             return Err((
                 ErrorCode::Forbidden,
                 format!("path is outside the configured roots: {raw_path}"),
@@ -1401,10 +1542,29 @@ fn refuse_if_readonly(resolved: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// How many candidate temp names one daemon atomic write tries
+/// before giving up (issue #653, mirroring `LocalFs` issue #586):
+/// a stale temp from a previous daemon process with the same pid —
+/// left behind when the daemon was killed mid-save — collides with
+/// the replayed counter sequence; the write skips to the next free
+/// name instead of failing, and never deletes the stale file.
+const MAX_TEMP_ATTEMPTS: usize = 4096;
+
 /// Writes `data` to `resolved` through a sibling temp file + rename,
 /// preserving an existing file's permissions exactly like `LocalFs`.
 fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     refuse_if_readonly(resolved)?;
+    // Refuse non-regular targets untouched (issue #653, mirroring
+    // `LocalFs` issue #590): temp+rename would silently replace a
+    // FIFO/socket/device node with a regular file.
+    if let Ok(md) = std::fs::metadata(resolved) {
+        if !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+    }
     let parent = resolved
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -1413,12 +1573,29 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     let file_name = resolved
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-    let temp = parent.join(atomic_temp_name(&file_name));
-    let write_result: io::Result<()> = (|| {
-        let mut file = std::fs::OpenOptions::new()
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let candidate = parent.join(atomic_temp_name(&file_name));
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp)?;
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((temp, mut file)) = created else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free atomic temp name",
+        ));
+    };
+    let write_result: io::Result<()> = (|| {
         // Apply preserved permissions before writing content
         // (issue #506), like `LocalFs`: chmodding after write+fsync
         // briefly left the new contents at the default umask mode.
@@ -1434,10 +1611,7 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     })();
     match write_result {
         Ok(()) => {
-            #[cfg(unix)]
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+            sync_dir(parent);
             Ok(())
         }
         Err(error) => {
@@ -2553,6 +2727,94 @@ mod tests {
         assert_eq!(names, ["ro.txt"], "no temp litter from the refused save");
     }
 
+    #[test]
+    fn write_atomic_skips_stale_temp_names_from_crashed_daemon() {
+        // Regression (issue #653, mirroring #586): a temp left by a
+        // daemon that died mid-write collides with the replayed
+        // counter sequence after a pid-reusing restart. The write
+        // must skip to a free name instead of failing AlreadyExists,
+        // and must not delete the stale file it collided with.
+        let root = TempRoot::new();
+        let file = root.write("f.txt", b"old");
+        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        let mut planted = Vec::new();
+        for c in next..next + 8 {
+            let name = format!(
+                "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
+                std::process::id(),
+                c,
+                "f.txt"
+            );
+            std::fs::write(root.0.join(&name), b"stale").unwrap();
+            planted.push(name);
+        }
+        write_atomic(&file, b"new content").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new content");
+        for name in &planted {
+            assert_eq!(
+                std::fs::read(root.0.join(name)).unwrap(),
+                b"stale",
+                "stale temp {name} must be left untouched"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_read_and_write_refuse_fifo_paths() {
+        // Regression (issue #653, mirroring #590/#651): an FsRead on
+        // a FIFO blocked the handler in `open(2)`, an atomic FsWrite
+        // rename-replaced the node, and a plain FsWrite blocked
+        // opening it. All three must refuse promptly with
+        // InvalidInput and leave the FIFO intact.
+        use std::os::unix::fs::FileTypeExt;
+        let root = TempRoot::new();
+        let fifo = root.0.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let err = write_atomic(&fifo, b"data").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let fs = daemon(&root);
+        let (tx, rx) = collector();
+        let base = root.path_string();
+        let pipe = format!("{base}/pipe");
+        for request in [
+            Request::FsRead {
+                id: 1,
+                path: pipe.clone(),
+                offset: None,
+                max_bytes: None,
+            },
+            Request::FsWrite {
+                id: 2,
+                path: pipe.clone(),
+                data: "data".to_string(),
+                atomic: true,
+            },
+            Request::FsWrite {
+                id: 3,
+                path: pipe,
+                data: "data".to_string(),
+                atomic: false,
+            },
+        ] {
+            assert!(fs.handle(&request, &tx));
+            let (code, message) = error_parts(&next_response(&rx));
+            assert_eq!(code, ErrorCode::InvalidInput, "{message}");
+        }
+        let md = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(md.file_type().is_fifo(), "the FIFO must survive");
+        let names: Vec<String> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["pipe"], "no temp litter from refused writes");
+    }
+
     fn daemon(root: &TempRoot) -> Arc<DaemonFs> {
         Arc::new(DaemonFs::new([root.0.clone()]).unwrap())
     }
@@ -2732,6 +2994,74 @@ mod tests {
         assert_eq!(
             std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
             b"SUB-SECRET"
+        );
+    }
+
+    /// Regression (issue #670; `LocalFs` parity with #587/#608):
+    /// `..` (or any further component) after a *dangling* symlink
+    /// must refuse NotFound
+    /// like the OS and like `LocalFs` (#608), instead of the
+    /// daemon walk keeping the lexical path when canonicalise
+    /// fails and popping the link name to serve/write the
+    /// lexical sibling. A path that merely *ends* at the dangling
+    /// link keeps resolving (the #507 save refusal / #567
+    /// remove-on-the-link behaviours apply downstream).
+    #[cfg(unix)]
+    #[test]
+    fn resolve_through_dangling_symlink_is_not_found() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        root.write("secret.txt", b"ROOT-SECRET");
+        symlink("missing-target", root.0.join("link")).unwrap();
+
+        let fs = daemon(&root);
+        let base = root.path_string();
+
+        // Daemon resolve: `link/../secret.txt` traverses the
+        // dangling link, so it refuses rather than resolving to
+        // the lexical sibling `root/secret.txt`.
+        for raw in [
+            format!("{base}/link/../secret.txt"),
+            format!("{base}/link/written.txt"),
+        ] {
+            let (code, message) = fs.resolve(&raw).unwrap_err();
+            assert_eq!(code, ErrorCode::NotFound, "{raw:?} ({message})");
+            assert!(message.contains("dangling"), "{raw:?}: {message}");
+        }
+        // Ending at the dangling link still resolves.
+        assert_eq!(
+            fs.resolve(&format!("{base}/link")).unwrap(),
+            root.0.join("link")
+        );
+
+        // Client parity: reads and writes through the dangling
+        // link refuse NotFound and create nothing at the lexical
+        // sibling (or at the link's missing target).
+        let remote_fs = remote(&root);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("link/../secret.txt")))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            block_on(remote_fs.write_atomic(Path::new("link/../evil.txt"), b"pwned"))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.0.join("evil.txt").exists());
+        assert_eq!(
+            block_on(remote_fs.write_atomic(Path::new("link/written.txt"), b"pwned"))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.0.join("written.txt").exists());
+        assert!(!root.0.join("missing-target").exists());
+        assert_eq!(
+            std::fs::read(root.0.join("secret.txt")).unwrap(),
+            b"ROOT-SECRET"
         );
     }
 
@@ -4198,7 +4528,12 @@ mod tests {
                     }
                     Err((code, _)) => {
                         prop_assert!(
-                            matches!(code, ErrorCode::Forbidden | ErrorCode::InvalidInput),
+                            matches!(
+                                code,
+                                ErrorCode::Forbidden
+                                    | ErrorCode::InvalidInput
+                                    | ErrorCode::NotFound
+                            ),
                             "{raw:?} failed with unexpected code {code:?}"
                         );
                     }

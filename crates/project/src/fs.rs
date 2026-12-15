@@ -549,8 +549,11 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 pub trait Fs: Send + Sync {
     /// Reads the whole file at `path` into memory.
     ///
-    /// Fails with [`FsErrorKind::IsDirectory`] for directories and
-    /// [`FsErrorKind::NotFound`] when the file is missing.
+    /// Fails with [`FsErrorKind::IsDirectory`] for directories,
+    /// [`FsErrorKind::NotFound`] when the file is missing, and
+    /// [`FsErrorKind::InvalidPath`] for non-regular files (FIFO,
+    /// socket, device), whose `open` could block indefinitely
+    /// (issue #651).
     fn read<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<u8>, FsError>>;
 
     /// Reads the whole file and decodes it as UTF-8.
@@ -693,6 +696,46 @@ fn mode_of(metadata: &std::fs::Metadata) -> u32 {
             (true, false) => 0o555,
             (false, true) => 0o644,
             (false, false) => 0o444,
+        }
+    }
+}
+
+/// Best-effort fsync of a directory (issue #648): makes a namespace
+/// change (a created/removed/renamed entry) durable against power
+/// loss, matching `write_atomic`'s post-rename directory sync.
+/// Errors are ignored, exactly like `write_atomic`: some
+/// filesystems refuse directory fsync, and the namespace operation
+/// itself has already succeeded — durability must never turn a
+/// successful operation into a reported failure.
+#[cfg(unix)]
+fn sync_dir(path: &Path) {
+    if let Ok(dir) = std::fs::File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) {}
+
+/// Fsyncs the directory at `path` and every not-yet-existing
+/// ancestor of `path` that `create_dir_all` is about to create, in
+/// deepest-first order plus the pre-existing ancestor (issue #648).
+/// Returns the directories to sync after creation (empty when
+/// `path` already exists as a directory).
+fn created_dirs_to_sync(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        if cursor.is_dir() {
+            dirs.push(cursor);
+            return dirs;
+        }
+        match cursor.parent() {
+            Some(parent) => {
+                dirs.push(cursor.clone());
+                cursor = parent.to_path_buf();
+            }
+            None => return dirs,
         }
     }
 }
@@ -1301,11 +1344,28 @@ impl LocalFs {
         // `/private/var/...` on macOS/iPadOS, any symlinked
         // prefix) back under the canonical root, so containment
         // is a plain prefix check once the walk finishes.
-        // Nonexistent tail components stay lexical: the OS would
-        // ENOENT on a `..` through them, and the lexical sibling
-        // is the lenient, write-friendly reading.
+        // Nonexistent *plain* tail components stay lexical: the
+        // OS would ENOENT on a `..` through them, and the lexical
+        // sibling is the lenient, write-friendly reading. A
+        // *dangling symlink* component is different (issue #587):
+        // canonicalise fails precisely because its target is
+        // missing, so the walk would stay lexical and a following
+        // `..` would pop the link name itself — writing the
+        // lexical sibling instead of failing like the OS. Any
+        // further component through a dangling link therefore
+        // fails resolution with `NotFound`; a path that merely
+        // *ends* at the link is unaffected (the #507 save refusal
+        // and #567 remove/rename-on-the-link behaviours apply).
         let mut cur = PathBuf::new();
+        let mut through_dangling_symlink = false;
         for component in joined.components() {
+            if through_dangling_symlink {
+                return Err(FsError::new(
+                    FsErrorKind::NotFound,
+                    path,
+                    "path traverses a dangling symlink",
+                ));
+            }
             match component {
                 Component::RootDir => cur.push("/"),
                 Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
@@ -1317,6 +1377,11 @@ impl LocalFs {
                     cur.push(name);
                     if let Ok(canonical) = cur.canonicalize() {
                         cur = canonical;
+                    } else if std::fs::symlink_metadata(&cur)
+                        .map(|md| md.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        through_dangling_symlink = true;
                     }
                 }
             }
@@ -1353,6 +1418,24 @@ impl LocalFs {
 
     fn read_inner(&self, path: &Path) -> Result<Vec<u8>, FsError> {
         let resolved = self.resolve(path)?;
+        // Refuse non-regular files before opening (issue #651,
+        // mirroring the write side's #590 refusal): `open(2)` on a
+        // FIFO blocks until a writer appears, so `read` there would
+        // hang the calling thread forever instead of failing.
+        // `metadata` follows symlinks, matching `resolve`, so a link
+        // to a FIFO is refused the same way. The check-then-open
+        // race (node swapped between stat and read) remains, as it
+        // does on the write side; directories keep falling through
+        // to `fs::read`'s own `IsDirectory` error.
+        if let Ok(md) = std::fs::metadata(&resolved) {
+            if !md.is_file() && !md.is_dir() {
+                return Err(FsError::new(
+                    FsErrorKind::InvalidPath,
+                    path,
+                    "path is not a regular file",
+                ));
+            }
+        }
         std::fs::read(&resolved).map_err(|e| FsError::with_path(e, path))
     }
 
@@ -1403,6 +1486,18 @@ impl LocalFs {
                     "path is a directory",
                 ));
             }
+            Ok(md) if !md.is_file() => {
+                // A FIFO/socket/device at the target refuses the
+                // save untouched (issue #590): temp+rename would
+                // silently replace the node itself with a regular
+                // file, destroying the pipe and whatever peer is
+                // attached to it.
+                return Err(FsError::new(
+                    FsErrorKind::InvalidPath,
+                    path,
+                    "path is not a regular file",
+                ));
+            }
             Ok(md) => {
                 let mode = mode_of(&md);
                 // A read-only file refuses the save untouched
@@ -1425,12 +1520,38 @@ impl LocalFs {
         let file_name = resolved
             .file_name()
             .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-        let temp = parent.join(atomic_temp_name(&file_name));
-        let write_result: Result<(), std::io::Error> = (|| {
-            let mut file = std::fs::OpenOptions::new()
+        // Create the temp file, skipping names a crashed earlier
+        // process with this pid left behind (issue #586): the
+        // counter restarts at 0 per process, so pid reuse after a
+        // reboot replays the same names. A collision is never
+        // fatal and never deletes the other file — the next
+        // counter value names a fresh temp.
+        let mut created: Option<(PathBuf, std::fs::File)> = None;
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let candidate = parent.join(atomic_temp_name(&file_name));
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&temp)?;
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(FsError::with_path(e, path)),
+            }
+        }
+        let Some((temp, mut file)) = created else {
+            return Err(FsError::with_path(
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "no free atomic-save temp name",
+                ),
+                path,
+            ));
+        };
+        let write_result: Result<(), std::io::Error> = (|| {
             // Apply the preserved permissions *before* writing any
             // content (issue #506): chmodding after write+fsync left
             // the new contents of a possibly 0o600 file sitting
@@ -1447,10 +1568,7 @@ impl LocalFs {
         })();
         match write_result {
             Ok(()) => {
-                #[cfg(unix)]
-                if let Ok(dir) = std::fs::File::open(&parent) {
-                    let _ = dir.sync_all();
-                }
+                sync_dir(&parent);
                 Ok(())
             }
             Err(e) => {
@@ -1484,7 +1602,19 @@ impl LocalFs {
 
     fn create_dir_all_inner(&self, path: &Path) -> Result<(), FsError> {
         let resolved = self.resolve(path)?;
-        std::fs::create_dir_all(&resolved).map_err(|e| FsError::with_path(e, path))
+        // Issue #648: a bare create_dir_all leaves the new entries
+        // unsynced, so a power loss can lose the directory (and a
+        // recovery dir created this way) despite synced contents.
+        // Sync every directory created here plus the pre-existing
+        // ancestor that now names them.
+        let to_sync = created_dirs_to_sync(&resolved);
+        std::fs::create_dir_all(&resolved).map_err(|e| FsError::with_path(e, path))?;
+        if to_sync.len() > 1 || to_sync.first().is_some_and(|d| d != &resolved) {
+            for dir in &to_sync {
+                sync_dir(dir);
+            }
+        }
+        Ok(())
     }
 
     fn rename_inner(&self, from: &Path, to: &Path) -> Result<(), FsError> {
@@ -1507,7 +1637,19 @@ impl LocalFs {
                 .map(|_| ())
                 .map_err(|e| FsError::with_path(e, from));
         }
-        std::fs::rename(&from_resolved, &to_resolved).map_err(|e| FsError::with_path(e, from))
+        std::fs::rename(&from_resolved, &to_resolved).map_err(|e| FsError::with_path(e, from))?;
+        // Issue #648: sync both parents so the move (not merely the
+        // bytes) survives a crash; a discarded recovery entry must
+        // not resurrect. Same-parent renames sync once.
+        if let Some(parent) = from_resolved.parent() {
+            sync_dir(parent);
+        }
+        if let Some(parent) = to_resolved.parent() {
+            if Some(parent) != from_resolved.parent() {
+                sync_dir(parent);
+            }
+        }
+        Ok(())
     }
 
     fn remove_inner(&self, path: &Path) -> Result<(), FsError> {
@@ -1527,7 +1669,13 @@ impl LocalFs {
         } else {
             std::fs::remove_file(&resolved)
         }
-        .map_err(|e| FsError::with_path(e, path))
+        .map_err(|e| FsError::with_path(e, path))?;
+        // Issue #648: sync the parent so the removal itself is
+        // durable (a pruned/discarded entry must not resurrect).
+        if let Some(parent) = resolved.parent() {
+            sync_dir(parent);
+        }
+        Ok(())
     }
 
     fn watch_inner(&self, path: &Path) -> Result<WatchStream, FsError> {
@@ -1619,8 +1767,18 @@ fn own_temp_prefix() -> String {
 /// (`ENAMETOOLONG` on every save). The name component is purely
 /// diagnostic — uniqueness comes from pid+counter — so truncation
 /// loses nothing.
+/// Counter making atomic-save temp names unique within the process
+/// (the pid component covers cross-process collisions).
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// How many candidate temp names one save tries before giving up
+/// (issue #586): a stale temp from a previous process with the same
+/// pid — left behind when the app was killed mid-save — collides
+/// with the replayed counter sequence, and the save skips to the
+/// next free name instead of failing.
+const MAX_TEMP_ATTEMPTS: usize = 4096;
+
 fn atomic_temp_name(file_name: &std::ffi::OsStr) -> String {
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut name = format!(
         "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
         std::process::id(),
@@ -2222,6 +2380,102 @@ mod tests {
         );
     }
 
+    /// Regression (issue #587): `..` (or any further component)
+    /// after a *dangling* symlink must fail like the OS (ENOENT)
+    /// instead of lexically popping the link name and reading or
+    /// writing the sibling file. Paths that merely *end* at a
+    /// dangling symlink keep their existing behaviour (#507 save
+    /// refusal, #567 remove acting on the link itself).
+    #[cfg(unix)]
+    #[test]
+    fn localfs_dotdot_after_dangling_symlink_is_not_found() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("secret.txt"), b"ROOT-SECRET").unwrap();
+        symlink("missing-target", root.join("link")).unwrap();
+
+        // Reads through `link/..` refuse; the lexical sibling is
+        // never served.
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(Path::new("link/../secret.txt"))),
+                "read dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.metadata(Path::new("link/../secret.txt"))),
+                "metadata dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        // Writes through `link/..` refuse and create nothing at
+        // the lexical sibling.
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link/../evil.txt"), b"pwned")),
+                "write dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.join("evil.txt").exists());
+        assert_eq!(
+            err_kind(
+                block_on(fs.create_dir_all(Path::new("link/../newdir"))),
+                "create_dir_all dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.join("newdir").exists());
+        // Any further component resolved through the dangling
+        // link refuses the same way.
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link/written.txt"), b"pwned")),
+                "write through dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.join("written.txt").exists());
+        assert!(!root.join("missing-target").exists());
+        // Remove through `link/..` refuses too (its parent resolves
+        // through the dangling link).
+        assert_eq!(
+            err_kind(
+                block_on(fs.remove(Path::new("link/../secret.txt"))),
+                "remove dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            std::fs::read(root.join("secret.txt")).unwrap(),
+            b"ROOT-SECRET"
+        );
+
+        // Ending at the dangling symlink keeps today's behaviour:
+        // the save refuses (#507) and the link survives, and
+        // removing the path removes the link itself (#567).
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link"), b"data")),
+                "save through dangling symlink at target"
+            ),
+            FsErrorKind::InvalidPath
+        );
+        assert!(
+            root.join("link")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "link must survive the refused save"
+        );
+        block_on(fs.remove(Path::new("link"))).unwrap();
+        assert!(root.join("link").symlink_metadata().is_err());
+    }
+
     #[test]
     fn localfs_save_long_filename_at_name_max() {
         // Regression (issue #505): the temp name used to append the
@@ -2238,6 +2492,84 @@ mod tests {
         assert_eq!(block_on(fs.read(Path::new(&name))).unwrap(), b"x");
         let names = entry_names(&fs, Path::new("."));
         assert_eq!(names, [name]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_read_fifo_refuses_promptly_and_preserves_it() {
+        // Regression (issue #651): reading a FIFO used to block in
+        // `open(2)` until a writer appeared — forever, for a stray
+        // pipe in a project folder. Non-regular paths must refuse
+        // with `InvalidPath` (mirroring the #590 write refusal),
+        // including via a symlink; the FIFO itself is untouched.
+        use std::os::unix::fs::FileTypeExt;
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let fifo = temp.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        std::os::unix::fs::symlink("pipe", temp.path().join("pipelink")).unwrap();
+        assert_eq!(
+            err_kind(block_on(fs.read(Path::new("pipe"))), "read fifo"),
+            FsErrorKind::InvalidPath
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(Path::new("pipelink"))),
+                "read fifo via symlink"
+            ),
+            FsErrorKind::InvalidPath
+        );
+        let md = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(
+            md.file_type().is_fifo(),
+            "the FIFO must survive the refused read"
+        );
+        // Directories still report IsDirectory, missing files NotFound.
+        assert_eq!(
+            err_kind(block_on(fs.read(Path::new("."))), "read dir"),
+            FsErrorKind::IsDirectory
+        );
+        assert_eq!(
+            err_kind(block_on(fs.read(Path::new("missing.txt"))), "read missing"),
+            FsErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_save_to_fifo_refuses_and_preserves_it() {
+        // Regression (issue #590): saving onto a FIFO used to
+        // replace the node itself with a regular file via
+        // temp+rename, destroying the pipe. Non-regular targets
+        // (FIFO/socket/device) must refuse untouched, like
+        // directories and dangling symlinks.
+        use std::os::unix::fs::FileTypeExt;
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let fifo = temp.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("pipe"), b"data")),
+                "save onto fifo"
+            ),
+            FsErrorKind::InvalidPath
+        );
+        let md = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(
+            md.file_type().is_fifo(),
+            "the FIFO must survive the refused save"
+        );
+        // No temp litter from the refused save.
+        assert_eq!(entry_names(&fs, Path::new(".")), ["pipe"]);
     }
 
     #[cfg(unix)]
@@ -2265,6 +2597,39 @@ mod tests {
             "no target file may be created"
         );
         assert_eq!(entry_names(&fs, Path::new(".")), ["link.txt"]);
+    }
+
+    /// Issue #648: namespace operations fsync their directories.
+    /// The fsync itself is not observable without power-loss or
+    /// strace fault injection; this pins that the sync hooks keep
+    /// the operations exact (nested create, cross-directory
+    /// rename, removal) and never turn a success into a failure.
+    #[test]
+    fn localfs_namespace_ops_exact_after_dir_sync() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let p = |s: &'static str| Path::new(s);
+
+        // Multi-level create_dir_all, then idempotent re-create.
+        block_on(fs.create_dir_all(p("a/b/c"))).unwrap();
+        block_on(fs.create_dir_all(p("a/b/c"))).unwrap();
+        assert!(temp.path().join("a/b/c").is_dir());
+
+        // Cross-directory rename lands exactly once.
+        block_on(fs.write_atomic(p("a/b/f.txt"), b"data")).unwrap();
+        block_on(fs.rename(p("a/b/f.txt"), p("a/moved.txt"))).unwrap();
+        assert!(!temp.path().join("a/b/f.txt").exists());
+        assert_eq!(
+            std::fs::read(temp.path().join("a/moved.txt")).unwrap(),
+            b"data"
+        );
+
+        // Removal of a file and of an (empty) directory.
+        block_on(fs.remove(p("a/moved.txt"))).unwrap();
+        assert!(!temp.path().join("a/moved.txt").exists());
+        block_on(fs.remove(p("a/b/c"))).unwrap();
+        assert!(!temp.path().join("a/b/c").exists());
+        assert!(temp.path().join("a/b").is_dir());
     }
 
     /// Regression (issue #567): `remove`/`rename` resolve that follows
@@ -2396,6 +2761,38 @@ mod tests {
                 } else {
                     WatchEventKind::Modified
                 }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_save_skips_stale_temp_from_crashed_process() {
+        // Regression (issue #586): a temp left by a process that died
+        // mid-save (jetsam) blocks the save whose replayed counter
+        // reaches the same name after pid reuse. The save must skip
+        // to a free name instead of failing AlreadyExists, and must
+        // not delete the stale file it collided with.
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        block_on(fs.write_atomic(Path::new("f.txt"), b"old")).unwrap();
+        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        let mut planted = Vec::new();
+        for c in next..next + 8 {
+            let name = format!(".kestrel-tmp-{}-{c}-f.txt", std::process::id());
+            std::fs::write(temp.path().join(&name), b"stale").unwrap();
+            planted.push(name);
+        }
+        block_on(fs.write_atomic(Path::new("f.txt"), b"new content")).unwrap();
+        assert_eq!(
+            block_on(fs.read(Path::new("f.txt"))).unwrap(),
+            b"new content"
+        );
+        for name in &planted {
+            assert_eq!(
+                std::fs::read(temp.path().join(name)).unwrap(),
+                b"stale",
+                "stale temp {name} must be left untouched"
             );
         }
     }
