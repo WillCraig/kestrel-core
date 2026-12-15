@@ -189,12 +189,13 @@ pub fn selection_range(
     match kind {
         VisualKind::Char => {
             let (lo, hi) = (anchor.min(head), anchor.max(head));
+            // Clamp to the text length: on an empty buffer (or the
+            // trailing empty line) `hi + 1` would exceed it, handing
+            // consumers an out-of-bounds range.
+            let end = (hi + 1).min(chars.len());
             VisualSelection {
                 kind,
-                // Clamp to the text length: on an empty buffer (or the
-                // virtual trailing empty line at `len`) `hi + 1` would
-                // run one past the end (#251).
-                ranges: vec![lo..(hi + 1).min(chars.len())],
+                ranges: vec![lo..end],
                 block_left: col_of(&chars, lo),
                 block_right: col_of(&chars, hi),
                 to_eol: false,
