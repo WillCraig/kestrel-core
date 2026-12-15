@@ -25,6 +25,7 @@ fn caps() -> Capabilities {
         fs_write: true,
         fs_watch: true,
         search: true,
+        fs_mutate: true,
     }
 }
 
@@ -152,6 +153,40 @@ fn requests() -> Vec<(&'static str, Request)> {
                 id: 35,
                 path: "/work/app/src".into(),
                 recursive: true,
+            },
+        ),
+        // Protocol v2 filesystem mutations (issue #515).
+        (
+            "fs_copy",
+            Request::FsCopy {
+                id: 36,
+                path: "/work/app/src/Day14.java".into(),
+                to: "/work/app/src/Day15.java".into(),
+                overwrite: false,
+            },
+        ),
+        (
+            "fs_rename",
+            Request::FsRename {
+                id: 37,
+                path: "/work/app/src/Day15.java".into(),
+                to: "/work/app/src/Day15b.java".into(),
+                overwrite: true,
+            },
+        ),
+        (
+            "fs_create_dir",
+            Request::FsCreateDir {
+                id: 38,
+                path: "/work/app/inputs".into(),
+                all: true,
+            },
+        ),
+        (
+            "fs_remove",
+            Request::FsRemove {
+                id: 39,
+                path: "/work/app/src/Old.java".into(),
             },
         ),
         (

@@ -2455,9 +2455,14 @@ enum KestrelStatus kestrel_remote_set_event_callback(struct KestrelRemoteWorkspa
  * Builds the session-opening `Hello` frame. `version` is the
  * client implementation string (for daemon logs). `capabilities`
  * is a JSON object (`exec`, `pty`, `lsp`, `fs_read`, `fs_write`,
- * `fs_watch`, `search`; missing/non-bool fields are false) or null
- * for this surface's set: exec, lsp, fs_read, fs_write, fs_watch,
- * search (pty is owned by the terminal surface, not advertised).
+ * `fs_watch`, `search`, `fs_mutate`; missing/non-bool fields are
+ * false) or null for this surface's set: exec, lsp, fs_read,
+ * fs_write, fs_watch, search, fs_mutate (pty is owned by the
+ * terminal surface, not advertised). The frame asks for protocol
+ * 2 (`PROTOCOL_VERSION`); a v1 daemon refuses that loudly, and a
+ * v2 daemon answers a v1 client's Hello at protocol 1 — either way
+ * the negotiated major/capabilities arrive back in the `pong`
+ * event and gate the v2 filesystem builders below.
  *
  * # Safety
  * `ws` must be a live handle (or null, reported); string arguments
@@ -2523,6 +2528,74 @@ enum KestrelStatus kestrel_remote_fs_stat(struct KestrelRemoteWorkspace *ws,
                                           const char *path,
                                           struct KestrelString *frame_out,
                                           uint64_t *id_out);
+
+/**
+ * Builds a protocol-v2 `FsCopy` frame duplicating the regular file
+ * at `from` to `to` on the host (server-side, byte-exact; the AoC
+ * "new day" template gesture). `overwrite` (0/1) allows replacing an
+ * existing destination file; without it an existing destination is
+ * refused (`already_exists` error event). Answered by an `ack`
+ * event. Requires a session negotiated at protocol ≥ 2 with
+ * `fs_mutate` (see [`fs_mutate_gate`]); the daemon enforces the same
+ * gate on the wire.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_copy(struct KestrelRemoteWorkspace *ws,
+                                          const char *from,
+                                          const char *to,
+                                          int32_t overwrite,
+                                          struct KestrelString *frame_out,
+                                          uint64_t *id_out);
+
+/**
+ * Builds a protocol-v2 `FsRename` frame moving `from` to `to` on the
+ * host (file or directory). `overwrite` (0/1) allows replacing an
+ * existing destination subject to the daemon's kind rules (file over
+ * file, directory over an empty directory); without it an existing
+ * destination is refused (`already_exists`). Answered by an `ack`
+ * event. Same v2 gate as [`kestrel_remote_fs_copy`].
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_rename(struct KestrelRemoteWorkspace *ws,
+                                            const char *from,
+                                            const char *to,
+                                            int32_t overwrite,
+                                            struct KestrelString *frame_out,
+                                            uint64_t *id_out);
+
+/**
+ * Builds a protocol-v2 `FsCreateDir` frame creating directory `path`
+ * on the host. `all` (0/1) selects `mkdir -p` semantics (create
+ * missing parents, existing directory is success) over a single
+ * `mkdir` (parent must exist, existing path refused with
+ * `already_exists`). Answered by an `ack` event. Same v2 gate as
+ * [`kestrel_remote_fs_copy`].
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_create_dir(struct KestrelRemoteWorkspace *ws,
+                                                const char *path,
+                                                int32_t all,
+                                                struct KestrelString *frame_out,
+                                                uint64_t *id_out);
+
+/**
+ * Builds a protocol-v2 `FsRemove` frame removing the file, symlink
+ * or empty directory at `path` on the host. Answered by an `ack`
+ * event. Same v2 gate as [`kestrel_remote_fs_copy`].
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`].
+ */
+enum KestrelStatus kestrel_remote_fs_remove(struct KestrelRemoteWorkspace *ws,
+                                            const char *path,
+                                            struct KestrelString *frame_out,
+                                            uint64_t *id_out);
 
 /**
  * Builds an `FsWatch` subscription frame for `path`; its id is the
