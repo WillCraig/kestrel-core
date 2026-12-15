@@ -52,38 +52,6 @@ impl std::fmt::Debug for Identity {
     }
 }
 
-/// OS randomness from `/dev/urandom` (present on Linux, macOS and iOS).
-///
-/// `rand_core` 0.10 no longer ships an `OsRng`; like the historical
-/// `OsRng`, this panics if OS randomness is unavailable.
-struct SystemRng;
-
-impl russh::keys::ssh_key::rand_core::TryRng for SystemRng {
-    type Error = std::convert::Infallible;
-
-    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
-        let mut buf = [0u8; 4];
-        self.try_fill_bytes(&mut buf)?;
-        Ok(u32::from_le_bytes(buf))
-    }
-
-    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
-        let mut buf = [0u8; 8];
-        self.try_fill_bytes(&mut buf)?;
-        Ok(u64::from_le_bytes(buf))
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/dev/urandom").expect("/dev/urandom unavailable");
-        file.read_exact(dst).expect("/dev/urandom read failed");
-        Ok(())
-    }
-}
-
-// `Rng` and `CryptoRng` are blanket-implemented for infallible `TryRng`s.
-impl russh::keys::ssh_key::rand_core::TryCryptoRng for SystemRng {}
-
 impl Identity {
     /// Loads a private key from OpenSSH / PKCS#8 PEM text.
     ///
@@ -141,11 +109,20 @@ impl Identity {
     ///
     /// # Errors
     ///
-    /// [`Error::BadKey`] in the unlikely event key generation fails.
+    /// [`Error::Io`] if the OS randomness source cannot be read.
     pub fn generate_ed25519() -> Result<Self> {
-        let pair = PrivateKey::random(&mut SystemRng, Algorithm::Ed25519)
-            .map_err(|_| Error::BadKey(russh::keys::Error::CouldNotReadKey))?;
-        Ok(Identity::from_private_key(pair))
+        use std::io::Read;
+        // Read the 32-byte Ed25519 seed fallibly: fd exhaustion etc.
+        // surface as Error::Io, never a panic. (ssh-key's
+        // `PrivateKey::random` requires a `CryptoRng`, whose
+        // `Error = Infallible` contract forces panic-on-failure RNGs;
+        // building from a seed sidesteps that bound entirely.)
+        let mut seed = [0u8; 32];
+        let mut urandom = std::fs::File::open("/dev/urandom").map_err(Error::Io)?;
+        urandom.read_exact(&mut seed).map_err(Error::Io)?;
+        let keypair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed);
+        seed.fill(0);
+        Ok(Identity::from_private_key(PrivateKey::from(keypair)))
     }
 
     /// Algorithm family of this key.

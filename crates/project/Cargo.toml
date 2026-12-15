@@ -11,6 +11,7 @@ publish = false
 ignore = "0.4"
 
 [dev-dependencies]
+# Property tests for line-ending conversion and the FakeFs model (MIT/Apache-2.0).
 proptest = { workspace = true }
 
 [lints]

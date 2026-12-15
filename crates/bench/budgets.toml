@@ -23,11 +23,11 @@
 
 [[bench]]
 name = "index/char_to_point_1m"
-max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+max_ns_per_iter = 1_400_000_000 # measured 346ms (~346ns/conversion) after the chunk-local conversion (was ~718ms); ~4x headroom
 
 [[bench]]
 name = "index/point_to_char_1m"
-max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+max_ns_per_iter = 1_500_000_000 # measured 371ms (~371ns/conversion) after the chunk-local conversion (was ~767ms); ~4x headroom
 
 [[bench]]
 name = "index/byte_to_char_1m"
@@ -84,7 +84,7 @@ max_ns_per_iter = 25000000 # measured 950µs
 
 [[bench]]
 name = "workloads/fuzzy_search_50k_paths"
-max_ns_per_iter = 100000000 # measured 9.37ms
+max_ns_per_iter = 100000000 # measured 9.37ms originally; ~22.9ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~25.2ms)
 
 [[bench]]
 name = "workloads/log_search_10mb"
@@ -92,7 +92,7 @@ max_ns_per_iter = 50000000 # measured 2.00ms
 
 [[bench]]
 name = "text/layout_viewport_60_cold"
-max_ns_per_iter = 2000000
+max_ns_per_iter = 250000 # measured ~33µs after the ASCII shaper fast path (was ~80µs); ~7x headroom
 
 [[bench]]
 name = "text/layout_viewport_60_warm"
@@ -100,7 +100,11 @@ max_ns_per_iter = 250000
 
 [[bench]]
 name = "text/layout_viewport_60_cold_no_cache"
-max_ns_per_iter = 2000000
+max_ns_per_iter = 250000 # measured ~23µs after the ASCII shaper fast path (was ~62µs); ~10x headroom
+
+[[bench]]
+name = "text/column_mapping_ascii_line"
+max_ns_per_iter = 50000 # measured ~3.4µs after the ASCII column-mapping fast paths (was ~21.7µs)
 
 [[bench]]
 name = "text/hit_test_column_for_x"
@@ -112,31 +116,39 @@ max_ns_per_iter = 1000000000
 
 [[bench]]
 name = "text/incremental_edit_100k_lines"
-max_ns_per_iter = 100000000
+max_ns_per_iter = 100000000 # per iter is apply+revert (2 edits); measured ~0.56µs after the bench stopped timing map clone/drop (issue #121)
+
+[[bench]]
+name = "text/incremental_edit_same_rows_100k_lines"
+max_ns_per_iter = 50000 # measured ~0.49µs per apply+revert pair; ceiling leaves headroom for CI runners
+
+[[bench]]
+name = "text/incremental_edit_row_delta_100k_lines"
+max_ns_per_iter = 5000000 # measured ~284µs per apply+revert pair: suffix memmove + first_row adjustment, the known flat-Vec cost (issue #126)
 
 [[bench]]
 name = "movement/next_grapheme_line_sweep"
-max_ns_per_iter = 20_000 # measured 2.51 µs for a full 51-grapheme line sweep (~49 ns/step)
+max_ns_per_iter = 2_000 # measured 247 ns for a full 51-grapheme line sweep after ASCII fast paths (was 2.51 µs)
 
 [[bench]]
 name = "movement/prev_grapheme_line_sweep"
-max_ns_per_iter = 20_000 # measured 2.56 µs
+max_ns_per_iter = 2_000 # measured 261 ns after ASCII fast paths (was 2.56 µs)
 
 [[bench]]
 name = "movement/next_word_start_subword_line"
-max_ns_per_iter = 30_000 # measured 3.75 µs for a full subword sweep of one line
+max_ns_per_iter = 10_000 # measured 1.54 µs for a full subword sweep of one line after ASCII fast paths (was 3.75 µs)
 
 [[bench]]
 name = "movement/smart_line_start_line"
-max_ns_per_iter = 2_000 # measured 127 ns for one smart-home call
+max_ns_per_iter = 500 # measured 81 ns for one smart-home call after ASCII fast paths (was 127 ns)
 
 [[bench]]
 name = "movement/move_down_10k_lines_mid"
-max_ns_per_iter = 1_500_000 # measured 157 µs; dominated by &str char<->byte conversion to the cursor
+max_ns_per_iter = 100_000 # measured 5.7 µs after ASCII fast paths (was 157 µs, dominated by &str char<->byte conversion to the cursor)
 
 [[bench]]
 name = "movement/prev_grapheme_100k_doc_end"
-max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see movement.rs module docs)
+max_ns_per_iter = 2_000_000 # measured 127 µs after ASCII fast paths (was 3.05 ms); now bounded by one is_ascii scan of the document
 
 [[bench]]
 name = "render/encode_60_line_viewport"
@@ -165,11 +177,11 @@ max_ns_per_iter = 2000
 
 [[bench]]
 name = "buffer/load_streaming_10mb"
-max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
+max_ns_per_iter = 60000000 # measured ~13.9ms after zero-copy decode + byte line counting (was ~20.7ms); ~4x headroom
 
 [[bench]]
 name = "buffer/load_streaming_100mb"
-max_ns_per_iter = 1000000000 # measured ~224ms for a full streaming load
+max_ns_per_iter = 600000000 # measured ~146ms after zero-copy decode + byte line counting (was ~214ms); ~4x headroom
 
 [[bench]]
 name = "editor/type_char_1000_cursors_100k_lines"
@@ -229,7 +241,7 @@ max_ns_per_iter = 50_000_000 # measured ~4.41 ms
 
 [[bench]]
 name = "search/fuzzy_10k_paths"
-max_ns_per_iter = 10_000_000 # measured ~1.11 ms
+max_ns_per_iter = 10_000_000 # measured ~1.11 ms originally; ~1.33ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~1.70ms)
 
 # Remote SSH client (issue #16), measured 2026-12-15, criterion
 # sample-size 30, linux x86_64 workstation.
@@ -461,3 +473,57 @@ max_ns_per_iter = 100
 name = "capi/text_out_100k_lines"
 # Measured ~17.9 ms (allocates + copies + frees ~4 MB).
 max_ns_per_iter = 100_000_000
+
+[[bench]]
+name = "tasks/parse_50_tasks"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "tasks/expand_50_tasks"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "tasks/detect_10k_paths"
+max_ns_per_iter = 5000000
+
+[[bench]]
+name = "terminal/ingest_10mb_cargo_output"
+# One iteration ingests ~10 MB of cargo build output into the styled grid.
+# Measured 118ms (~81 MiB/s) on a linux x86_64 VM (see PR #86).
+max_ns_per_iter = 2_000_000_000
+
+[[bench]]
+name = "fs/fakefs_write_read_4k"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "fs/fakefs_read_dir_1000"
+max_ns_per_iter = 10000000
+
+[[bench]]
+name = "fs/localfs_write_atomic_64k"
+max_ns_per_iter = 25000000
+
+[[bench]]
+name = "fs/localfs_read_64k"
+max_ns_per_iter = 5000000
+
+[[bench]]
+name = "text/column_mapping_mixed_line"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "text/display_columns_100k_mixed_lines"
+max_ns_per_iter = 500000000
+
+[[bench]]
+name = "render/decode_60_line_viewport"
+max_ns_per_iter = 500000
+frame_path = true
+
+# Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
+# Whole-file loads are not frame-path work.
+
+[[bench]]
+name = "git/status_10k_files"
+max_ns_per_iter = 600000000

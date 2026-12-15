@@ -52,9 +52,11 @@ impl Edit {
         self.text.chars().count()
     }
 
-    /// Number of chars removed by this edit.
+    /// Number of chars removed by this edit. Saturates at 0 for a
+    /// reversed range instead of underflowing: `Edit` is a plain data
+    /// holder, and a malformed hand-built edit must not panic here.
     pub fn removed_chars(&self) -> usize {
-        self.range.end - self.range.start
+        self.range.end.saturating_sub(self.range.start)
     }
 }
 
@@ -623,6 +625,16 @@ where
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)] // the reversed range is the point
+    fn removed_chars_saturates_on_reversed_range() {
+        // A hand-built malformed edit must not panic (debug overflow)
+        // or wrap to a huge count (release): it reports 0.
+        let edit = Edit::new(9..4, "x");
+        assert_eq!(edit.removed_chars(), 0);
+        assert_eq!(Edit::new(0..usize::MAX, "").removed_chars(), usize::MAX);
+    }
 
     fn cursors_at(positions: &[usize]) -> SelectionSet {
         let mut set = SelectionSet::default();

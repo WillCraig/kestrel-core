@@ -9,6 +9,9 @@ publish = false
 
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.8"
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -29,6 +32,8 @@ kestrel-git = { path = "../git" }
 kestrel-vim = { path = "../vim" }
 kestrel-commands = { path = "../commands" }
 kestrel-capi = { path = "../capi" }
+kestrel-tasks = { path = "../tasks" }
+kestrel-terminal = { path = "../terminal" }
 
 [[bench]]
 name = "core"
@@ -71,6 +76,11 @@ harness = false
 
 [[bench]]
 name = "syntax_highlight"
+harness = false
+
+
+[[bench]]
+name = "fs"
 harness = false
 
 [lints]
