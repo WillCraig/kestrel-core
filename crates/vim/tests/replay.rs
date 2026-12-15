@@ -534,3 +534,145 @@ fn joins_and_toggles() {
     s.feed("~~");
     assert_eq!(s.text(), "Abc");
 }
+
+#[test]
+fn insert_ctrl_w_deletes_word_before_cursor() {
+    // Issue #352: <C-w> is a word kill, not a swallowed no-op.
+    let mut s = st("hello world");
+    s.feed("A<C-w>");
+    assert_eq!(s.text(), "hello ");
+    assert_eq!(s.cursor(), 6);
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("<C-w>");
+    assert_eq!(s.text(), "", "second <C-w> eats blanks + prior word");
+
+    // Mid-word: deletes back to the word start only.
+    let mut s = st("helloworld");
+    s.set_cursor(5);
+    s.feed("i<C-w>");
+    assert_eq!(s.text(), "world");
+    assert_eq!(s.cursor(), 0);
+
+    // Punctuation is its own run.
+    let mut s = st("foo.bar");
+    s.feed("A<C-w>");
+    assert_eq!(s.text(), "foo.");
+    s.feed("<C-w>");
+    assert_eq!(s.text(), "foo", "the dot run goes next");
+
+    // At line start <C-w> does not join lines.
+    let mut s = st("ab\ncd");
+    s.set_cursor(3);
+    s.feed("i<C-w>");
+    assert_eq!(s.text(), "ab\ncd");
+
+    // The following char still types normally (probed bug shape).
+    let mut s = st("hello world");
+    s.feed("A<C-w>x<Esc>");
+    assert_eq!(s.text(), "hello x");
+}
+
+#[test]
+fn insert_ctrl_u_deletes_to_line_start() {
+    let mut s = st("hello world");
+    s.feed("A<C-u>");
+    assert_eq!(s.text(), "");
+    assert_eq!(s.cursor(), 0);
+
+    // Only the current line: earlier lines are untouched.
+    let mut s = st("ab\ncdef");
+    s.feed("jA<C-u>");
+    assert_eq!(s.text(), "ab\n");
+    assert_eq!(s.cursor(), 3);
+
+    // Mid-line: everything before the cursor on the line goes.
+    let mut s = st("abcdef");
+    s.set_cursor(4);
+    s.feed("i<C-u>");
+    assert_eq!(s.text(), "ef");
+    assert_eq!(s.cursor(), 0);
+}
+
+#[test]
+fn insert_ctrl_h_is_backspace() {
+    let mut s = st("ab");
+    s.feed("A<C-h>");
+    assert_eq!(s.text(), "a");
+    assert_eq!(s.cursor(), 1);
+
+    // Like <BS>, <C-h> joins lines at column 0.
+    let mut s = st("ab\ncd");
+    s.set_cursor(3);
+    s.feed("i<C-h>");
+    assert_eq!(s.text(), "abcd");
+}
+
+#[test]
+fn insert_ctrl_kills_dot_repeat() {
+    // The insert burst (incl. the <C-w> kill) replays with `.`:
+    // A <C-w> X on line 2 deletes its last word and appends X.
+    let mut s = st("alpha beta\ngamma delta");
+    s.feed("A<C-w>X<Esc>");
+    assert_eq!(s.text(), "alpha X\ngamma delta");
+    s.feed("j.");
+    assert_eq!(s.text(), "alpha X\ngamma X");
+
+    // <C-u> in the burst replays too (clears the line, types fresh).
+    let mut s = st("one two\nthree four");
+    s.feed("A<C-u>new<Esc>");
+    assert_eq!(s.text(), "new\nthree four");
+    s.feed("j.");
+    assert_eq!(s.text(), "new\nnew");
+}
+
+#[test]
+fn insert_unmapped_ctrl_is_unconsumed_not_swallowed() {
+    // Issue #352 signal: unmapped Insert Ctrl keys emit
+    // UnconsumedKey and are reported by last_unconsumed_key(),
+    // instead of vanishing. Nothing is inserted.
+    let mut s = st("hi");
+    let fx = s.feed("i<C-x>");
+    assert_eq!(fx, vec![VimEffect::UnconsumedKey(Key::Ctrl('x'))]);
+    assert_eq!(s.last_unconsumed_key(), Some(Key::Ctrl('x')));
+    assert_eq!(s.text(), "hi");
+    assert_eq!(s.mode(), Mode::Insert);
+
+    // The next (consumed) key clears the signal.
+    let fx = s.feed("z");
+    assert!(fx.is_empty());
+    assert_eq!(s.last_unconsumed_key(), None);
+    assert_eq!(s.text(), "zhi");
+
+    // <C-^> (insert-last-inserted-text) is shell-owned: unconsumed.
+    let fx = s.feed("<C-^>");
+    assert_eq!(fx, vec![VimEffect::UnconsumedKey(Key::Ctrl('^'))]);
+
+    // The built-in kills are consumed: no signal.
+    let fx = s.feed("<C-w>");
+    assert!(fx.is_empty(), "got {fx:?}");
+    assert_eq!(s.last_unconsumed_key(), None);
+    assert_eq!(s.text(), "hi");
+}
+
+#[test]
+fn insert_mapped_ctrl_keys_are_consumed_by_mapping_layer() {
+    // With Will's shipped config, Insert <C-s> (SaveAll) and the
+    // <C-g> completion prefixes are mapping-owned and consumed
+    // ahead of dispatch: no unconsumed signal, mode kept.
+    let mut s = st("hello");
+    let diags = s.load_shipped_ideavimrc();
+    assert!(diags.is_empty(), "{diags:?}");
+    s.feed("i");
+    let fx = s.feed("<C-s>");
+    assert_eq!(fx, vec![VimEffect::Command("editor.saveAll".to_string())]);
+    assert_eq!(s.last_unconsumed_key(), None);
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("<C-g>");
+    assert_eq!(
+        s.last_unconsumed_key(),
+        None,
+        "a mapping prefix is pending, not unconsumed"
+    );
+    let fx = s.feed("n");
+    assert_eq!(fx, vec![VimEffect::Command("completion.next".to_string())]);
+}

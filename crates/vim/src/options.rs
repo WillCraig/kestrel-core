@@ -51,13 +51,20 @@ pub struct VimOptions {
     pub ideajoin: bool,
     /// `idearefactormode` — accepted, IDEA-only, stored verbatim.
     pub idearefactormode: String,
-    /// `commentary` — bundled comment plugin (`gcc`/`gc{motion}`).
+    /// `commentary` — bundled comment plugin (`gcc`/`gc{motion}`/
+    /// visual `gc`); gates dispatch, off by default (#351).
     pub commentary: bool,
-    /// `surround` — bundled surround plugin (`ys`/`cs`/`ds`/`S`).
+    /// `surround` — bundled surround plugin (`ys`/`cs`/`ds`/`S` and
+    /// the `gsa`/`gsd`/`gsr` aliases); gates dispatch, off by
+    /// default (#351).
     pub surround: bool,
-    /// `mini-ai` — any-quote/any-bracket text objects (`iq`/`ib`…).
+    /// `mini-ai` — any-quote/any-bracket text objects (`iq`/`ib`…);
+    /// gates dispatch, off by default (#351). Off: `iq`/`aq` do not
+    /// exist and `ib`/`ab` are the classic paren-only objects.
     pub mini_ai: bool,
-    /// `argtextobj` — argument text object (`ia`/`aa`).
+    /// `argtextobj` — argument text object (`ia`/`aa`). Recorded
+    /// only: `ia`/`aa` are core engine text objects since #182 and
+    /// stay available regardless of this option.
     pub argtextobj: bool,
     /// `NERDTree` — accepted; the file explorer is Kestrel's own.
     pub nerdtree: bool,
@@ -200,6 +207,116 @@ impl VimOptions {
     /// Current boolean value of an option, if it is boolean.
     pub fn bool_value(&self, name: &str) -> Option<bool> {
         bool_option(self, name)
+    }
+
+    /// The `clipboard` value as `:set clipboard?` prints it: the
+    /// active flags joined with commas (empty when none are set).
+    fn clipboard_value(&self) -> String {
+        let mut flags = Vec::new();
+        if self.unnamedplus {
+            flags.push("unnamedplus");
+        }
+        if self.ideaput {
+            flags.push("ideaput");
+        }
+        flags.join(",")
+    }
+
+    /// Describes one option the way `:set opt?` prints it: a boolean
+    /// as its bare name (`number`) or `no`-prefixed name
+    /// (`nonumber`) by current value, any other option as
+    /// `name=value` with the canonical (long) name.
+    fn describe(&self, canon: &str) -> Option<String> {
+        if let Some(on) = self.bool_value(canon) {
+            return Some(if on {
+                canon.to_string()
+            } else {
+                format!("no{canon}")
+            });
+        }
+        Some(match canon {
+            "scrolloff" => format!("scrolloff={}", self.scrolloff),
+            "sidescrolloff" => format!("sidescrolloff={}", self.sidescrolloff),
+            "timeoutlen" => format!("timeoutlen={}", self.timeoutlen),
+            "shiftwidth" => format!("shiftwidth={}", self.shiftwidth),
+            "tabstop" => format!("tabstop={}", self.tabstop),
+            "clipboard" => format!("clipboard={}", self.clipboard_value()),
+            "idearefactormode" => format!("idearefactormode={}", self.idearefactormode),
+            _ => return None,
+        })
+    }
+
+    /// Answers a `:set opt?` query token: the option's current
+    /// `:set` line (see [`Self::describe`]), or an `E518` message
+    /// when the name is not a known option. A trailing `?` is
+    /// stripped when present; the `noopt?` spelling queries the
+    /// same boolean option.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `E518`-style message for unknown options.
+    pub fn query_token(&self, token: &str) -> Result<String, String> {
+        let name = token
+            .trim()
+            .strip_suffix('?')
+            .unwrap_or_else(|| token.trim());
+        if let Some(rest) = name.strip_prefix("no") {
+            if let Some(line) = self.describe(canonical(rest)) {
+                return Ok(line);
+            }
+        }
+        self.describe(canonical(name))
+            .ok_or_else(|| format!("E518: Unknown option: {name}"))
+    }
+
+    /// One `:set` line per known option, sorted by canonical name —
+    /// the listing bare `:set` prints. Booleans use their `no`-form
+    /// when off; `unnamedplus`/`ideaput` appear only inside the
+    /// `clipboard=` line, as in Vim.
+    pub fn list_lines(&self) -> Vec<String> {
+        const BOOLS: [&str; 19] = [
+            "number",
+            "relativenumber",
+            "wrap",
+            "incsearch",
+            "hlsearch",
+            "ignorecase",
+            "smartcase",
+            "wrapscan",
+            "showmode",
+            "showcmd",
+            "timeout",
+            "ideajoin",
+            "commentary",
+            "surround",
+            "mini-ai",
+            "argtextobj",
+            "nerdtree",
+            "sneak",
+            "which-key",
+        ];
+        const VALUES: [&str; 7] = [
+            "scrolloff",
+            "sidescrolloff",
+            "timeoutlen",
+            "shiftwidth",
+            "tabstop",
+            "clipboard",
+            "idearefactormode",
+        ];
+        let mut lines: Vec<(&str, String)> = BOOLS
+            .iter()
+            .chain(VALUES.iter())
+            .filter_map(|&canon| self.describe(canon).map(|line| (canon, line)))
+            .collect();
+        lines.sort_by_key(|(canon, _)| *canon);
+        lines.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// [`Self::list_lines`] joined into one message body, as bare
+    /// `:set` emits it.
+    pub fn describe_all(&self) -> String {
+        self.list_lines().join("\n")
     }
 
     /// Applies one `:set` token (`opt`, `noopt`, `opt!`, `opt=value`,
@@ -392,6 +509,52 @@ mod tests {
         assert!(o.apply_token("scrolloff").is_err());
         assert!(o.apply_token("scrolloff=wide").is_err());
         assert!(o.apply_token("number=true").is_err());
+    }
+
+    #[test]
+    fn query_token_reports_current_values() {
+        let mut o = VimOptions::default();
+        // Booleans print the bare or `no`-prefixed canonical name.
+        assert_eq!(o.query_token("number?").unwrap(), "nonumber");
+        assert_eq!(o.query_token("nu?").unwrap(), "nonumber");
+        assert_eq!(o.query_token("nonumber?").unwrap(), "nonumber");
+        o.apply_token("number").unwrap();
+        assert_eq!(o.query_token("number?").unwrap(), "number");
+        assert!(o.number, "querying changes nothing");
+        // Value options print `name=value`.
+        assert_eq!(o.query_token("scrolloff?").unwrap(), "scrolloff=0");
+        o.apply_token("scrolloff=4").unwrap();
+        assert_eq!(o.query_token("so?").unwrap(), "scrolloff=4");
+        assert_eq!(o.query_token("clipboard?").unwrap(), "clipboard=");
+        o.apply_token("clipboard=unnamedplus,ideaput").unwrap();
+        assert_eq!(
+            o.query_token("clipboard?").unwrap(),
+            "clipboard=unnamedplus,ideaput"
+        );
+        assert_eq!(
+            o.query_token("idearefactormode?").unwrap(),
+            "idearefactormode="
+        );
+        // Unknown options error without the `?`.
+        let err = o.query_token("frobnicate?").unwrap_err();
+        assert_eq!(err, "E518: Unknown option: frobnicate");
+    }
+
+    #[test]
+    fn describe_all_lists_every_option_sorted() {
+        let mut o = VimOptions::default();
+        o.apply_token("number").unwrap();
+        o.apply_token("scrolloff=3").unwrap();
+        let all = o.describe_all();
+        let lines: Vec<&str> = all.lines().collect();
+        assert_eq!(lines.len(), 26, "one line per known option: {lines:?}");
+        assert!(lines.contains(&"number"));
+        assert!(lines.contains(&"wrap"));
+        assert!(lines.contains(&"scrolloff=3"));
+        assert!(lines.contains(&"clipboard="));
+        // Canonical-name order: `argtextobj` sorts first and is off
+        // by default.
+        assert_eq!(lines[0], "noargtextobj");
     }
 
     #[test]

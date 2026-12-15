@@ -19,8 +19,16 @@
 //!   The editor integration will translate the operations emitted here
 //!   onto rope edits + the editor undo tree; this engine keeps its own
 //!   snapshot undo/redo stack so replay tests are self-contained.
-//! * Insert mode handles chars, `<CR>`, `<BS>`; `<C-W>`/`<C-U>` word/line
-//!   kills and completion keys belong to the shell/mapping layer (#96).
+//! * Insert mode handles chars, `<CR>`, `<BS>`, and the vanilla
+//!   `<C-H>` (= `<BS>`), `<C-W>` (delete word before cursor) and
+//!   `<C-U>` (delete to line start) kills, recorded for dot-repeat
+//!   like typed deletions (#352). Any other unmapped Ctrl key in
+//!   Insert/Replace is not core-inserted: it surfaces as
+//!   [`VimEffect::UnconsumedKey`] (and
+//!   [`VimState::last_unconsumed_key`]) so the shell can fall back
+//!   to its own handling (completion, `<C-^>` last-inserted text).
+//!   Mapped keys (the mapping layer runs first) never reach that
+//!   fallthrough.
 //! * Macros `q`/`@`/`@@` are recorded as normalized notation and
 //!   replayed with a hard budget (100k keys per top-level feed) plus
 //!   a nesting-depth cap, so a self-referential macro cannot hang
@@ -53,7 +61,7 @@ use crate::keymap_vim::{
 use crate::motion::{apply_motion, parse_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use crate::operator::{
     apply_operator_in_place, linewise_range, range_for_motion, range_for_text_object, OpRange,
-    Operator, RangeKind, TextObjectSpec,
+    Operator, RangeKind, TextObjectKind, TextObjectSpec,
 };
 use crate::options::VimOptions;
 use crate::plugins::{self, SurroundTarget};
@@ -66,7 +74,7 @@ use crate::surround::{
 use crate::text::*;
 use crate::visual::{apply_visual_operator, VisualKind, VisualState};
 use crate::whichkey::WhichKeyEntry;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 
 /// One key fed to [`VimState`].
@@ -234,6 +242,14 @@ pub enum VimEffect {
     /// Command ids are the registry ids in
     /// [`crate::keymap_vim::ideavim_command_specs`].
     Command(String),
+    /// A key the engine did not consume: an unmapped Ctrl key in
+    /// Insert/Replace mode (issue #352). The key changed nothing —
+    /// the shell may handle it itself (completion next/prev when
+    /// unmapped, `<C-^>` insert-last-inserted-text, …) instead of
+    /// the key being silently swallowed. Mapped keys and the
+    /// built-in Insert Ctrl keys (`<C-H>`/`<C-W>`/`<C-U>`/`<C-C>`)
+    /// never produce this effect.
+    UnconsumedKey(Key),
 }
 
 impl From<&ExEffect> for VimEffect {
@@ -467,8 +483,8 @@ pub struct VimState {
     commentstring: String,
     commentstring_explicit: bool,
     modified: bool,
-    undo_stack: Vec<(String, usize)>,
-    redo_stack: Vec<(String, usize)>,
+    undo_stack: VecDeque<(String, usize)>,
+    redo_stack: VecDeque<(String, usize)>,
     recording: Option<char>,
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
@@ -511,12 +527,63 @@ pub struct VimState {
     pending_surround: Option<SurroundPending>,
     /// Soft-wrap width in columns for `gj`/`gk` (0 = no wrap).
     wrap_width: usize,
+    /// The most recent unconsumed key dispatched during the latest
+    /// top-level feed (issue #352), cleared when a new top-level
+    /// key starts. `None` when the last key was consumed — or is
+    /// still buffered as a mapping prefix, not yet dispatched.
+    last_unconsumed_key: Option<Key>,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum MacroKind {
     Record,
     Play,
+}
+
+/// Char offset of the start of the line containing `cursor`
+/// (the char after the preceding `'\n'`, or 0), for insert-mode
+/// line-bounded deletions (#352).
+fn line_start_char(text: &str, cursor: usize) -> usize {
+    let end = byte_of_char(text, cursor);
+    let start_byte = text[..end].rfind('\n').map_or(0, |i| i + 1);
+    text[..start_byte].chars().count()
+}
+
+/// Char class for insert-mode `<C-W>` word deletion (#352):
+/// 0 blank (space/tab), 1 word (alphanumeric or `_`, Vim's default
+/// `iskeyword` core), 2 other (punctuation and symbols).
+fn insert_word_class(c: char) -> u8 {
+    if c == ' ' || c == '\t' {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Char offset where an Insert `<C-W>` deletion starts (#352):
+/// from `cursor` back over any blanks, then over the run of
+/// same-class non-blank chars before them — all within the current
+/// line, so at line start nothing is deleted (no line join). This
+/// matches Vim: mid-word deletes to the word start; after blanks it
+/// deletes the blanks and the preceding word run (word chars, or a
+/// punctuation run such as `->`).
+fn word_before_start(text: &str, cursor: usize) -> usize {
+    let end = byte_of_char(text, cursor);
+    let start_byte = text[..end].rfind('\n').map_or(0, |i| i + 1);
+    let prefix: Vec<char> = text[start_byte..end].chars().collect();
+    let mut i = prefix.len();
+    while i > 0 && insert_word_class(prefix[i - 1]) == 0 {
+        i -= 1;
+    }
+    if i > 0 {
+        let class = insert_word_class(prefix[i - 1]);
+        while i > 0 && insert_word_class(prefix[i - 1]) == class {
+            i -= 1;
+        }
+    }
+    text[..start_byte].chars().count() + i
 }
 
 impl VimState {
@@ -565,8 +632,8 @@ impl VimState {
             commentstring: "// %s".to_string(),
             commentstring_explicit: false,
             modified: false,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             recording: None,
             macros: HashMap::new(),
             last_macro: None,
@@ -591,6 +658,7 @@ impl VimState {
             pending_plugin_op: None,
             pending_surround: None,
             wrap_width: 0,
+            last_unconsumed_key: None,
         }
     }
 
@@ -602,6 +670,19 @@ impl VimState {
     /// The cursor char offset.
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// The key most recently dispatched without being consumed
+    /// (issue #352): currently only unmapped Ctrl keys in
+    /// Insert/Replace mode, which also emit
+    /// [`VimEffect::UnconsumedKey`]. Cleared when a new top-level
+    /// key starts, so after a feed it describes that feed's last
+    /// dispatched key (`None` = consumed, or still buffered as a
+    /// mapping prefix). Shells that forward one key at a time can
+    /// poll this after the feed and fall back to their own handling
+    /// for the key.
+    pub fn last_unconsumed_key(&self) -> Option<Key> {
+        self.last_unconsumed_key
     }
 
     /// Moves the cursor (clamped; goal column resynced). For shell
@@ -1086,6 +1167,11 @@ impl VimState {
             return;
         }
         self.key_budget -= 1;
+        // Per-key unconsumed signal (#352): reset before dispatch so
+        // `last_unconsumed_key()` after a feed describes its final
+        // key. Mapping expansions drive this recursively; their last
+        // dispatched key wins, which matches the same reading.
+        self.last_unconsumed_key = None;
         // Macro recording captures typed keys (not playback, not the
         // `q` that stops it — handled in the dispatch below by
         // checking before appending there). We approximate Vim here:
@@ -1294,6 +1380,9 @@ impl VimState {
 
     fn enter_plug(&mut self, name: &str) {
         match name {
+            // Surround plugs are inert when `set surround` is off
+            // (#351), like the typed ys/cs/ds/S/gs* gestures.
+            "YSurround" | "VSurround" | "DSurround" | "CSurround" if !self.options.surround => {}
             "YSurround" => {
                 let count = self.count.take();
                 self.pending_surround = Some(SurroundPending::Motion { count });
@@ -1583,11 +1672,27 @@ impl VimState {
         };
         let args = after.trim();
         match name {
-            "set" => {
+            "set" | "setlocal" | "setglobal" => {
                 if args.is_empty() {
-                    return false;
+                    // Bare `:set` lists the current option values
+                    // (#353) instead of falling through to E492.
+                    self.effects
+                        .push(VimEffect::Message(self.options.describe_all()));
+                    return true;
                 }
                 for token in args.split_whitespace() {
+                    if token.ends_with('?') {
+                        // `:set opt?` query (#353): report the value,
+                        // change nothing.
+                        match self.options.query_token(token) {
+                            Ok(line) => self.effects.push(VimEffect::Message(line)),
+                            Err(e) => {
+                                self.effects.push(VimEffect::Message(e));
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
                     let toggling = token.ends_with('!');
                     if let Err(e) = self.options.apply_token(token) {
                         self.effects.push(VimEffect::Message(e));
@@ -2016,7 +2121,15 @@ impl VimState {
                 match plugins::wrap_range(&self.text, start, end, &SurroundTarget::Single(c)) {
                     Some(new_text) => {
                         self.apply_surround_text(new_text, dot_body);
-                        self.cursor = start;
+                        // Park on the first surrounded character,
+                        // like the typed `ys` operator path
+                        // (`surround::add_surround`).
+                        let open_len = plugins::target_delimiters(&SurroundTarget::Single(c))
+                            .map(|(open, _, pad)| {
+                                open.chars().count() + usize::from(pad && end > start)
+                            })
+                            .unwrap_or(0);
+                        self.cursor = start + open_len;
                         self.clamp_cursor();
                         self.sync_goal();
                     }
@@ -2062,6 +2175,44 @@ impl VimState {
         }
     }
 
+    /// Cursor mapping for the `<Plug>` surround path
+    /// (`plugins::delete_surrounding`/`change_surrounding`): the
+    /// cursor tracks its character into the new text (through the
+    /// stripped padding and replaced delimiters), mirroring
+    /// `surround::delete_surround`/`change_surround` on the typed
+    /// operator path — one cursor convention for `ds`/`gsd` alike.
+    /// Must be called before the new text is applied.
+    fn plug_surround_cursor(
+        &self,
+        pair: &plugins::Surrounding,
+        new_open_len: usize,
+        new_close_len: usize,
+        new_pad: bool,
+    ) -> usize {
+        let chars = to_chars(&self.text);
+        let cursor = self.cursor;
+        if cursor <= pair.open_start {
+            return cursor;
+        }
+        let inner = &chars[pair.inner_start..pair.inner_end];
+        let lead = usize::from(pair.pad && inner.first() == Some(&' '));
+        let trail = usize::from(pair.pad && inner.len() > lead && inner.last() == Some(&' '));
+        let stripped_len = inner.len() - lead - trail;
+        let pad_space = usize::from(new_pad && stripped_len > 0);
+        let new_inner_start = pair.open_start + new_open_len + pad_space;
+        let new_inner_end = new_inner_start + stripped_len;
+        let new_close_end = new_inner_end + new_close_len + pad_space;
+        if cursor < pair.inner_start {
+            new_inner_start
+        } else if cursor < pair.inner_end {
+            new_inner_start + (cursor - pair.inner_start).saturating_sub(lead)
+        } else if cursor < pair.close_end {
+            new_inner_end
+        } else {
+            new_close_end + (cursor - pair.close_end)
+        }
+    }
+
     fn execute_surround_delete(&mut self, c: char) {
         let target = Self::surround_target_for_char(c);
         let Some(pair) = plugins::find_surrounding(&self.text, self.cursor, &target) else {
@@ -2072,8 +2223,9 @@ impl VimState {
         let dot_body = format!("ds{c}");
         match plugins::delete_surrounding(&self.text, self.cursor, &target) {
             Some(new_text) => {
+                let new_cursor = self.plug_surround_cursor(&pair, 0, 0, false);
                 self.apply_surround_text(new_text, Some(dot_body));
-                self.cursor = pair.inner_start;
+                self.cursor = new_cursor;
                 self.clamp_cursor();
                 self.sync_goal();
             }
@@ -2098,8 +2250,13 @@ impl VimState {
         };
         match plugins::change_surrounding(&self.text, self.cursor, &old_target, new_target) {
             Some(new_text) => {
+                let (open_len, close_len, pad) = plugins::target_delimiters(new_target)
+                    .map_or((0, 0, false), |(o, c, p)| {
+                        (o.chars().count(), c.chars().count(), p)
+                    });
+                let new_cursor = self.plug_surround_cursor(&pair, open_len, close_len, pad);
                 self.apply_surround_text(new_text, dot_body);
-                self.cursor = pair.inner_start;
+                self.cursor = new_cursor;
                 self.clamp_cursor();
                 self.sync_goal();
             }
@@ -2307,42 +2464,119 @@ impl VimState {
             Key::Enter => {
                 self.insert_char('\n', key);
             }
-            Key::Backspace => {
-                if let Some(session) = &mut self.insert_session {
-                    if session.block.is_some() {
-                        if let Some(b) = &mut session.block {
-                            b.typed.pop();
-                        }
-                        if let Some(d) = &mut session.dot {
-                            d.insert.pop();
-                        }
-                        return;
-                    }
-                }
-                if self.cursor > 0 {
-                    // Delete the char before the cursor in place
-                    // (#326): byte span via the prev char boundary,
-                    // no whole-document Vec<char> rebuild.
-                    let end = byte_of_char(&self.text, self.cursor);
-                    let start = self.text[..end]
-                        .char_indices()
-                        .next_back()
-                        .map_or(0, |(byte, _)| byte);
-                    self.text.drain(start..end);
-                    self.cursor -= 1;
-                }
-                self.note_insert_key(key);
-            }
+            Key::Backspace => self.insert_backspace(key),
             Key::Char(c) => self.insert_char(c, key),
             Key::Tab => self.insert_char('\t', key),
             Key::Alt(c) => self.do_move_line_key(c),
-            Key::Ctrl(_) => {
-                // Shell keys (completion etc.) are not core-inserted.
+            // Vanilla Insert Ctrl kills (#352), recorded for
+            // dot-repeat like Backspace. `<C-h>` is `<BS>` in every
+            // terminal naming; the mapping layer still runs first,
+            // so a mapped `<C-h>`/`<C-w>`/`<C-u>` never reaches here.
+            Key::Ctrl('h') => self.insert_backspace(key),
+            Key::Ctrl('w') => self.insert_delete_word_before(key),
+            Key::Ctrl('u') => self.insert_delete_to_line_start(key),
+            Key::Ctrl(c) => {
+                // Not core-inserted (completion keys the shell owns,
+                // `<C-^>`, …): surface the key instead of silently
+                // swallowing it (#352), so the shell can fall back.
+                self.last_unconsumed_key = Some(key);
+                self.effects.push(VimEffect::UnconsumedKey(Key::Ctrl(c)));
             }
             Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
                 self.insert_arrow_key(key);
             }
         }
+    }
+
+    /// `<BS>`/`<C-H>` in Insert/Replace: delete the char before the
+    /// cursor (joining lines at column 0, like Vim). Inside a
+    /// block-insert session it pops the last typed char instead of
+    /// editing (the block text is applied on `<Esc>`); the dot
+    /// record pops in step so a replay types the final text.
+    fn insert_backspace(&mut self, key: Key) {
+        if let Some(session) = &mut self.insert_session {
+            if session.block.is_some() {
+                if let Some(b) = &mut session.block {
+                    b.typed.pop();
+                }
+                if let Some(d) = &mut session.dot {
+                    d.insert.pop();
+                }
+                return;
+            }
+        }
+        if self.cursor > 0 {
+            // Delete the char before the cursor in place
+            // (#326): byte span via the prev char boundary,
+            // no whole-document Vec<char> rebuild.
+            let end = byte_of_char(&self.text, self.cursor);
+            let start = self.text[..end]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(byte, _)| byte);
+            self.text.drain(start..end);
+            self.cursor -= 1;
+        }
+        self.note_insert_key(key);
+    }
+
+    /// `<C-W>` in Insert/Replace (#352): delete the word before the
+    /// cursor on the current line (never across the line start).
+    /// Recorded for dot-repeat like Backspace, so replaying the
+    /// change re-executes the word kill at the new cursor.
+    fn insert_delete_word_before(&mut self, key: Key) {
+        if self
+            .insert_session
+            .as_ref()
+            .is_some_and(|s| s.block.is_some())
+        {
+            if let Some(session) = &mut self.insert_session {
+                if let Some(b) = &mut session.block {
+                    let start = word_before_start(&b.typed, b.typed.chars().count());
+                    let byte = byte_of_char(&b.typed, start);
+                    b.typed.truncate(byte);
+                }
+            }
+            self.note_insert_key(key);
+            return;
+        }
+        let start = word_before_start(&self.text, self.cursor);
+        if start < self.cursor {
+            let end = byte_of_char(&self.text, self.cursor);
+            let begin = byte_of_char(&self.text, start);
+            self.text.drain(begin..end);
+            self.cursor = start;
+        }
+        self.note_insert_key(key);
+    }
+
+    /// `<C-U>` in Insert/Replace (#352): delete from the line start
+    /// to the cursor. Recorded for dot-repeat like Backspace.
+    fn insert_delete_to_line_start(&mut self, key: Key) {
+        if self
+            .insert_session
+            .as_ref()
+            .is_some_and(|s| s.block.is_some())
+        {
+            if let Some(session) = &mut self.insert_session {
+                if let Some(b) = &mut session.block {
+                    // Drop the current typed line (after the last
+                    // newline the block session accumulated).
+                    let keep = b.typed.rfind('\n').map_or(0, |i| i + 1);
+                    b.typed.truncate(keep);
+                }
+            }
+            self.note_insert_key(key);
+            return;
+        }
+        let start = line_start_char(&self.text, self.cursor);
+        if start < self.cursor {
+            let end = byte_of_char(&self.text, self.cursor);
+            let begin = byte_of_char(&self.text, start);
+            self.text.drain(begin..end);
+            self.cursor = start;
+        }
+        self.note_insert_key(key);
     }
 
     /// Arrow/Home/End cursor movement in Insert/Replace: moves the
@@ -2451,8 +2685,13 @@ impl VimState {
         let was_replace = self.mode == crate::Mode::Replace;
         if let Some(block) = &session.block {
             self.apply_block_insert(block);
-            if self.text != session.undo_snapshot.0 {
-                self.push_undo_snapshot_taken(session.undo_snapshot.clone());
+            // Length differs ⇒ changed without a full compare; the
+            // snapshot moves into the undo stack instead of cloning
+            // the whole text a second time (#375).
+            let changed = self.text.len() != session.undo_snapshot.0.len()
+                || self.text != session.undo_snapshot.0;
+            if changed {
+                self.push_undo_snapshot_taken(session.undo_snapshot);
                 self.modified = true;
             }
             self.mode = crate::Mode::Normal;
@@ -2477,9 +2716,14 @@ impl VimState {
                 self.cursor += extra_len;
             }
         }
-        let changed = self.text != session.undo_snapshot.0;
+        // Length differs ⇒ changed without a full compare (#375);
+        // equal-length edits (Replace overwrites) still compare.
+        let changed = self.text.len() != session.undo_snapshot.0.len()
+            || self.text != session.undo_snapshot.0;
         if changed {
-            self.push_undo_snapshot_taken(session.undo_snapshot.clone());
+            // Move (not clone) the session snapshot into the undo
+            // stack: it is the only copy the level needs (#375).
+            self.push_undo_snapshot_taken(session.undo_snapshot);
             self.modified = true;
         }
         if let Some(mut dot) = session.dot.take() {
@@ -2497,34 +2741,47 @@ impl VimState {
     }
 
     fn apply_block_insert(&mut self, block: &BlockInsert) {
-        let mut chars = to_chars(&self.text);
-        let typed: Vec<char> = block.typed.chars().collect();
+        // Byte-spliced (#375): one `insert_str` per affected line
+        // (plus one padding insert for short lines) instead of a
+        // whole-document `Vec<char>` rebuilt with a `Vec::insert`
+        // memmove per typed char.
         for &li in block.lines.iter().rev() {
-            let ranges = line_ranges(&chars);
-            if li >= ranges.len() {
+            if li > line_of_char(&self.text, char_len(&self.text)) {
                 continue;
             }
-            let (ls, mut le) = ranges[li];
+            let (ls, le) = line_range_by_index_char(&self.text, li);
             let mut at = (ls + block.column).min(le);
             if block.column > le - ls {
                 // Pad short lines with spaces up to the block column.
-                while le - ls < block.column {
-                    chars.insert(le, ' ');
-                    le += 1;
-                }
+                let pad = " ".repeat(block.column - (le - ls));
+                let at_byte = byte_of_char(&self.text, le);
+                self.text.insert_str(at_byte, &pad);
                 at = ls + block.column;
             }
-            for (i, ch) in typed.iter().enumerate() {
-                chars.insert(at + i, *ch);
-            }
+            let at_byte = byte_of_char(&self.text, at);
+            self.text.insert_str(at_byte, &block.typed);
         }
-        self.text = chars.iter().collect();
     }
 
     fn start_insert_session(&mut self, dot: Option<DotChange>, insert_start: usize, repeat: usize) {
+        let snapshot = (self.text.clone(), self.cursor);
+        self.start_insert_session_with(dot, insert_start, repeat, snapshot);
+    }
+
+    /// Like [`Self::start_insert_session`] but with a caller-supplied
+    /// pre-edit snapshot, so `c`-operator entry does not clone the
+    /// (post-delete) text only to overwrite it with the pre-change
+    /// snapshot it already holds (#375).
+    fn start_insert_session_with(
+        &mut self,
+        dot: Option<DotChange>,
+        insert_start: usize,
+        repeat: usize,
+        undo_snapshot: (String, usize),
+    ) {
         self.insert_session = Some(InsertSession {
             dot,
-            undo_snapshot: (self.text.clone(), self.cursor),
+            undo_snapshot,
             insert_start,
             repeat,
             block: None,
@@ -2619,7 +2876,8 @@ impl VimState {
                 Key::Char('d') => Some((Operator::Delete, SurroundState::DeleteAwaitChar)),
                 Key::Char('r') => Some((Operator::Change, SurroundState::ChangeAwaitOld)),
                 _ => None,
-            };
+            }
+            .filter(|_| self.options.surround);
             match gesture {
                 Some((op, surround)) => {
                     let (prefix, register) = self.take_register();
@@ -2871,7 +3129,10 @@ impl VimState {
                 self.do_display_motion(false);
                 return;
             }
-            'c' if self.pending_surround.is_none() && self.pending_operator.is_none() => {
+            'c' if self.options.commentary
+                && self.pending_surround.is_none()
+                && self.pending_operator.is_none() =>
+            {
                 self.pending_plugin_op = Some(PluginOp::Comment {
                     op_count: self.count.take(),
                 });
@@ -2930,8 +3191,10 @@ impl VimState {
             '#' => self.do_word_search(false, SearchDirection::Backward),
             's' => {
                 // Surround aliases `gsa`/`gsd`/`gsr` (#98), only
-                // with no operator already pending.
-                if self.pending_operator.is_none() {
+                // with no operator already pending; gated on the
+                // `surround` option like every other surround entry
+                // point (#351).
+                if self.pending_operator.is_none() && self.options.surround {
                     self.pending_gs_surround = true;
                 } else {
                     self.cancel_pending();
@@ -3003,9 +3266,10 @@ impl VimState {
             // surround already in flight (`yss`, `ysS`) the guard
             // falls through to the motion arm's linewise handling.
             Key::Char('s')
-                if self.pending_operator.as_ref().is_some_and(|o| {
-                    o.surround.is_none() && (o.op == Operator::Yank || !self.sneak_enabled)
-                }) =>
+                if self.options.surround
+                    && self.pending_operator.as_ref().is_some_and(|o| {
+                        o.surround.is_none() && (o.op == Operator::Yank || !self.sneak_enabled)
+                    }) =>
             {
                 let surround = match self.pending_operator.as_ref().unwrap().op {
                     Operator::Yank => Some(SurroundState::Add),
@@ -3196,10 +3460,10 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
-                    'c' => {
+                    'c' if self.options.commentary => {
                         self.do_visual_commentary();
                     }
-                    's' => {
+                    's' if self.options.surround => {
                         // Visual surround alias `gsa` (#98): await `a`.
                         self.pending_gs_visual = true;
                     }
@@ -3301,7 +3565,7 @@ impl VimState {
             'd' | 'x' => self.do_visual_operator(Operator::Delete),
             'y' => self.do_visual_operator(Operator::Yank),
             'c' => self.do_visual_operator(Operator::Change),
-            'S' => {
+            'S' if self.options.surround => {
                 // Visual surround (`S{char}`, #98): await the target.
                 self.count = None;
                 self.pending_visual_surround = true;
@@ -3807,12 +4071,29 @@ impl VimState {
         self.clamp_cursor();
     }
 
+    /// Resolves a text object under the `mini-ai` option (#351):
+    /// with the option off, `iq`/`aq` do not exist and `ib`/`ab`
+    /// fall back to the classic paren-only objects. Dot-repeat
+    /// bodies keep the as-typed spec, so replay re-applies the
+    /// gate under whatever the option then is.
+    fn text_object_range(&self, spec: TextObjectSpec, count: usize) -> Option<OpRange> {
+        let spec = match spec.kind {
+            TextObjectKind::AnyQuote if !self.options.mini_ai => return None,
+            TextObjectKind::AnyBracket if !self.options.mini_ai => TextObjectSpec {
+                kind: TextObjectKind::Bracket('('),
+                outer: spec.outer,
+            },
+            _ => spec,
+        };
+        range_for_text_object(&self.text, self.cursor, spec, count)
+    }
+
     fn complete_text_object(&mut self, spec: TextObjectSpec) {
         // Commentary `gc{textobj}`.
         if let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() {
             let count = multiply_counts(op_count, self.take_op_motion_count).unwrap_or(1);
             let body = format!("gc{}", text_object_keys(spec));
-            match range_for_text_object(&self.text, self.cursor, spec, count) {
+            match self.text_object_range(spec, count) {
                 Some(range) => self.execute_commentary(range, body, op_count),
                 None => self.cancel_pending_counts(),
             }
@@ -3825,7 +4106,7 @@ impl VimState {
                 _ => None,
             };
             let total = multiply_counts(count, self.take_op_motion_count).unwrap_or(1);
-            match range_for_text_object(&self.text, self.cursor, spec, total) {
+            match self.text_object_range(spec, total) {
                 Some(range) => {
                     // Dot-repeat for text-object surround (#211),
                     // mirroring the motion site above. No trailing
@@ -3852,8 +4133,7 @@ impl VimState {
             if matches!(op_ctx.surround, Some(SurroundState::Add)) {
                 let count =
                     multiply_counts(op_ctx.op_count, self.take_op_motion_count).unwrap_or(1);
-                let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count)
-                else {
+                let Some(range) = self.text_object_range(spec, count) else {
                     self.cancel_pending_counts();
                     return;
                 };
@@ -3868,7 +4148,7 @@ impl VimState {
                 return;
             }
             let count = multiply_counts(op_ctx.op_count, self.take_op_motion_count).unwrap_or(1);
-            let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
+            let Some(range) = self.text_object_range(spec, count) else {
                 self.cancel_pending_counts();
                 return;
             };
@@ -4026,7 +4306,7 @@ impl VimState {
 
     fn select_text_object(&mut self, spec: TextObjectSpec) {
         let count = self.take_op_motion_count.unwrap_or(1);
-        let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
+        let Some(range) = self.text_object_range(spec, count) else {
             return;
         };
         if range.kind == RangeKind::Linewise {
@@ -4100,12 +4380,11 @@ impl VimState {
                         insert: String::new(),
                         enter_insert: true,
                     };
-                    self.start_insert_session(Some(dot_change), self.cursor, 1);
-                    // Single undo unit back to the pre-change text (the
-                    // session snapshot would otherwise be post-delete).
-                    if let Some(session) = &mut self.insert_session {
-                        session.undo_snapshot = pre;
-                    }
+                    // Single undo unit back to the pre-change text:
+                    // hand the session the pre-change snapshot
+                    // directly instead of cloning the post-delete
+                    // text just to overwrite it (#375).
+                    self.start_insert_session_with(Some(dot_change), self.cursor, 1, pre);
                 } else {
                     self.push_undo_snapshot_taken(pre);
                     self.last_change = Some(DotChange {
@@ -4588,8 +4867,8 @@ impl VimState {
     }
 
     fn do_undo(&mut self) {
-        if let Some((text, cursor)) = self.undo_stack.pop() {
-            self.redo_stack.push((self.text.clone(), self.cursor));
+        if let Some((text, cursor)) = self.undo_stack.pop_back() {
+            self.redo_stack.push_back((self.text.clone(), self.cursor));
             self.text = text;
             self.cursor = cursor;
             self.modified = true;
@@ -4599,8 +4878,8 @@ impl VimState {
     }
 
     fn do_redo(&mut self) {
-        if let Some((text, cursor)) = self.redo_stack.pop() {
-            self.undo_stack.push((self.text.clone(), self.cursor));
+        if let Some((text, cursor)) = self.redo_stack.pop_back() {
+            self.undo_stack.push_back((self.text.clone(), self.cursor));
             self.text = text;
             self.cursor = cursor;
             self.modified = true;
@@ -5056,7 +5335,7 @@ impl VimState {
         // entry into the session.
         let undo_entry = self
             .undo_stack
-            .pop()
+            .pop_back()
             .unwrap_or_else(|| (self.text.clone(), self.cursor));
         self.insert_session = Some(InsertSession {
             dot: Some(dot),
@@ -5161,9 +5440,11 @@ impl VimState {
     }
 
     fn push_undo_snapshot_taken(&mut self, snap: (String, usize)) {
-        self.undo_stack.push(snap);
+        self.undo_stack.push_back(snap);
         if self.undo_stack.len() > 1000 {
-            self.undo_stack.remove(0);
+            // O(1) eviction (#375): `Vec::remove(0)` memmoved the
+            // whole 1000-entry stack on every edit past the cap.
+            self.undo_stack.pop_front();
         }
         self.redo_stack.clear();
     }
@@ -5392,6 +5673,15 @@ mod tests {
 
     fn st(text: &str) -> VimState {
         VimState::new(text)
+    }
+
+    /// `st` + the three plugin gates on (`set commentary` /
+    /// `set surround` / `set mini-ai`, #351), for the replay tests
+    /// that exercise plugin gestures.
+    fn stp(text: &str) -> VimState {
+        let mut s = VimState::new(text);
+        s.load_ideavimrc("set commentary\nset surround\nset mini-ai\n");
+        s
     }
 
     #[test]
@@ -5637,6 +5927,24 @@ mod tests {
     }
 
     #[test]
+    fn macro_insert_playback_replays_functionally_at_scale() {
+        // Regression tripwire for #375: a macro that enters Insert,
+        // types one char and leaves (`qa iy<Esc> q`) played back
+        // hundreds of times must insert exactly one `y` per play at
+        // the cursor. Before the in-place insert fixes each play
+        // rebuilt the whole buffer via `Vec<char>` (O(n) alloc per
+        // key, O(k·n) per burst); the functional result here is the
+        // pin, kept at a size that stays fast in debug builds.
+        let original = "a".repeat(2_000);
+        let mut s = VimState::new(&original);
+        let plays = 1_000usize;
+        s.feed("qaiy<Esc>q"); // the recorded keys execute once while recording
+        s.feed(&"@a".repeat(plays));
+        let expected = format!("{}{original}", "y".repeat(plays + 1));
+        assert_eq!(s.text(), expected);
+    }
+
+    #[test]
     fn self_playing_macro_terminates_at_depth_cap() {
         // `qa@aq` records @a into a and plays it back while recording;
         // before the depth cap this nested play_macro until the stack
@@ -5706,7 +6014,7 @@ mod tests {
     #[test]
     fn replay_mini_ai_text_objects() {
         // `iq` picks the quote pair of any quote character (#98).
-        let mut s = st("x = \"hello\" + 'world' end");
+        let mut s = stp("x = \"hello\" + 'world' end");
         s.set_cursor(6);
         s.feed("diq");
         assert_eq!(s.text(), "x = \"\" + 'world' end");
@@ -5715,12 +6023,12 @@ mod tests {
             "hello"
         );
         // Between pairs, `iq` takes the nearest forward pair.
-        let mut s = st("x = \"hello\" + 'world' end");
+        let mut s = stp("x = \"hello\" + 'world' end");
         s.set_cursor(12);
         s.feed("diq");
         assert_eq!(s.text(), "x = \"hello\" + '' end");
         // `ib` picks the innermost bracket pair of any type.
-        let mut s = st("cfg = {key: [1, 2], other: 3}");
+        let mut s = stp("cfg = {key: [1, 2], other: 3}");
         s.set_cursor(16);
         s.feed("dib");
         assert_eq!(s.text(), "cfg = {key: [], other: 3}");
@@ -5729,7 +6037,7 @@ mod tests {
             "1, 2"
         );
         // Visual `iq` selects without an operator.
-        let mut s = st("run `make build` now");
+        let mut s = stp("run `make build` now");
         s.set_cursor(6);
         s.feed("viq");
         assert_eq!(s.mode(), crate::Mode::Visual);
@@ -5741,95 +6049,95 @@ mod tests {
     #[test]
     fn replay_surround() {
         // `ys{motion}{char}` with text objects, motions and counts.
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("ysiw\"");
         assert_eq!(s.text(), "say \"hello\" there friend");
         assert_eq!(s.cursor(), 5);
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("ys2w\"");
         assert_eq!(s.text(), "say \"hello there\" friend");
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("2ysw\"");
         assert_eq!(s.text(), "say \"hello there\" friend");
         // Opening-bracket targets pad with spaces.
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("ysiw(");
         assert_eq!(s.text(), "say ( hello ) there friend");
         assert_eq!(s.cursor(), 6);
         // `yss` surrounds the whole line.
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.feed("yss\"");
         assert_eq!(s.text(), "\"say hello there friend\"");
         assert_eq!(s.cursor(), 1);
         // `ds` removes the pair and tracks the cursor character.
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("ds\"");
         assert_eq!(s.text(), "say hello there");
         assert_eq!(s.cursor(), 4);
-        let mut s = st("f(a, (b, c), d)");
+        let mut s = stp("f(a, (b, c), d)");
         s.set_cursor(6);
         s.feed("ds(");
         assert_eq!(s.text(), "f(a, b, c, d)");
         assert_eq!(s.cursor(), 5);
         // Dot-repeat replays `ds`.
-        let mut s = st("say \"hello\" there\nsay \"hi\" there");
+        let mut s = stp("say \"hello\" there\nsay \"hi\" there");
         s.set_cursor(5);
         s.feed("ds\"");
         s.feed("j.");
         assert_eq!(s.text(), "say hello there\nsay hi there");
         // `cs` swaps delimiters, padding per the new target.
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("cs\"'");
         assert_eq!(s.text(), "say 'hello' there");
         assert_eq!(s.cursor(), 5);
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("cs\"(");
         assert_eq!(s.text(), "say ( hello ) there");
         assert_eq!(s.cursor(), 6);
         // `gsa`/`gsd`/`gsr` aliases (Will's config).
-        let mut s = st("say hello there friend");
+        let mut s = stp("say hello there friend");
         s.set_cursor(4);
         s.feed("gsaiw\"");
         assert_eq!(s.text(), "say \"hello\" there friend");
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("gsd\"");
         assert_eq!(s.text(), "say hello there");
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("gsr\")");
         assert_eq!(s.text(), "say (hello) there");
         // Visual `S` and `gsa` wrap the selection.
-        let mut s = st("say hello there");
+        let mut s = stp("say hello there");
         s.set_cursor(4);
         s.feed("vllS\"");
         assert_eq!(s.text(), "say \"hel\"lo there");
         assert_eq!(s.cursor(), 5);
         assert_eq!(s.mode(), crate::Mode::Normal);
-        let mut s = st("say hello there");
+        let mut s = stp("say hello there");
         s.set_cursor(4);
         s.feed("vllgsa\"");
         assert_eq!(s.text(), "say \"hel\"lo there");
         // Visual-line `S` wraps each line and parks at line start.
-        let mut s = st("one\ntwo");
+        let mut s = stp("one\ntwo");
         s.feed("VjS\"");
         assert_eq!(s.text(), "\"one\"\n\"two\"");
         assert_eq!(s.cursor(), 0);
         // Esc cancels a pending surround without edits.
-        let mut s = st("say \"hello\" there");
+        let mut s = stp("say \"hello\" there");
         s.set_cursor(5);
         s.feed("ds<Esc>");
         assert_eq!(s.text(), "say \"hello\" there");
         assert_eq!(s.cursor(), 5);
         // `ds` with no pair around is a no-op.
-        let mut s = st("say hello there");
+        let mut s = stp("say hello there");
         s.set_cursor(5);
         s.feed("ds\"");
         assert_eq!(s.text(), "say hello there");

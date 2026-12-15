@@ -39,7 +39,11 @@
 //! `{"kind":"message","text":string}`, and
 //! `{"kind":"command","id":string}` (a Kestrel command-registry id
 //! for the shell to run: tab/window switching, `<Action>`
-//! translations, `:bd`, history listings, …).
+//! translations, `:bd`, history listings, …), and
+//! `{"kind":"unconsumed_key","key":string}` (a key the engine did
+//! not consume — an unmapped Insert-mode Ctrl key, #352 — which
+//! the shell may handle itself; `key` is its notation, e.g.
+//! `"<C-N>"`).
 //!
 //! # Status JSON
 //!
@@ -51,7 +55,8 @@
 //! "visual_selections": [[start,end]], "pending_mapping": notation
 //! string, "show_mode": bool, "show_cmd": bool, "sneak_enabled":
 //! bool, "wrap_width": number, "now_ms": number,
-//! "which_key_delay_ms": number, "options": {"number": bool,
+//! "which_key_delay_ms": number, "last_unconsumed_key":
+//! string|null, "options": {"number": bool,
 //! "relativenumber": bool, "wrap": bool, "scrolloff": number,
 //! "sidescrolloff": number, "timeout": bool, "timeoutlen": number,
 //! "which_key": bool}}` (the options object is additive, #349;
@@ -213,6 +218,9 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
                 serde_json::json!({"kind": "message", "text": text})
             }
             VimEffect::Command(id) => serde_json::json!({"kind": "command", "id": id}),
+            VimEffect::UnconsumedKey(key) => {
+                serde_json::json!({"kind": "unconsumed_key", "key": key.notation()})
+            }
         })
         .collect::<Vec<_>>())
 }
@@ -263,6 +271,11 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
         "wrap_width": state.wrap_width(),
         "now_ms": state.now_ms(),
         "which_key_delay_ms": state.which_key_delay_ms(),
+        // Unconsumed-key signal (#352, additive): notation of the
+        // last key the engine did not consume, or null. Mirrors the
+        // `unconsumed_key` effect; polling shells can read it here
+        // without draining effects.
+        "last_unconsumed_key": state.last_unconsumed_key().map(|k| k.notation()),
         // Display/behaviour options in force (additive, #349): the
         // shell renderer/status bar reads these instead of
         // duplicating the ideavimrc values.
@@ -1330,6 +1343,37 @@ mod tests {
             );
             assert_eq!(json_of(&out)["text"], "seeded");
             assert!(clip.gets >= 1);
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn insert_unconsumed_key_surfaces_in_effects_and_status() {
+        // Issue #352, standalone surface: an unmapped Insert Ctrl
+        // key comes back as an `unconsumed_key` effect (same call)
+        // and in the status JSON, changes nothing, and clears on
+        // the next consumed key. Insert <C-w> is engine-owned.
+        let vim = unsafe { kestrel_vim_new(c"hi".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            let effects = feed_json(vim, "i<C-x>");
+            assert_eq!(
+                effects,
+                serde_json::json!([{"kind": "unconsumed_key", "key": "<C-X>"}])
+            );
+            assert_eq!(text_of(vim), "hi");
+            let status = status_json(vim);
+            assert_eq!(status["last_unconsumed_key"], "<C-X>");
+            assert_eq!(status["mode"], "insert");
+
+            // <C-w> at line start is consumed (no-op), typing works.
+            let effects = feed_json(vim, "<C-w>z<Esc>");
+            assert_eq!(effects, serde_json::json!([]));
+            assert_eq!(text_of(vim), "zhi");
+            assert_eq!(
+                status_json(vim)["last_unconsumed_key"],
+                serde_json::Value::Null
+            );
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }

@@ -330,3 +330,10 @@ path = "fuzz_targets/capi_editor_vim.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "capi_remote"
+path = "fuzz_targets/capi_remote.rs"
+test = false
+doc = false
+bench = false

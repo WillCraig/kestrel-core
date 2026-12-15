@@ -638,6 +638,47 @@ fn display_toggles_via_leader_and_ex() {
 }
 
 #[test]
+fn set_query_and_bare_listing() {
+    // Issue #353: `:set opt?` queries and bare `:set` lists values;
+    // neither is an error, and querying changes nothing.
+    let mut s = shipped("one\ntwo");
+    assert!(s.options().number && !s.options().wrap);
+
+    let fx = s.feed(":set number?<CR>");
+    assert_eq!(messages(&fx), vec!["number"]);
+    assert!(s.options().number, "query leaves the option alone");
+
+    let fx = s.feed(":set wrap?<CR>");
+    assert_eq!(messages(&fx), vec!["nowrap"]);
+
+    let fx = s.feed(":set scrolloff?<CR>");
+    assert_eq!(messages(&fx), vec!["scrolloff=4"]);
+
+    let fx = s.feed(":set clipboard?<CR>");
+    assert_eq!(messages(&fx), vec!["clipboard=unnamedplus,ideaput"]);
+
+    // Unknown query targets still error, without the `?`.
+    let fx = s.feed(":set frobnicate?<CR>");
+    assert_eq!(messages(&fx), vec!["E518: Unknown option: frobnicate"]);
+
+    // Bare `:set` lists current values instead of E492.
+    let fx = s.feed(":set<CR>");
+    let listed = messages(&fx);
+    assert_eq!(listed.len(), 1, "one listing message, got {fx:?}");
+    assert!(!listed[0].contains("E492"), "bare :set must not E492");
+    for line in ["number", "nowrap", "scrolloff=4", "timeoutlen=500"] {
+        assert!(listed[0].lines().any(|l| l == line), "listing has {line:?}");
+    }
+
+    // Toggles keep working after queries.
+    let fx = s.feed(":set number!<CR>");
+    assert_eq!(commands(&fx), vec!["editor.toggleLineNumbers"]);
+    assert!(!s.options().number);
+    let fx = s.feed(":set number?<CR>");
+    assert_eq!(messages(&fx), vec!["nonumber"]);
+}
+
+#[test]
 fn which_key_model_from_shipped_file() {
     let cfg = VimConfig::shipped();
     let model = &cfg.which_key;

@@ -882,7 +882,9 @@ one key-sequence replay engine on top:
 - `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
   addresses and ranges, `:noh`. File effects are returned for the
-  shell (`ExEffect`); `:set`/options belong to #96's config layer.
+  shell (`ExEffect`); `:set`/options belong to #96's config layer
+  (bare `:set` lists current values and `:set opt?` queries one
+  option, #353).
 - `sneak` (#209): two-character jump (`s{aa}`/`S{aa}`, `;`/`,`
   repeat) gated by `VimState::set_sneak` — the future `set sneak`
   option (#96) calls it; off by default so `s`/`S` keep their
@@ -922,7 +924,11 @@ one key-sequence replay engine on top:
   gestures only (MIT-clean-room): commentary (`gcc`/`gc{motion}`/
   Visual `gc`), surround (`ys`/`yss`/`cs`/`ds`/`S`, `gsa`/`gsd`/`gsr`
   aliases, bracket padding, tags) and the `iq/aq`/`ib/ab` text
-  objects (core since #98) plus `ia/aa`, gated by `set argtextobj`.
+  objects (core since #98) plus `ia/aa`. Since #351,
+  `set commentary`/`set surround`/`set mini-ai` gate their gestures
+  (off by default; `set no<plugin>` disables at runtime; with
+  mini-ai off `iq`/`aq` do not exist and `ib`/`ab` are the classic
+  paren-only objects). `ia`/`aa` stay core-always (#182).
   Known limits:
   `smap` is parsed but there is no Select mode yet; `set sneak`
   parses but has no engine; wrapped-display `gj`/`gk` uses naive
@@ -935,7 +941,8 @@ one key-sequence replay engine on top:
   `gcc`/`gc{motion}`/visual `gc` line toggling over the buffer's
   `commentstring` (`VimState::set_commentstring`, default `// %s`);
   mini.ai text objects `iq`/`aq` (any quote) and `ib`/`ab` (any
-  bracket — replaces the classic `ib`=parens alias); argtextobj
+  bracket — replaces the classic `ib`=parens alias when
+  `set mini-ai` is on, #351); argtextobj
   `ia`/`aa` (quote-aware argument splitting, `aa` takes the
   following separator, or the preceding blanks on the last
   argument). All four replay live against `tests/vim-corpus`.
@@ -953,5 +960,12 @@ one key-sequence replay engine on top:
   replays the whole corpus bridged vs `VimState` alone (one pinned
   reference-engine panic, #229). Capi exposes
   `kestrel_editor_set_vim_enabled` / `kestrel_editor_vim_feed` /
-  `kestrel_editor_vim_mode` / `kestrel_editor_vim_enabled`; engine effects (`:w`,
-  messages) are not yet surfaced through the event queue.
+  `kestrel_editor_vim_mode` / `kestrel_editor_vim_enabled`; engine
+  effects (`:w`, messages, shell commands) are retained and drained
+  via `kestrel_editor_vim_effects` (#306). Insert-mode `<C-W>` /
+  `<C-U>` / `<C-H>` are engine kills recorded for dot-repeat;
+  any other unmapped Insert Ctrl key is unconsumed (#352): it
+  emits a `VimEffect::UnconsumedKey` (JSON `unconsumed_key` +
+  `last_unconsumed_key` in the status JSON), and the editor-path
+  feeds return the appended `KestrelStatus::Unconsumed` so the
+  shell can fall back to its own handling for that key.

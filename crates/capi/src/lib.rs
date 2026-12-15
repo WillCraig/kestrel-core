@@ -86,12 +86,20 @@ pub enum KestrelStatus {
     /// A repository-relative path was invalid (absolute, `..`, empty, or
     /// into `.git/`). Appended in the git-panel FFI.
     InvalidPath = 9,
+    /// The call succeeded, but the Vim engine did not consume the
+    /// last key fed (editor-path `kestrel_editor_vim_feed` /
+    /// `kestrel_editor_vim_feed_at`, issue #352): an unmapped Ctrl
+    /// key in Insert/Replace mode. Any text/selection effects of
+    /// earlier keys in the same feed are already applied (and any
+    /// `BufferChanged` event queued); the shell may now handle that
+    /// key itself. Appended here; discriminants 0–9 are unchanged.
+    Unconsumed = 10,
 }
 
 impl KestrelStatus {
     /// All variants, in discriminant order. Useful for exhaustive mapping in
     /// the shell and for tests of ABI stability.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Ok,
         Self::NullHandle,
         Self::NullString,
@@ -102,6 +110,7 @@ impl KestrelStatus {
         Self::NoEvent,
         Self::NotFound,
         Self::InvalidPath,
+        Self::Unconsumed,
     ];
 
     /// Whether the call succeeded.
@@ -155,6 +164,7 @@ impl KestrelStatus {
             7 => Some(Self::NoEvent),
             8 => Some(Self::NotFound),
             9 => Some(Self::InvalidPath),
+            10 => Some(Self::Unconsumed),
             _ => None,
         }
     }
@@ -908,6 +918,7 @@ mod tests {
             (KestrelStatus::NoEvent, 7),
             (KestrelStatus::NotFound, 8),
             (KestrelStatus::InvalidPath, 9),
+            (KestrelStatus::Unconsumed, 10),
         ];
         assert_eq!(KestrelStatus::ALL.len(), expected.len());
         for (status, code) in expected {
@@ -916,7 +927,7 @@ mod tests {
             assert_eq!(status.is_ok(), code == 0);
         }
         assert_eq!(KestrelStatus::from_i32(-1), None);
-        assert_eq!(KestrelStatus::from_i32(10), None);
+        assert_eq!(KestrelStatus::from_i32(11), None);
         assert_eq!(KestrelStatus::from_i32(i32::MAX), None);
     }
 
