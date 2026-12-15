@@ -22,6 +22,7 @@
 use std::fmt;
 use std::ops::Range;
 
+use crate::movement::{next_grapheme, prev_grapheme};
 use crate::{Buffer, Selection, SelectionSet};
 
 /// One primitive replacement: substitute `text` for the chars in `range`.
@@ -370,18 +371,51 @@ pub fn paste(
     Ok(execute(buffer, normalized, planned))
 }
 
-/// Deletes each non-empty selection, or the single char before each cursor.
-/// A cursor at offset 0 deletes nothing. Cursors land where the deleted
-/// text started; cursors that deletions bring together merge into one.
+/// Text window around `pos` for grapheme-boundary lookups: the previous
+/// line plus the line containing `pos`, returned with its char start.
+///
+/// The previous line is included so backspace at a line start can delete
+/// the preceding line break. Grapheme clusters never span a line break
+/// (breaks are controls; the CRLF pair lies inside one line's range), so
+/// boundaries computed inside this window match document boundaries.
+fn grapheme_window(buffer: &Buffer, pos: usize) -> (usize, String) {
+    let line_idx = buffer.line_of_char(pos);
+    let window_start = buffer.line_start_char(line_idx.saturating_sub(1));
+    let window_end = buffer.line_range_char(line_idx).end;
+    (window_start, buffer.slice(window_start..window_end))
+}
+
+/// Collapsed-cursor deletion ranges may overlap when two cursors sit
+/// inside the same grapheme cluster (both reach back to the cluster
+/// start). Clamp each range start to the previous range's end so the
+/// ascending, non-overlapping invariant `execute` requires always
+/// holds; ranges from non-empty selections are already disjoint after
+/// normalisation and pass through unchanged.
+fn clamp_overlapping_starts(planned: &mut [Planned]) {
+    let mut prev_end = 0usize;
+    for plan in planned.iter_mut() {
+        if plan.range.start < prev_end {
+            plan.range.start = prev_end;
+        }
+        prev_end = plan.range.end;
+    }
+}
+
+/// Deletes each non-empty selection, or the grapheme cluster before each
+/// cursor. A cursor at offset 0 deletes nothing. Cursors land where the
+/// deleted text started; cursors that deletions bring together merge
+/// into one.
 pub fn backspace(buffer: &mut Buffer, selections: &SelectionSet) -> Result<EditOutcome, EditError> {
     let normalized = prepare(buffer, selections)?;
-    let planned = normalized
+    let mut planned: Vec<Planned> = normalized
         .iter()
         .map(|sel| {
             let range = if sel.start() < sel.end() {
                 sel.start()..sel.end()
             } else if sel.start() > 0 {
-                sel.start() - 1..sel.start()
+                let (window_start, window) = grapheme_window(buffer, sel.start());
+                let boundary = prev_grapheme(&window, sel.start() - window_start);
+                window_start + boundary..sel.start()
             } else {
                 sel.start()..sel.start()
             };
@@ -392,25 +426,29 @@ pub fn backspace(buffer: &mut Buffer, selections: &SelectionSet) -> Result<EditO
             }
         })
         .collect();
+    clamp_overlapping_starts(&mut planned);
     Ok(execute(buffer, normalized, planned))
 }
 
-/// Deletes each non-empty selection, or the single char after each cursor.
-/// A cursor at the end of the buffer deletes nothing. Cursors land where
-/// the deleted text started; cursors that deletions bring together merge.
+/// Deletes each non-empty selection, or the grapheme cluster after each
+/// cursor. A cursor at the end of the buffer deletes nothing. Cursors
+/// land where the deleted text started; cursors that deletions bring
+/// together merge.
 pub fn delete_forward(
     buffer: &mut Buffer,
     selections: &SelectionSet,
 ) -> Result<EditOutcome, EditError> {
     let len_chars = buffer.len_chars();
     let normalized = prepare(buffer, selections)?;
-    let planned = normalized
+    let mut planned: Vec<Planned> = normalized
         .iter()
         .map(|sel| {
             let range = if sel.start() < sel.end() {
                 sel.start()..sel.end()
             } else if sel.start() < len_chars {
-                sel.start()..sel.start() + 1
+                let (window_start, window) = grapheme_window(buffer, sel.start());
+                let boundary = next_grapheme(&window, sel.start() - window_start);
+                sel.start()..window_start + boundary
             } else {
                 sel.start()..sel.start()
             };
@@ -421,6 +459,7 @@ pub fn delete_forward(
             }
         })
         .collect();
+    clamp_overlapping_starts(&mut planned);
     Ok(execute(buffer, normalized, planned))
 }
 
@@ -559,6 +598,102 @@ mod tests {
         let outcome = backspace(&mut buffer, &cursors_at(&[3])).unwrap();
         assert_eq!(buffer.text(), "abcd");
         assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+    }
+
+    #[test]
+    fn backspace_deletes_whole_grapheme_clusters() {
+        // Regression (#105): deletion used to remove one scalar, splitting
+        // clusters. A collapsed cursor deletes to the previous grapheme
+        // boundary instead.
+        // e + combining acute: one cluster, two chars.
+        let mut buffer = Buffer::from_text("e\u{301}");
+        let outcome = backspace(&mut buffer, &cursors_at(&[2])).unwrap();
+        assert_eq!(buffer.text(), "");
+        assert_eq!(cursor_positions(&outcome.selections), vec![0]);
+
+        // Family emoji: 7 scalars (ZWJ sequence), one grapheme. The old
+        // behaviour left a dangling trailing ZWJ.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let mut buffer = Buffer::from_text(family);
+        let outcome = backspace(&mut buffer, &cursors_at(&[7])).unwrap();
+        assert_eq!(buffer.text(), "");
+        assert_eq!(cursor_positions(&outcome.selections), vec![0]);
+        // Undo restores the cluster intact.
+        outcome.transaction.apply_inverse(&mut buffer);
+        assert_eq!(buffer.text(), family);
+
+        // Skin-tone emoji after text.
+        let mut buffer = Buffer::from_text("x👍🏽");
+        backspace(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "x");
+    }
+
+    #[test]
+    fn delete_forward_deletes_whole_grapheme_clusters() {
+        // Flag: two regional indicators, one grapheme. The old behaviour
+        // deleted the first indicator and left a lone 🇸.
+        let mut buffer = Buffer::from_text("🇺🇸x");
+        let outcome = delete_forward(&mut buffer, &cursors_at(&[0])).unwrap();
+        assert_eq!(buffer.text(), "x");
+        assert_eq!(cursor_positions(&outcome.selections), vec![0]);
+
+        // Combining sequence at the cursor.
+        let mut buffer = Buffer::from_text("e\u{301}x");
+        delete_forward(&mut buffer, &cursors_at(&[0])).unwrap();
+        assert_eq!(buffer.text(), "x");
+    }
+
+    #[test]
+    fn grapheme_deletion_treats_crlf_as_one_break() {
+        // Backspace just after a CRLF deletes the pair (old behaviour
+        // deleted only \n and left a lone \r, corrupting the ending).
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        let outcome = backspace(&mut buffer, &cursors_at(&[4])).unwrap();
+        assert_eq!(buffer.text(), "abcd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+
+        // Delete-forward just before a CRLF deletes the pair.
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        let outcome = delete_forward(&mut buffer, &cursors_at(&[2])).unwrap();
+        assert_eq!(buffer.text(), "abcd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+
+        // Lone CR: backspace at the next line start joins the lines.
+        let mut buffer = Buffer::from_text("ab\rcd");
+        backspace(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "abcd");
+
+        // A caret mid-CRLF (between \r and \n) deletes only as far as the
+        // next boundary in the deletion direction.
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        backspace(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "ab\ncd");
+
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        delete_forward(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "ab\rcd");
+    }
+
+    #[test]
+    fn grapheme_deletion_with_cursors_inside_one_cluster_never_overlaps() {
+        // Two carets inside the same cluster would naively plan
+        // overlapping ranges (execute requires ascending,
+        // non-overlapping ranges). The ranges are clamped sequential:
+        // each char is deleted at most once and undo restores the text.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let mut buffer = Buffer::from_text(family);
+        let outcome = backspace(&mut buffer, &cursors_at(&[2, 5])).unwrap();
+        assert_eq!(buffer.len_chars(), 2);
+        assert_eq!(cursor_positions(&outcome.selections), vec![0]);
+        outcome.transaction.apply_inverse(&mut buffer);
+        assert_eq!(buffer.text(), family);
+
+        let mut buffer = Buffer::from_text(family);
+        let outcome = delete_forward(&mut buffer, &cursors_at(&[1, 4])).unwrap();
+        assert_eq!(buffer.len_chars(), 1);
+        assert_eq!(cursor_positions(&outcome.selections), vec![1]);
+        outcome.transaction.apply_inverse(&mut buffer);
+        assert_eq!(buffer.text(), family);
     }
 
     #[test]
