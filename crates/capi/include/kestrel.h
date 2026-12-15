@@ -862,6 +862,41 @@ enum KestrelStatus kestrel_editor_selection_utf16(const struct KestrelEditor *ed
                                                   size_t *head_out);
 
 /**
+ * Writes the UTF-16 offset of the 1-based problem-style `line`/`col`
+ * (issue #512: jump-to-error after a task run) to `out`: `col`
+ * counts Unicode scalar chars from the line start (`col <= 1` is
+ * the line start, so a problem with no reported column jumps to
+ * its line start when the shell passes 1 or -1). Out-of-range
+ * lines/columns clamp to the document per the buffer index.
+ * `line < 1` reports [`KestrelStatus::InvalidArgument`] with `*out`
+ * zeroed; a null `out` likewise reports `InvalidArgument`.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out`
+ * writable for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_offset_utf16_for_line_col(const struct KestrelEditor *ed,
+                                                            int32_t line,
+                                                            int32_t col,
+                                                            size_t *out);
+
+/**
+ * Places a caret at the 1-based problem-style `line`/`col` (issue
+ * #512): the jump-to-error twin of
+ * [`kestrel_editor_offset_utf16_for_line_col`] — same coordinate
+ * units and clamping, replacing the selection with a single caret
+ * there. Ends any IME composition, keeping its text, like
+ * [`kestrel_editor_set_selection_utf16`]. `line < 1` reports
+ * [`KestrelStatus::InvalidArgument`] and changes nothing.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_selection_line_col(struct KestrelEditor *ed,
+                                                         int32_t line,
+                                                         int32_t col);
+
+/**
  * Writes the editor's full text as a core-owned [`KestrelString`] to
  * `out` (save/export path). Same ownership and error rules as
  * `kestrel_buffer_text`: on entry `*out` is zeroed, and on success the

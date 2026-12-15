@@ -496,6 +496,10 @@ advertised.
   wholesale, empty text clears it) + `kestrel_editor_commit_marked_text`; any explicit command,
   selection set, or close ends a composition with its text kept. Selections cross as single
   UTF-16 anchor/head pairs (`kestrel_editor_set_selection_utf16` / `..._selection_utf16`).
+  Task-problem coordinates (1-based line, 1-based char column — the units `Problem.col`
+  carries, #512) cross via `kestrel_editor_offset_utf16_for_line_col` /
+  `kestrel_editor_set_selection_line_col` (clamped like the buffer index; `col <= 1` is the
+  line start), so jump-to-error needs no whole-text fetch or shell-side column math.
   `kestrel_frame(editor, first_row, row_count, width_points, out)` returns the KDL1 blob above as
   a core-owned byte string via the editor's reused encode buffer (one copy out). The event queue
   is polled with `kestrel_editor_next_event` (`NoEvent` = drained): buffer-changed events are

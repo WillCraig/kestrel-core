@@ -3695,6 +3695,8 @@ impl VimState {
                 self.count = None;
                 self.do_redo();
             }
+            Key::Ctrl('a') => self.do_add_subtract(1),
+            Key::Ctrl('x') => self.do_add_subtract(-1),
             Key::Ctrl('d') => self.do_page(true),
             Key::Ctrl('u') => self.do_page(false),
             Key::Ctrl('f') => self.do_page_full(true),
@@ -4348,6 +4350,8 @@ impl VimState {
                     self.mode = select_mode_of(v.kind);
                 }
             }
+            Key::Ctrl('a') => self.do_add_subtract(1),
+            Key::Ctrl('x') => self.do_add_subtract(-1),
             Key::Alt(c) => self.do_move_line_key(c),
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
@@ -5724,6 +5728,79 @@ impl VimState {
         });
     }
 
+    /// `<C-a>`/`<C-x>` (issue #517): add/subtract `count` to the
+    /// first number at or after the cursor on the cursor line (in
+    /// Visual, the first number on each selected line). Numbers may
+    /// be decimal, `0x` hex, or leading-`0` octal, optionally
+    /// negative; the digit width (and hex case) is preserved. No
+    /// number on the line: no-op, as Vim's beep leaves the text.
+    fn do_add_subtract(&mut self, sign: i64) {
+        let typed_count = self.count.take();
+        let delta =
+            i128::from(typed_count.unwrap_or(1).min(i32::MAX as usize) as i32) * i128::from(sign);
+        let _ = self.take_register();
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
+        if ranges.is_empty() {
+            return;
+        }
+        // (first_line, last_line, search_from for the first line)
+        let (first_line, last_line, first_from) = if self.visual.is_some() {
+            let sels = self.visual_selections();
+            let start = sels.first().map_or(self.cursor, |r| r.start);
+            let end = sels
+                .last()
+                .map_or(self.cursor + 1, |r| r.end.max(r.start + 1));
+            (
+                line_of(&chars, start).min(ranges.len() - 1),
+                line_of(&chars, end.saturating_sub(1)).min(ranges.len() - 1),
+                start,
+            )
+        } else {
+            let li = line_of(&chars, self.cursor).min(ranges.len() - 1);
+            (li, li, self.cursor)
+        };
+        // Collect edits on the original chars, then apply bottom-up.
+        let mut edits: Vec<(usize, usize, Vec<char>, usize)> = Vec::new();
+        for (off, &(ls, le)) in ranges[first_line..=last_line].iter().enumerate() {
+            let from = if off == 0 { first_from.max(ls) } else { ls };
+            if let Some(edit) = add_subtract_edit(&chars, ls, le, from, delta) {
+                edits.push(edit);
+            }
+        }
+        if edits.is_empty() {
+            return;
+        }
+        let was_visual = self.visual;
+        self.push_undo();
+        let mut out = chars;
+        let mut first_start = edits[0].3;
+        for (bs, be, replacement, num_start) in edits.into_iter().rev() {
+            let _: Vec<char> = out.splice(bs..be, replacement).collect();
+            first_start = num_start;
+        }
+        self.text = out.iter().collect();
+        self.bump_text_version();
+        self.modified = true;
+        self.cursor = first_start;
+        if let Some(v) = was_visual {
+            self.note_last_visual(&v);
+            self.exit_visual();
+        }
+        self.clamp_cursor();
+        self.last_change = Some(DotChange {
+            prefix: String::new(),
+            count: typed_count,
+            body: if sign > 0 {
+                "<C-a>".into()
+            } else {
+                "<C-x>".into()
+            },
+            insert: String::new(),
+            enter_insert: false,
+        });
+    }
+
     fn do_put(&mut self, after: bool) {
         let count = self.count.take().unwrap_or(1);
         let (prefix, register) = self.take_register();
@@ -6447,6 +6524,114 @@ impl VimState {
             self.motion_ctx.goal_column = GoalColumn::Column(col);
         }
     }
+}
+
+/// Finds the first number in `chars[from..le]` (within the line
+/// starting at `ls`) and returns `(replace_start, replace_end,
+/// replacement, number_start)` for `value + delta`: decimal, `0x`
+/// hex or leading-`0` octal, with an optional `-` directly before
+/// the digits (not preceded by another digit). Digit width and hex
+/// case are preserved. Returns `None` when the line holds no number
+/// at/after `from` or the value overflows `i128`.
+#[allow(clippy::too_many_lines)]
+fn add_subtract_edit(
+    chars: &[char],
+    ls: usize,
+    le: usize,
+    from: usize,
+    delta: i128,
+) -> Option<(usize, usize, Vec<char>, usize)> {
+    let mut i = from.max(ls);
+    while i < le {
+        let c = chars[i];
+        let negative = c == '-'
+            && i + 1 < le
+            && chars[i + 1].is_ascii_digit()
+            && (i == ls || !chars[i - 1].is_ascii_digit());
+        if !negative && !c.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // The cursor may sit inside the number: extend the digit run
+        // backwards to its start, then reclaim a qualifying `-`.
+        let mut ds = if negative { i + 1 } else { i };
+        while ds > ls && chars[ds - 1].is_ascii_digit() {
+            ds -= 1;
+        }
+        let negative = negative
+            || (ds > ls
+                && chars[ds - 1] == '-'
+                && (ds - 1 == ls || !chars[ds - 2].is_ascii_digit()));
+        let start = if negative { ds - 1 } else { ds };
+        // Hex: 0x<hexdigits> (prefix case preserved).
+        if chars[ds] == '0'
+            && ds + 2 < le
+            && (chars[ds + 1] == 'x' || chars[ds + 1] == 'X')
+            && chars[ds + 2].is_ascii_hexdigit()
+        {
+            let mut end = ds + 2;
+            while end < le && chars[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            let digits: String = chars[ds + 2..end].iter().collect();
+            let magnitude = i128::from_str_radix(&digits, 16).ok()?;
+            let value = if negative { -magnitude } else { magnitude };
+            let new = value.checked_add(delta)?;
+            let upper = digits.chars().any(|d| d.is_ascii_uppercase());
+            let mut body = format_radix(new.unsigned_abs(), 16, end - (ds + 2));
+            if upper {
+                body = body.to_ascii_uppercase();
+            }
+            let mut replacement: Vec<char> = Vec::new();
+            if new < 0 {
+                replacement.push('-');
+            }
+            replacement.push(chars[ds]);
+            replacement.push(chars[ds + 1]);
+            replacement.extend(body.chars());
+            return Some((start, end, replacement, start));
+        }
+        let mut end = ds;
+        while end < le && chars[end].is_ascii_digit() {
+            end += 1;
+        }
+        let digits: String = chars[ds..end].iter().collect();
+        let width = end - ds;
+        let octal = width > 1
+            && digits.starts_with('0')
+            && digits.chars().all(|d| ('0'..='7').contains(&d));
+        let radix = if octal { 8 } else { 10 };
+        let magnitude = i128::from_str_radix(&digits, radix).ok()?;
+        let value = if negative { -magnitude } else { magnitude };
+        let new = value.checked_add(delta)?;
+        let body = format_radix(new.unsigned_abs(), radix, width);
+        let mut replacement: Vec<char> = Vec::new();
+        if new < 0 {
+            replacement.push('-');
+        }
+        replacement.extend(body.chars());
+        return Some((start, end, replacement, start));
+    }
+    None
+}
+
+/// Formats `value` in `radix`, left-padded with `0` to `width`.
+fn format_radix(value: u128, radix: u32, width: usize) -> String {
+    let mut s = String::new();
+    let mut v = value;
+    loop {
+        let digit = char::from_digit((v % u128::from(radix)) as u32, radix).expect("radix digit");
+        s.push(digit);
+        v /= u128::from(radix);
+        if v == 0 {
+            break;
+        }
+    }
+    let mut out: String = s.chars().rev().collect();
+    while out.len() < width {
+        out.insert(0, '0');
+    }
+    out
 }
 
 fn line_col_of(text: &str, pos: usize) -> (usize, usize) {
