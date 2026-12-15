@@ -553,7 +553,10 @@ impl DaemonFs {
         let result = if atomic {
             write_atomic(&resolved, data.as_bytes())
         } else {
-            std::fs::write(&resolved, data.as_bytes())
+            // Same read-only refusal as the atomic path (issue
+            // #562): as root, std::fs::write would happily truncate
+            // a chmod-w file.
+            refuse_if_readonly(&resolved).and_then(|()| std::fs::write(&resolved, data.as_bytes()))
         };
         match result {
             Ok(()) => Response::Ack { id },
@@ -897,9 +900,32 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
     }
 }
 
+/// Refuses to overwrite an existing regular file with no write bit
+/// (issue #562), mirroring `LocalFs` (issue #504): `chmod -w` is the
+/// user's "do not touch" signal, and a rename (or root's `open`)
+/// would otherwise sail past it. Missing paths and non-files pass.
+fn refuse_if_readonly(resolved: &Path) -> io::Result<()> {
+    if let Ok(md) = std::fs::metadata(resolved) {
+        if md.is_file() {
+            #[cfg(unix)]
+            let readonly = mode_of(&md) & 0o222 == 0;
+            #[cfg(not(unix))]
+            let readonly = md.permissions().readonly();
+            if readonly {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "path is a read-only file",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes `data` to `resolved` through a sibling temp file + rename,
 /// preserving an existing file's permissions exactly like `LocalFs`.
 fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
+    refuse_if_readonly(resolved)?;
     let parent = resolved
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -1314,6 +1340,12 @@ pub fn in_process_link(fs: Arc<DaemonFs>) -> PipeLink {
 fn map_daemon_error(code: ErrorCode, message: &str, path: &Path) -> FsError {
     let kind = match code {
         ErrorCode::NotFound => FsErrorKind::NotFound,
+        // The daemon refuses saves to read-only files with an io
+        // PermissionDenied, which protocol v1 carries as Forbidden
+        // (the closed code set has no permission code, #562): tell
+        // it apart from a genuine root escape by the daemon's
+        // message, like the InvalidInput cases below.
+        ErrorCode::Forbidden if message.contains("read-only") => FsErrorKind::PermissionDenied,
         ErrorCode::Forbidden => FsErrorKind::OutsideRoot,
         ErrorCode::InvalidInput => {
             if message.contains("is a directory") {
@@ -1927,6 +1959,27 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, [name]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_refuses_readonly_file() {
+        // Regression (issue #562): the daemon writer renamed over a
+        // 0o444 file happily, where LocalFs/FakeFs refuse the save
+        // untouched (issue #504) — the Fs trait contract diverged
+        // per backend.
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempRoot::new();
+        let file = root.write("ro.txt", b"original");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let err = write_atomic(&file, b"clobber").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        let names: Vec<String> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["ro.txt"], "no temp litter from the refused save");
     }
 
     fn daemon(root: &TempRoot) -> Arc<DaemonFs> {
@@ -2640,6 +2693,24 @@ mod tests {
                 .kind(),
             FsErrorKind::OutsideRoot
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_write_atomic_refuses_readonly_file() {
+        // Regression (issue #562) at the Fs-trait surface: a remote
+        // save to a read-only file refuses with PermissionDenied
+        // (like LocalFs) and leaves the bytes untouched, instead of
+        // silently clobbering them.
+        use kestrel_project::fs::FsErrorKind;
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempRoot::new();
+        let file = root.write("ro.txt", b"original");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let fs = remote(&root);
+        let err = block_on(fs.write_atomic(Path::new("ro.txt"), b"clobber")).unwrap_err();
+        assert_eq!(err.kind(), FsErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
     }
 
     #[cfg(unix)]
