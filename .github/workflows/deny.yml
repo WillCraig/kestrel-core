@@ -1,0 +1,46 @@
+name: cargo-deny
+
+# Enforces the MIT-compatible dependency policy in deny.toml (see
+# LICENSING.md): advisories, bans (including duplicate versions), licences
+# and sources.
+#
+# Runs on every pull request (so a new dependency is reviewed against the
+# policy before it merges), on pushes to main, and weekly on a schedule --
+# the weekly run exists because new RustSec advisories can affect an
+# unchanged Cargo.lock; nothing needs to land for the graph to become
+# vulnerable or unmaintained.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Mondays 06:23 UTC.
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deny:
+    name: advisories, bans, licenses, sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Official cargo-deny action; v2 pins a cargo-deny version whose
+      # config schema deny.toml is written for (see its header).
+      # `check` with no further arguments runs all four checks.
+      # --locked: audit exactly the committed Cargo.lock, never a lockfile
+      # silently rewritten during the check.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: "--all-features --locked"

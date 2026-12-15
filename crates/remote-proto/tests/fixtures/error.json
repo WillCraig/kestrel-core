@@ -1,0 +1,6 @@
+{
+  "type": "error",
+  "id": 41,
+  "code": "not_found",
+  "message": "no such file"
+}

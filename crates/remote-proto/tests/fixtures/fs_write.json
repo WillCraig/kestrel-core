@@ -1,0 +1,7 @@
+{
+  "type": "fs_write",
+  "id": 32,
+  "path": "/work/app/src/main.rs",
+  "data": "fn main() {}\n",
+  "atomic": true
+}
