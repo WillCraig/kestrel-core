@@ -298,3 +298,15 @@ max_ns_per_iter = 10_000_000
 [[bench]]
 name = "search/finder_update_100k"
 max_ns_per_iter = 1_000_000
+
+[[bench]]
+name = "syntax/parse_10k_lines"
+max_ns_per_iter = 1000000000
+
+[[bench]]
+name = "syntax/parse_highlight_10k_lines"
+max_ns_per_iter = 2000000000
+
+[[bench]]
+name = "syntax/highlight_viewport_50_lines"
+max_ns_per_iter = 100000000
