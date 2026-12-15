@@ -1076,6 +1076,24 @@ pub fn replace_all(
     replacement: &str,
 ) -> Result<ReplaceOutcome, FindError> {
     let matches: Vec<FindMatch> = find_all(buffer, pattern, options)?;
+    replace_matches(buffer, &matches, pattern, options, replacement)
+}
+
+/// Replaces the given precomputed `matches` (as produced by
+/// [`find_all`] / [`find_next`] against this buffer) with
+/// `replacement`, as one transaction. [`replace_all`] and
+/// [`replace_next`] are this over a fresh scan; crate-internal
+/// callers that already hold the matches (the editor view, which
+/// needs the match span before it can record the transaction)
+/// reuse them instead of scanning twice. The transaction's
+/// before-selections are the match ranges, as in [`replace_all`].
+pub(crate) fn replace_matches(
+    buffer: &mut Buffer,
+    matches: &[FindMatch],
+    pattern: &str,
+    options: &FindOptions,
+    replacement: &str,
+) -> Result<ReplaceOutcome, FindError> {
     let regex = if options.regex {
         Some(build_regex(pattern, options.case_sensitive)?)
     } else {
@@ -1123,25 +1141,13 @@ pub fn replace_next(
     let Some(found) = find_next(buffer, pattern, options, from_char, wrap)? else {
         return Ok(None);
     };
-    let regex = if options.regex {
-        Some(build_regex(pattern, options.case_sensitive)?)
-    } else {
-        None
-    };
-    let text = expansion_for(buffer, regex.as_ref(), &found, replacement);
-    let outcome = replace_ranges(
+    Ok(Some(replace_matches(
         buffer,
-        std::slice::from_ref(&found.range),
-        std::slice::from_ref(&text),
-        vec![Selection {
-            anchor: found.start(),
-            head: found.end(),
-        }],
-    )?;
-    Ok(Some(ReplaceOutcome {
-        outcome,
-        replacements: 1,
-    }))
+        std::slice::from_ref(&found),
+        pattern,
+        options,
+        replacement,
+    )?))
 }
 
 #[cfg(test)]
