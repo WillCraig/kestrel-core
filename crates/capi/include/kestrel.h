@@ -261,6 +261,13 @@ typedef enum KestrelStatus {
    * key itself. Appended here; discriminants 0–9 are unchanged.
    */
   Unconsumed = 10,
+  /**
+   * A recovery entry's on-disk bytes failed validation (issue
+   * #451): truncated, tampered, or an unsupported format version.
+   * Appended in the crash-recovery FFI; discriminants 0–10 are
+   * unchanged.
+   */
+  Corrupt = 11,
 } KestrelStatus;
 
 /**
@@ -1854,6 +1861,104 @@ enum KestrelStatus kestrel_lsp_did_save_params_json(const char *uri,
  */
 enum KestrelStatus kestrel_lsp_normalize_workspace_edit_json(const char *response_json,
                                                              struct KestrelString *out);
+
+/**
+ * Saves `len` payload bytes as the recovery entry for `key` under
+ * `dir` (issue #451), creating `dir` when missing.
+ *
+ * On success, when `out_id` is non-null it receives the entry id as a
+ * core-owned [`KestrelString`] (release with
+ * [`crate::kestrel_string_free`]); a null `out_id` means the caller
+ * does not want the id back right now (it can be re-read with
+ * [`kestrel_recovery_list`]). Re-saving the same `key` overwrites the
+ * same entry in place. `target_path` names the file the buffer
+ * belongs to (empty for untitled buffers) and is recorded verbatim.
+ *
+ * Returns [`KestrelStatus::NullString`] for a null `dir`/`key`/
+ * `target_path`, [`KestrelStatus::InvalidUtf8`] for non-UTF-8 strings,
+ * [`KestrelStatus::InvalidArgument`] for a null `data` with non-zero
+ * `len` or an empty `key`, [`KestrelStatus::InvalidPath`] when `dir`
+ * cannot be created or is not a directory, and
+ * [`KestrelStatus::InvalidArgument`] for other I/O failures. On any
+ * error `*out_id` (when non-null) is [`KestrelString::EMPTY`].
+ *
+ * # Safety
+ * `dir`/`key`/`target_path` must be valid NUL-terminated strings (or
+ * null, reported); `data` must point at `len` readable bytes (or be
+ * null with `len == 0`); `out_id` must be writable for one
+ * [`KestrelString`] or null.
+ */
+enum KestrelStatus kestrel_recovery_save(const char *dir,
+                                         const char *key,
+                                         const char *target_path,
+                                         const uint8_t *data,
+                                         size_t len,
+                                         struct KestrelString *out_id);
+
+/**
+ * Lists the recovery entries under `dir` (issue #451) as a JSON array
+ * in a core-owned [`KestrelString`] written to `out_json` (zeroed
+ * first; release with [`crate::kestrel_string_free`]). Each element
+ * is an object with `id`, `key`, `target_path`, `saved_at_ms`,
+ * `payload_len`, `payload_hash`, `saved_fingerprint` (string or
+ * null) and `differs_from_target` (bool); entries are oldest first.
+ * A missing `dir` is created and lists as empty. Corrupt entries are
+ * skipped (see `RecoveryStore::list` in core).
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] for a null `out_json`,
+ * [`KestrelStatus::NullString`] for a null `dir`,
+ * [`KestrelStatus::InvalidUtf8`] for a non-UTF-8 `dir`,
+ * [`KestrelStatus::InvalidPath`] when `dir` cannot be created or is
+ * not a directory, and [`KestrelStatus::Panic`] on panic.
+ *
+ * # Safety
+ * `dir` must be a valid NUL-terminated string (or null, reported),
+ * and `out_json` must be writable for one [`KestrelString`] (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_recovery_list(const char *dir, struct KestrelString *out_json);
+
+/**
+ * Restores the payload bytes for recovery entry `id` under `dir`
+ * (issue #451) as a core-owned [`KestrelString`] written to
+ * `out_bytes` (zeroed first; release with
+ * [`crate::kestrel_string_free`]). Feed the bytes to
+ * `kestrel_editor_open_bytes` to reopen the buffer.
+ *
+ * Returns [`KestrelStatus::NotFound`] when no such entry exists,
+ * [`KestrelStatus::Corrupt`] when the entry's bytes do not verify,
+ * [`KestrelStatus::InvalidArgument`] for a null `out_bytes` or a
+ * malformed `id`, [`KestrelStatus::NullString`] for a null
+ * `dir`/`id`, [`KestrelStatus::InvalidUtf8`] for non-UTF-8 strings,
+ * [`KestrelStatus::InvalidPath`] when `dir` cannot be created or is
+ * not a directory, and [`KestrelStatus::Panic`] on panic. On any
+ * error `*out_bytes` is [`KestrelString::EMPTY`].
+ *
+ * # Safety
+ * `dir`/`id` must be valid NUL-terminated strings (or null,
+ * reported), and `out_bytes` must be writable for one
+ * [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_recovery_restore(const char *dir,
+                                            const char *id,
+                                            struct KestrelString *out_bytes);
+
+/**
+ * Discards recovery entry `id` under `dir` (issue #451). Discarding
+ * a missing (but well-formed) id is [`KestrelStatus::Ok`]: cleanup
+ * races between save/restore/discard are expected.
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] for a malformed `id`,
+ * [`KestrelStatus::NullString`] for a null `dir`/`id`,
+ * [`KestrelStatus::InvalidUtf8`] for non-UTF-8 strings,
+ * [`KestrelStatus::InvalidPath`] when `dir` cannot be created or is
+ * not a directory, and [`KestrelStatus::Panic`] on panic.
+ *
+ * # Safety
+ * `dir`/`id` must be valid NUL-terminated strings (or null,
+ * reported).
+ */
+enum KestrelStatus kestrel_recovery_discard(const char *dir, const char *id);
 
 /**
  * Creates a remote-workspace handle (no requests pending).
