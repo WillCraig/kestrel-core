@@ -116,6 +116,8 @@ mod tests {
             args: vec!["build".into()],
             cwd: None,
             env: vec![],
+            stdin: None,
+            timeout_ms: None,
         };
         assert!(matches!(
             &handle(&req)[..],
