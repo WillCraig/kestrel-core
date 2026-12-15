@@ -1177,6 +1177,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "kestrel-buffer",
+ "kestrel-capi",
  "kestrel-editor",
  "kestrel-git",
  "kestrel-lsp",
@@ -1206,6 +1207,7 @@ name = "kestrel-capi"
 version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
+ "proptest",
 ]
 
 [[package]]
