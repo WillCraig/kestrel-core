@@ -90,3 +90,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "vim"
+harness = false
