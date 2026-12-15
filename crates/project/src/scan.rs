@@ -1951,7 +1951,11 @@ mod tests {
         assert!(tree.entry_by_path(Path::new("dirlink/inner.rs")).is_some());
     }
 
-    #[cfg(unix)]
+    // Linux only: macOS APFS rejects invalid-UTF-8 file names at
+    // creation time (EILSEQ), so this fixture cannot exist there. The
+    // scanner itself is OsStr-based throughout and handles such names
+    // wherever the filesystem permits them.
+    #[cfg(all(unix, target_os = "linux"))]
     #[test]
     fn non_utf8_file_names_scan_without_panicking() {
         use std::ffi::OsString;

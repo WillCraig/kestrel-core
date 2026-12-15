@@ -8,10 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-kestrel-buffer = { path = "../buffer" }
 
 [dev-dependencies]
 criterion = { workspace = true }
+kestrel-buffer = { path = "../buffer" }
 kestrel-editor = { path = "../editor" }
 kestrel-project = { path = "../project" }
 kestrel-search = { path = "../search" }
