@@ -861,6 +861,10 @@ line-ending conversion are applied — blobs are the exact worktree bytes, which
 editor that loads/saves files itself. Hunk splicing is line-range based and validated
 (bounds/order/overlap); discarding hunks rewrites the worktree file, never the index, and
 requires an explicit confirmation flag because the reverted edits exist nowhere in git.
+Every worktree rewrite in this crate (discard, checkout's dirty-file restore, tree
+checkout) goes through the shared `repo::write_atomic` helper — sibling temp file, fsync,
+rename, directory fsync, permissions preserved — so a crash leaves the old file or the new
+file, never a torn one (issue #453).
 
 ## Commits (`kestrel-git::commit`)
 
