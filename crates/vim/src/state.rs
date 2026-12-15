@@ -1610,6 +1610,40 @@ impl VimState {
         self.shiftwidth
     }
 
+    /// The `kestrel-syntax` language detected from the buffer file
+    /// name, if any (issue #595). Newline entry (`o`/`O`/insert
+    /// `<CR>`) asks [`Self::suggested_newline_indent`] only for a
+    /// known language — mirroring the editor, whose `InsertNewline`
+    /// falls back to a plain break when it has no indent language
+    /// (`Editor::indent_language`) — so plain/non-code files keep
+    /// the legacy copy-indent (and plain-`<CR>`) behaviour.
+    fn indent_language(&self) -> Option<kestrel_syntax::Language> {
+        let name = self.filename.as_ref()?;
+        kestrel_syntax::Language::from_path(std::path::Path::new(name))
+    }
+
+    /// The indentation the editor's own Enter would insert for a
+    /// break at byte offset `byte_offset` in the current text
+    /// (issue #595): `kestrel_syntax::indent::suggest_indent` over
+    /// this buffer, with one level = this state's `shiftwidth`
+    /// (the filename-derived width, or an explicit user choice).
+    /// Reusing the editor's rules — opener-ended lines gain a
+    /// level, a closer-first remainder dedents, Python `:`/Java
+    /// arrow continuations and Java text blocks are handled, and
+    /// tab-indented files stay tab-indented — instead of duplicating
+    /// them here. `None` when no language is detected from the
+    /// file name (callers keep the legacy behaviour).
+    fn suggested_newline_indent(&self, byte_offset: usize) -> Option<String> {
+        let language = self.indent_language()?;
+        let options = kestrel_syntax::indent::IndentOptions::spaces(self.shiftwidth.max(1));
+        Some(kestrel_syntax::indent::suggest_indent(
+            &self.text,
+            byte_offset,
+            language,
+            &options,
+        ))
+    }
+
     /// The page size (lines) for `<C-f>`/`<C-b>`.
     pub fn page_lines(&self) -> usize {
         self.page_lines
@@ -3840,7 +3874,7 @@ impl VimState {
         match key {
             Key::Esc | Key::Ctrl('c') => self.leave_insert(),
             Key::Enter => {
-                self.insert_char('\n', key);
+                self.insert_newline(key);
             }
             Key::Backspace => self.insert_backspace(key),
             Key::Char(c) => self.insert_char(c, key),
@@ -4128,6 +4162,50 @@ impl VimState {
             _ => self.cursor,
         };
         self.sync_goal();
+        self.note_insert_key(key);
+    }
+
+    /// Insert-mode `<CR>` (issue #595): split the line at the
+    /// cursor and indent the new line like the editor's Enter —
+    /// `suggest_indent` at the cursor (an opener before the cursor
+    /// gains a level, a closer-first remainder dedents, otherwise
+    /// the line's indent is copied). Block-insert sessions,
+    /// Replace mode, and buffers with no detected language keep
+    /// the legacy plain `'\n'` insert exactly (Replace overwrites
+    /// the char at the cursor with the break, block sessions
+    /// accumulate the typed text). The break takes the current
+    /// line's terminator style on the smart path (CRLF lines open
+    /// a CRLF line, as `o`/`O` do, #639); the legacy path inserts
+    /// a bare `'\n'` as before.
+    fn insert_newline(&mut self, key: Key) {
+        let is_block = self
+            .insert_session
+            .as_ref()
+            .map(|s| s.block.is_some())
+            .unwrap_or(false);
+        if is_block || self.mode != crate::Mode::Insert {
+            self.insert_char('\n', key);
+            return;
+        }
+        let byte = byte_of_char(&self.text, self.cursor);
+        let Some(indent) = self.suggested_newline_indent(byte) else {
+            self.insert_char('\n', key);
+            return;
+        };
+        let le = line_end_char(&self.text, self.cursor);
+        let term: &str = if line_end_char_content(&self.text, self.cursor) < le {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let new_len = term.chars().count() + indent.chars().count();
+        let at = byte_of_char(&self.text, self.cursor);
+        let mapped = self.mapped_marks_for_edit(self.cursor, 0, new_len);
+        self.text.insert_str(at, term);
+        self.text.insert_str(at + term.len(), &indent);
+        self.bump_text_version();
+        self.install_marks_for_edit(mapped);
+        self.cursor += new_len;
         self.note_insert_key(key);
     }
 
@@ -8098,11 +8176,21 @@ impl VimState {
             }
             InsertEntry::NewLineBelow => {
                 let le = line_end(&chars, self.cursor);
-                let indent: Vec<char> = chars[line_start(&chars, self.cursor)..le]
-                    .iter()
-                    .take_while(|&&c| is_blank(c))
-                    .copied()
-                    .collect();
+                // Issue #595: a detected language indents like the
+                // editor's Enter at the end of this line (an
+                // opener-ended line gains one shiftwidth, a plain
+                // line copies its indent); otherwise the legacy
+                // copy-indent in the `None` arm stands.
+                let indent: Vec<char> = match self
+                    .suggested_newline_indent(byte_of_char(&self.text, content_end(&chars, le)))
+                {
+                    Some(suggested) => suggested.chars().collect(),
+                    None => chars[line_start(&chars, self.cursor)..le]
+                        .iter()
+                        .take_while(|&&c| is_blank(c))
+                        .copied()
+                        .collect(),
+                };
                 let mut out = chars.clone();
                 // CRLF line: the new line opens after the existing
                 // "\r\n" with its own "\r\n", never split between
@@ -8126,11 +8214,32 @@ impl VimState {
             InsertEntry::NewLineAbove => {
                 let ls = line_start(&chars, self.cursor);
                 let le = line_end(&chars, self.cursor);
-                let indent: Vec<char> = chars[ls..le]
+                let copied: Vec<char> = chars[ls..le]
                     .iter()
                     .take_while(|&&c| is_blank(c))
                     .copied()
                     .collect();
+                // Issue #595: a detected language indents like the
+                // editor's Enter on the line *above* the new line,
+                // so ask `suggest_indent` at the `'\n'` ending that
+                // previous line (char `ls - 1`): an opener there
+                // gains one shiftwidth (the first body line after
+                // `{` opens at body level), a plain line copies the
+                // previous line's indent. Asking at the current
+                // line's start instead would let a closer-first
+                // current line (e.g. `}`) dedent the new line —
+                // wrong here, because that closer stays on the
+                // following line, not on the new one. On the first
+                // line there is no line above, so the legacy
+                // copy-indent stands.
+                let indent: Vec<char> = if ls == 0 {
+                    copied
+                } else {
+                    match self.suggested_newline_indent(byte_of_char(&self.text, ls - 1)) {
+                        Some(suggested) => suggested.chars().collect(),
+                        None => copied,
+                    }
+                };
                 let mut out = chars.clone();
                 for (i, ch) in indent.iter().enumerate() {
                     out.insert(ls + i, *ch);
@@ -10354,6 +10463,158 @@ mod tests {
         assert_eq!(s.shiftwidth(), 4);
         s.feed(">>");
         assert_eq!(s.text(), "    int x;");
+    }
+
+    #[test]
+    fn newline_below_after_opener_gains_one_shiftwidth_595() {
+        // The issue probe: `3Go` after the method opener in a Java
+        // file opens the body line at 8 spaces (the method line's
+        // 4 + one filename-derived shiftwidth), not the legacy
+        // copy-indent of 4.
+        let mut s = st(
+            "class Day15 {\n\n    static long solve(String data) {\n        return 0;\n    }\n}",
+        );
+        s.set_filename("Day15.java");
+        assert_eq!(s.shiftwidth(), 4);
+        s.feed("3GoX<Esc>");
+        assert_eq!(
+            s.text(),
+            "class Day15 {\n\n    static long solve(String data) {\n        X\n        return 0;\n    }\n}"
+        );
+        assert_eq!(s.cursor(), s.text().find("        X").unwrap() + 8);
+
+        // `[`/`(` openers gain a level too (the editor's rules via
+        // `suggest_indent`, not a Java-only special case).
+        let mut s = st("let xs = vec![");
+        s.set_filename("main.rs");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "let xs = vec![\n    X");
+
+        // An explicit shiftwidth wins over the filename-derived
+        // one as the gained level (4 + 2 here).
+        let mut s = st("    static long solve(String data) {");
+        s.set_shiftwidth(2);
+        s.set_filename("Day15.java");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "    static long solve(String data) {\n      X");
+
+        // A tab-indented file gains a tab, not trailing spaces
+        // (`suggest_indent`'s homogeneous-indent rule, #344).
+        let mut s = st("\tclass Day15 {\n\t\tstatic long solve(String data) {");
+        s.set_filename("Day15.java");
+        s.feed("joX<Esc>");
+        assert_eq!(
+            s.text(),
+            "\tclass Day15 {\n\t\tstatic long solve(String data) {\n\t\t\tX"
+        );
+    }
+
+    #[test]
+    fn newline_above_indents_from_line_above_595() {
+        let java =
+            "class Day15 {\n    static long solve(String data) {\n        return 0;\n    }\n}";
+        // `O` on the method line (above it: the class opener)
+        // opens at class-body level, 4 spaces.
+        let mut s = st(java);
+        s.set_filename("Day15.java");
+        s.feed("2GOX<Esc>");
+        assert_eq!(
+            s.text(),
+            "class Day15 {\n    X\n    static long solve(String data) {\n        return 0;\n    }\n}"
+        );
+        // `O` on the closer line opens at body level (8), from the
+        // previous statement line — the closer stays on the line
+        // below, so it must not dedent the new line.
+        let mut s = st(java);
+        s.set_filename("Day15.java");
+        s.feed("4GOX<Esc>");
+        assert_eq!(
+            s.text(),
+            "class Day15 {\n    static long solve(String data) {\n        return 0;\n        X\n    }\n}"
+        );
+        // On the first line there is no line above: the legacy
+        // copy-indent of the current line stands.
+        let mut s = st("    static long solve(String data) {\n        return 0;\n    }");
+        s.set_filename("Day15.java");
+        s.feed("OX<Esc>");
+        assert_eq!(
+            s.text(),
+            "    X\n    static long solve(String data) {\n        return 0;\n    }"
+        );
+    }
+
+    #[test]
+    fn insert_enter_splits_and_indents_like_editor_595() {
+        // After an opener: +1 level.
+        let mut s = st("    static long solve(String data) {");
+        s.set_filename("Day15.java");
+        s.feed("A<CR>X<Esc>");
+        assert_eq!(s.text(), "    static long solve(String data) {\n        X");
+
+        // Closer-first remainder: the `}` that follows the split
+        // dedents the new line back to the opener line's level
+        // (4), not the body level (8).
+        let text = "    static long solve(String data) {}";
+        let mut s = st(text);
+        s.set_filename("Day15.java");
+        s.set_cursor(text.find('}').unwrap());
+        s.feed("i<CR>");
+        assert_eq!(s.text(), "    static long solve(String data) {\n    }");
+        assert_eq!(s.cursor(), s.text().find("\n    }").unwrap() + 5);
+
+        // A plain mid-line split copies the line's indent.
+        let text = "    hello world";
+        let mut s = st(text);
+        s.set_filename("Day15.java");
+        s.set_cursor(text.find('w').unwrap());
+        s.feed("i<CR>");
+        assert_eq!(s.text(), "    hello \n    world");
+
+        // Python block colon (editor rule reused, not just
+        // brackets): +1 level after `def f():`.
+        let mut s = st("def f():");
+        s.set_filename("main.py");
+        s.feed("A<CR>X<Esc>");
+        assert_eq!(s.text(), "def f():\n    X");
+
+        // CRLF: the smart break opens a CRLF line (#639 style).
+        let mut s = st("    static long solve(String data) {\r\n        return 0;\r\n    }\r\n");
+        s.set_filename("Day15.java");
+        s.feed("A<CR>X<Esc>");
+        assert_eq!(
+            s.text(),
+            "    static long solve(String data) {\r\n        X\r\n        return 0;\r\n    }\r\n"
+        );
+    }
+
+    #[test]
+    fn newline_indent_plain_line_copies_and_plain_file_unchanged_595() {
+        // Plain statement line in a code file: still copies indent.
+        let mut s = st("    static long x;\n    static long y;");
+        s.set_filename("Day15.java");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "    static long x;\n    X\n    static long y;");
+
+        // Unknown extension: no detected language, so `o` keeps
+        // the legacy copy-indent (no +shiftwidth after `{`).
+        let mut s = st("    if (x) {");
+        s.set_filename("notes.txt");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "    if (x) {\n    X");
+
+        // No file name at all: same legacy copy-indent.
+        let mut s = st("    if (x) {");
+        s.feed("oX<Esc>");
+        assert_eq!(s.text(), "    if (x) {\n    X");
+
+        // Plain file insert `<CR>` after an opener: the legacy
+        // bare break, with no indent inserted.
+        let text = "foo {bar}";
+        let mut s = st(text);
+        s.set_filename("notes.txt");
+        s.set_cursor(text.find('{').unwrap() + 1);
+        s.feed("i<CR>");
+        assert_eq!(s.text(), "foo {\nbar}");
     }
 
     #[test]

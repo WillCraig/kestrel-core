@@ -106,9 +106,14 @@ data stays honest while the engine catches up.
 * `commentstring = "// %s"` for commentary cases (corpus buffers are
   language-neutral; a filetype-aware implementation will need per-language
   comment tokens — these cases pin the `//` behaviour).
-* `o`/`O` copy the current line's indent; `cc` retains the deleted line's
-  indent (probed against Vim 9.1 with `autoindent`, which is the Kestrel
-  default).
+* `o`/`O`/insert `<CR>` indent like the editor's Enter in buffers whose
+  file name detects a known language (#595: an opener-ended line gains
+  one shiftwidth, a closer-first remainder dedents one level, otherwise
+  the line's indent is copied — via `kestrel_syntax::indent::suggest_indent`).
+  Corpus cases carry no file name and the replay harness sets none, so
+  they pin the legacy behaviour (copy-indent for `o`/`O`, a bare break
+  for `<CR>`); `cc` retains the deleted line's indent (probed against
+  Vim 9.1 with `autoindent`).
 * Yank leaves the cursor on the first yanked character closest to the
   start of the buffer (motion "linewise yanks keep the column on the
   first yanked line); `<Esc>` from Insert/Replace steps the cursor back
