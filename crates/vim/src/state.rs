@@ -1080,12 +1080,9 @@ impl VimState {
         self.pending_register_name = false;
         self.pending_ctrl_w = false;
         self.pending_z = false;
-<<<<<<< HEAD
         self.ex_hist_pos = None;
         self.ex_hist_saved.clear();
-=======
         self.pending_zz = false;
->>>>>>> origin/main
         self.insert_session = None;
         self.mapping_buffer.clear();
         self.count = None;
