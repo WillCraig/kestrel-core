@@ -18,7 +18,7 @@ use kestrel_search::project::{
 };
 use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
 use kestrel_settings::{jsonc, Settings, SettingsStack};
-use kestrel_syntax::{Language, LanguageRegistry, Parser};
+use kestrel_syntax::{ByteEdit, IncrementalSession, Language, LanguageRegistry, Parser};
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
@@ -792,6 +792,53 @@ fn syntax_benches(c: &mut Criterion) {
             )
         })
     });
+
+    // Incremental reparse + viewport rehighlight after a one-char edit
+    // in a 10k-line file (issue #35 budget: < 1 ms). Setup parses the
+    // file once, prepares the edited source snapshot, and per iteration
+    // clones the session (refcount-cheap: tree and source are shared,
+    // only the small highlight cache copies), applies the edit, runs
+    // the background-shaped job, and commits. The timed section is
+    // apply_edit + run (incremental reparse + ~800-byte viewport
+    // highlight) + commit.
+    {
+        let mut session = IncrementalSession::new(*definition).unwrap();
+        let mut setup_parser = Parser::new(*definition).unwrap();
+        let source_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(source.as_bytes());
+        session
+            .parse_initial(&mut setup_parser, std::sync::Arc::clone(&source_arc), 0)
+            .unwrap();
+        // Replace the 'C' of a mid-file type name with 'x': syntax stays
+        // valid, so the old tree is error-free and the incremental path
+        // (not the #128 full-parse fallback) is measured.
+        let edit_at = source.find("Counter1000").unwrap();
+        let edit = ByteEdit::new(edit_at..edit_at + 1, b"x".to_vec());
+        let new_source: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(edit.apply_to(source.as_bytes()).as_slice());
+        let viewport = edit_at.saturating_sub(400)..(edit_at + 400).min(source.len());
+        let token = kestrel_syntax::CancellationToken::new();
+        c.bench_function("syntax/incremental_edit_10k_lines", |b| {
+            b.iter_batched(
+                || {
+                    let parser = Parser::new(*definition).unwrap();
+                    let mut session = session.clone();
+                    let job = session.apply_edit(
+                        edit.clone(),
+                        std::sync::Arc::clone(&new_source),
+                        1,
+                        Some(viewport.clone()),
+                    );
+                    (session, parser, job)
+                },
+                |(mut session, mut parser, job)| {
+                    let result = job.run(&mut parser, &highlighter, &token).unwrap();
+                    session.commit(result);
+                    black_box(session.committed_version())
+                },
+                BatchSize::SmallInput,
+            )
+        });
+    }
 }
 
 fn lsp_benches(c: &mut Criterion) {

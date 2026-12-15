@@ -178,6 +178,27 @@ settings file.
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
 
+### Incremental syntax contract (`kestrel-syntax::incremental`)
+
+Typing edits flow buffer (char ranges) → `ByteEdit` (byte ranges) →
+`IncrementalSession::apply_edit` (foreground: apply the tree-sitter
+`InputEdit` to a clone of the head tree, invalidate the highlight cache
+around the edit, emit a `ReparseJob`) → background `ReparseJob::run` /
+`spawn` (own `Parser` per thread; `CancellationToken` polled via
+tree-sitter's parse-progress callback plus an optional deadline;
+viewport highlighted in-job) → `commit` (accepted only when newer than
+the committed buffer version, stale results dropped; cache invalidated
+over the reported ranges). Jobs chain onto the head tree, so rapid
+typing coalesces into one cumulative edited tree. If the previous tree
+contains `ERROR` nodes the reparse falls back to a full parse
+(issue #128), so results always equal a fresh parse; error-free trees
+always take the incremental path. Highlight invalidation is conservative
+by default (whole source; the viewport refills on demand in well under
+a millisecond) with exact tree-to-tree changed ranges available opt-in
+(`with_exact_changed_ranges`) at O(tree) cost. `HighlightCache` keeps
+sorted spans plus coverage intervals; edits drop spans touching the
+edit and shift later spans by the length delta.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.

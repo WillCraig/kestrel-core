@@ -294,6 +294,18 @@ max_ns_per_iter = 2000000000
 name = "syntax/highlight_viewport_50_lines"
 max_ns_per_iter = 100000000
 
+# Issue #35: one-char edit in a 10k-line file, incremental reparse +
+# viewport rehighlight + commit. Measured ~8.15ms with criterion
+# --quick on a Xeon cloud VM (2026-12-15): tree-sitter's incremental
+# parse is O(top-level items) and dominates (~8ms of the iteration;
+# fresh parse of the same file is ~60ms, and a 1k-line file edits in
+# ~0.7ms here). The <1ms figure is the on-device target for typical
+# files and still needs an iPad measurement; this budget is the CI
+# ceiling (~4x the cloud-VM measurement, per file convention).
+[[bench]]
+name = "syntax/incremental_edit_10k_lines"
+max_ns_per_iter = 32000000
+
 [[bench]]
 name = "git/diff_texts_100k_lines_100_edits"
 max_ns_per_iter = 20_000_000 # measured ~4.3ms

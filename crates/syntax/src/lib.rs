@@ -4,15 +4,22 @@
 //! grammars plug into (one module per language under [`languages`]);
 //! [`highlight`] compiles highlight queries and produces viewport-limited
 //! [`HighlightSpan`]s tagged with the stable [`Scope`] enum that
-//! `kestrel-theme` styles. Rust is wired up end to end today (issue #10);
+//! `kestrel-theme` styles; [`incremental`] keeps trees and highlight
+//! caches current per keystroke with version-tagged background reparses.
+//! Rust is wired up end to end today (issue #10);
 //! the remaining launch languages register the same way as their grammars
 //! land. Folding and indentation build on the same parse trees later.
 
 pub mod highlight;
+pub mod incremental;
 pub mod languages;
 pub mod parser;
 
 pub use highlight::{HighlightSpan, Highlighter, Scope};
+pub use incremental::{
+    ByteEdit, CancellationToken, CommitOutcome, HighlightCache, IncrementalSession, ReparseJob,
+    ReparseResult,
+};
 pub use parser::{
     LanguageDefinition, LanguageRegistry, Parser, SyntaxError, SyntaxTree, TreeSitterLanguageFn,
 };
