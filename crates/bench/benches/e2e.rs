@@ -12,10 +12,10 @@
 //! The `editor_highlight_frame` leg goes through the `Editor` API
 //! directly, measuring the foreground install + paint cost with
 //! precomputed viewport spans reinstalled per iteration. The
-//! `capi_highlight_*_5mb` legs (issue #407) measure the real C-API
-//! path at AoC scale: install + first frame pays the one full
-//! parse; a highlighted keystroke pays one incremental reparse +
-//! viewport-only highlight.
+//! `capi_highlight_*_5mb` legs (issues #407/#411) measure the real
+//! C-API path at AoC scale: install + first frame pays the one
+//! full parse; a highlighted keystroke pays only frame-path work
+//! (its incremental reparse runs on a background job).
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use kestrel_bench::sample_java;
@@ -23,7 +23,7 @@ use kestrel_capi::editor::{
     kestrel_editor_close, kestrel_editor_handle_command, kestrel_editor_insert_text,
     kestrel_editor_next_event, kestrel_editor_open, kestrel_editor_set_language,
     kestrel_editor_set_selection_utf16, kestrel_editor_set_vim_enabled, kestrel_editor_vim_feed,
-    kestrel_frame, KestrelCommand, KestrelEvent,
+    kestrel_editor_vim_feed_at, kestrel_frame, KestrelCommand, KestrelEvent,
 };
 use kestrel_capi::{kestrel_string_free, KestrelStatus, KestrelString};
 use kestrel_editor::{Editor, EditorCommand, Selection, SelectionSet, Viewport};
@@ -233,6 +233,52 @@ fn e2e_benches(c: &mut Criterion) {
         assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
     }
 
+    // Vim motion-only feeds on a ~5 MB file (issue #410): alternate
+    // `G`/`gg` so every feed is a pure motion that cannot change
+    // text. Before the fix each feed copied the whole document in
+    // the bridge (`editor.buffer().text()`), and the `_at` variant
+    // copied it twice more in the C API — ~1–2 ms per motion feed
+    // at 3.3 MB, scaling linearly with file size.
+    {
+        let text5 = sample_java(160_000);
+        let ed = open_editor(&text5, true);
+        let g_key = CString::new("G").unwrap();
+        let gg_key = CString::new("gg").unwrap();
+        let do_g = Cell::new(true);
+        c.bench_function("e2e/capi_vim_motion_5mb", |b| {
+            b.iter(|| {
+                let key = if do_g.get() { &g_key } else { &gg_key };
+                do_g.set(!do_g.get());
+                assert_eq!(
+                    unsafe { kestrel_editor_vim_feed(ed, key.as_ptr()) },
+                    KestrelStatus::Ok
+                );
+                black_box(unsafe { frame_and_drain(ed) })
+            })
+        });
+        assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+
+        // Same motions through `kestrel_editor_vim_feed_at` (the
+        // timeoutlen-aware entry point the shell uses for mapped
+        // keys): must be at parity with `feed`, not ~2x it.
+        let ed = open_editor(&text5, true);
+        let do_g = Cell::new(true);
+        let now_ms = Cell::new(0u64);
+        c.bench_function("e2e/capi_vim_motion_at_5mb", |b| {
+            b.iter(|| {
+                let key = if do_g.get() { &g_key } else { &gg_key };
+                do_g.set(!do_g.get());
+                now_ms.set(now_ms.get() + 50);
+                assert_eq!(
+                    unsafe { kestrel_editor_vim_feed_at(ed, key.as_ptr(), now_ms.get()) },
+                    KestrelStatus::Ok
+                );
+                black_box(unsafe { frame_and_drain(ed) })
+            })
+        });
+        assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+    }
+
     // Plain movement keystroke (arrow keys with Vim off): alternate
     // MoveLeft/MoveRight through the C API, then frame. No edits
     // between moves — the held-arrow-key pattern.
@@ -382,10 +428,13 @@ fn e2e_benches(c: &mut Criterion) {
     assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
 
     // Highlighted keystroke at steady state: one-char insert + frame
-    // mid-document. Setup (untimed) undoes the previous char,
-    // re-places the cursor, and frames once so the incremental
-    // session is synced to the pristine text — the timed insert is
-    // then exactly one incremental reparse + viewport highlight.
+    // mid-document. Setup (untimed) undoes the previous char and
+    // re-places the cursor. Since #411 the timed insert pays only
+    // frame-path work (issue the incremental edit, serve the
+    // invalidated cache spans) — the reparse itself runs on a
+    // background job and commits on a later frame's poll. Before
+    // #411 this leg measured the synchronous incremental reparse
+    // (~144 ms at this fixture).
     let ed = open_editor(&text5, false);
     assert_eq!(
         unsafe { kestrel_editor_set_language(ed, java.as_ptr()) },

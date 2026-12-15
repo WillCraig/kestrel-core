@@ -50,7 +50,7 @@ use gix::protocol::transport::Protocol;
 use gix::remote::Direction;
 use gix_transport::client::blocking_io::Transport as _;
 
-use crate::repo::{bytes_to_path, GitError, Repository};
+use crate::repo::{bytes_to_path, write_atomic, GitError, Repository};
 use crate::status::CancelToken;
 use crate::{transport_for_url, Transport};
 
@@ -1717,27 +1717,30 @@ fn tree_entry_map(
 }
 
 fn write_blob_path(abs: &Path, data: &[u8], mode_bits: u32) -> Result<(), GitError> {
-    let _ = std::fs::remove_file(abs);
-    match mode_bits {
-        0o120000 => {
-            #[cfg(unix)]
-            {
-                let target = String::from_utf8_lossy(data).into_owned();
-                std::os::unix::fs::symlink(target, abs)
-                    .map_err(|e| GitError::Object(format!("{e}")))?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::write(abs, data).map_err(|e| GitError::Object(format!("{e}")))?;
-            }
+    if mode_bits == 0o120000 {
+        // Symlink blob: replace whatever is there with a fresh link
+        // (an atomic rename cannot create a symlink).
+        let _ = std::fs::remove_file(abs);
+        #[cfg(unix)]
+        {
+            let target = String::from_utf8_lossy(data).into_owned();
+            std::os::unix::fs::symlink(target, abs)
+                .map_err(|e| GitError::Object(format!("{e}")))?;
         }
-        _ => {
-            std::fs::write(abs, data).map_err(|e| GitError::Object(format!("{e}")))?;
-            #[cfg(unix)]
-            if mode_bits == 0o100755 {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(abs, std::fs::Permissions::from_mode(0o755));
-            }
+        #[cfg(not(unix))]
+        {
+            write_atomic(abs, data).map_err(|e| GitError::Object(format!("{e}")))?;
+        }
+    } else {
+        // Regular file: atomic temp+rename (issue #453) so a crash
+        // mid-checkout leaves the old file or the new file, never a
+        // torn one. The rename also replaces an existing symlink
+        // itself rather than writing through it.
+        write_atomic(abs, data).map_err(|e| GitError::Object(format!("{e}")))?;
+        #[cfg(unix)]
+        if mode_bits == 0o100755 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(abs, std::fs::Permissions::from_mode(0o755));
         }
     }
     Ok(())
