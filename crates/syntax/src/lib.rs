@@ -6,12 +6,19 @@
 //! [`HighlightSpan`]s tagged with the stable [`Scope`] enum that
 //! `kestrel-theme` styles. Rust is wired up end to end today (issue #10);
 //! the remaining launch languages register the same way as their grammars
-//! land. Folding and indentation build on the same parse trees later.
+//! land. [`fold`] (tree-sitter fold queries, issue #36), [`indent`]
+//! (newline auto-indent) and [`brackets`] (pair matching + rainbow
+//! depth) build on the same parse trees and source text.
 
+pub mod brackets;
+pub mod fold;
 pub mod highlight;
+pub mod indent;
 pub mod languages;
 pub mod parser;
 
+pub use brackets::{BracketIndex, BracketKind, BracketPair};
+pub use fold::{FoldRange, Folder};
 pub use highlight::{HighlightSpan, Highlighter, Scope};
 pub use parser::{
     LanguageDefinition, LanguageRegistry, Parser, SyntaxError, SyntaxTree, TreeSitterLanguageFn,
@@ -31,6 +38,11 @@ pub enum Language {
     C,
     Python,
     TypeScript,
+    /// TypeScript with JSX (`.tsx`). tree-sitter-typescript ships a
+    /// separate TSX grammar: the TypeScript grammar cannot parse JSX
+    /// and the TSX grammar rejects `<T>` type assertions, so TSX is
+    /// its own registry entry rather than a query variant.
+    Tsx,
 }
 
 /// Whether a grammar is wired up.
@@ -46,7 +58,7 @@ pub enum GrammarStatus {
 }
 
 impl Language {
-    pub const ALL: [Language; 7] = [
+    pub const ALL: [Language; 8] = [
         Language::Swift,
         Language::Blood,
         Language::Rust,
@@ -54,6 +66,7 @@ impl Language {
         Language::C,
         Language::Python,
         Language::TypeScript,
+        Language::Tsx,
     ];
 
     /// Detects a language from a file extension (case-insensitive).
@@ -66,7 +79,8 @@ impl Language {
             "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" => Language::Cpp,
             "c" | "h" => Language::C,
             "py" | "pyi" => Language::Python,
-            "ts" | "tsx" | "mts" | "cts" => Language::TypeScript,
+            "ts" | "mts" | "cts" => Language::TypeScript,
+            "tsx" => Language::Tsx,
             _ => return None,
         })
     }
@@ -87,14 +101,20 @@ impl Language {
             Language::C => "C",
             Language::Python => "Python",
             Language::TypeScript => "TypeScript",
+            Language::Tsx => "TSX",
         }
     }
 
     pub fn grammar_status(self) -> GrammarStatus {
         match self {
-            Language::Rust => GrammarStatus::Ready,
+            Language::Rust
+            | Language::Swift
+            | Language::C
+            | Language::Cpp
+            | Language::Python
+            | Language::TypeScript
+            | Language::Tsx => GrammarStatus::Ready,
             Language::Blood => GrammarStatus::AwaitingUpstream,
-            _ => GrammarStatus::Planned,
         }
     }
 }
@@ -104,7 +124,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_all_seven_languages() {
+    fn detects_all_languages() {
         let cases = [
             ("a.swift", Language::Swift),
             ("a.blood", Language::Blood),
@@ -112,25 +132,32 @@ mod tests {
             ("a.cpp", Language::Cpp),
             ("a.h", Language::C),
             ("a.py", Language::Python),
-            ("a.TSX", Language::TypeScript),
+            ("a.ts", Language::TypeScript),
+            ("a.TSX", Language::Tsx),
         ];
         for (p, l) in cases {
             assert_eq!(Language::from_path(Path::new(p)), Some(l), "{p}");
         }
         assert_eq!(Language::from_path(Path::new("README")), None);
-        assert_eq!(Language::ALL.len(), 7);
+        // Seven launch languages plus TSX as its own registry entry.
+        assert_eq!(Language::ALL.len(), 8);
     }
 
     #[test]
-    fn rust_is_ready_others_pending() {
-        assert_eq!(Language::Rust.grammar_status(), GrammarStatus::Ready);
-        assert_eq!(
-            Language::Blood.grammar_status(),
-            GrammarStatus::AwaitingUpstream
-        );
+    fn ready_languages_match_builtin_registry() {
         for language in Language::ALL {
-            if language != Language::Rust && language != Language::Blood {
-                assert_eq!(language.grammar_status(), GrammarStatus::Planned);
+            if language == Language::Blood {
+                assert_eq!(
+                    language.grammar_status(),
+                    GrammarStatus::AwaitingUpstream,
+                    "{language:?}"
+                );
+            } else {
+                assert_eq!(
+                    language.grammar_status(),
+                    GrammarStatus::Ready,
+                    "{language:?}"
+                );
             }
         }
         // The builtin registry agrees with the statuses.

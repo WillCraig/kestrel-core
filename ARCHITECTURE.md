@@ -84,16 +84,31 @@ Budgets are enforced, not aspirational:
    search). Results go to the job summary.
 3. **On-device numbers:** keystroke-to-pixel, scroll frame time and startup are measured on a real
    iPad with os_signpost and Instruments and recorded per release; CI cannot measure these.
-4. Overriding the gate needs a written justification in the PR and Will's approval.
+4. Overriding the gate needs the `bench-gate-override` label, a `bench-gate justification: <reason>`
+   line in the PR body, and Will's approval. The workflow enforces label + justification; branch
+   protection enforces the approval. An override is bannered in the job summary, never silent.
 
-Until the gate lands (tracked in the backlog), CI runs a bench smoke proving every bench compiles and runs once.
+The gate itself is the `bench-gate` binary in `kestrel-bench` (`crates/bench/src/gate.rs`, wrapped by
+`scripts/bench-gate`), driven by `.github/workflows/bench.yml` on a single `ubuntu-latest` job so
+base and head are measured on the same class of runner. "Noise-adjusted" means a >5% mean move only
+fails when the lower bound of the change computed from the two 95% confidence intervals is itself
+over 5% *and* proven past a >25% noise-adjusted bound *and* a 1 ms/iteration absolute floor; moves that don't clear that bar are reported
+as noise (mere interval non-overlap is not enough — sequential-run drift on a shared runner produces
+borderline +5% point estimates with tight within-run intervals and no code change behind them, and
+sub-microsecond benches drift 5–10% between runs while remaining irrelevant to the 8 ms frame
+budget; the absolute budgets still catch catastrophic moves there).
+New, removed, and not-yet-run benches are warnings, so budget entries can land ahead of their bench
+(parallel PRs union `budgets.toml`; unknown fields and duplicate names are tolerated, strictest
+budget wins). The gate runs a self-test with a deliberately slowed bench on every run
+(`bench-gate --self-test`) to prove it trips. CI also still runs a bench smoke proving every bench
+compiles and runs once.
 
 ## Crate map
 
 | Crate | Role | Depends on |
 |---|---|---|
 | `kestrel-buffer` | Rope storage, edits, anchors, snapshots, line/UTF-16 indexing | ropey |
-| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions | buffer |
+| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions, frame pipeline (`view`/`frame`) | buffer, syntax, text, render, theme |
 | `kestrel-text` | Display columns, shaping interface, soft wrap, line layout cache | — |
 | `kestrel-syntax` | Language registry, tree-sitter parse/highlight/fold/indent | buffer |
 | `kestrel-lsp` | LSP client: framing, lifecycle, completion, diagnostics, navigation | lsp-types |
@@ -101,19 +116,33 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-remote-proto` | Remote wire protocol types and framing | serde |
 | `kestrel-remote` | Daemon binary + client transport (SSH via russh, or stdio) | remote-proto |
 | `kestrel-project` | Worktrees, file tree, ignore rules, file watching, local/remote fs trait | — |
-| `kestrel-search` | Fuzzy matcher, file finder index, project text search | — |
+| `kestrel-search` | Fuzzy matcher, file finder index, project text search | project (finder builds on the scanner's `FileTree`) |
 | `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
 | `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
 | `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
 | `kestrel-theme` | Theme model (UI colors + scope→style JSON in `assets/themes/`) and built-ins: "Kestrel Night", its WCAG-AA high-contrast variant, and light "Kestrel Day" | serde |
 | `kestrel-render` | GPU-agnostic display list: rects, glyph runs, carets, quads | text, theme |
 | `kestrel-tasks` | Run/build task definitions and execution (local stub, remote real) | remote-proto |
-| `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | — |
+| `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | vte |
 | `kestrel-capi` | C ABI for the Swift shell (`include/kestrel.h`) | everything above |
 | `kestrel-bench` | Criterion benches and the perf harness fixtures | — |
 
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
+
+### Filesystem abstraction (`kestrel-project::fs`)
+
+One rooted async `Fs` trait fronts local storage, security-scoped folders and
+remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
+`rename`, `remove`, `watch`. Paths resolve under the backend root; `..` or
+symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
+byte-exact (line endings never normalised; existing permissions preserved).
+`LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
+snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
+API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+watch events) so every behaviour is testable without touching disk. The trait
+uses boxed futures and needs no async runtime; `block_on` drives it from
+synchronous callers.
 
 ### Project search (`kestrel-search::project`)
 
@@ -147,6 +176,28 @@ searches `.git` internals):
   generated tree) with entries in `crates/bench/budgets.toml`. Fuzz targets in
   `fuzz/` cover untrusted contents/patterns and the preview builder.
 
+### File finder (`kestrel-search::finder`)
+
+The Cmd-P list (issue #56): a `FinderIndex` fed by the worktree scanner's
+file entries (`from_file_tree`), kept current by watcher events
+(`apply`/`add`/`remove`/`rename`, directory events via
+`remove_under`/`rename_under`) and by `sync_with_file_tree` after each
+incremental rescan. Ranking is the fuzzy score plus a flat open-buffer
+boost and an exponentially decaying recency boost (24 h default
+half-life, `FinderConfig`); an empty query therefore lists files
+most-recently-used first, and every hit carries the fuzzy match's
+character indices for highlighting. Touch records for paths outside the
+index live in a bounded history, so a file touched before its scan
+finished, or deleted and recreated by an atomic save, re-enters with
+its recency intact; renames move the touch state with the entry.
+Updates are O(1) (dense entries + path map, swap-remove); a
+per-keystroke query scores every path with the fuzzy matcher's batch
+scorer (`fuzzy_batch_scores`, parallel over scoped threads) and keeps
+the top-k under the combined ranking — budgeted at 16 ms over 100k
+paths (`search/finder_query_*` in `crates/bench/budgets.toml`, ~5.1 ms
+measured). Results are deterministic for a given index state:
+combined score, then latest access, then display path.
+
 ### Settings contract (`kestrel-settings`)
 
 Settings files are JSONC (comments and trailing commas; `crates/settings/src/jsonc.rs`
@@ -161,12 +212,39 @@ file leaves the old settings in place, reporting the effective keys that changed
 `Settings::json_schema()` emits the JSON Schema editors use to complete a
 settings file.
 
+### Completion contract (`kestrel-lsp::completion`)
+
+`CompletionSession` owns one popup's worth of state (issue #38):
+
+- **Trigger.** A `TriggerPolicy` transcribed from the server's
+  `CompletionOptions` (trigger characters, resolve provider) decides
+  when typing auto-triggers; manual invocation is always available.
+  The policy is built through the `CompletionOptionsProvider` trait —
+  implemented for the negotiated capabilities now, and for registry
+  entries (issue #41) when that lands.
+- **Local re-filter.** After the single `textDocument/completion`
+  request, every further keystroke re-ranks the held items locally
+  with the `kestrel-search` fuzzy scorer over each item's
+  `filterText` (or label): < 2 ms for 5,000 items
+  (`lsp/completion_refilter_5k` bench), with matched indices computed
+  only for displayed items. Servers that mark the list `isIncomplete`
+  are re-asked with trigger kind 3 instead. Responses are
+  generation-guarded so stale results drop.
+- **Resolve + snippets.** `completionItem/resolve` runs lazily on
+  selection, only when the server advertised a resolve provider.
+  Snippet insert text is parsed by a total, fuzzed parser
+  (`kestrel_lsp::completion::snippet`, tabstops/placeholders/choices/
+  variables, mirrored indices, `$0` final stop) and expanded to plain
+  text plus byte-range tabstops before insertion.
+
 ### Text layout contract (`kestrel-text::layout`)
 
 - `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
   CoreText implements it on iOS; `MonospaceShaper` is the test/bench fallback
   (extended graphemes via `unicode-segmentation`, column widths via
-  `unicode-width`, tabs to stops). Sizes are sanitized, never panic.
+  `width::grapheme_width` — the single width model also used by the wrap
+  providers (`MonospaceWidth`, `ColumnWidth`, per-scalar via
+  `width::char_grapheme_width`), tabs to stops). Sizes are sanitized, never panic.
 - `LayoutCache` is a bounded intrusive LRU (default 512 lines) keyed by
   (content hash, font, size), returning shared `Arc<LaidOutLine>`s, with
   hit/miss/eviction stats. Hash hits are verified against the stored text
@@ -177,6 +255,109 @@ settings file.
   (ties downstream) and clamps out-of-range input. Lines are shaped without
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
+
+Terminal contract (`kestrel-terminal`): streamed PTY/exec bytes are parsed by the
+`vte` state machine into a styled cell grid (SGR 16/256/truecolor, cursor motion,
+erasure, scroll regions, alternate screen) with capped scrollback. Rows track
+soft-wrap, so resize reflows logical lines and re-maps the cursor. LF defaults to
+CRLF (captured exec output uses bare `\n`); strict LF is available via mode 20/IND.
+Build panes query `file:line:col` references from grid rows for click-to-open.
+
+### Frame pipeline (`kestrel-editor::view` + `::frame`, issue #54)
+
+`Editor` owns the buffer, selections, undo tree `UndoTree<edit::Transaction,
+SelectionSet>`, layout cache, shaper and optional `WrapMap<MonospaceWidth>`.
+`Editor::handle(command)` applies text commands as one multi-cursor
+`edit::Transaction` recorded in the undo tree (one handle edit = one undo
+step; consecutive typing may group further), and `Editor::frame(viewport)` /
+`encode_frame(viewport, out)` produce the encoded display list for the
+visible rows only: background, gutter line numbers, current-line and
+selection rects, glyph runs, carets. Shaping is bridged here
+(`text::layout::Glyph` → `render::encode::EncodedGlyph`, runs split at
+highlight boundaries) so `kestrel-render` stays free of `kestrel-text`.
+Highlights installed via `set_highlights` (computed on a `Buffer::snapshot`
+in the background) colour glyphs when present and never block a frame;
+spans straight from `kestrel-syntax` go through `set_syntax_highlights`,
+which converts byte ranges to buffer chars and resolves scopes through
+`kestrel-theme`.
+Soft wrap, when enabled, is built once per viewport width and spliced
+incrementally per edit. Damage in v1 is always the full viewport rect.
+Measured keystroke → encoded frame for a 60-row viewport mid-100k-line
+file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
+`crates/bench`, budgets in `budgets.toml` at the issue's < 2 ms CI bar).
+
+### Folding, auto-indent and brackets (`kestrel-syntax`, issue #36)
+
+- **Folding** (`fold` module): per-language `queries/<lang>/folds.scm`
+  capture `@fold` nodes (blocks, suites, lists, JSX elements);
+  `Folder::fold_ranges` returns sorted, deduped multi-line
+  `FoldRange`s (byte span + start/end rows; `hidden_line_range()` is
+  the collapsed line span). Blood has no grammar, so
+  `fold_ranges_best_effort` folds multi-line lexical bracket pairs.
+- **Auto-indent** (`indent` module): `suggest_indent(source, byte_offset,
+  language, options)` returns the exact string the editor newline
+  hook inserts. C-family rules keep the previous line's indent, +1
+  after an opener-ended line, −1 before a closer; Python adds `:` /
+  `\` continuation and `else`/`elif`/`except`/`finally` dedent rules.
+  It is deliberately lexical (works mid-typing on error trees);
+  `suggest_indent_with_tree` is the fold-driven refinement.
+  `line_indent` reindents a finished line (closer / dedent keyword).
+  `Editor::set_indent_language` wires the suggestion into
+  `InsertNewline` (default off = copy-indent behaviour).
+- **Brackets** (`brackets` module): `BracketIndex` built lexically
+  (skips strings/chars/comments/raw strings; TypeScript templates
+  and regexes handled) or from tree-sitter delimiter leaves
+  (`from_tree`, string/comment subtrees and template-substitution
+  closers excluded; C/C++ `preproc_arg` macro bodies are lexical-only).
+  `matching`/`rainbow_depth` are O(log n) binary searches; pair
+  `depth` is the rainbow nesting level (0 = outermost). Angle
+  brackets are never paired (comparison operators first).
+
+### Find/replace contract (`kestrel-editor::find`)
+
+- Search scans the rope in bounded windows (32K chars pulled via
+  `Buffer::slice`), never copying the whole buffer, so find-all memory is
+  one window plus the matches on files of any size (100 MB find-all
+  budgets ~184 ms locally; see `crates/bench/budgets.toml`). Windows
+  overlap — exactly needle-length for literals (provably equivalent to a
+  whole-buffer scan), a fixed 4K-char bound for regex, whose matches
+  touching a window end rescan with a doubled window.
+- All offsets are char offsets. Case-insensitive literal search folds
+  with Unicode lowercase and maps folded offsets back to exact original
+  ranges. Regex uses the linear-time `regex` crate (`^`/`$` are line
+  anchors); zero-length matches mirror `Regex::find_iter`, including
+  suppression of an empty match right after a non-empty one.
+- Replace-one/replace-all build a single multi-cursor `Transaction`
+  (one undo step); select-all/add-next occurrences produce
+  `SelectionSet`s for the same multi-cursor edit path. Regex replacement
+  expansion (`$1`, `${name}`, `$$`) re-matches with one char of context
+  per side so boundary-sensitive patterns expand correctly.
+
+### LSP navigation contract (`kestrel-lsp::navigation`)
+
+`NavigationService<T: LspRequester>` implements go-to definition /
+declaration / typeDefinition / implementation, references, hover,
+signature help, document/workspace symbols, and rename
+(`prepareRename` + `rename`) over any request transport — the
+production `LspClient`, or a fake in tests. It does not depend on the
+language-server registry (#41): callers supply the transport plus the
+`ServerCapabilities` negotiated at `initialize`, and features the
+server did not advertise fail locally as `NavigationError::Unsupported`
+(a `-32601` reply maps to the same outcome). Results are normalized
+for the UI: all go-to shapes become `Vec<NavigationTarget>`, hover
+becomes markdown (`HoverInfo`), and both document-symbol wire shapes
+become one tree (`DocumentSymbolNode`, with a depth-first `flatten()`
+for outline lists). Rename returns a `WorkspaceEditPlan`: the server's
+edit validated (well-formed, non-overlapping ranges; annotation ids
+resolvable — read from the wire JSON directly, because `lsp-types`'
+untagged `OneOf<TextEdit, AnnotatedTextEdit>` drops `annotationId`),
+with per-document edits sorted into reverse document order and the
+expected document version carried for the editor to check before
+applying. `default_client_capabilities()` advertises these features
+(markdown-first hover/signature help, `LocationLink`, hierarchical
+document symbols, `prepareRename`, versioned `documentChanges` with
+resource operations); `workspace/applyEdit` is deliberately not
+advertised.
 
 ## Threading model
 
@@ -192,11 +373,14 @@ settings file.
 
 ## FFI contract (core ↔ Swift)
 
-- Plain C ABI in `kestrel-capi`; header at `crates/capi/include/kestrel.h` (cbindgen generation is
-  tracked in the backlog). UniFFI may be layered on later for ergonomic, non-hot APIs.
+- Plain C ABI in `kestrel-capi`; header at `crates/capi/include/kestrel.h`, generated by cbindgen
+  (pinned 0.28.0, config in `cbindgen.toml`) from `crates/capi/src/lib.rs` — CI fails if it is stale.
+  UniFFI may be layered on later for ergonomic, non-hot APIs.
 - All handles are opaque pointers created and freed by the core (`kestrel_*_new` / `kestrel_*_free`).
-- Strings cross as NUL-terminated UTF-8 in, and core-owned `(ptr, len)` slices out, valid until the next
-  call on the same handle unless documented.
+- Strings cross as NUL-terminated UTF-8 in, and core-owned `(ptr, len)` slices out (`KestrelString`),
+  valid until released with the explicit `kestrel_string_free` — they are copies, not views into a
+  handle, so later calls on the handle do not invalidate them. Out-strings are not NUL-terminated
+  and may contain interior NULs.
 - Positions cross the boundary as **UTF-16 offsets** for UIKit text input (UITextInput) and as
   **char offsets** internally; the buffer keeps both indexes. `kestrel-buffer`'s index module is the
   single implementation of every conversion between char, byte, UTF-16 and `Point { line, col }`
@@ -204,7 +388,9 @@ settings file.
   input instead of panicking, snap mid-character offsets down to the owning char, and run in O(log n)
   rope seeks. Line breaks are exactly LF, CRLF and CR (ropey's `cr_lines` feature — never
   `unicode_lines`, whose extra breaks would diverge from LSP positions).
-- No panics cross the boundary: every exported function catches unwinds and returns an error code.
+- No panics cross the boundary: every exported function catches unwinds and returns a `KestrelStatus`
+  error code (`Ok`/`NullHandle`/`NullString`/`InvalidUtf8`/`OutOfRange`/`Panic`/`InvalidArgument`,
+  frozen discriminants). On any error an out-parameter is zeroed and the target is left unmutated.
 - Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
   with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
 - Display-list blob (v1, `crates/render/src/encode.rs` — the rustdoc there is canonical): a flat,
@@ -244,6 +430,16 @@ a host running **`kestrel-remote`** (macOS or Linux).
   and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   restricts `Fs` to configured roots.
+- **PTY sessions (`crates/remote/src/pty.rs`):** `PtyOpen` allocates a real PTY (portable-pty, MIT)
+  and spawns the command — the user's shell when `command` is `None` — with the request's `cwd`/`env`
+  layered over the inherited environment (`TERM=xterm-256color` when unset). Output is decoded with an
+  incremental lossy UTF-8 decoder (split characters held across reads; concatenated frames always equal
+  one-shot `String::from_utf8_lossy`) and batched into frames of up to 16 KiB with a 2 ms coalescing
+  window. Every queue between the child and the wire is bounded, so a slow client backpressures the
+  child itself instead of growing daemon memory; input is a bounded per-session queue that fails fast
+  rather than blocking the control loop (v1 has no input-credit message). `PtyClose`/daemon shutdown
+  terminate the child (SIGHUP, then SIGKILL) and still end the stream with `Exit`; `Cancel` ends it
+  with `Error { code: cancelled }`. Signal-killed children report `128 + signo`.
 
 ### SSH client and daemon bootstrap (`kestrel-remote`, `client` module)
 
@@ -263,16 +459,45 @@ a host running **`kestrel-remote`** (macOS or Linux).
 
 | Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |
 |---|---|---|---|
-| Swift | tree-sitter-swift (alex-pinkus, MIT) | sourcekit-lsp | `swift build` / `swift run` / xcodebuild |
-| Blood | *none yet* — slot reserved, compiler not public | TBD (blood-lang.org) | TBD |
+| Swift | tree-sitter-swift 0.7 (alex-pinkus, MIT) — wired, hand-written query | sourcekit-lsp | `swift build` / `swift run` / xcodebuild |
+| Blood | *none yet* — compiler not public; lexer fallback highlighter wired (`docs/blood.md`) | TBD (blood-lang.org) | TBD |
 | Rust | tree-sitter-rust (MIT) | rust-analyzer | `cargo build/run/test` |
-| C++ | tree-sitter-cpp (MIT) | clangd | CMake / make / custom |
-| C | tree-sitter-c (MIT) | clangd | make / custom |
-| Python | tree-sitter-python (MIT) | pyright or basedpyright / pylsp | `python` / `pytest` |
-| TypeScript | tree-sitter-typescript (MIT) | typescript-language-server | `node` / `bun` / `npm run` |
+| C++ | tree-sitter-cpp 0.23 (MIT) — wired, hand-written query | clangd | CMake / make / custom |
+| C | tree-sitter-c 0.24 (MIT) — wired, hand-written query | clangd | make / custom |
+| Python | tree-sitter-python 0.25 (MIT) — wired, hand-written query | pyright or basedpyright / pylsp | `python` / `pytest` |
+| TypeScript | tree-sitter-typescript 0.23 (MIT) — wired for `.ts` and TSX (`.tsx`) with hand-written queries | typescript-language-server | `node` / `bun` / `npm run` |
 
 Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
 an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
+
+### Language-server registry (`kestrel-lsp::registry`)
+
+`ServerRegistry::builtin()` is the single source of truth for launching servers remotely: one
+definition per launch language (C and C++ share `clangd`; Python prefers `basedpyright-langserver`,
+falling back to `pyright-langserver`; Blood is an unavailable TBD slot whose launch plan is `None`).
+A definition carries command candidates, default args (`--stdio` where the server needs it), root
+markers, `initializationOptions`, and its `workspace/configuration` section. Root detection walks
+from the file's directory to the nearest marker ancestor, then the nearest `.git` ancestor, then
+the starting directory (single-file mode); the existence probe is injected so the same walk runs
+against the remote filesystem. Launch plans take `kestrel-settings` per-language overrides: a
+configured command takes its configured args verbatim, extra configured args append to the
+defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
+intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
+60s window and then give up, and a run stable for 60s resets the budget.
+
+### Diagnostics store (`kestrel-lsp::diagnostics`)
+
+`DiagnosticsStore` collects `publishDiagnostics` pushes and `textDocument/diagnostic` pull reports
+per URI. Incoming UTF-16 ranges are converted to char offsets against the buffer they were reported
+for (clamping/snapping per buffer-index rules) and stored as anchors that stick to the flagged
+characters (start `Bias::Right`, end `Bias::Left`, so text typed at a boundary is not absorbed) —
+so diagnostics survive arbitrary later edits and resolve on query. A publish whose
+version is older than the stored version for that URI is discarded as stale; unversioned publishes
+always apply. Pull `full` reports replace and remember their `resultId`; `unchanged` reports keep
+the diagnostics. Queries cover the whole document, overlap with a char range (zero-width
+diagnostics count as points at range edges), the caret point, and strict next/previous by
+diagnostic start, plus per-file and project severity counts (an omitted severity counts as an
+error, an unrecognised one as information). At most 10,000 diagnostics are kept per document.
 
 ## Large files
 
@@ -297,6 +522,14 @@ loads live in `crates/bench`.
 - Property tests (proptest) for rope, selections and undo invariants.
 - cargo-fuzz targets for the rope, LSP framing and remote framing.
 - Criterion benches for anything on the frame path; CI runs a bench smoke (`cargo test --benches`).
+- Vim conformance corpus (`tests/vim-corpus`, issue #97): 592 data-driven
+  key-sequence → buffer/cursor/mode cases pinning Will's IdeaVim/LazyVim config
+  (motions, operators, text objects, registers, dot-repeat, visual, search incl.
+  smartcase and the LazyVim `n`/`N` rule, `jj`, surround/commentary/mini-ai/
+  argtextobj, `<`/`>` reselect). Live replay covers mode transitions
+  (`kestrel-vim::transition`) and basic motions (`kestrel-editor::movement`);
+  everything else is `#[ignore]`d per owning issue (#22/#51/#52/#21/#98) and
+  lights up as the engine lands. See `tests/vim-corpus/README.md`.
 
 ## Diff gutter engine (`kestrel-git::diff`)
 
@@ -308,3 +541,42 @@ text exactly); regions it cannot resync within the lookahead go to imara-diff's 
 algorithm. This keeps the per-keystroke path free of whole-file hashing/interning: a
 100k-line file with 100 scattered edits diffs in well under the 5 ms budget, and
 `LineDiffer::rediff` reuses hunks outside the edited line window entirely.
+
+### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
+
+The Vim mode is layered pure functions over `&str` + char offsets, with
+one key-sequence replay engine on top:
+
+- `motion` (#22): motions incl. counts, goal column, remembered find.
+- `register`: unnamed/named/numbered/small/system registers with Vim
+  routing (yank → `0`, large delete → `1`–`9` shift, small delete →
+  `-`, named yank skips `0`, `"_` black hole). With
+  `clipboard=unnamedplus` the unnamed register mirrors the system
+  clipboard through the `Clipboard` trait (the shell backs it with
+  `UIPasteboard`); reading unnamed prefers the clipboard.
+- `operator`: `d c y > < = g~ gu gU` over motions and text objects
+  (`iw/aw`, `iW/aW`, quotes, brackets, `ip/ap`), counts multiplying,
+  `cw` behaving like `ce`, `dw` never eating the newline and deleting
+  to EOL when the word motion clamps at the last word.
+- `visual`: `v`/`V`/`<C-V>` selections. Block selections are one range
+  per line (`VisualState::selections`), mapping 1:1 onto the editor's
+  multi-cursor selections; block operators apply per segment, `$`
+  stretches to EOL, `gv` reselects via (line, col) so it survives
+  indent edits.
+- `search`: `/`/`?` with Vim-regex translation to the `regex` crate
+  (magic/very-magic/very-nomagic, `\<`/` \>`, `\zs`/`\ze`, `\c`/`\C`),
+  `ignorecase`/`smartcase`/`wrapscan`/`hlsearch`/`incsearch`,
+  `n`/`N` following the last search direction (IdeaVim's LazyVim
+  remap in #96 layers on top), `*`/`#`, and search history.
+- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
+  p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
+  addresses and ranges, `:noh`. File effects are returned for the
+  shell (`ExEffect`); `:set`/options belong to #96's config layer.
+- `state`: `VimState` replays notation strings (`"ciwbye<Esc>"`,
+  `"<C-V>jld"`, `":%s/a/b/g<CR>"`) through all of the above with
+  dot-repeat, macros (`q`/`@`/`@@`, budget-bounded), snapshot
+  undo/redo, and block-insert replication. The editor integration
+  will translate its operations onto rope edits and the editor undo
+  tree; the mapping layer (#96) consumes `feed`/`feed_key` plus
+  `visual_selections()`, `search_input()`, `incsearch_preview()` and
+  the pending-operator/count status accessors.

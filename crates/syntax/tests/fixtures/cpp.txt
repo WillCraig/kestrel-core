@@ -1,0 +1,46 @@
+#include <string>
+#include <vector>
+
+namespace aoc {
+namespace day1 {
+
+enum class Mode { Fast, Slow };
+
+// Day 1: sum of line lengths
+class Solver {
+public:
+    explicit Solver(int seed) : seed_(seed), total_(0) {}
+
+    int run(const std::vector<std::string> &lines) const
+    {
+        int total = 0;
+        for (const auto &line : lines) {
+            total += static_cast<int>(line.size());
+        }
+        return total > 0 ? total : -1;
+    }
+
+    void reset() { total_ = seed_; }
+
+private:
+    int seed_;
+    int total_;
+};
+
+template <typename T>
+T clamp_min(T value, T lo)
+{
+    return value < lo ? lo : value;
+}
+
+}  // namespace day1
+}  // namespace aoc
+
+int main()
+{
+    auto solver = aoc::day1::Solver{42};
+    const std::vector<std::string> lines = {"one", "three"};
+    int answer = solver.run(lines);
+    solver.reset();
+    return answer == 8 ? 0 : 1;
+}

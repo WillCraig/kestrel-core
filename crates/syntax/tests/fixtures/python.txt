@@ -1,0 +1,34 @@
+import sys
+from collections import Counter, defaultdict
+
+# Day 1: total lengths of non-empty lines
+LIMIT: int = 42
+
+
+def tally(lines: list[str], seed: int = 7) -> int:
+    counts: Counter[str] = Counter()
+    total: int = 0
+    for i, line in enumerate(lines):
+        if not line or len(line) > LIMIT:
+            continue
+        counts[line] += 1
+        total += len(line) + seed
+    print(f"total={total}\n", file=sys.stderr)
+    return total if total != 0 else -1
+
+
+class Solver:
+    def __init__(self, mode: str = "fast"):
+        self.mode = mode
+        self.total = 0
+
+    def run(self, lines: list[str]) -> int:
+        result = tally(lines, seed=42)
+        self.total = result
+        return result
+
+
+if __name__ == "__main__":
+    solver = Solver()
+    answer: int | None = solver.run(["one", "three"])
+    assert answer is not None and answer > 0

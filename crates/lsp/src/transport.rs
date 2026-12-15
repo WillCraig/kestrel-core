@@ -451,6 +451,38 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_content_length_is_rejected_whatever_the_values() {
+        // Regression test for the framing-smuggling probe: with last-wins
+        // semantics, `2` then `100` waits for bytes a sender meaning `2`
+        // treats as the next message, and the reversed order consumes the
+        // wrong slice. Any second Content-Length is ambiguous and must be
+        // rejected, even when both values agree.
+        let cases: &[&[u8]] = &[
+            b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            b"Content-Length: 2\r\nContent-Length: 100\r\n\r\n{}",
+            b"Content-Length: 100\r\nContent-Length: 2\r\n\r\n{}",
+            b"content-length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            b"Content-Length: 2\r\nCONTENT-LENGTH: 3\r\n\r\n{}",
+        ];
+        for raw in cases {
+            assert_eq!(
+                decode_message(raw),
+                Err(FrameError::DuplicateContentLength),
+                "input: {raw:?}"
+            );
+            let mut dec = FrameDecoder::new();
+            assert_eq!(
+                dec.feed(raw).unwrap_err(),
+                FrameError::DuplicateContentLength,
+                "input: {raw:?}"
+            );
+        }
+        // A single Content-Length header still frames exactly as before.
+        let raw = b"Content-Length: 2\r\n\r\n{}";
+        assert_eq!(decode_message(raw), Ok(Some(("{}".to_string(), raw.len()))));
+    }
+
+    #[test]
     fn decoder_rejects_oversized_and_overflowing_lengths() {
         let huge = format!("Content-Length: {}\r\n\r\n", usize::MAX);
         let mut dec = FrameDecoder::new();

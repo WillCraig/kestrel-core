@@ -49,6 +49,21 @@ fn eff_tab_width(tab_width: usize) -> usize {
     tab_width.max(1)
 }
 
+/// `(width, byte_len)` of the ASCII grapheme cluster at `bytes[i]`:
+/// a CRLF pair is one zero-width cluster of 2 bytes, other controls
+/// are zero-width singles, tabs pad to the next stop, and printable
+/// ASCII is one column per byte. Mirrors what the grapheme path
+/// computes cluster by cluster for ASCII input.
+#[inline]
+fn ascii_cluster(bytes: &[u8], i: usize, column: usize, tab_width: usize) -> (usize, usize) {
+    match bytes[i] {
+        b'\r' if bytes.get(i + 1) == Some(&b'\n') => (0, 2),
+        b'\t' => (tab_width - column % tab_width, 1),
+        0x00..=0x1f | 0x7f => (0, 1),
+        _ => (1, 1),
+    }
+}
+
 /// Width in columns of a single grapheme cluster that is not a tab.
 #[inline]
 fn cluster_width(grapheme: &str, column: usize, tab_width: usize) -> usize {
@@ -87,6 +102,33 @@ pub fn grapheme_width(grapheme: &str) -> usize {
         return 0;
     }
     UnicodeWidthStr::width(grapheme)
+}
+
+/// Display width in columns of a single scalar value, measured exactly as
+/// [`grapheme_width`] measures a one-scalar grapheme.
+///
+/// This is the per-character entry point for callers whose API is
+/// scalar-based (the wrap providers in [`crate::wrap`]): a wide CJK or
+/// emoji scalar is 2, a combining mark or control scalar (including
+/// `'\t'`, whose line-based advance is a tab stop, not an intrinsic
+/// width) is 0, and ordinary scalars are 1. Multi-scalar graphemes
+/// measured scalar-by-scalar can sum to more than [`grapheme_width`] of
+/// the whole cluster (a ZWJ sequence's scalars are each wide); callers
+/// that need cluster-exact widths should segment graphemes and call
+/// [`grapheme_width`] per cluster, as the shaper does.
+///
+/// ```
+/// use kestrel_text::width::char_grapheme_width;
+///
+/// assert_eq!(char_grapheme_width('a'), 1);
+/// assert_eq!(char_grapheme_width('中'), 2);
+/// assert_eq!(char_grapheme_width('\u{301}'), 0);
+/// assert_eq!(char_grapheme_width('\t'), 0);
+/// ```
+#[must_use]
+pub fn char_grapheme_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    grapheme_width(ch.encode_utf8(&mut buf))
 }
 
 /// Total display width of `line` in columns, expanding tabs to `tab_width`
@@ -144,6 +186,20 @@ pub fn display_columns(line: &str, tab_width: usize) -> usize {
 #[must_use]
 pub fn char_offset_to_column(line: &str, char_offset: usize, tab_width: usize) -> usize {
     let tab_width = eff_tab_width(tab_width);
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let (mut col, mut ch, mut i) = (0usize, 0usize, 0usize);
+        while i < bytes.len() {
+            let (w, n) = ascii_cluster(bytes, i, col, tab_width);
+            if char_offset < ch + n {
+                return col;
+            }
+            col = col.saturating_add(w);
+            ch += n;
+            i += n;
+        }
+        return col;
+    }
     let mut col = 0usize;
     let mut ch = 0usize;
     for grapheme in line.graphemes(true) {
@@ -174,6 +230,20 @@ pub fn char_offset_to_column(line: &str, char_offset: usize, tab_width: usize) -
 #[must_use]
 pub fn column_to_char_offset(line: &str, column: usize, tab_width: usize) -> usize {
     let tab_width = eff_tab_width(tab_width);
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let (mut col, mut ch, mut i) = (0usize, 0usize, 0usize);
+        while i < bytes.len() {
+            let (w, n) = ascii_cluster(bytes, i, col, tab_width);
+            if column < col.saturating_add(w) {
+                return ch;
+            }
+            col = col.saturating_add(w);
+            ch += n;
+            i += n;
+        }
+        return ch;
+    }
     let mut col = 0usize;
     let mut ch = 0usize;
     for grapheme in line.graphemes(true) {
@@ -204,6 +274,19 @@ pub fn column_to_char_offset(line: &str, column: usize, tab_width: usize) -> usi
 #[must_use]
 pub fn byte_offset_to_column(line: &str, byte_offset: usize, tab_width: usize) -> usize {
     let tab_width = eff_tab_width(tab_width);
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let (mut col, mut i) = (0usize, 0usize);
+        while i < bytes.len() {
+            let (w, n) = ascii_cluster(bytes, i, col, tab_width);
+            if byte_offset < i + n {
+                return col;
+            }
+            col = col.saturating_add(w);
+            i += n;
+        }
+        return col;
+    }
     let mut col = 0usize;
     for (byte_idx, grapheme) in line.grapheme_indices(true) {
         if byte_offset < byte_idx + grapheme.len() {
@@ -229,6 +312,19 @@ pub fn byte_offset_to_column(line: &str, byte_offset: usize, tab_width: usize) -
 #[must_use]
 pub fn column_to_byte_offset(line: &str, column: usize, tab_width: usize) -> usize {
     let tab_width = eff_tab_width(tab_width);
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let (mut col, mut i) = (0usize, 0usize);
+        while i < bytes.len() {
+            let (w, n) = ascii_cluster(bytes, i, col, tab_width);
+            if column < col.saturating_add(w) {
+                return i;
+            }
+            col = col.saturating_add(w);
+            i += n;
+        }
+        return line.len();
+    }
     let mut col = 0usize;
     for (byte_idx, grapheme) in line.grapheme_indices(true) {
         let width = cluster_width(grapheme, col, tab_width);
@@ -406,6 +502,25 @@ mod tests {
         assert_eq!(col, display_columns(line, tab));
         assert_eq!(column_to_char_offset(line, col, tab), ch);
         assert_eq!(char_offset_to_column(line, ch, tab), col);
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_grapheme_semantics_on_tricky_line() {
+        // "a \t b \r\n c \x07 d": clusters a(1) tab(1->4) b(4->5)
+        // CRLF(0) c(5->6) BEL(0) d(6->7). Char indices: a0 tab1 b2
+        // \r3 \n4 c5 BEL6 d7.
+        let line = "a\tb\r\nc\u{7}d";
+        let expected_at_char = [0usize, 1, 4, 5, 5, 5, 6, 6, 7];
+        for (ch, &col) in expected_at_char.iter().enumerate() {
+            assert_eq!(char_offset_to_column(line, ch, 4), col, "char {ch}");
+            assert_eq!(byte_offset_to_column(line, ch, 4), col, "byte {ch}");
+        }
+        let expected_at_col = [0usize, 1, 1, 1, 2, 5, 7, 8];
+        for (col, &ch) in expected_at_col.iter().enumerate() {
+            assert_eq!(column_to_char_offset(line, col, 4), ch, "col {col}");
+            assert_eq!(column_to_byte_offset(line, col, 4), ch, "col {col}");
+        }
+        assert_eq!(display_columns(line, 4), 7);
     }
 
     #[test]

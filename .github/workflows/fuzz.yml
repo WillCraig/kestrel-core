@@ -1,0 +1,71 @@
+name: Fuzz
+
+# Weekly cargo-fuzz runs (issue #31). Scheduled workflows only run from the
+# default branch. Each target in fuzz/fuzz_targets/ runs for 5 minutes;
+# adding a target file is enough to include it in the rotation.
+
+on:
+  schedule:
+    # Mondays 03:17 UTC
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: cargo-fuzz (5 min per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install C++ toolchain for libFuzzer
+        # libfuzzer-sys compiles libFuzzer's C++ sources with clang++; clang
+        # needs the matching libstdc++ headers of the newest GCC on the
+        # image, so install g++-14 when available and fall back to g++.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev
+          sudo apt-get install -y g++-14 || sudo apt-get install -y g++
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache cargo-fuzz
+        id: cargo-fuzz-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-fuzz
+
+      - name: Fuzz every target for 5 minutes
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          fail=0
+          shopt -s nullglob
+          for target_file in fuzz/fuzz_targets/*.rs; do
+            target="$(basename "$target_file" .rs)"
+            echo "::group::fuzz $target (300s)"
+            cargo fuzz run "$target" -- -max_total_time=300 -max_len=8192 || fail=1
+            echo "::endgroup::"
+          done
+          exit "$fail"
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

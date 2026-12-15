@@ -27,9 +27,13 @@
 //! individually addressable: the char offset between `\r` and `\n` maps to
 //! a point whose `col` reaches into the terminator, and back, losslessly.
 //!
-//! All conversions are O(log n) in the size of the buffer: each is a
-//! constant number of rope seeks (the rope's own char/byte/line/UTF-16
-//! indexes), never a scan of the text between offsets.
+//! All conversions are a constant number of rope seeks (the rope's own
+//! char/byte/line/UTF-16 indexes) — O(log n) in the size of the buffer.
+//! The Point conversions additionally scan within the single target
+//! line (bounded by its length, not the buffer's), which is far
+//! cheaper than the extra whole-rope seeks a global-offset round trip
+//! would need; positions that scan cannot decide locally (a line or
+//! break split across rope chunks) fall back to the seek-only path.
 //!
 //! # Example
 //!
@@ -74,6 +78,236 @@ impl Point {
     /// Creates a point at (`line`, `col`); `col` is in UTF-16 code units.
     pub const fn new(line: usize, col: usize) -> Self {
         Self { line, col }
+    }
+}
+
+/// Returns the byte index (== char index, ASCII) of the start of the
+/// line containing position `rel` in an ASCII chunk, found by scanning
+/// backward to the previous line break. A CR immediately before `rel`
+/// whose following byte is LF is an incomplete CRLF break (the target
+/// position is the LF char, still on the previous line), so the search
+/// continues before it. `None` when no completed break exists in the
+/// prefix (the line started before this chunk) or a trailing CR at the
+/// chunk end cannot be decided locally.
+fn ascii_line_start_rel(bytes: &[u8], rel: usize, at_eof: bool) -> Option<usize> {
+    let mut end = rel;
+    loop {
+        let i = bytes[..end]
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b'\r')?;
+        match bytes[i] {
+            b'\n' => return Some(i + 1),
+            b'\r' if i + 1 < rel => return Some(i + 1),
+            _ => match bytes.get(rel) {
+                Some(b'\n') => {
+                    end = i;
+                    continue;
+                }
+                Some(_) => return Some(rel),
+                None if at_eof => return Some(rel),
+                None => return None,
+            },
+        }
+    }
+}
+
+/// Char analogue of [`scan_ascii_prefix`] for a non-ASCII chunk:
+/// returns `(breaks, line_start_byte, target_byte)` for the first
+/// `rel` chars of `chunk`.
+fn scan_char_prefix(chunk: &str, rel: usize, at_eof: bool) -> Option<(usize, usize, usize)> {
+    let mut breaks = 0usize;
+    let mut line_start_byte = 0usize;
+    let mut pending_cr: Option<(usize, usize)> = None; // (byte end, char end)
+    let mut target_byte = 0usize;
+    let mut seen = 0usize;
+    let mut iter = chunk.char_indices();
+    while seen < rel {
+        let (bidx, ch) = iter.next()?;
+        seen += 1;
+        target_byte = bidx + ch.len_utf8();
+        if let Some((cr_byte_end, _)) = pending_cr.take() {
+            if ch == '\n' {
+                breaks += 1;
+                line_start_byte = target_byte;
+                continue;
+            }
+            breaks += 1;
+            line_start_byte = cr_byte_end;
+        }
+        match ch {
+            '\r' => pending_cr = Some((target_byte, seen)),
+            '\n' => {
+                breaks += 1;
+                line_start_byte = target_byte;
+            }
+            _ => {}
+        }
+    }
+    if let Some((cr_byte_end, _)) = pending_cr {
+        match iter.next() {
+            Some((_, '\n')) => {}
+            Some(_) => {
+                breaks += 1;
+                line_start_byte = cr_byte_end;
+            }
+            None if at_eof => {
+                breaks += 1;
+                line_start_byte = cr_byte_end;
+            }
+            None => return None,
+        }
+    }
+    Some((breaks, line_start_byte, target_byte))
+}
+
+/// Finds the byte index just after the `skip`-th completed line break
+/// in an ASCII chunk (the start of the line `skip` breaks in). `None`
+/// when the chunk holds fewer completed breaks (the line starts in a
+/// later chunk, or exactly at this chunk's end with a split CRLF).
+fn find_ascii_line_start(bytes: &[u8], skip: usize) -> Option<usize> {
+    if skip == 0 {
+        return Some(0);
+    }
+    let mut breaks = 0usize;
+    let mut pending_cr_end: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(cr_end) = pending_cr_end.take() {
+            if b == b'\n' {
+                breaks += 1;
+                if breaks == skip {
+                    return Some(i + 1);
+                }
+                continue;
+            }
+            breaks += 1;
+            if breaks == skip {
+                return Some(cr_end);
+            }
+        }
+        match b {
+            b'\r' => pending_cr_end = Some(i + 1),
+            b'\n' => {
+                breaks += 1;
+                if breaks == skip {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Char analogue of [`find_ascii_line_start`]: returns
+/// `(char_rel, byte_rel)` just after the `skip`-th completed break.
+fn find_char_line_start(chunk: &str, skip: usize) -> Option<(usize, usize)> {
+    if skip == 0 {
+        return Some((0, 0));
+    }
+    let mut breaks = 0usize;
+    let mut seen = 0usize;
+    let mut pending_cr: Option<(usize, usize)> = None; // (byte end, char end)
+    for (bidx, ch) in chunk.char_indices() {
+        seen += 1;
+        let end_byte = bidx + ch.len_utf8();
+        if let Some((cr_byte_end, cr_char_end)) = pending_cr.take() {
+            if ch == '\n' {
+                breaks += 1;
+                if breaks == skip {
+                    return Some((seen, end_byte));
+                }
+                continue;
+            }
+            breaks += 1;
+            if breaks == skip {
+                return Some((cr_char_end, cr_byte_end));
+            }
+        }
+        match ch {
+            '\r' => pending_cr = Some((end_byte, seen)),
+            '\n' => {
+                breaks += 1;
+                if breaks == skip {
+                    return Some((seen, end_byte));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Scans one ASCII line starting at `start` for the char at UTF-16
+/// column `col` (== byte column), clamped to just past the line's
+/// terminator. Returns the char index relative to the chunk, or
+/// `None` when the line continues past the chunk end (the caller then
+/// falls back to whole-rope seeks).
+fn scan_ascii_line(bytes: &[u8], start: usize, col: usize) -> Option<usize> {
+    let mut units = 0usize;
+    let mut prev_cr = false;
+    let mut i = start;
+    while i < bytes.len() {
+        if units >= col {
+            return Some(i);
+        }
+        let b = bytes[i];
+        if prev_cr {
+            return Some(if b == b'\n' { i + 1 } else { i });
+        }
+        match b {
+            b'\r' => {
+                units += 1;
+                prev_cr = true;
+                i += 1;
+            }
+            b'\n' => return Some(i + 1),
+            _ => {
+                units += 1;
+                i += 1;
+            }
+        }
+    }
+    if units >= col {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+/// Char analogue of [`scan_ascii_line`] for a non-ASCII chunk slice
+/// starting at `(start_char, start_byte)` within `chunk`.
+fn scan_char_line(chunk: &str, start_char: usize, start_byte: usize, col: usize) -> Option<usize> {
+    let mut units = 0usize;
+    let mut rel_char = start_char;
+    let mut prev_cr = false;
+    for (_, ch) in chunk[start_byte..].char_indices() {
+        if units >= col {
+            return Some(rel_char);
+        }
+        if prev_cr {
+            return Some(if ch == '\n' { rel_char + 1 } else { rel_char });
+        }
+        match ch {
+            '\r' => {
+                units += 1;
+                prev_cr = true;
+                rel_char += 1;
+            }
+            '\n' => return Some(rel_char + 1),
+            _ => {
+                let u = ch.len_utf16();
+                if units + u > col {
+                    return Some(rel_char);
+                }
+                units += u;
+                rel_char += 1;
+            }
+        }
+    }
+    if units >= col {
+        Some(rel_char)
+    } else {
+        None
     }
 }
 
@@ -144,7 +378,10 @@ impl Buffer {
     /// Byte offset of the first char of `line`, clamped to the last line.
     /// Runs in O(log n).
     pub fn line_start_byte(&self, line: usize) -> usize {
-        self.char_to_byte(self.line_start_char(line))
+        let line = line.min(self.line_count() - 1);
+        self.rope
+            .try_line_to_byte(line)
+            .unwrap_or_else(|_| self.len_bytes())
     }
 
     /// UTF-16 offset of the first char of `line`, clamped to the last
@@ -218,6 +455,56 @@ impl Buffer {
     /// UTF-16 column from the start of that line. Runs in O(log n).
     pub fn char_to_point(&self, char_offset: usize) -> Point {
         let c = self.clamp_char_offset(char_offset);
+        if c == 0 {
+            return Point { line: 0, col: 0 };
+        }
+        // Chunk-local conversion: one seek to the chunk holding `c`,
+        // plus a scan bounded by the target line, instead of the
+        // three further whole-rope seeks the global-offset round trip
+        // needs. The seek-based path below remains as the fallback for
+        // positions a chunk-local scan cannot decide (the line started
+        // in an earlier chunk, or a CR exactly at a chunk boundary).
+        let Some((chunk, _chunk_byte, chunk_char_start, chunk_line_start)) =
+            self.rope.get_chunk_at_char(c)
+        else {
+            return self.char_to_point_via_seeks(c);
+        };
+        let rel = c - chunk_char_start;
+        let at_eof = c == self.len_chars();
+        if chunk.is_ascii() {
+            // ASCII: char, byte and UTF-16 offsets all coincide. The
+            // line index comes from ropey's own break counting (one
+            // seek); the column needs only a backward scan to the
+            // previous break, which is line-length bounded rather
+            // than chunk-length bounded.
+            let line = self
+                .rope
+                .try_char_to_line(c)
+                .unwrap_or_else(|_| self.line_count() - 1);
+            match ascii_line_start_rel(chunk.as_bytes(), rel, at_eof) {
+                Some(line_start_rel) => Point {
+                    line,
+                    col: rel - line_start_rel,
+                },
+                None => self.char_to_point_via_seeks(c),
+            }
+        } else {
+            match scan_char_prefix(chunk, rel, at_eof) {
+                Some((breaks, line_start_byte, target_byte)) if breaks > 0 => Point {
+                    line: chunk_line_start + breaks,
+                    col: chunk[line_start_byte..target_byte]
+                        .chars()
+                        .map(|ch| ch.len_utf16())
+                        .sum(),
+                },
+                _ => self.char_to_point_via_seeks(c),
+            }
+        }
+    }
+
+    /// The original multi-seek `char_to_point`, kept for positions the
+    /// chunk-local scan cannot decide.
+    fn char_to_point_via_seeks(&self, c: usize) -> Point {
         let line = self
             .rope
             .try_char_to_line(c)
@@ -230,6 +517,58 @@ impl Buffer {
     /// A `col` landing between the halves of a surrogate pair snaps down
     /// to the char containing it. Runs in O(log n).
     pub fn point_to_char(&self, point: Point) -> usize {
+        let line = point.line.min(self.line_count() - 1);
+        // ASCII fast path: seek to the line start (ropey's line index
+        // walk), seek to its chunk, then scan at most one line forward
+        // counting bytes (= UTF-16 units). This replaces the global
+        // UTF-16 conversion seeks of the fallback path.
+        let start_char = self.line_start_char(line);
+        if let Some((chunk, _cb, chunk_char_start, _cl)) = self.rope.get_chunk_at_char(start_char) {
+            if chunk.is_ascii() {
+                let rel = start_char - chunk_char_start;
+                return match scan_ascii_line(chunk.as_bytes(), rel, point.col) {
+                    Some(found_rel) => chunk_char_start + found_rel,
+                    None => self.point_to_char_via_seeks(point),
+                };
+            }
+        }
+        // Non-ASCII: one chunk seek to the chunk holding the line's start, then a
+        // scan bounded by that line — instead of converting the column
+        // through global UTF-16 offsets with several whole-rope seeks.
+        // Positions the scan cannot decide locally (a line spilling
+        // past the chunk) fall back to the seek-based path.
+        let Some((chunk, _chunk_byte, chunk_char_start, chunk_line_start)) =
+            self.rope.get_chunk_at_line_break(line)
+        else {
+            return self.point_to_char_via_seeks(point);
+        };
+        if chunk_line_start > line {
+            return self.point_to_char_via_seeks(point);
+        }
+        let skip = line - chunk_line_start;
+        if skip == 0 && line > 0 && self.line_start_char(line) != chunk_char_start {
+            // The chunk starts mid-line (the line began in an earlier
+            // chunk), so scanning from the chunk start would count the
+            // column from the wrong origin.
+            return self.point_to_char_via_seeks(point);
+        }
+        let found = if chunk.is_ascii() {
+            find_ascii_line_start(chunk.as_bytes(), skip)
+                .and_then(|start| scan_ascii_line(chunk.as_bytes(), start, point.col))
+                .map(|rel| chunk_char_start + rel)
+        } else {
+            find_char_line_start(chunk, skip)
+                .and_then(|(start_char, start_byte)| {
+                    scan_char_line(chunk, start_char, start_byte, point.col)
+                })
+                .map(|rel| chunk_char_start + rel)
+        };
+        found.unwrap_or_else(|| self.point_to_char_via_seeks(point))
+    }
+
+    /// The original multi-seek `point_to_char`, kept for positions the
+    /// chunk-local scan cannot decide.
+    fn point_to_char_via_seeks(&self, point: Point) -> usize {
         let line = point.line.min(self.line_count() - 1);
         let range = self.line_range_char(line);
         // Convert the unclamped column, then clamp the resulting char
@@ -430,6 +769,63 @@ mod tests {
         // there is no char at line 0 col 2 to address).
         assert_eq!(trailing.point_to_char(Point::new(0, 1)), 1);
         assert_eq!(trailing.point_to_char(Point::new(0, 2)), 2);
+    }
+
+    /// The chunk-local conversions must agree with the oracle across
+    /// rope chunk boundaries (chunks are ~512 bytes), including breaks
+    /// that land exactly on a boundary. The proptest oracle above only
+    /// builds single-chunk texts, so exercise many pads here.
+    #[test]
+    fn conversions_match_oracle_across_chunks() {
+        for pad in 0..560usize {
+            let mut text = "a".repeat(pad);
+            text.push_str("\r\ncd\re\n😀f\r");
+            text.push_str(&"y".repeat(700));
+            text.push_str("\nline\r\nend");
+            let buf = Buffer::from_text(&text);
+            let model = Model::new(&text);
+            // Only the interesting offsets: around the break sequence
+            // (whose position relative to a ~512-byte chunk boundary
+            // varies with the pad) and around chunk boundaries inside
+            // the long line. Checking every offset made this test take
+            // tens of seconds in debug builds.
+            let mut offsets: Vec<usize> = Vec::new();
+            let window = |offsets: &mut Vec<usize>, centre: usize, model: &Model| {
+                for c in centre.saturating_sub(3)..=(centre + 16).min(model.len_chars) {
+                    offsets.push(c);
+                }
+            };
+            window(&mut offsets, pad, &model);
+            for boundary in [512usize, 1024] {
+                window(&mut offsets, boundary, &model);
+            }
+            offsets.push(0);
+            offsets.push(model.len_chars);
+            offsets.sort_unstable();
+            offsets.dedup();
+            for c in offsets {
+                assert_eq!(
+                    buf.char_to_point(c),
+                    model.char_to_point(c),
+                    "pad {pad} char {c}"
+                );
+                assert_eq!(
+                    buf.point_to_char(model.char_to_point(c)),
+                    c,
+                    "pad {pad} char {c}"
+                );
+            }
+            for line in 0..model.line_count() {
+                for col in 0..12usize {
+                    let p = Point::new(line, col);
+                    assert_eq!(
+                        buf.point_to_char(p),
+                        model.point_to_char(p),
+                        "pad {pad} point {p:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
