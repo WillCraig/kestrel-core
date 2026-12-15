@@ -39,8 +39,8 @@
 //! assert_eq!(ranges, vec![(0, 3), (5, 8)]);
 //! ```
 
-use crate::operator::{apply_operator, change_linewise, OpRange, Operator, RangeKind};
-use crate::register::{splice, RegisterContent};
+use crate::operator::{apply_operator, change_linewise_str, OpRange, Operator, RangeKind};
+use crate::register::RegisterContent;
 use crate::text::*;
 
 /// The shape of a visual selection.
@@ -148,19 +148,18 @@ impl VisualSelection {
 
     /// The register payload for yank/delete/change over this selection.
     pub fn content(&self, text: &str) -> RegisterContent {
-        let chars = to_chars(text);
         match self.kind {
             VisualKind::Char => {
-                RegisterContent::charwise(slice_to_string(&chars, self.ranges[0].clone()))
+                RegisterContent::charwise(slice_char_range(text, self.ranges[0].clone()))
             }
             VisualKind::Line => {
-                RegisterContent::linewise(slice_to_string(&chars, self.ranges[0].clone()))
+                RegisterContent::linewise(slice_char_range(text, self.ranges[0].clone()))
             }
             VisualKind::Block => {
                 let rows: Vec<String> = self
                     .ranges
                     .iter()
-                    .map(|r| slice_to_string(&chars, r.clone()))
+                    .map(|r| slice_char_range(text, r.clone()))
                     .collect();
                 let width = if self.to_eol {
                     rows.iter().map(|r| r.chars().count()).max().unwrap_or(0)
@@ -183,44 +182,44 @@ pub fn selection_range(
     kind: VisualKind,
     to_eol: bool,
 ) -> VisualSelection {
-    let chars = to_chars(text);
-    let anchor = clamp_normal_cursor(&chars, anchor);
-    let head = clamp_normal_cursor(&chars, head);
+    let anchor = clamp_normal_cursor_str(text, anchor);
+    let head = clamp_normal_cursor_str(text, head);
     match kind {
         VisualKind::Char => {
             let (lo, hi) = (anchor.min(head), anchor.max(head));
             // Clamp to the text length: on an empty buffer (or the
             // trailing empty line) `hi + 1` would exceed it, handing
             // consumers an out-of-bounds range.
-            let end = (hi + 1).min(chars.len());
+            let end = (hi + 1).min(char_len(text));
             VisualSelection {
                 kind,
                 ranges: vec![lo..end],
-                block_left: col_of(&chars, lo),
-                block_right: col_of(&chars, hi),
+                block_left: col_of_char(text, lo),
+                block_right: col_of_char(text, hi),
                 to_eol: false,
             }
         }
         VisualKind::Line => {
-            let ranges = line_ranges(&chars);
-            let (lo, hi) = (line_of(&chars, anchor), line_of(&chars, head));
+            let (lo, hi) = (line_of_char(text, anchor), line_of_char(text, head));
             let (first, last) = (lo.min(hi), lo.max(hi));
             VisualSelection {
                 kind,
-                ranges: vec![ranges[first].0..ranges[last].1],
+                ranges: vec![
+                    line_range_by_index_char(text, first).0..line_range_by_index_char(text, last).1,
+                ],
                 block_left: 0,
                 block_right: 0,
                 to_eol: false,
             }
         }
         VisualKind::Block => {
-            let ranges = line_ranges(&chars);
-            let (ca, ch) = (col_of(&chars, anchor), col_of(&chars, head));
+            let (ca, ch) = (col_of_char(text, anchor), col_of_char(text, head));
             let (left, right) = (ca.min(ch), ca.max(ch));
-            let (la, lh) = (line_of(&chars, anchor), line_of(&chars, head));
+            let (la, lh) = (line_of_char(text, anchor), line_of_char(text, head));
             let (first, last) = (la.min(lh), la.max(lh));
             let mut segs = Vec::new();
-            for &(ls, le) in &ranges[first..=last] {
+            for li in first..=last {
+                let (ls, le) = line_range_by_index_char(text, li);
                 let start = (ls + left).min(le);
                 let end = if to_eol {
                     le
@@ -267,14 +266,23 @@ pub fn apply_visual_operator(
     shiftwidth: usize,
 ) -> VisualOutcome {
     if !sel.is_block() {
-        let chars = to_chars(text);
-        let range = sel.op_range(&chars);
+        // Char/line selections carry their range directly; only the
+        // block form needs the line table (handled below) (#339).
+        let range = OpRange {
+            start: sel.ranges[0].start,
+            end: sel.ranges[0].end,
+            kind: if sel.kind == VisualKind::Line {
+                RangeKind::Linewise
+            } else {
+                RangeKind::Charwise
+            },
+        };
         if op == Operator::Change && range.kind == RangeKind::Linewise {
             let content = sel.content(text);
-            let mut owned = chars.clone();
-            let cur = change_linewise(&mut owned, range);
+            let mut owned = text.to_string();
+            let cur = change_linewise_str(&mut owned, range);
             return VisualOutcome {
-                text: owned.iter().collect(),
+                text: owned,
                 cursor: cur,
                 content: Some(content),
                 enter_insert: true,
@@ -296,7 +304,7 @@ pub fn apply_visual_operator(
         Operator::Delete | Operator::Change | Operator::Yank => Some(sel.content(text)),
         _ => None,
     };
-    let mut chars = to_chars(text);
+    let mut owned = text.to_string();
     let mut changed = false;
     match op {
         Operator::Yank => VisualOutcome {
@@ -309,22 +317,26 @@ pub fn apply_visual_operator(
         Operator::Delete | Operator::Change => {
             for seg in sel.ranges.iter().rev() {
                 if seg.start < seg.end {
-                    splice(&mut chars, seg.clone(), &[]);
+                    let len = char_len(&owned);
+                    let s = seg.start.min(len);
+                    let e = seg.end.min(len).max(s);
+                    let bs = byte_of_char(&owned, s);
+                    let be = byte_of_char(&owned, e);
+                    owned.drain(bs..be);
                     changed = true;
                 }
             }
             // Cursor at the block's top-left segment start (clamped):
             // for `c`, Insert begins there; for `d`, Normal rests there.
-            let lines = line_ranges(&chars);
-            let top_line = line_of(&chars, sel.ranges[0].start.min(chars.len()));
-            let ls = lines.get(top_line).map_or(0, |r| r.0);
-            let cursor = clamp_normal_cursor(
-                &chars,
-                (ls + sel.block_left)
-                    .min(lines[top_line].1.max(ls + sel.block_left).min(chars.len())),
+            let len = char_len(&owned);
+            let top_line = line_of_char(&owned, sel.ranges[0].start.min(len));
+            let (ls, le) = line_range_by_index_char(&owned, top_line);
+            let cursor = clamp_normal_cursor_str(
+                &owned,
+                (ls + sel.block_left).min(le.max(ls + sel.block_left).min(len)),
             );
             VisualOutcome {
-                text: chars.iter().collect(),
+                text: owned,
                 cursor,
                 content,
                 enter_insert: op == Operator::Change,
@@ -334,9 +346,9 @@ pub fn apply_visual_operator(
         Operator::IndentRight | Operator::IndentLeft => {
             let sw = shiftwidth.max(1);
             for seg in sel.ranges.iter().rev() {
-                let ls = line_start(&chars, seg.start);
+                let ls = line_start_char(&owned, seg.start);
                 let at = ls + sel.block_left;
-                if at > line_end(&chars, seg.start) && !sel.ranges.is_empty() {
+                if at > line_end_char(&owned, seg.start) && !sel.ranges.is_empty() {
                     // Line shorter than the block column: Vim pads only
                     // in `$` blocks; plain blocks leave it alone.
                     if !sel.to_eol {
@@ -344,20 +356,21 @@ pub fn apply_visual_operator(
                     }
                 }
                 if op == Operator::IndentRight {
-                    let indent: Vec<char> = std::iter::repeat_n(' ', sw).collect();
-                    splice(&mut chars, at..at, &indent);
+                    let indent = " ".repeat(sw);
+                    let atb = byte_of_char(&owned, at.min(char_len(&owned)));
+                    owned.insert_str(atb, &indent);
                     changed = true;
                 } else {
-                    let le = line_end(&chars, seg.start);
+                    let le = line_end_char(&owned, seg.start);
                     let mut cols = 0usize;
                     let mut end = at;
                     while end < le && cols < sw {
-                        match chars[end] {
-                            ' ' => {
+                        match char_at(&owned, end) {
+                            Some(' ') => {
                                 cols += 1;
                                 end += 1;
                             }
-                            '\t' => {
+                            Some('\t') => {
                                 cols += sw;
                                 end += 1;
                             }
@@ -365,14 +378,17 @@ pub fn apply_visual_operator(
                         }
                     }
                     if end > at {
-                        splice(&mut chars, at..end, &[]);
+                        let bs = byte_of_char(&owned, at);
+                        let be = byte_of_char(&owned, end);
+                        owned.drain(bs..be);
                         changed = true;
                     }
                 }
             }
+            let cursor = clamp_normal_cursor_str(&owned, sel.ranges[0].start);
             VisualOutcome {
-                text: chars.iter().collect(),
-                cursor: clamp_normal_cursor(&chars, sel.ranges[0].start),
+                text: owned,
+                cursor,
                 content: None,
                 enter_insert: false,
                 changed,
@@ -380,14 +396,23 @@ pub fn apply_visual_operator(
         }
         Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
             for seg in sel.ranges.iter() {
-                for c in &mut chars[seg.clone()] {
-                    *c = map_case(*c, op);
+                // Case mapping preserves char counts, so later segment
+                // char offsets stay valid as byte lengths change.
+                let len = char_len(&owned);
+                let s = seg.start.min(len);
+                let e = seg.end.min(len).max(s);
+                if s < e {
+                    let bs = byte_of_char(&owned, s);
+                    let be = byte_of_char(&owned, e);
+                    let mapped: String = owned[bs..be].chars().map(|c| map_case(c, op)).collect();
+                    owned.replace_range(bs..be, &mapped);
                     changed = true;
                 }
             }
+            let cursor = clamp_normal_cursor_str(&owned, sel.ranges[0].start);
             VisualOutcome {
-                text: chars.iter().collect(),
-                cursor: clamp_normal_cursor(&chars, sel.ranges[0].start),
+                text: owned,
+                cursor,
                 content: None,
                 enter_insert: false,
                 changed,
@@ -395,7 +420,12 @@ pub fn apply_visual_operator(
         }
         Operator::Equal => {
             // Block `=` reindents the spanned lines (linewise).
-            let range = sel.op_range(&chars);
+            let last_pos = sel.ranges[sel.ranges.len() - 1].end.saturating_sub(1);
+            let range = OpRange {
+                start: line_start_char(text, sel.ranges[0].start),
+                end: line_end_char(text, last_pos),
+                kind: RangeKind::Linewise,
+            };
             let out = apply_operator(text, range.start, Operator::Equal, range, shiftwidth);
             VisualOutcome {
                 text: out.text,
