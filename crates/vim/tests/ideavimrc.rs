@@ -891,6 +891,36 @@ fn operator_search_motion() {
 }
 
 #[test]
+fn visual_j_joins_selected_lines() {
+    // Issue #625: Visual `J` was a silent no-op (the key leaked
+    // through). It joins every line the selection spans, returns
+    // to Normal, and (under Will's `set ideajoin`) strips the
+    // trailing blank of the first line like IDEA's join.
+    let mut s = shipped("one \ntwo\nthree");
+    s.feed("VjJ");
+    assert_eq!(s.text(), "one two\nthree");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // Charwise selection spanning lines joins the same way.
+    let mut s = shipped("one\ntwo\nthree");
+    s.feed("vjJ");
+    assert_eq!(s.text(), "one two\nthree");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // `gJ` inserts no space at the join.
+    let mut s = shipped("one\ntwo\nthree");
+    s.feed("VjgJ");
+    assert_eq!(s.text(), "onetwo\nthree");
+    assert_eq!(s.mode(), Mode::Normal);
+
+    // Single-line selection: Vim no-ops and stays Visual.
+    let mut s = shipped("one two");
+    s.feed("vjJ");
+    assert_eq!(s.text(), "one two");
+    assert_eq!(s.mode(), Mode::Visual);
+}
+
+#[test]
 fn cmdline_editing_keys_and_history_recall() {
     // Issue #623: search/ex prompts ignored `<C-U>`, `<C-W>` and
     // `<Up>`/`<Down>` history. Vim cmdline editing: `<C-U>` deletes
