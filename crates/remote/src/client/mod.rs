@@ -36,7 +36,7 @@
 //! let mut daemon = ensure_daemon(&conn, &binaries, &BootstrapConfig::default()).await?;
 //! let (protocol, version, _caps) = daemon
 //!     .channel
-//!     .hello(1, Default::default())
+//!     .hello(1, kestrel_remote_proto::Capabilities::all())
 //!     .await?;
 //! conn.disconnect().await;
 //! # Ok(()) }
