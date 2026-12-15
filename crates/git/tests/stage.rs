@@ -409,6 +409,37 @@ fn discard_one_hunk_keeps_other_changes_and_index() {
     assert_eq!(entry.worktree_status, FileWorktreeStatus::Modified);
 }
 
+/// Issue #453: the discard rewrite goes through write_atomic, so the
+/// file's permissions survive and no temp files litter the worktree.
+#[cfg(unix)]
+#[test]
+fn discard_rewrite_preserves_mode_and_leaves_no_temp_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = seeded_eight_line_repo();
+    repo.write("tracked.txt", EIGHT_LINES_EDITED);
+    let path = repo.path().join("tracked.txt");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let hunks = diff_texts(EIGHT_LINES, EIGHT_LINES_EDITED);
+
+    repo.open()
+        .discard_hunk("tracked.txt", &hunks[1], true)
+        .unwrap();
+
+    assert_eq!(repo.read("tracked.txt"), ONLY_FIRST_EDIT);
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o640,
+        "discard rewrite must preserve permissions"
+    );
+    let litter: Vec<String> = fs::read_dir(repo.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".kestrel-git-tmp-"))
+        .collect();
+    assert!(litter.is_empty(), "temp litter after discard: {litter:?}");
+}
+
 #[test]
 fn out_of_bounds_hunk_is_rejected_without_touching_index() {
     let repo = seeded_eight_line_repo();
