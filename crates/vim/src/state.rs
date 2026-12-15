@@ -2378,6 +2378,9 @@ impl VimState {
         if let Some((reg, deleted_text)) = &out.deleted {
             self.store_deleted_lines(*reg, deleted_text);
         }
+        if let Some((reg, yanked_text)) = &out.yanked {
+            self.store_yanked_lines(*reg, yanked_text);
+        }
         if let Some(body) = &out.last_substitute {
             self.last_substitute = Some(body.clone());
         }
@@ -2425,6 +2428,24 @@ impl VimState {
                     .store(other, content.clone(), Action::Delete, true);
                 self.registers
                     .store(RegisterName::Unnamed, content, Action::Delete, true);
+            }
+        }
+    }
+
+    /// Stores `:y`-yanked lines with yank routing (the `0`
+    /// register fills; the numbered delete shift does not run).
+    fn store_yanked_lines(&mut self, reg: RegisterName, text: &str) {
+        let content = RegisterContent::linewise(text.to_string());
+        match reg {
+            RegisterName::BlackHole => {}
+            RegisterName::Unnamed => {
+                self.registers.store(reg, content, Action::Yank, false);
+            }
+            other => {
+                self.registers
+                    .store(other, content.clone(), Action::Yank, true);
+                self.registers
+                    .store(RegisterName::Unnamed, content, Action::Yank, true);
             }
         }
     }

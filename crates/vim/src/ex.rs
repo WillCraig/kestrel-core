@@ -409,6 +409,30 @@ pub enum ExCommand {
         /// `None` routes like an unnamed large delete.
         register: Option<RegisterName>,
     },
+    /// `:m[ove] {address}` — move whole lines to after the address.
+    Move {
+        /// Address range; `None` means the cursor line.
+        range: Option<AddressRange>,
+        /// Destination address (lines land after it).
+        dest: LineExpr,
+    },
+    /// `:t[copy] {address}`, `:co[py] {address}` — copy whole
+    /// lines to after the address.
+    Copy {
+        /// Address range; `None` means the cursor line.
+        range: Option<AddressRange>,
+        /// Destination address (copies land after it).
+        dest: LineExpr,
+    },
+    /// `:y[ank] [register]` — yank whole lines linewise without
+    /// changing the text. Execution reports the yanked text in
+    /// [`ExOutcome::yanked`] for the caller to store.
+    Yank {
+        /// Address range; `None` means the cursor line.
+        range: Option<AddressRange>,
+        /// Register named after the command (`:y a`).
+        register: Option<RegisterName>,
+    },
     /// `:g/pat/cmd`, `:v/pat/cmd` (and `:g!/pat/cmd`): run `cmd`
     /// on every matching (or, when `invert`, non-matching) line
     /// inside `range` (whole buffer when `None`).
@@ -490,6 +514,12 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
         "noh" | "nohlsearch" => ExCommand::NoHighlight,
         "s" | "substitute" => parse_substitute(range, args)?,
         "d" | "del" | "delete" => parse_delete(range, args)?,
+        "m" | "move" => parse_move_copy(range, args, name, true)?,
+        "t" | "co" | "copy" => parse_move_copy(range, args, name, false)?,
+        "y" | "yank" => ExCommand::Yank {
+            range,
+            register: parse_register_arg(args)?,
+        },
         "g" | "global" => parse_global(range, args, force)?,
         "v" | "vglobal" => parse_global(range, args, true)?,
         "norm" | "normal" => {
@@ -594,7 +624,11 @@ fn parse_line_expr(s: &str) -> Result<(Option<LineExpr>, &str), String> {
             let n: u32 = s[..digits]
                 .parse()
                 .map_err(|_| "E16: Invalid address".to_string())?;
-            (LineBase::Absolute(n.max(1)), &s[digits..])
+            // `0` stays 0: as a range address it resolves clamped to
+            // the first line (as before), but it is the valid
+            // "before the first line" destination for `:m`/`:t`
+            // (see `execute_move_copy`).
+            (LineBase::Absolute(n), &s[digits..])
         }
         Some('$') => (LineBase::Dollar, &s[1..]),
         Some('.') => (LineBase::Dot, &s[1..]),
@@ -760,22 +794,54 @@ fn parse_substitute(range: Option<AddressRange>, args: &str) -> Result<ExCommand
 }
 
 fn parse_delete(range: Option<AddressRange>, args: &str) -> Result<ExCommand, String> {
+    Ok(ExCommand::Delete {
+        range,
+        register: parse_register_arg(args)?,
+    })
+}
+
+/// Parses the optional register argument of `:d` / `:y` (`a` and
+/// `"a` both name the register, probed).
+fn parse_register_arg(args: &str) -> Result<Option<RegisterName>, String> {
     let args = args.trim();
-    let register = if args.is_empty() {
-        None
-    } else {
-        // `:d a` and `:d "a` both name the register (probed).
-        let name = args.strip_prefix('"').unwrap_or(args);
-        let mut chars = name.chars();
-        match (chars.next(), chars.next()) {
-            (Some(c), None) => match RegisterName::from_char(c) {
-                Some(reg) => Some(reg),
-                None => return Err(format!("E354: Invalid register name: '{c}'")),
-            },
-            _ => return Err(format!("E488: Trailing characters: {args}")),
-        }
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let name = args.strip_prefix('"').unwrap_or(args);
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => match RegisterName::from_char(c) {
+            Some(reg) => Ok(Some(reg)),
+            None => Err(format!("E354: Invalid register name: '{c}'")),
+        },
+        _ => Err(format!("E488: Trailing characters: {args}")),
+    }
+}
+
+/// Parses `:m[ove] {address}` / `:t[copy] {address}` bodies: one
+/// destination address and nothing else.
+fn parse_move_copy(
+    range: Option<AddressRange>,
+    args: &str,
+    name: &str,
+    is_move: bool,
+) -> Result<ExCommand, String> {
+    let args = args.trim();
+    if args.is_empty() {
+        return Err(format!("E471: Argument required: {name}"));
+    }
+    let (Some(dest), rest) = parse_line_expr(args)? else {
+        return Err("E16: Invalid address".into());
     };
-    Ok(ExCommand::Delete { range, register })
+    let rest = rest.trim();
+    if !rest.is_empty() {
+        return Err(format!("E488: Trailing characters: {rest}"));
+    }
+    Ok(if is_move {
+        ExCommand::Move { range, dest }
+    } else {
+        ExCommand::Copy { range, dest }
+    })
 }
 
 /// Parses `:g{delim}{pat}{delim}{cmd}` / `:v…` bodies. The command
@@ -883,6 +949,11 @@ pub struct ExOutcome {
     /// `(register, linewise text without trailing newline)` for
     /// the caller to store with large-delete routing.
     pub deleted: Option<(RegisterName, String)>,
+    /// Lines yanked by `:y` (or the last `:y` inside a `:g`):
+    /// `(register, linewise text without trailing newline)` for
+    /// the caller to store with yank routing (`0` included, no
+    /// numbered-delete shift).
+    pub yanked: Option<(RegisterName, String)>,
 }
 
 impl ExOutcome {
@@ -895,6 +966,7 @@ impl ExOutcome {
             substituted: 0,
             last_substitute: None,
             deleted: None,
+            yanked: None,
         }
     }
 }
@@ -999,6 +1071,15 @@ pub fn execute_ex(
         ExCommand::Delete { range, register } => {
             execute_delete(text, cursor, search, range.clone(), *register, ctx)
         }
+        ExCommand::Move { range, dest } => {
+            execute_move_copy(text, cursor, search, range.clone(), dest, true, ctx)
+        }
+        ExCommand::Copy { range, dest } => {
+            execute_move_copy(text, cursor, search, range.clone(), dest, false, ctx)
+        }
+        ExCommand::Yank { range, register } => {
+            execute_yank(text, cursor, search, range.clone(), *register, ctx)
+        }
         ExCommand::Global {
             range,
             pattern,
@@ -1092,6 +1173,123 @@ fn execute_delete(
         deleted: Some((
             register.unwrap_or(RegisterName::Unnamed),
             deleted_text.join("\n"),
+        )),
+        ..ExOutcome::unchanged(text, cursor)
+    }
+}
+
+/// `:m[ove]` / `:t[copy] {address}`: relocate (or duplicate)
+/// whole lines to just after the destination address. The cursor
+/// lands on the first moved/copied line. Moving lines to after
+/// a line inside the moved block is `E134`; copying into the
+/// block is allowed. Line-vector surgery + `join` round-trips
+/// the buffer exactly (a trailing newline is the final empty
+/// line in `line_ranges` terms).
+#[allow(clippy::too_many_arguments)]
+fn execute_move_copy(
+    text: &str,
+    cursor: usize,
+    search: &mut SearchState,
+    range: Option<AddressRange>,
+    dest: &LineExpr,
+    is_move: bool,
+    ctx: &ExContext<'_>,
+) -> ExOutcome {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let cur_line = line_of(&chars, cursor);
+    let failed = |message: String| ExOutcome {
+        message: Some(message),
+        ..ExOutcome::unchanged(text, cursor)
+    };
+    let (first, last) = match &range {
+        Some(r) => match resolve_range_lines(r, text, cursor, ctx.marks, search) {
+            Ok(pair) => pair,
+            Err(e) => return failed(e),
+        },
+        None => (cur_line, cur_line),
+    };
+    // Destination as an insertion position in original line
+    // coordinates: `pos` lines stay before the inserted block.
+    // A plain address N lands after line N (`pos = N`); address
+    // `0` is the top of the buffer (`pos = 0`), which the 0-based
+    // resolver cannot express, so it is computed directly.
+    let pos: i64 = if matches!(dest.base, LineBase::Absolute(0)) {
+        dest.offset
+    } else {
+        match resolve_line_lines(dest, text, cursor, ctx.marks, search) {
+            Ok(line) => line as i64 + 1,
+            Err(e) => return failed(e),
+        }
+    };
+    let pos = pos.clamp(0, ranges.len() as i64) as usize;
+    if is_move && pos > first && pos <= last + 1 {
+        return failed("E134: Cannot move lines into themselves".into());
+    }
+    let lines: Vec<String> = ranges
+        .iter()
+        .map(|&(a, b)| chars[a..b].iter().collect())
+        .collect();
+    let block: Vec<String> = lines[first..=last].to_vec();
+    let count = block.len();
+    let mut new_lines = lines;
+    // For a move, removal shifts positions below the block up.
+    let insert_at = if is_move {
+        new_lines.drain(first..=last);
+        if pos > last + 1 {
+            pos - count
+        } else {
+            pos
+        }
+    } else {
+        pos
+    };
+    for (i, line) in block.iter().enumerate() {
+        new_lines.insert(insert_at + i, line.clone());
+    }
+    let new_text = new_lines.join("\n");
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let new_ranges = line_ranges(&new_chars);
+    let cursor_line = insert_at.min(new_ranges.len() - 1);
+    ExOutcome {
+        text: new_text,
+        cursor: first_nonblank(&new_chars, new_ranges[cursor_line]),
+        ..ExOutcome::unchanged(text, cursor)
+    }
+}
+
+/// `:y[ank] [register]`: report the range's lines linewise for
+/// yank-register routing; text and cursor are unchanged.
+fn execute_yank(
+    text: &str,
+    cursor: usize,
+    search: &mut SearchState,
+    range: Option<AddressRange>,
+    register: Option<RegisterName>,
+    ctx: &ExContext<'_>,
+) -> ExOutcome {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let cur_line = line_of(&chars, cursor);
+    let (first, last) = match &range {
+        Some(r) => match resolve_range_lines(r, text, cursor, ctx.marks, search) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return ExOutcome {
+                    message: Some(e),
+                    ..ExOutcome::unchanged(text, cursor)
+                };
+            }
+        },
+        None => (cur_line, cur_line),
+    };
+    let yanked_text: Vec<String> = (first..=last)
+        .map(|li| chars[ranges[li].0..ranges[li].1].iter().collect())
+        .collect();
+    ExOutcome {
+        yanked: Some((
+            register.unwrap_or(RegisterName::Unnamed),
+            yanked_text.join("\n"),
         )),
         ..ExOutcome::unchanged(text, cursor)
     }
@@ -1203,6 +1401,7 @@ fn execute_global(
     let mut cur_cursor = cursor;
     let mut effects: Vec<ExEffect> = Vec::new();
     let mut deleted: Option<(RegisterName, String)> = None;
+    let mut yanked: Option<(RegisterName, String)> = None;
     let mut last_substitute: Option<String> = None;
     let mut delta: i64 = 0;
     for &li in &matched {
@@ -1220,6 +1419,9 @@ fn execute_global(
         if out.deleted.is_some() {
             deleted = out.deleted;
         }
+        if out.yanked.is_some() {
+            yanked = out.yanked;
+        }
         if out.last_substitute.is_some() {
             last_substitute = out.last_substitute;
         }
@@ -1235,6 +1437,7 @@ fn execute_global(
         substituted: 0,
         last_substitute,
         deleted,
+        yanked,
     }
 }
 
@@ -1418,6 +1621,7 @@ fn execute_substitute(
         substituted,
         last_substitute: Some(remember),
         deleted: None,
+        yanked: None,
     }
 }
 
@@ -2150,6 +2354,78 @@ mod tests {
         let out = run("a\nb\nc\nd", ":2,3d");
         assert_eq!(out.text, "a\nd");
         assert_eq!(out.deleted.unwrap().1, "b\nc");
+    }
+
+    #[test]
+    fn move_copy_yank_parse_and_execute() {
+        // Parsing: spellings, destinations, argument errors.
+        assert!(matches!(
+            parse_ex(":m .+1").unwrap(),
+            ExCommand::Move { .. }
+        ));
+        assert!(matches!(
+            parse_ex(":move $").unwrap(),
+            ExCommand::Move { .. }
+        ));
+        assert!(matches!(parse_ex(":2t.").unwrap(), ExCommand::Copy { .. }));
+        assert!(matches!(
+            parse_ex(":copy 3").unwrap(),
+            ExCommand::Copy { .. }
+        ));
+        assert!(matches!(parse_ex(":co 3").unwrap(), ExCommand::Copy { .. }));
+        assert!(matches!(
+            parse_ex(":1,2yank a").unwrap(),
+            ExCommand::Yank {
+                register: Some(RegisterName::Named('a')),
+                ..
+            }
+        ));
+        assert!(parse_ex(":m").is_err(), "destination required");
+        assert!(parse_ex(":2t").is_err(), "destination required");
+        assert!(parse_ex(":2t. junk").is_err(), "trailing characters");
+
+        // Move down past the destination line.
+        let out = run("a\nb\nc\nd", ":2m4");
+        assert_eq!(out.text, "a\nc\nd\nb");
+        assert_eq!(out.cursor, 6, "cursor on the moved line");
+        // Relative destination from the cursor line.
+        let out = run("a\nb\nc\nd", ":m .+1");
+        assert_eq!(out.text, "b\na\nc\nd");
+        assert_eq!(out.cursor, 2);
+        // After line 1 is where the block already sits: a no-op
+        // move (cursor still lands on the block's first line).
+        let out = run("a\nb\nc\nd", ":2,3m1");
+        assert_eq!(out.text, "a\nb\nc\nd");
+        assert_eq!(out.cursor, 2);
+        // Address 0 is the top of the buffer.
+        let out = run("a\nb\nc\nd", ":2,3m0");
+        assert_eq!(out.text, "b\nc\na\nd");
+        assert_eq!(out.cursor, 0);
+        // Into itself: E134, unchanged.
+        let out = run("a\nb\nc\nd", ":2,3m2");
+        assert_eq!(out.text, "a\nb\nc\nd");
+        assert!(
+            out.message.as_deref().unwrap_or("").starts_with("E134"),
+            "{out:?}"
+        );
+        // Full spelling, `$` destination.
+        let out = run("a\nb\nc", ":move $");
+        assert_eq!(out.text, "b\nc\na");
+
+        // Copy keeps the originals; copying into the range works.
+        let out = run("a\nb\nc\nd", ":1t3");
+        assert_eq!(out.text, "a\nb\nc\na\nd");
+        assert_eq!(out.cursor, 6, "cursor on the first copied line");
+        let out = run("a\nb\nc\nd", ":2t2");
+        assert_eq!(out.text, "a\nb\nb\nc\nd");
+
+        // Yank reports linewise text and changes nothing.
+        let out = run("a\nb\nc", ":2y");
+        assert_eq!(out.text, "a\nb\nc");
+        assert_eq!(out.yanked, Some((RegisterName::Unnamed, "b".to_string())));
+        let out = run("a\nb\nc", ":1,2y a");
+        assert_eq!(out.yanked.unwrap().1, "a\nb");
+        assert!(out.deleted.is_none());
     }
 
     #[test]
