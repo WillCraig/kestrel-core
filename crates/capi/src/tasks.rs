@@ -68,6 +68,14 @@
 //! Problem: `{"severity":"error"|"warning"|"note","message":…,
 //! "file":…|null,"line":…|null,"col":…|null,"code":…|null,
 //! "kind":"rust"|…,"context":[…]}`.
+//! Test results (one-shot parsers below): console →
+//! `{"results":[TestResult…],"total":n,"passed":n,"failed":n,
+//! "error":n,"skipped":n}`; JUnit XML → `{"suites":
+//! [{"name":…|null,"duration_secs":…|null,"results":[TestResult…],
+//! counts…}], totals…}`. TestResult: `{"class_name":…|null,
+//! "name":…,"outcome":"passed"|"failed"|"error"|"skipped",
+//! "duration_secs":…|null,"failure":{"message":…,"type":…|null,
+//! "stack_trace":…|null,"file":…|null,"line":…|null}|null}`.
 //!
 //! # Example
 //!
@@ -127,6 +135,10 @@ use kestrel_remote_proto::{decode, try_encode, Request, Response, Stream};
 use kestrel_tasks::problems::{parse_problems, strip_ansi, Problem};
 use kestrel_tasks::run::{ApplyOutcome, RunSummary, RunnerError, TaskRunner};
 use kestrel_tasks::spec::{parse_tasks_file, TaskContext, TaskSpec, MAX_TASKS_FILE_BYTES};
+use kestrel_tasks::test_results::{
+    parse_gradle_console_tests, parse_junit_xml, TestFailure, TestOutcome, TestResult,
+    TestSuiteResult,
+};
 use kestrel_tasks::RunOutcome;
 use serde_json::{json, Value};
 
@@ -225,6 +237,80 @@ fn problem_value(problem: &Problem) -> Value {
 
 fn problems_value(problems: &[Problem]) -> Value {
     Value::Array(problems.iter().map(problem_value).collect())
+}
+
+/// Finite-or-null duration: a hostile report can carry `time="inf"`
+/// or `time="NaN"`, which JSON cannot represent.
+fn duration_value(secs: Option<f64>) -> Value {
+    match secs.filter(|v| v.is_finite()) {
+        Some(v) => json!(v),
+        None => Value::Null,
+    }
+}
+
+fn test_failure_value(failure: &TestFailure) -> Value {
+    json!({
+        "message": failure.message,
+        "type": failure.type_name,
+        "stack_trace": failure.stack_trace,
+        "file": failure.file,
+        "line": failure.line,
+    })
+}
+
+fn test_result_value(result: &TestResult) -> Value {
+    json!({
+        "class_name": result.class_name,
+        "name": result.name,
+        "outcome": result.outcome.as_str(),
+        "duration_secs": duration_value(result.duration_secs),
+        "failure": result.failure.as_ref().map(test_failure_value),
+    })
+}
+
+fn count_outcome(results: &[TestResult], outcome: TestOutcome) -> usize {
+    results.iter().filter(|r| r.outcome == outcome).count()
+}
+
+fn test_results_value(results: &[TestResult]) -> Value {
+    json!({
+        "results": results.iter().map(test_result_value).collect::<Vec<_>>(),
+        "total": results.len(),
+        "passed": count_outcome(results, TestOutcome::Passed),
+        "failed": count_outcome(results, TestOutcome::Failed),
+        "error": count_outcome(results, TestOutcome::Error),
+        "skipped": count_outcome(results, TestOutcome::Skipped),
+    })
+}
+
+fn test_suite_value(suite: &TestSuiteResult) -> Value {
+    json!({
+        "name": suite.name,
+        "duration_secs": duration_value(suite.duration_secs),
+        "results": suite.results.iter().map(test_result_value).collect::<Vec<_>>(),
+        "total": suite.total(),
+        "passed": suite.passed(),
+        "failed": suite.failed(),
+        "error": suite.errors(),
+        "skipped": suite.skipped(),
+    })
+}
+
+fn test_suites_value(suites: &[TestSuiteResult]) -> Value {
+    let totals = |outcome: TestOutcome| {
+        suites
+            .iter()
+            .map(|s| s.results.iter().filter(|r| r.outcome == outcome).count())
+            .sum::<usize>()
+    };
+    json!({
+        "suites": suites.iter().map(test_suite_value).collect::<Vec<_>>(),
+        "total": suites.iter().map(TestSuiteResult::total).sum::<usize>(),
+        "passed": totals(TestOutcome::Passed),
+        "failed": totals(TestOutcome::Failed),
+        "error": totals(TestOutcome::Error),
+        "skipped": totals(TestOutcome::Skipped),
+    })
 }
 
 fn outcome_value(outcome: &RunOutcome) -> Value {
@@ -1035,6 +1121,77 @@ pub unsafe extern "C" fn kestrel_tasks_strip_ansi(
         };
         // SAFETY: `out` checked non-null above.
         unsafe { string_out(out, strip_ansi(&text).as_bytes()) }
+    })
+}
+
+/// Parses Gradle console test events (`Day01Test > part1() PASSED`,
+/// with failure detail under `FAILED` lines) in complete output
+/// `text` and writes the test-results JSON (see the module docs) to
+/// `out`: every test, its outcome, and failure message/`file:line`
+/// where reported. Lines that are not test events are ignored, so
+/// full task output can be passed verbatim.
+///
+/// # Safety
+/// Same contract as [`kestrel_tasks_parse_file`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_tasks_parse_test_results_console(
+    text: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: caller guarantees `text` NUL-terminated or null.
+        let Ok(text) = (unsafe { required_string(text) }) else {
+            return if text.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        let value = test_results_value(&parse_gradle_console_tests(&text));
+        // SAFETY: `out` checked non-null above.
+        unsafe { json_out(out, &value) }
+    })
+}
+
+/// Parses one JUnit XML report (a `build/test-results/test/TEST-*.xml`
+/// file's contents) and writes the test-suites JSON (see the module
+/// docs) to `out`. Malformed XML is [`KestrelStatus::InvalidArgument`]
+/// with `out` zeroed.
+///
+/// # Safety
+/// Same contract as [`kestrel_tasks_parse_file`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_tasks_parse_test_results_junit_xml(
+    text: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` writable.
+        unsafe { zero_out(out) };
+        // SAFETY: caller guarantees `text` NUL-terminated or null.
+        let Ok(text) = (unsafe { required_string(text) }) else {
+            return if text.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        match parse_junit_xml(&text) {
+            Ok(suites) => {
+                let value = test_suites_value(&suites);
+                // SAFETY: `out` checked non-null above.
+                unsafe { json_out(out, &value) }
+            }
+            Err(_) => KestrelStatus::InvalidArgument,
+        }
     })
 }
 
@@ -1927,5 +2084,107 @@ mod tests {
         );
         assert_eq!(read(&out), "error: boom");
         free(&out);
+    }
+
+    #[test]
+    fn test_results_console_json_and_errors() {
+        let console = "\
+> Task :test
+Day01Test > part1() PASSED
+Day01Test > part2() FAILED
+    org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
+        at aoc.day01.Day01Test.part2(Day01Test.java:57)
+
+BUILD FAILED in 2s
+";
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_tasks_parse_test_results_console(c(console).as_ptr(), &mut out) },
+            KestrelStatus::Ok
+        );
+        let value = read_json(&out);
+        free(&out);
+        assert_eq!(value["total"], 2);
+        assert_eq!(value["passed"], 1);
+        assert_eq!(value["failed"], 1);
+        assert_eq!(value["error"], 0);
+        assert_eq!(value["results"][0]["outcome"], "passed");
+        assert_eq!(value["results"][0]["class_name"], "Day01Test");
+        assert_eq!(value["results"][0]["failure"], Value::Null);
+        let failure = &value["results"][1]["failure"];
+        assert_eq!(failure["file"], "Day01Test.java");
+        assert_eq!(failure["line"], 57);
+        assert_eq!(failure["type"], "org.opentest4j.AssertionFailedError");
+
+        // Error paths zero the out-param.
+        let mut out = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        assert_eq!(
+            unsafe { kestrel_tasks_parse_test_results_console(std::ptr::null(), &mut out) },
+            KestrelStatus::NullString
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+        let invalid: [u8; 2] = [0xFF, 0x00];
+        assert_eq!(
+            unsafe { kestrel_tasks_parse_test_results_console(invalid.as_ptr().cast(), &mut out) },
+            KestrelStatus::InvalidUtf8
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+        assert_eq!(
+            unsafe {
+                kestrel_tasks_parse_test_results_console(c("x").as_ptr(), std::ptr::null_mut())
+            },
+            KestrelStatus::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn test_results_junit_xml_json_and_errors() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="aoc.day01.Day01Test" tests="2" time="0.42">
+  <testcase name="part1()" classname="aoc.day01.Day01Test" time="0.01"/>
+  <testcase name="part2()" classname="aoc.day01.Day01Test" time="0.02">
+    <failure message="expected: &lt;42&gt; but was: &lt;41&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;42&gt; but was: &lt;41&gt;
+	at aoc.day01.Day01Test.part2(Day01Test.java:57)
+</failure>
+  </testcase>
+</testsuite>
+"#;
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_tasks_parse_test_results_junit_xml(c(xml).as_ptr(), &mut out) },
+            KestrelStatus::Ok
+        );
+        let value = read_json(&out);
+        free(&out);
+        assert_eq!(value["total"], 2);
+        assert_eq!(value["failed"], 1);
+        let suite = &value["suites"][0];
+        assert_eq!(suite["name"], "aoc.day01.Day01Test");
+        assert_eq!(suite["passed"], 1);
+        assert_eq!(suite["results"][0]["duration_secs"], 0.01);
+        let failure = &suite["results"][1]["failure"];
+        assert_eq!(failure["message"], "expected: <42> but was: <41>");
+        assert_eq!(failure["file"], "Day01Test.java");
+        assert_eq!(failure["line"], 57);
+
+        // Malformed XML: InvalidArgument, out zeroed.
+        let mut out = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        assert_eq!(
+            unsafe {
+                kestrel_tasks_parse_test_results_junit_xml(c("<testsuite>").as_ptr(), &mut out)
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+        assert_eq!(
+            unsafe { kestrel_tasks_parse_test_results_junit_xml(std::ptr::null(), &mut out) },
+            KestrelStatus::NullString
+        );
     }
 }
