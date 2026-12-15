@@ -377,9 +377,26 @@ fn score_only_with_scratch(
 }
 
 fn score_only(query: &str, candidate: &str) -> Option<i32> {
-    let mut scratch = Scratch::default();
     let case_sensitive = is_case_sensitive(query);
-    score_only_with_scratch(query, candidate, case_sensitive, &mut scratch)
+    // Reuse one Scratch per thread: the DP buffers grow to the
+    // largest candidate seen, and allocating/growing them from
+    // empty for every candidate dominated `fuzzy_score` when it is
+    // called in a loop over tens of thousands of paths (the file
+    // finder's per-keystroke path). `score_only_with_scratch` never
+    // re-enters `score_only`, so the RefCell borrow cannot conflict.
+    thread_local! {
+        static SCORE_SCRATCH: std::cell::RefCell<Scratch> =
+            const { std::cell::RefCell::new(Scratch {
+                prev_pos: Vec::new(),
+                cur_pos: Vec::new(),
+                prev_scores: Vec::new(),
+                cur_scores: Vec::new(),
+            }) };
+    }
+    SCORE_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        score_only_with_scratch(query, candidate, case_sensitive, &mut scratch)
+    })
 }
 
 /// One matchable unit: an ASCII byte on the fast path, a `char` otherwise.
