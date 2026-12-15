@@ -1270,19 +1270,26 @@ pub unsafe extern "C" fn kestrel_tasks_run_plan_json(
             Some(text) => {
                 let parsed: Result<Vec<String>, _> = serde_json::from_str(text);
                 match parsed {
-                    Ok(entries) => Some(
-                        entries
-                            .iter()
-                            .map(|e| {
-                                let p = PathBuf::from(e);
-                                if p.is_absolute() {
-                                    p
-                                } else {
-                                    root_buf.join(p)
-                                }
-                            })
-                            .collect(),
-                    ),
+                    Ok(entries) => {
+                        // Both forms (issue #721): probes are
+                        // `root`-joined, so a root-relative entry
+                        // (`gradlew` under root `/aoc`) matches via
+                        // the joined form, while a root-prefixed
+                        // entry (`aoc/gradlew` under relative root
+                        // `aoc`) matches as written — per the
+                        // documented either-form contract.
+                        let mut set = HashSet::new();
+                        for e in &entries {
+                            let p = PathBuf::from(e);
+                            if p.is_absolute() {
+                                set.insert(p);
+                            } else {
+                                set.insert(root_buf.join(&p));
+                                set.insert(p);
+                            }
+                        }
+                        Some(set)
+                    }
                     Err(_) => return KestrelStatus::InvalidArgument,
                 }
             }
@@ -2423,6 +2430,56 @@ mod tests {
         assert_eq!(st, KestrelStatus::Ok);
         assert_eq!(plan["run"]["program"], "./gradlew");
         assert_eq!(plan["run"]["args"], json!(["run", "-Pday=15"]));
+    }
+
+    #[test]
+    fn run_plan_json_known_paths_match_as_written_or_root_joined() {
+        // Issue #721: relative entries match probes either as
+        // written or resolved under the root (the documented
+        // contract). Root-prefixed entries under a relative root
+        // match as written; plain entries match root-joined.
+        let (st, plan) = run_plan_json(
+            "aoc",
+            Some("src/main/java/Day15.java"),
+            -1,
+            2,
+            Some(r#"["aoc/gradlew"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "./gradlew", "{plan}");
+        assert_eq!(plan["run"]["args"], json!(["run", "-Pday=15"]));
+
+        let (st, plan) = run_plan_json(
+            "aoc",
+            Some("src/main/java/Day15.java"),
+            -1,
+            2,
+            Some(r#"["gradlew"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "./gradlew", "{plan}");
+
+        // Absolute entries are unaffected, and an unrelated
+        // relative entry still does not invent a Gradle project.
+        let (st, plan) = run_plan_json(
+            "/aoc",
+            Some("/aoc/src/main/java/Day15.java"),
+            -1,
+            2,
+            Some(r#"["/aoc/gradlew"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "./gradlew", "{plan}");
+
+        let (st, plan) = run_plan_json(
+            "aoc",
+            Some("src/main/java/Day15.java"),
+            -1,
+            2,
+            Some(r#"["other/gradlew"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["program"], "java", "{plan}");
     }
 
     #[test]
