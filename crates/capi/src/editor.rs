@@ -765,12 +765,18 @@ impl EditorState {
     /// * severity: [`ProblemSeverity::Error`] → 1, `Warning` → 2,
     ///   `Note` → 3 (see [`problem_severity_code`]);
     /// * line: 1-based `Problem::line` → 0-based event line
-    ///   (location-less problems queue at line 0);
+    ///   (location-less problems queue at line 0). When
+    ///   `buffer_for` yields the resolved file's buffer, the line
+    ///   clamps into `[1, line_count]` (#722: stale problems after
+    ///   the file shrank must not queue phantom lines past EOF);
     /// * column: 1-based char column → UTF-16 column. When
     ///   `buffer_for` yields the resolved file's buffer, the column
-    ///   is measured against that buffer's actual line text;
-    ///   otherwise it falls back to `col - 1` (exact for ASCII,
-    ///   which covers the javac/rustc/tsc shapes);
+    ///   is measured against that buffer's actual line text and
+    ///   clamps into `[1, line_char_len + 1]` before conversion
+    ///   (#722: a column past EOL resolves to the line's UTF-16
+    ///   length, never past it); otherwise it falls back to
+    ///   `col - 1` (exact for ASCII, which covers the
+    ///   javac/rustc/tsc shapes);
     /// * path: [`resolve_problem_path`] against `root` (workspace
     ///   root on the daemon host, `/`-separated) and `known_files`
     ///   (workspace files for bare stack-frame filenames such as
@@ -792,17 +798,43 @@ impl EditorState {
                 .file
                 .as_deref()
                 .and_then(|f| resolve_problem_path(f, root, known_files));
-            let line = problem
-                .line
-                .map_or(0, |l| usize::try_from(l.saturating_sub(1)).unwrap_or(0));
-            let column_utf16 = match (problem.line, problem.col) {
-                (Some(_), Some(col)) => {
-                    let by_chars = usize::try_from(col.saturating_sub(1)).unwrap_or(0);
-                    path.as_deref()
-                        .and_then(buffer_for)
-                        .map_or(by_chars, |buffer| char_col_to_utf16(&buffer, line, col))
+            let buffer = path.as_deref().and_then(buffer_for);
+            let (line, column_utf16) = match (problem.line, buffer.as_ref()) {
+                (Some(line1), Some(buffer)) => {
+                    // #722: measuring against this buffer, clamp the
+                    // 1-based line into `[1, line_count]` and the
+                    // char column into `[1, line_char_len + 1]`
+                    // before converting, so stale coordinates (line
+                    // 999, a column past EOL) queue at the document
+                    // end instead of past EOF/EOL.
+                    let line_count = buffer.line_count().max(1);
+                    let line1 = usize::try_from(line1)
+                        .unwrap_or(usize::MAX)
+                        .clamp(1, line_count);
+                    let line0 = line1 - 1;
+                    let column_utf16 = match problem.col {
+                        Some(col) => {
+                            let max_col = line_char_len(buffer, line0).saturating_add(1);
+                            let col = u32::try_from(
+                                usize::try_from(col).unwrap_or(usize::MAX).clamp(1, max_col),
+                            )
+                            .unwrap_or(u32::MAX);
+                            char_col_to_utf16(buffer, line0, col)
+                        }
+                        None => 0,
+                    };
+                    (line0, column_utf16)
                 }
-                _ => 0,
+                _ => {
+                    let line = problem
+                        .line
+                        .map_or(0, |l| usize::try_from(l.saturating_sub(1)).unwrap_or(0));
+                    let column_utf16 = match (problem.line, problem.col) {
+                        (Some(_), Some(col)) => usize::try_from(col.saturating_sub(1)).unwrap_or(0),
+                        _ => 0,
+                    };
+                    (line, column_utf16)
+                }
             };
             self.push_diagnostic_path(
                 problem_severity_code(problem.severity),
@@ -966,23 +998,10 @@ fn strip_root(file: &str, root: &str) -> String {
     file.to_string()
 }
 
-/// Converts a 1-based char column on 0-based `line` of `buffer` to
-/// a UTF-16 column, measuring the buffer's own line text (clamped
-/// to the line). The clamp stops at the line's content end — the
-/// `len + 1` caret position just before the terminator — never
-/// counting the terminator itself, so an overshooting column
-/// (#771: stale problems after the file shrank) resolves to this
-/// line's end instead of the next line's start. Out-of-range lines
-/// fall back to `col - 1`.
-#[allow(dead_code)] // only called from the producer API above (see impl note)
-fn char_col_to_utf16(buffer: &Buffer, line: usize, col1: u32) -> usize {
-    let by_chars = usize::try_from(col1.saturating_sub(1)).unwrap_or(0);
-    if col1 <= 1 {
-        return 0;
-    }
-    if line >= buffer.line_count() {
-        return by_chars;
-    }
+/// The text of 0-based `line` of `buffer`, including its line
+/// terminator when it has one. Callers guarantee
+/// `line < buffer.line_count()`.
+fn line_text(buffer: &Buffer, line: usize) -> String {
     let start = buffer.point_to_char(Point { line, col: 0 });
     let end = if line + 1 < buffer.line_count() {
         buffer.point_to_char(Point {
@@ -992,18 +1011,51 @@ fn char_col_to_utf16(buffer: &Buffer, line: usize, col1: u32) -> usize {
     } else {
         buffer.len_chars()
     };
-    let text = buffer.slice(start..end);
-    // The slice to the next line's start includes the terminator
-    // (`\n`, `\r`, or `\r\n`); content ends before it. A trailing
-    // `\r`/`\n` here can only be that terminator (the slice stops
-    // at the next line's start), matching `cr_lines` breaks.
-    let content_chars = text
-        .chars()
+    buffer.slice(start..end)
+}
+
+/// Char count of `text`'s content, excluding a trailing line
+/// terminator (`\n`, `\r`, or `\r\n`). A trailing terminator here
+/// can only be the line's own (the slice stops at the next line's
+/// start), matching `cr_lines` breaks.
+fn content_char_len(text: &str) -> usize {
+    text.chars()
         .count()
         .saturating_sub(usize::from(
             text.ends_with("\r\n") || text.ends_with('\n') || text.ends_with('\r'),
         ))
-        .saturating_sub(usize::from(text.ends_with("\r\n")));
+        .saturating_sub(usize::from(text.ends_with("\r\n")))
+}
+
+/// Char length of 0-based `line` of `buffer`, excluding its line
+/// terminator; 0 for an out-of-range line.
+fn line_char_len(buffer: &Buffer, line: usize) -> usize {
+    if line >= buffer.line_count() {
+        return 0;
+    }
+    content_char_len(&line_text(buffer, line))
+}
+
+/// Converts a 1-based char column on 0-based `line` of `buffer` to
+/// a UTF-16 column, measuring the buffer's own line text (clamped
+/// to the line). The clamp stops at the line's content end — the
+/// `len + 1` caret position just before the terminator — never
+/// counting the terminator itself, so an overshooting column
+/// (#771: stale problems after the file shrank) resolves to this
+/// line's end instead of the next line's start. Out-of-range lines
+/// fall back to `col - 1` (callers that know the document, like
+/// `push_problems` per #722, clamp the line before calling).
+#[allow(dead_code)] // only called from the producer API above (see impl note)
+fn char_col_to_utf16(buffer: &Buffer, line: usize, col1: u32) -> usize {
+    let by_chars = usize::try_from(col1.saturating_sub(1)).unwrap_or(0);
+    if col1 <= 1 {
+        return 0;
+    }
+    if line >= buffer.line_count() {
+        return by_chars;
+    }
+    let text = line_text(buffer, line);
+    let content_chars = content_char_len(&text);
     text.chars()
         .take(by_chars.min(content_chars))
         .map(|c| c.len_utf16())
@@ -6398,6 +6450,63 @@ mod tests {
     }
 
     #[test]
+    fn push_problems_clamps_own_buffer_line_and_col() {
+        // Issue #722: own-buffer problems with a line past EOF or a
+        // column past EOL must queue clamped coordinates, not
+        // phantom ones. Buffer (no trailing newline): line 1 `ab`
+        // (2 chars), line 2 `x😀yz` (4 chars, 5 UTF-16 units).
+        // Other-file problems keep the char-column fallback.
+        let ed = unsafe { kestrel_editor_open(c"ab\nx\u{1F600}yz".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_filename(ed, c"/aoc/src/Day15.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+            let cs = |text: &str| CString::new(text).unwrap();
+            let problems = r#"[
+                {"severity":"error","message":"past eof","file":"/aoc/src/Day15.java","line":999,"col":99,"code":null,"kind":"java","context":[]},
+                {"severity":"error","message":"past eol","file":"/aoc/src/Day15.java","line":1,"col":99,"code":null,"kind":"java","context":[]},
+                {"severity":"error","message":"at eol","file":"/aoc/src/Day15.java","line":2,"col":5,"code":null,"kind":"java","context":[]},
+                {"severity":"error","message":"line only past eof","file":"/aoc/src/Day15.java","line":999,"col":null,"code":null,"kind":"java","context":[]},
+                {"severity":"error","message":"other file","file":"src/Other.java","line":999,"col":99,"code":null,"kind":"java","context":[]}
+            ]"#;
+            assert_eq!(
+                kestrel_editor_push_problems_json(ed, cs(problems).as_ptr(), cs("/aoc").as_ptr()),
+                KestrelStatus::Ok
+            );
+            // Line 999 clamps to the last line (0-based 1); col 99
+            // clamps to that line's UTF-16 length (5).
+            let ev = ffi_next_event(ed).expect("past-EOF diagnostic");
+            assert_eq!(ev.0, KestrelEventKind::Diagnostic);
+            assert_eq!(
+                (ev.3, ev.4),
+                (1, 5),
+                "line 999 / col 99 clamp to last line EOL"
+            );
+            assert_eq!(ev.6, "src/Day15.java");
+            // Col 99 on line 1 clamps to line 1's length (2).
+            let ev = ffi_next_event(ed).expect("past-EOL diagnostic");
+            assert_eq!((ev.3, ev.4), (0, 2), "col 99 clamps to line 1 EOL");
+            // Col 5 == line_char_len + 1 (the EOL caret) is in range
+            // and queues unchanged.
+            let ev = ffi_next_event(ed).expect("at-EOL diagnostic");
+            assert_eq!((ev.3, ev.4), (1, 5), "EOL caret position unchanged");
+            // A line-only own-buffer problem past EOF also clamps.
+            let ev = ffi_next_event(ed).expect("line-only past-EOF diagnostic");
+            assert_eq!((ev.3, ev.4), (1, 0), "line 999 with no column clamps too");
+            // Other file: no buffer to clamp against, so the
+            // fallback keeps the unclamped coordinates.
+            let ev = ffi_next_event(ed).expect("other-file diagnostic");
+            assert_eq!((ev.3, ev.4), (998, 98), "other file keeps the fallback");
+            assert_eq!(ev.6, "src/Other.java");
+            assert!(ffi_next_event(ed).is_none());
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
     fn push_problems_bare_filenames_resolve_via_editor_and_known_paths() {
         // Issue #594: JVM stack frames and Gradle JUnit lines name
         // files bare (`Day15.java:23`). The pre-#594 export queued
@@ -7288,11 +7397,14 @@ BUILD FAILED in 2s\n";
             assert_eq!(kestrel_editor_pending_events(ed), 2);
 
             // Located JUnit diagnostic: bare Day01Test.java resolved,
-            // line 10 (1-based) -> 9 (0-based), no column -> 0.
+            // no column -> 0. Line 10 (1-based) is past the 8-line
+            // fixture buffer, so it clamps to the last line (#722:
+            // measured against this buffer, line clamps into
+            // `[1, line_count]` instead of queueing a phantom line).
             let ev = ffi_next_event(ed).unwrap();
             assert_eq!(ev.0, KestrelEventKind::Diagnostic);
             assert_eq!(ev.1, 1, "error severity");
-            assert_eq!(ev.3, 9);
+            assert_eq!(ev.3, 7, "line 10 clamped to the fixture's last line");
             assert_eq!(ev.4, 0);
             assert!(ev.5.contains("expected: <42> but was: <41>"), "{}", ev.5);
             assert_eq!(ev.6, "src/test/java/aoc/day01/Day01Test.java");
@@ -7348,6 +7460,53 @@ BUILD FAILED in 2s\n";
             assert_eq!((ev.1, ev.3, ev.4, ev.6.as_str()), (1, 0, 5, "f.txt"));
             let ev = ffi_next_event(ed).unwrap();
             assert_eq!((ev.1, ev.3, ev.4, ev.6.as_str()), (3, 0, 0, ""));
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn push_problems_clamps_stale_coordinates_for_measured_buffer() {
+        // Issue #722, producer-API level: when `buffer_for` yields
+        // the problem file's buffer, line 999 and a past-EOL column
+        // clamp to the last line's end; a file with no buffer keeps
+        // the `col - 1` fallback. Buffer: line 1 `a👍b c` (5 chars),
+        // line 2 `xy👍` (3 chars, 4 UTF-16 units), no trailing
+        // newline.
+        let ed = unsafe { kestrel_editor_open(c"x".as_ptr()) };
+        unsafe {
+            let buffer = Buffer::from_text("a\u{1F44D}b c\nxy\u{1F44D}");
+            let problem = |message: &str, file: &str| Problem {
+                severity: ProblemSeverity::Error,
+                message: message.into(),
+                file: Some(file.into()),
+                line: Some(999),
+                col: Some(99),
+                code: None,
+                kind: kestrel_tasks::MatcherKind::Rust,
+                context: Vec::new(),
+            };
+            let queued = (*ed).inner.push_problems(
+                &[
+                    problem("stale own", "f.txt"),
+                    problem("stale other", "other.txt"),
+                ],
+                "",
+                &[PathBuf::from("f.txt"), PathBuf::from("other.txt")],
+                &|path| (path == "f.txt").then(|| buffer.clone()),
+            );
+            assert_eq!(queued, 2);
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!(
+                (ev.3, ev.4, ev.6.as_str()),
+                (1, 4, "f.txt"),
+                "line 999 / col 99 clamp to last line's UTF-16 length"
+            );
+            let ev = ffi_next_event(ed).unwrap();
+            assert_eq!(
+                (ev.3, ev.4, ev.6.as_str()),
+                (998, 98, "other.txt"),
+                "no buffer supplied: unclamped fallback"
+            );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
