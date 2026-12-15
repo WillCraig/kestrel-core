@@ -339,21 +339,43 @@ pub fn insert_text(
     Ok(execute(buffer, normalized, planned))
 }
 
+/// Splits clipboard text into lines on CRLF, LF or CR breaks, matching
+/// [`str::lines`] semantics (a trailing break is a terminator, not an
+/// extra empty line) plus the lone-CR breaks `str::lines` misses.
+fn paste_lines(clipboard: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = clipboard;
+    while !rest.is_empty() {
+        match rest.find(['\r', '\n']) {
+            Some(i) => {
+                lines.push(&rest[..i]);
+                let after = &rest[i..];
+                rest = after.strip_prefix("\r\n").unwrap_or_else(|| &after[1..]);
+            }
+            None => {
+                lines.push(rest);
+                break;
+            }
+        }
+    }
+    lines
+}
+
 /// Pastes `clipboard` at every selection.
 ///
 /// When there is more than one selection and the clipboard holds exactly
 /// one line per selection, each selection receives its own line (a trailing
 /// newline on the clipboard is a terminator, not an extra empty line;
-/// `\r\n` line endings are accepted). Otherwise the whole clipboard is
-/// pasted verbatim at every selection — including a single selection,
-/// where a trailing newline is preserved.
+/// CRLF, LF and CR line endings are accepted). Otherwise the whole
+/// clipboard is pasted verbatim at every selection — including a single
+/// selection, where a trailing newline is preserved.
 pub fn paste(
     buffer: &mut Buffer,
     selections: &SelectionSet,
     clipboard: &str,
 ) -> Result<EditOutcome, EditError> {
     let normalized = prepare(buffer, selections)?;
-    let lines: Vec<&str> = clipboard.lines().collect();
+    let lines = paste_lines(clipboard);
     let distribute = normalized.len() > 1 && lines.len() == normalized.len();
     let planned = normalized
         .iter()
@@ -438,11 +460,15 @@ pub fn insert_newline(
 /// Like [`insert_newline`], but the indentation after each newline is
 /// decided by `indent_hook`.
 ///
+/// The inserted break uses the buffer's detected line ending
+/// ([`Buffer::line_ending`](crate::Buffer::line_ending); LF for mixed or
+/// break-less buffers), so Enter never mixes endings in a CRLF/CR file.
 /// The hook is called once per normalised selection, in ascending order,
 /// entirely before any edit is applied, so it always sees the pre-edit
-/// buffer. It returns the indentation text to insert after the `'\n'`
-/// (possibly empty); the cursor lands after it. A hook that needs the
-/// current indent as a starting point can build on `ctx.line_indent`.
+/// buffer and a `line` with no terminator (LF, CRLF and CR all stripped).
+/// It returns the indentation text to insert after the break (possibly
+/// empty); the cursor lands after it. A hook that needs the current
+/// indent as a starting point can build on `ctx.line_indent`.
 pub fn insert_newline_with_hook<F>(
     buffer: &mut Buffer,
     selections: &SelectionSet,
@@ -458,10 +484,10 @@ where
         let line_idx = buffer.line_of_char(offset);
         let line_start = buffer.line_start_char(line_idx);
         let raw_line = buffer.line(line_idx);
-        let line = raw_line
-            .strip_suffix('\n')
-            .map(|s| s.strip_suffix('\r').unwrap_or(s))
-            .unwrap_or(&raw_line);
+        // Strip any of LF / CRLF / CR terminators so the hook never sees
+        // the break as part of the line text.
+        let line = raw_line.strip_suffix('\n').unwrap_or(&raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let indent_bytes: usize = line
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
@@ -475,10 +501,13 @@ where
             column: offset - line_start,
         };
         let indent = indent_hook(&ctx);
-        let cursor_after = 1 + indent.chars().count();
+        // Use the buffer's detected line ending (LF fallback for
+        // mixed/no-break buffers) so Enter never mixes endings.
+        let newline = buffer.line_ending().newline_str();
+        let cursor_after = newline.chars().count() + indent.chars().count();
         planned.push(Planned {
             range: sel.start()..sel.end(),
-            replacement: format!("\n{indent}"),
+            replacement: format!("{newline}{indent}"),
             cursor_after,
         });
     }
@@ -594,6 +623,28 @@ mod tests {
     }
 
     #[test]
+    fn paste_distributes_cr_and_mixed_lines() {
+        // Regression (#106): str::lines() does not split on a lone \r, so a
+        // CR clipboard was pasted whole at every cursor.
+        let mut buffer = Buffer::from_text("..");
+        let outcome = paste(&mut buffer, &cursors_at(&[0, 1]), "a\rb\r").unwrap();
+        assert_eq!(buffer.text(), "a.b.");
+        assert_eq!(cursor_positions(&outcome.selections), vec![1, 3]);
+
+        // Mixed endings distribute line by line too.
+        let mut buffer = Buffer::from_text("...");
+        let outcome = paste(&mut buffer, &cursors_at(&[0, 1, 2]), "a\rb\nc\r\n").unwrap();
+        assert_eq!(buffer.text(), "a.b.c.");
+        assert_eq!(cursor_positions(&outcome.selections), vec![1, 3, 5]);
+
+        // A single cursor still pastes CR text verbatim.
+        let mut buffer = Buffer::from_text("-");
+        let outcome = paste(&mut buffer, &cursors_at(&[0]), "aa\r").unwrap();
+        assert_eq!(buffer.text(), "aa\r-");
+        assert_eq!(cursor_positions(&outcome.selections), vec![3]);
+    }
+
+    #[test]
     fn paste_falls_back_to_whole_clipboard_when_line_count_differs() {
         let mut buffer = Buffer::from_text("xy");
         let outcome = paste(&mut buffer, &cursors_at(&[0, 1]), "aa\nbb\ncc").unwrap();
@@ -620,6 +671,60 @@ mod tests {
         let outcome = insert_newline(&mut buffer, &cursors_at(&[3, 9, 11])).unwrap();
         assert_eq!(buffer.text(), "  a\n  \n    b\n    \nc\n");
         assert_eq!(cursor_positions(&outcome.selections), vec![6, 17, 20]);
+    }
+
+    #[test]
+    fn newline_uses_the_buffers_line_ending() {
+        // Regression (#106): insert_newline always inserted "\n", mixing
+        // endings. It now uses the buffer's detected ending.
+        let mut buffer = Buffer::from_text("ab\r\ncd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[1])).unwrap();
+        assert_eq!(buffer.text(), "a\r\nb\r\ncd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![3]);
+
+        let mut buffer = Buffer::from_text("ab\rcd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[1])).unwrap();
+        assert_eq!(buffer.text(), "a\rb\rcd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+
+        // Indent still follows the inserted CRLF, cursor after it.
+        let mut buffer = Buffer::from_text("  ab\r\ncd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[3])).unwrap();
+        assert_eq!(buffer.text(), "  a\r\n  b\r\ncd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![7]);
+
+        // LF buffers are unchanged.
+        let mut buffer = Buffer::from_text("ab\ncd");
+        let outcome = insert_newline(&mut buffer, &cursors_at(&[1])).unwrap();
+        assert_eq!(buffer.text(), "a\nb\ncd");
+        assert_eq!(cursor_positions(&outcome.selections), vec![2]);
+    }
+
+    #[test]
+    fn newline_context_line_has_no_terminator_for_cr_either() {
+        // Regression (#106): for a CR-terminated line the hook saw the
+        // trailing \r as part of the line text.
+        use std::cell::RefCell;
+        for (text, expected) in [
+            ("  ab\ncd", "  ab"),
+            ("  ab\r\ncd", "  ab"),
+            ("  ab\rcd", "  ab"),
+            ("  ab", "  ab"),
+        ] {
+            let mut buffer = Buffer::from_text(text);
+            let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
+            insert_newline_with_hook(&mut buffer, &cursors_at(&[2]), |ctx| {
+                seen.borrow_mut()
+                    .push(format!("{}|{}", ctx.line, ctx.line_indent));
+                String::new()
+            })
+            .unwrap();
+            assert_eq!(
+                &*seen.borrow(),
+                &[format!("{expected}|  ")],
+                "text {text:?}"
+            );
+        }
     }
 
     #[test]
@@ -741,6 +846,31 @@ mod tests {
         ]
     }
 
+    /// Oracle clipboard splitter: CRLF/LF/CR breaks, trailing break is a
+    /// terminator. Written as a char scan independent of the production
+    /// `paste_lines` byte scan so a shared misunderstanding is less likely.
+    fn oracle_paste_lines(text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push(std::mem::take(&mut cur));
+                }
+                '\n' => out.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
     /// Reference model: planned replacements computed independently from the
     /// original chars, then spliced into a Vec<char> from the end.
     fn naive_applied_from_end(
@@ -750,7 +880,7 @@ mod tests {
     ) -> (String, Vec<usize>) {
         let original_chars: Vec<char> = original.chars().collect();
         let paste_lines: Vec<String> = match op {
-            Op::Paste(text) => text.lines().map(str::to_owned).collect(),
+            Op::Paste(text) => oracle_paste_lines(text),
             _ => Vec::new(),
         };
         let mut planned: Vec<(Range<usize>, Vec<char>, usize)> = Vec::new();
