@@ -653,9 +653,7 @@ fn motions_needs_22() {
 /// here so the replay stays a regression gate: the test fails if an
 /// unlisted case regresses *or* a listed case starts passing (delete it
 /// from this list then).
-const KNOWN_ENGINE_GAPS: &[&str] = &[
-    "dot-yyp-001", // . repeats p
-];
+const KNOWN_ENGINE_GAPS: &[&str] = &[];
 
 /// Live replay of every `needs: "51"` case (operators, text objects,
 /// registers, insert entries, dot-repeat) against `VimState` (#51).

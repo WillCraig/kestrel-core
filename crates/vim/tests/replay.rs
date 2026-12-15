@@ -459,6 +459,23 @@ fn cc_gtilde_replace_and_join_cursor() {
 }
 
 #[test]
+fn dot_repeats_put() {
+    // `.` repeats `p` (and re-reads the register at repeat time).
+    let mut s = st("l1\nl2\nl3");
+    s.feed("yyp.");
+    assert_eq!(s.text(), "l1\nl1\nl1\nl2\nl3");
+    assert_eq!(s.cursor(), 6);
+
+    // The put count repeats; a count before `.` replaces it (Vim).
+    let mut s = st("one\ntwo");
+    s.feed("yy2p.");
+    assert_eq!(s.text(), "one\none\none\none\none\ntwo");
+    let mut s = st("one\ntwo");
+    s.feed("yy2p3.");
+    assert_eq!(s.text(), "one\none\none\none\none\none\ntwo");
+}
+
+#[test]
 fn joins_and_toggles() {
     let mut s = st("one two\nthree four");
     s.feed("J");

@@ -1967,7 +1967,7 @@ impl VimState {
 
     fn do_put(&mut self, after: bool) {
         let count = self.count.take().unwrap_or(1);
-        let (_, register) = self.take_register();
+        let (prefix, register) = self.take_register();
         let Some(content) = self.registers.get(register) else {
             return;
         };
@@ -1976,6 +1976,16 @@ impl VimState {
         self.text = text;
         self.cursor = cursor;
         self.modified = true;
+        // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
+        // the named register at repeat time, and a count before `.`
+        // replaces the original count (handled by `do_dot`).
+        self.last_change = Some(DotChange {
+            prefix,
+            count: Some(count),
+            body: if after { "p".into() } else { "P".into() },
+            insert: String::new(),
+            enter_insert: false,
+        });
         self.sync_goal();
         self.clamp_cursor();
     }
