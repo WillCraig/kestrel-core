@@ -700,7 +700,11 @@ fn execute_substitute(
         for (idx, (ms, me, groups)) in spans.into_iter().enumerate() {
             if !flags.global && idx > 0 {
                 rebuilt.push_str(&line_text[last_byte..]);
-                last_byte = le - ls;
+                // Byte length, not the char count `le - ls`: the
+                // trailing append below slices `line_text` by
+                // bytes, and a char count lands mid-char (or
+                // short) on multibyte lines (#412).
+                last_byte = line_text.len();
                 break;
             }
             match_no += 1;
@@ -949,6 +953,18 @@ mod tests {
         assert_eq!(out.text, "qux bar foo");
         let out = run("foo bar foo\nfoo baz", ":2s/foo/qux/");
         assert_eq!(out.text, "foo bar foo\nqux baz");
+    }
+
+    #[test]
+    fn substitute_single_with_multibyte_after_second_match() {
+        // Regression (#412): a non-global :s stops at the second
+        // match; the stop index must be a byte offset into the
+        // rebuilt line, not its char count.
+        let out = run("x = 1;x = 1;é", ":s/x/y/");
+        assert_eq!(out.text, "y = 1;x = 1;é");
+        assert_eq!(out.substituted, 1);
+        let out = run("éé x x", ":s/x/y/");
+        assert_eq!(out.text, "éé y x");
     }
 
     #[test]

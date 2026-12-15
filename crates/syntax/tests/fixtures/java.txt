@@ -57,3 +57,47 @@ public final class Day01 extends Base implements Solver, Runnable {
         xs[0] = solve(7L);
     }
 }
+
+record Point(int x, int y) {
+    public Point {
+        if (x < 0) {
+            throw new IllegalArgumentException("negative");
+        }
+    }
+}
+
+sealed interface Shape permits Circle {
+    double area();
+}
+
+final class Circle implements Shape {
+    public double area() {
+        return 3.14;
+    }
+}
+
+@interface Priority {
+    int value() default 0;
+}
+
+@Deprecated(since = "21")
+class Modern {
+    int describe(Object o, List<? extends Number> xs) {
+        var ref = String::valueOf;
+        var self = this::toString;
+        var add = (Integer a, Integer b) -> a + b;
+        java.util.function.BiFunction<Integer, Integer, Integer> mul = (a, b) -> a * b;
+        boolean flag = xs != null ? true : false;
+        return switch (o) {
+            case String s when s.isEmpty() -> 0;
+            case null -> -1;
+            default -> {
+                yield o.hashCode();
+            }
+        };
+    }
+}
+module aoc.day01 {
+    requires transitive java.base;
+    exports aoc.day01 to aoc.tests;
+}
