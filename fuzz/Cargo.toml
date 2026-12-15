@@ -119,6 +119,10 @@ name = "syntax_blood"
 path = "fuzz_targets/syntax_blood.rs"
 
 [[bin]]
+name = "syntax_structure"
+path = "fuzz_targets/syntax_structure.rs"
+
+[[bin]]
 name = "lsp_framing"
 path = "fuzz_targets/lsp_framing.rs"
 

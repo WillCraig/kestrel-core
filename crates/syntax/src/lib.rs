@@ -6,12 +6,19 @@
 //! [`HighlightSpan`]s tagged with the stable [`Scope`] enum that
 //! `kestrel-theme` styles. Rust is wired up end to end today (issue #10);
 //! the remaining launch languages register the same way as their grammars
-//! land. Folding and indentation build on the same parse trees later.
+//! land. [`fold`] (tree-sitter fold queries, issue #36), [`indent`]
+//! (newline auto-indent) and [`brackets`] (pair matching + rainbow
+//! depth) build on the same parse trees and source text.
 
+pub mod brackets;
+pub mod fold;
 pub mod highlight;
+pub mod indent;
 pub mod languages;
 pub mod parser;
 
+pub use brackets::{BracketIndex, BracketKind, BracketPair};
+pub use fold::{FoldRange, Folder};
 pub use highlight::{HighlightSpan, Highlighter, Scope};
 pub use parser::{
     LanguageDefinition, LanguageRegistry, Parser, SyntaxError, SyntaxTree, TreeSitterLanguageFn,

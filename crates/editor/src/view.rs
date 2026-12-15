@@ -46,6 +46,8 @@
 
 use std::time::Instant;
 
+use kestrel_syntax::indent::IndentOptions;
+use kestrel_syntax::Language;
 use kestrel_text::layout::{sanitize_font_size, LayoutCache, MonospaceShaper};
 use kestrel_text::wrap::{MonospaceWidth, WrapConfig, WrapMap};
 
@@ -176,6 +178,11 @@ pub struct Editor {
     /// [`Editor::frame`](crate::frame::Editor::frame). Sorted by start
     /// via `set_highlights`.
     pub(crate) highlights: Vec<HighlightSpan>,
+    /// Language-aware newline indent (issue #36): when set,
+    /// `InsertNewline` asks `kestrel_syntax::indent::suggest_indent`
+    /// for the indentation instead of copying the current line's.
+    /// `None` (the default) preserves the plain copy behaviour.
+    indent_language: Option<(Language, IndentOptions)>,
     goal_column: Option<usize>,
     moved_since_edit: bool,
     started: Instant,
@@ -205,6 +212,7 @@ impl Editor {
             wrap_map: None,
             wrap_text_width: 0.0,
             highlights: Vec::new(),
+            indent_language: None,
             goal_column: None,
             moved_since_edit: false,
             started: Instant::now(),
@@ -238,6 +246,24 @@ impl Editor {
     /// The editor configuration.
     pub fn config(&self) -> &EditorConfig {
         &self.config
+    }
+
+    /// Enables language-aware auto-indent for `InsertNewline` with
+    /// per-language default indent units (issue #36). Pass `None` to
+    /// restore the plain copy-the-line's-indent behaviour.
+    pub fn set_indent_language(&mut self, language: Option<Language>) {
+        self.indent_language = language.map(|l| (l, IndentOptions::for_language(l)));
+    }
+
+    /// Like [`Editor::set_indent_language`] with explicit indent
+    /// options (e.g. from the user's tab settings).
+    pub fn set_indent_options(&mut self, language: Language, options: IndentOptions) {
+        self.indent_language = Some((language, options));
+    }
+
+    /// The language `InsertNewline` auto-indents for, if any.
+    pub fn indent_language(&self) -> Option<Language> {
+        self.indent_language.as_ref().map(|(language, _)| *language)
     }
 
     /// The retained undo history (read-only introspection for tests and
@@ -304,7 +330,34 @@ impl Editor {
             }
             EditorCommand::InsertNewline => {
                 let span = self.planned_span(SpanKind::Replace);
-                self.apply_edit(edit::insert_newline, false, span)
+                match self.indent_language.clone() {
+                    None => self.apply_edit(edit::insert_newline, false, span),
+                    Some((language, options)) => {
+                        // Snapshot the pre-edit text + char→byte map
+                        // once; the hook runs per selection before
+                        // any edit is applied (see
+                        // `insert_newline_with_hook`).
+                        let text = self.buffer.text();
+                        let byte_of_char: Vec<usize> = text
+                            .char_indices()
+                            .map(|(byte, _)| byte)
+                            .chain(std::iter::once(text.len()))
+                            .collect();
+                        self.apply_edit(
+                            move |buffer, selections| {
+                                edit::insert_newline_with_hook(buffer, selections, |ctx| {
+                                    let byte =
+                                        byte_of_char.get(ctx.offset).copied().unwrap_or(text.len());
+                                    kestrel_syntax::indent::suggest_indent(
+                                        &text, byte, language, &options,
+                                    )
+                                })
+                            },
+                            false,
+                            span,
+                        )
+                    }
+                }
             }
             EditorCommand::Move(motion) => Ok(self.apply_move(motion)),
             EditorCommand::Undo => Ok(self.apply_undo()),
@@ -878,6 +931,44 @@ mod tests {
         assert_eq!(editor.buffer().text(), "");
         editor.handle(EditorCommand::Redo).unwrap();
         assert_eq!(editor.buffer().text(), "b");
+    }
+
+    #[test]
+    fn newline_auto_indents_when_language_set() {
+        // Rust: newline after `{` indents one level (issue #36);
+        // without a language it would copy the (empty) line indent.
+        let mut editor = Editor::from_text("fn main() {");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(editor.buffer().len_chars()));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.handle(EditorCommand::InsertNewline).unwrap();
+        assert_eq!(editor.buffer().text(), "fn main() {\n");
+
+        // With Rust set, newline after `{` indents one level and
+        // the cursor lands after the new indentation.
+        let mut editor = Editor::from_text("fn main() {");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(editor.buffer().len_chars()));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.set_indent_language(Some(Language::Rust));
+        assert_eq!(editor.indent_language(), Some(Language::Rust));
+        editor.handle(EditorCommand::InsertNewline).unwrap();
+        assert_eq!(editor.buffer().text(), "fn main() {\n    ");
+        assert_eq!(cursors(&editor), vec![editor.buffer().len_chars()]);
+
+        // Clearing the language restores copy-indent behaviour
+        // (asserted structurally: the getter reports None).
+        editor.set_indent_language(None);
+        assert_eq!(editor.indent_language(), None);
+
+        // Python colon blocks indent too.
+        let mut editor = Editor::from_text("def main():");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(editor.buffer().len_chars()));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.set_indent_language(Some(Language::Python));
+        editor.handle(EditorCommand::InsertNewline).unwrap();
+        assert_eq!(editor.buffer().text(), "def main():\n    ");
     }
 
     #[test]

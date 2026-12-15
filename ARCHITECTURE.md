@@ -225,6 +225,33 @@ Measured keystroke → encoded frame for a 60-row viewport mid-100k-line
 file: ~0.07 ms warm, ~0.4 ms cold (benches `editor/frame_*` in
 `crates/bench`, budgets in `budgets.toml` at the issue's < 2 ms CI bar).
 
+### Folding, auto-indent and brackets (`kestrel-syntax`, issue #36)
+
+- **Folding** (`fold` module): per-language `queries/<lang>/folds.scm`
+  capture `@fold` nodes (blocks, suites, lists, JSX elements);
+  `Folder::fold_ranges` returns sorted, deduped multi-line
+  `FoldRange`s (byte span + start/end rows; `hidden_line_range()` is
+  the collapsed line span). Blood has no grammar, so
+  `fold_ranges_best_effort` folds multi-line lexical bracket pairs.
+- **Auto-indent** (`indent` module): `suggest_indent(source, byte_offset,
+  language, options)` returns the exact string the editor newline
+  hook inserts. C-family rules keep the previous line's indent, +1
+  after an opener-ended line, −1 before a closer; Python adds `:` /
+  `\` continuation and `else`/`elif`/`except`/`finally` dedent rules.
+  It is deliberately lexical (works mid-typing on error trees);
+  `suggest_indent_with_tree` is the fold-driven refinement.
+  `line_indent` reindents a finished line (closer / dedent keyword).
+  `Editor::set_indent_language` wires the suggestion into
+  `InsertNewline` (default off = copy-indent behaviour).
+- **Brackets** (`brackets` module): `BracketIndex` built lexically
+  (skips strings/chars/comments/raw strings; TypeScript templates
+  and regexes handled) or from tree-sitter delimiter leaves
+  (`from_tree`, string/comment subtrees and template-substitution
+  closers excluded; C/C++ `preproc_arg` macro bodies are lexical-only).
+  `matching`/`rainbow_depth` are O(log n) binary searches; pair
+  `depth` is the rainbow nesting level (0 = outermost). Angle
+  brackets are never paired (comparison operators first).
+
 ### Find/replace contract (`kestrel-editor::find`)
 
 - Search scans the rope in bounded windows (32K chars pulled via
