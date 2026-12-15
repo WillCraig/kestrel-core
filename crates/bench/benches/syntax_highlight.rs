@@ -10,8 +10,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use kestrel_bench::{
-    sample_blood, sample_c, sample_cpp, sample_python, sample_rust, sample_swift, sample_tsx,
-    sample_typescript,
+    sample_blood, sample_c, sample_cpp, sample_java, sample_python, sample_rust, sample_swift,
+    sample_tsx, sample_typescript,
 };
 use kestrel_syntax::{Language, LanguageRegistry, Parser};
 
@@ -45,6 +45,7 @@ fn syntax_highlight_benches(c: &mut Criterion) {
     bench_language(c, Language::Python, &sample_python(LINES));
     bench_language(c, Language::TypeScript, &sample_typescript(LINES));
     bench_language(c, Language::Tsx, &sample_tsx(LINES));
+    bench_language(c, Language::Java, &sample_java(LINES));
 
     // Blood has no tree-sitter grammar yet: bench the lexer fallback
     // (issue #37). Rename to parse_highlight_5k_lines when the real
