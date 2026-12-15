@@ -294,7 +294,13 @@ pub fn strip_ansi(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] != 0x1b {
             // Copy the run up to the next ESC (or end) verbatim; ASCII
-            // ESC never occurs inside a multi-byte UTF-8 sequence.
+            // ESC never occurs inside a multi-byte UTF-8 sequence. An
+            // escape branch may have consumed part of a multi-byte
+            // character (e.g. ESC followed by a lead byte); snap to the
+            // next boundary so the slice below can never split a char.
+            while i < bytes.len() && !s.is_char_boundary(i) {
+                i += 1;
+            }
             let start = i;
             while i < bytes.len() && bytes[i] != 0x1b {
                 i += 1;
@@ -2310,6 +2316,12 @@ BUILD FAILED in 1s
             strip_ansi("\u{1b}]8;;uri\u{07}link\u{1b}]8;;\u{1b}\\end"),
             "linkend"
         );
+        // Escape branches must not leave the cursor mid-character
+        // (regression: ESC + lead byte of a multi-byte char panicked
+        // slicing the next verbatim run; found by problem_match fuzz).
+        assert_eq!(strip_ansi("\u{1b}\u{e9}x"), "x");
+        assert_eq!(strip_ansi("\u{1b}(\u{e9}x"), "x");
+        assert_eq!(strip_ansi("\u{1b}[\u{e9}mx"), "x");
         // Idempotent.
         let once = strip_ansi("\u{1b}[31mx\u{1b}[0m");
         assert_eq!(strip_ansi(&once), once);
