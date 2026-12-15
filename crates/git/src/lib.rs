@@ -8,10 +8,12 @@
 //! [`diff`]; the rest of this module holds pure types.
 
 pub mod diff;
+pub mod gutter;
 pub mod repo;
 pub mod status;
 
 pub use diff::{diff_lines, diff_texts, diff_window, EditWindow, Hunk, LineDiffer};
+pub use gutter::{BaseSource, BufferGutter, GutterTask, GutterUpdate, HunkPreview};
 pub use repo::{AheadBehind, GitError, Repository};
 pub use status::{
     CancelToken, FileIndexStatus, FileStatusEntry, FileWorktreeStatus, StatusOptions, StatusTask,

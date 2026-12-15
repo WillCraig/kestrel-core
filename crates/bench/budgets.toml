@@ -561,6 +561,10 @@ frame_path = true
 # Whole-file loads are not frame-path work.
 
 [[bench]]
+name = "git/gutter_rediff_50k_lines_1_edit"
+max_ns_per_iter = 5_000_000 # <5ms budget (ARCHITECTURE.md gutter engine); bench smoke run in PR
+
+[[bench]]
 name = "git/status_10k_files"
 max_ns_per_iter = 600000000
 # Vim key-sequence engine (issues #51/#52): one iteration is a fresh
