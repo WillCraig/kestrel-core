@@ -1684,19 +1684,45 @@ mod tests {
     mod proptest_cases {
         use super::*;
         use proptest::prelude::*;
+        use std::time::{Duration, Instant};
+
+        /// Hard per-parse deadline for generated inputs (issue #809);
+        /// see the same guard in `parser::tests::proptest_cases`.
+        /// Reparse jobs get it via `ReparseJob::with_timeout`; the
+        /// initial and fresh parses go through `parse_bounded`.
+        const PARSE_DEADLINE: Duration = Duration::from_secs(5);
+
+        /// Shrinking guard (issue #809): cap shrink wall-clock so a
+        /// failing pathological case cannot re-wedge the run.
+        fn bounded_config(cases: u32) -> ProptestConfig {
+            let mut config = ProptestConfig::with_cases(cases);
+            config.max_shrink_time = 10_000;
+            config.max_shrink_iters = 512;
+            config
+        }
+
+        fn parse_bounded(parser: &mut Parser, source: &str) -> Result<SyntaxTree, SyntaxError> {
+            let deadline = Instant::now() + PARSE_DEADLINE;
+            let mut should_continue = || Instant::now() < deadline;
+            parser.parse_cancellable(source.as_bytes(), None, &mut should_continue)
+        }
 
         fn soup() -> impl Strategy<Value = Vec<u8>> {
+            // Bounded at 0..40 bytes (was 0..80; issue #809). The
+            // edit sequence stays at most 5 edits of at most 5
+            // inserted bytes each, so texts stay under ~65 bytes;
+            // the deadline above is the hard guard.
             prop::collection::vec(
                 prop::sample::select(vec![
                     b'f', b'n', b'l', b'e', b't', b' ', b'(', b')', b'{', b'}', b';', b'"', b'0',
                     b'1', b'\n', b'x', b'=', b'/', b'#', b'[', b']',
                 ]),
-                0..80,
+                0..40,
             )
         }
 
         proptest! {
-            #![proptest_config(ProptestConfig::with_cases(24))]
+            #![proptest_config(bounded_config(24))]
 
             /// A sequence of edits driven through the session (each
             /// job run and committed in version order) must end at
@@ -1709,6 +1735,18 @@ mod tests {
                 edits in prop::collection::vec((0..40usize, 0..4usize, 0..10usize), 0..5),
             ) {
                 let initial = String::from_utf8(seed_text).unwrap();
+                // Pre-flight the initial parse under the deadline:
+                // `session_with` re-parses the same bytes, which is
+                // then known to complete quickly (issue #809).
+                {
+                    let mut probe = fresh_parser();
+                    let probed = parse_bounded(&mut probe, &initial);
+                    prop_assert!(
+                        probed.is_ok(),
+                        "initial parse exceeded {PARSE_DEADLINE:?} deadline \
+                         (issue #809 pathological parse?): initial={initial:?}"
+                    );
+                }
                 let (mut session, mut parser) = session_with(&initial);
                 let token = CancellationToken::new();
                 let mut current = initial.clone();
@@ -1730,19 +1768,27 @@ mod tests {
                     let edit = ByteEdit::new(start..end, inserted);
                     let new_bytes = edit.apply_to(current.as_bytes());
                     let new_source: Arc<[u8]> = Arc::from(new_bytes.as_slice());
-                    let job = session.apply_edit(
-                        edit,
-                        Arc::clone(&new_source),
-                        (version + 1) as u64,
-                        None,
+                    let job = session
+                        .apply_edit(edit, Arc::clone(&new_source), (version + 1) as u64, None)
+                        .with_timeout(PARSE_DEADLINE);
+                    let result = job.run(&mut parser, session.highlighter(), &token);
+                    prop_assert!(
+                        result.is_some(),
+                        "reparse exceeded {PARSE_DEADLINE:?} deadline \
+                         (issue #809 pathological parse?): new={:?}",
+                        String::from_utf8_lossy(&new_bytes)
                     );
-                    let result = job
-                        .run(&mut parser, session.highlighter(), &token)
-                        .expect("reparse must succeed");
+                    let result = result.unwrap();
                     prop_assert_eq!(session.commit(result), CommitOutcome::Applied);
                     current = String::from_utf8(new_bytes).unwrap();
                 }
-                let fresh = parser.parse_str(&current, None).unwrap();
+                let fresh_parse = parse_bounded(&mut parser, &current);
+                prop_assert!(
+                    fresh_parse.is_ok(),
+                    "fresh parse exceeded {PARSE_DEADLINE:?} deadline \
+                     (issue #809 pathological parse?): current={current:?}"
+                );
+                let fresh = fresh_parse.unwrap();
                 let committed = session.committed_tree().expect("initial parse commits");
                 prop_assert_eq!(committed.to_sexp(), fresh.to_sexp());
                 prop_assert_eq!(

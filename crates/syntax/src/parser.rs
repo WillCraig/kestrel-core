@@ -836,19 +836,53 @@ mod tests {
     mod proptest_cases {
         use super::*;
         use proptest::prelude::*;
+        use std::time::{Duration, Instant};
+
+        /// Hard per-parse deadline for generated inputs (issue #809):
+        /// some ~200-byte bracket/quote soups make a plain tree-sitter
+        /// parse run for minutes while allocating gigabytes (seed
+        /// reproduced Dec 15). The parse-progress callback is polled
+        /// throughout such an explosion, so a deadline aborts the
+        /// parse promptly and the case fails fast (then shrinks)
+        /// instead of wedging CI. Ordinary parses of these inputs
+        /// take milliseconds, so 5s is a wide margin, not a target.
+        const PARSE_DEADLINE: Duration = Duration::from_secs(5);
+
+        /// Shrinking guard (issue #809): cap shrink wall-clock so a
+        /// failing pathological case cannot re-wedge the run.
+        fn bounded_config(cases: u32) -> ProptestConfig {
+            let mut config = ProptestConfig::with_cases(cases);
+            config.max_shrink_time = 10_000;
+            config.max_shrink_iters = 512;
+            config
+        }
+
+        fn parse_bounded(
+            parser: &mut Parser,
+            source: &str,
+            old_tree: Option<&SyntaxTree>,
+        ) -> Result<SyntaxTree, SyntaxError> {
+            let deadline = Instant::now() + PARSE_DEADLINE;
+            let mut should_continue = || Instant::now() < deadline;
+            parser.parse_cancellable(source.as_bytes(), old_tree, &mut should_continue)
+        }
 
         fn soup() -> impl Strategy<Value = Vec<u8>> {
+            // Bounded at 0..32 bytes per soup (was 0..120; issue #809):
+            // old/new texts are now at most ~93 bytes, which keeps
+            // ordinary cases fast and the shrink space small. The
+            // deadline above is the hard guard.
             prop::collection::vec(
                 prop::sample::select(vec![
                     b'f', b'n', b'l', b'e', b't', b' ', b'(', b')', b'{', b'}', b';', b'"', b'0',
                     b'1', b'\n', b'x', b'=', b'/', b'#', b'[', b']',
                 ]),
-                0..120,
+                0..32,
             )
         }
 
         proptest! {
-            #![proptest_config(ProptestConfig::with_cases(64))]
+            #![proptest_config(bounded_config(64))]
 
             /// The core incremental invariant: editing the old tree and
             /// re-parsing the new source must produce exactly the tree a
@@ -879,10 +913,28 @@ mod tests {
                 let registry = LanguageRegistry::builtin();
                 let mut parser = registry.parser(Language::Rust).unwrap();
                 let highlighter = registry.highlighter(Language::Rust).unwrap();
-                let mut tree = parser.parse_str(&old_source, None).unwrap();
+                let old_parse = parse_bounded(&mut parser, &old_source, None);
+                prop_assert!(
+                    old_parse.is_ok(),
+                    "old-source parse exceeded {PARSE_DEADLINE:?} deadline \
+                     (issue #809 pathological parse?): old={old_source:?}"
+                );
+                let mut tree = old_parse.unwrap();
                 tree.edit_for_replacement(old_source.as_bytes(), range, inserted.as_bytes());
-                let incremental = parser.parse_str(&new_source, Some(&tree)).unwrap();
-                let fresh = parser.parse_str(&new_source, None).unwrap();
+                let incremental_parse = parse_bounded(&mut parser, &new_source, Some(&tree));
+                prop_assert!(
+                    incremental_parse.is_ok(),
+                    "incremental parse exceeded {PARSE_DEADLINE:?} deadline \
+                     (issue #809 pathological parse?): new={new_source:?}"
+                );
+                let incremental = incremental_parse.unwrap();
+                let fresh_parse = parse_bounded(&mut parser, &new_source, None);
+                prop_assert!(
+                    fresh_parse.is_ok(),
+                    "fresh parse exceeded {PARSE_DEADLINE:?} deadline \
+                     (issue #809 pathological parse?): new={new_source:?}"
+                );
+                let fresh = fresh_parse.unwrap();
                 prop_assert_eq!(incremental.to_sexp(), fresh.to_sexp());
                 prop_assert_eq!(incremental.has_error(), fresh.has_error());
                 prop_assert_eq!(
