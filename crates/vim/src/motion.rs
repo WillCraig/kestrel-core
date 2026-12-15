@@ -544,15 +544,27 @@ fn is_word_char(ch: char) -> bool {
 struct Engine<'a> {
     text: &'a str,
     cursor: usize,
+    /// ASCII text has char offset == byte offset; the SIMD scan in
+    /// `new` still beats a scalar `char_indices().nth(cursor)` walk
+    /// to a mid-document cursor (#339).
+    ascii: bool,
 }
 
 impl<'a> Engine<'a> {
     fn new(text: &'a str, cursor_char: usize) -> Self {
-        let cursor = text
-            .char_indices()
-            .nth(cursor_char)
-            .map_or(text.len(), |(byte, _)| byte);
-        Self { text, cursor }
+        let ascii = text.is_ascii();
+        let cursor = if ascii {
+            cursor_char.min(text.len())
+        } else {
+            text.char_indices()
+                .nth(cursor_char)
+                .map_or(text.len(), |(byte, _)| byte)
+        };
+        Self {
+            text,
+            cursor,
+            ascii,
+        }
     }
 
     fn len(&self) -> usize {
@@ -560,7 +572,11 @@ impl<'a> Engine<'a> {
     }
 
     fn byte_to_char(&self, byte: usize) -> usize {
-        self.text[..byte].chars().count()
+        if self.ascii {
+            byte
+        } else {
+            self.text[..byte].chars().count()
+        }
     }
 
     fn char_at(&self, byte: usize) -> Option<char> {
@@ -585,7 +601,11 @@ impl<'a> Engine<'a> {
 
     fn col_of_byte(&self, byte: usize) -> usize {
         let start = self.line_start_of(byte);
-        self.text[start..byte].chars().count()
+        if self.ascii {
+            byte - start
+        } else {
+            self.text[start..byte].chars().count()
+        }
     }
 
     fn last_line_start(&self) -> usize {

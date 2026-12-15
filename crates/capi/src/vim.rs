@@ -309,11 +309,11 @@ pub(crate) fn which_key_hints_value(state: &VimState) -> serde_json::Value {
         .collect::<Vec<_>>())
 }
 
-struct ClipboardBridge {
-    get: KestrelVimClipboardGetCallback,
-    get_data: *mut c_void,
-    set: KestrelVimClipboardSetCallback,
-    set_data: *mut c_void,
+pub(crate) struct ClipboardBridge {
+    pub(crate) get: KestrelVimClipboardGetCallback,
+    pub(crate) get_data: *mut c_void,
+    pub(crate) set: KestrelVimClipboardSetCallback,
+    pub(crate) set_data: *mut c_void,
 }
 
 // SAFETY: only invoked with the shell's user-data pointers, whose

@@ -26,8 +26,8 @@
 //!   are adopted in place; a text change made outside the bridge
 //!   reseeds the Vim state from the editor text (registers, search
 //!   history and dot-repeat history reset; the applied ideavimrc
-//!   config, filename/commentstring and indent/view settings are
-//!   carried over, issue #305). While Vim mode is on,
+//!   config, filename/commentstring, indent/view settings and the
+//!   installed clipboard backend are carried over, issues #305/#350). While Vim mode is on,
 //!   route edits through the bridge and undo through Vim (`u`) so the
 //!   two undo histories stay in step — an editor-side undo of a
 //!   bridged edit is reconciled by the next [`feed`](VimBridge::feed)
@@ -159,21 +159,40 @@ impl VimBridge {
         if text == self.vim.text() {
             self.adopt_external_cursor(editor, head);
         } else {
-            let old = &self.vim;
+            // Collect carried configuration first, then move the
+            // clipboard backend out of the old registers (#350):
+            // an installed shell-pasteboard bridge is configuration,
+            // not buffer history, so a reseed must not silently
+            // revert yanks to the in-memory clipboard.
+            let carried = {
+                let old = &self.vim;
+                (
+                    old.applied_config().cloned(),
+                    old.filename().map(str::to_owned),
+                    old.commentstring_is_explicit()
+                        .then(|| old.commentstring().to_owned()),
+                    old.shiftwidth(),
+                    old.page_lines(),
+                    old.wrap_width(),
+                    old.sneak_enabled(),
+                )
+            };
+            let clipboard = self.vim.registers_mut().take_clipboard();
             let mut vim = VimState::new(&text);
-            if let Some(config) = old.applied_config() {
-                vim.apply_config(config.clone());
+            if let Some(config) = carried.0 {
+                vim.apply_config(config);
             }
-            if let Some(name) = old.filename() {
+            if let Some(name) = carried.1 {
                 vim.set_filename(name);
             }
-            if old.commentstring_is_explicit() {
-                vim.set_commentstring(old.commentstring());
+            if let Some(cs) = carried.2 {
+                vim.set_commentstring(cs);
             }
-            vim.set_shiftwidth(old.shiftwidth());
-            vim.set_page_lines(old.page_lines());
-            vim.set_wrap_width(old.wrap_width());
-            vim.set_sneak(old.sneak_enabled());
+            vim.set_shiftwidth(carried.3);
+            vim.set_page_lines(carried.4);
+            vim.set_wrap_width(carried.5);
+            vim.set_sneak(carried.6);
+            vim.registers_mut().set_clipboard(clipboard);
             vim.set_cursor(head);
             self.vim = vim;
         }
@@ -655,6 +674,61 @@ mod tests {
         assert_eq!(editor.buffer().text(), "q# x = 1");
         bridge.feed(&mut editor, "gcc");
         assert_eq!(editor.buffer().text(), "# q# x = 1");
+    }
+
+    #[test]
+    fn external_edit_reseed_preserves_clipboard_backend() {
+        // #350: an installed pasteboard backend is configuration,
+        // not buffer history — a reseed must keep routing yanks to
+        // it (and unnamed reads must keep preferring it).
+        use crate::register::{Clipboard, RegisterContent};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Default)]
+        struct SharedClipboard(Rc<RefCell<Option<String>>>);
+        impl Clipboard for SharedClipboard {
+            fn set_text(&mut self, content: &RegisterContent) {
+                *self.0.borrow_mut() = Some(content.text.clone());
+            }
+            fn get_text(&self) -> Option<RegisterContent> {
+                self.0
+                    .borrow()
+                    .as_ref()
+                    .map(|t| RegisterContent::charwise(t.clone()))
+            }
+        }
+
+        let shared = SharedClipboard::default();
+        let mut editor = Editor::from_text("hello world");
+        let mut vim = VimState::new("hello world");
+        vim.load_shipped_ideavimrc();
+        vim.registers_mut().set_clipboard(Box::new(shared.clone()));
+        let mut bridge = VimBridge::from_vim(vim);
+        bridge.feed(&mut editor, "yiw");
+        assert_eq!(shared.0.borrow().as_deref(), Some("hello"));
+
+        // External edit diverges the texts; the next feed reseeds.
+        editor
+            .handle(EditorCommand::InsertText("!".to_owned()))
+            .unwrap();
+        assert_eq!(editor.buffer().text(), "!hello world");
+        bridge.feed(&mut editor, "yiw");
+        assert_eq!(
+            shared.0.borrow().as_deref(),
+            Some("hello"),
+            "yank after reseed still reaches the installed backend"
+        );
+
+        // Unnamed reads prefer the backend after the reseed too:
+        // seed new pasteboard text, put it (cursor at `!hello`).
+        *shared.0.borrow_mut() = Some("seeded".to_string());
+        bridge.feed(&mut editor, "p");
+        assert!(
+            editor.buffer().text().contains("seeded"),
+            "{}",
+            editor.buffer().text()
+        );
     }
 
     #[test]

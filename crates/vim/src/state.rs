@@ -60,8 +60,8 @@ use crate::keymap_vim::{
 };
 use crate::motion::{apply_motion, parse_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use crate::operator::{
-    apply_operator, linewise_range, range_for_motion, range_for_text_object, OpRange, Operator,
-    RangeKind, TextObjectSpec,
+    apply_operator_in_place, linewise_range, range_for_motion, range_for_text_object, OpRange,
+    Operator, RangeKind, TextObjectSpec,
 };
 use crate::options::VimOptions;
 use crate::plugins::{self, SurroundTarget};
@@ -448,6 +448,12 @@ pub struct VimState {
     registers: Registers,
     search: SearchState,
     shiftwidth: usize,
+    /// Whether `shiftwidth` was chosen explicitly — an ideavimrc /
+    /// `:set` line (mirrored from `VimOptions`) or a
+    /// `set_shiftwidth` call — as opposed to the default or the
+    /// per-language width derived from the file name. A derived
+    /// width only fills in while this is false.
+    shiftwidth_explicit: bool,
     page_lines: usize,
     visual: Option<VisualState>,
     last_visual: Option<LastVisual>,
@@ -597,6 +603,7 @@ impl VimState {
             registers: Registers::new(),
             search: SearchState::new(search_options),
             shiftwidth: 8,
+            shiftwidth_explicit: false,
             page_lines: 10,
             visual: None,
             last_visual: None,
@@ -681,9 +688,8 @@ impl VimState {
     /// Moves the cursor (clamped; goal column resynced). For shell
     /// clicks/taps — key-driven movement maintains goal state itself.
     pub fn set_cursor(&mut self, pos: usize) {
-        let chars = to_chars(&self.text);
-        self.cursor = clamp_normal_cursor(&chars, pos);
-        self.motion_ctx.goal_column = GoalColumn::Column(col_of(&chars, self.cursor));
+        self.cursor = clamp_normal_cursor_str(&self.text, pos);
+        self.motion_ctx.goal_column = GoalColumn::Column(col_of_char(&self.text, self.cursor));
     }
 
     /// Moves the cursor to exactly `pos` (clamped to the buffer),
@@ -693,9 +699,8 @@ impl VimState {
     /// sit after the last character of a line. The goal column is
     /// resynced, like `set_cursor`.
     pub fn set_cursor_exact(&mut self, pos: usize) {
-        let chars = to_chars(&self.text);
-        self.cursor = pos.min(chars.len());
-        self.motion_ctx.goal_column = GoalColumn::Column(col_of(&chars, self.cursor));
+        self.cursor = pos.min(char_len(&self.text));
+        self.motion_ctx.goal_column = GoalColumn::Column(col_of_char(&self.text, self.cursor));
     }
 
     /// Replaces the whole buffer text, keeping registers, search
@@ -774,6 +779,23 @@ impl VimState {
     pub fn set_filename(&mut self, name: impl Into<String>) {
         let name = name.into();
         self.registers.set_filename(name.clone());
+        // A language indent width fills in the shiftwidth only
+        // when the user never chose one explicitly (ideavimrc /
+        // `:set` / `set_shiftwidth`); mirrors the commentstring
+        // derivation below. `sync_options` mirrors an explicit
+        // options width into `shiftwidth_explicit`, and
+        // `set_shiftwidth` sets it directly, so this one flag
+        // covers every explicit path.
+        if !self.shiftwidth_explicit {
+            if let Some(w) = plugins::indent_width_for_path(&name) {
+                self.shiftwidth = w;
+                // Keep the options view in step so `:set
+                // shiftwidth?` reports the effective width; the
+                // derivation is not an explicit user choice, so
+                // `shiftwidth_explicit` stays false.
+                self.options.shiftwidth = w;
+            }
+        }
         self.filename = Some(name);
         if !self.commentstring_explicit {
             let syn = plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
@@ -786,11 +808,14 @@ impl VimState {
     }
 
     /// Sets the `>`/`<` shift width in columns (Vim default 8).
+    /// An explicit call counts as a user choice: the per-language
+    /// width derived in `set_filename` will not override it.
     pub fn set_shiftwidth(&mut self, n: usize) {
         // Clamp absurd values (shiftwidth is config-file input): an
         // uncapped width becomes a capacity-overflow panic at the
         // first indent operation.
         self.shiftwidth = n.clamp(1, 1024);
+        self.shiftwidth_explicit = true;
     }
 
     /// Sets the full-page line count for `<C-F>`/`<C-B>` (half-page
@@ -930,10 +955,18 @@ impl VimState {
 
     fn sync_options(&mut self) {
         let search_options = self.options.search_options();
-        let shiftwidth = self.options.shiftwidth;
         let unnamedplus = self.options.unnamedplus;
         self.search.set_options(search_options);
-        self.shiftwidth = shiftwidth.clamp(1, 1024);
+        // Only an explicit options width overwrites the state's
+        // shiftwidth. The options default (8) must not clobber a
+        // width the state already holds — a user `set_shiftwidth`
+        // call or the per-language width derived in `set_filename`
+        // — every time an unrelated `:set` (e.g. `:set number`)
+        // re-syncs the options.
+        if self.options.shiftwidth_explicit {
+            self.shiftwidth = self.options.shiftwidth.clamp(1, 1024);
+            self.shiftwidth_explicit = true;
+        }
         self.registers.set_unnamedplus(unnamedplus);
         // `set sneak` gates the two-char motion engine (#209).
         self.set_sneak(self.options.sneak);
@@ -2329,10 +2362,13 @@ impl VimState {
     }
 
     fn range_between_display(&self, target: usize) -> OpRange {
-        let chars = to_chars(&self.text);
-        let cursor = clamp_normal_cursor(&chars, self.cursor);
-        let target = clamp_normal_cursor(&chars, target);
-        if line_of(&chars, cursor) == line_of(&chars, target) {
+        let cursor = clamp_normal_cursor_str(&self.text, self.cursor);
+        let target = clamp_normal_cursor_str(&self.text, target);
+        let (cursor_line, target_line) = (
+            line_of_char(&self.text, cursor),
+            line_of_char(&self.text, target),
+        );
+        if cursor_line == target_line {
             let (lo, hi) = (cursor.min(target), cursor.max(target));
             OpRange {
                 start: lo,
@@ -2340,14 +2376,10 @@ impl VimState {
                 kind: RangeKind::Charwise,
             }
         } else {
-            let (first, last) = (
-                line_of(&chars, cursor).min(line_of(&chars, target)),
-                line_of(&chars, cursor).max(line_of(&chars, target)),
-            );
-            let ranges = line_ranges(&chars);
+            let (first, last) = (cursor_line.min(target_line), cursor_line.max(target_line));
             OpRange {
-                start: ranges[first].0,
-                end: ranges[last].1,
+                start: line_range_by_index_char(&self.text, first).0,
+                end: line_range_by_index_char(&self.text, last).1,
                 kind: RangeKind::Linewise,
             }
         }
@@ -2490,22 +2522,22 @@ impl VimState {
         {
             return;
         }
-        let chars = to_chars(&self.text);
         self.cursor = match key {
             Key::Left => self.cursor.saturating_sub(1),
-            Key::Right => (self.cursor + 1).min(chars.len()),
-            Key::Home => line_start(&chars, self.cursor),
-            Key::End => line_end(&chars, self.cursor),
+            Key::Right => (self.cursor + 1).min(char_len(&self.text)),
+            Key::Home => line_start_char(&self.text, self.cursor),
+            Key::End => line_end_char(&self.text, self.cursor),
             Key::Up | Key::Down => {
-                let ranges = line_ranges(&chars);
-                let line = line_of(&chars, self.cursor);
-                let col = col_of(&chars, self.cursor);
+                let line = line_of_char(&self.text, self.cursor);
+                let col = col_of_char(&self.text, self.cursor);
                 let target = if key == Key::Up {
                     line.saturating_sub(1)
                 } else {
-                    (line + 1).min(ranges.len().saturating_sub(1))
+                    line + 1
                 };
-                let (ls, le) = ranges[target];
+                // Clamped to the last line by the helper, as the old
+                // `(line + 1).min(ranges.len() - 1)` clamp did.
+                let (ls, le) = line_range_by_index_char(&self.text, target);
                 ls + col.min(le - ls)
             }
             _ => self.cursor,
@@ -2587,35 +2619,24 @@ impl VimState {
                 self.modified = true;
             }
             self.mode = crate::Mode::Normal;
-            self.cursor = clamp_normal_cursor(&to_chars(&self.text), self.cursor);
+            self.cursor = clamp_normal_cursor_str(&self.text, self.cursor);
             self.sync_goal();
             return;
         }
         // Count repetition (`3i...<Esc>`): repeat the typed segment.
         if session.repeat > 1 && !was_replace {
-            let chars_before: Vec<char> = session.undo_snapshot.0.chars().collect();
-            let _ = chars_before;
             let start = session.insert_start.min(self.cursor);
             if self.cursor > start {
-                let segment: String = self
-                    .text
-                    .chars()
-                    .skip(start)
-                    .take(self.cursor - start)
-                    .collect();
+                let segment = slice_char_range(&self.text, start..self.cursor);
                 // Cap the repeated copies by total bytes: the count
                 // saturates at parse time, so an absurd count must
                 // not become an absurd (panicking) allocation.
                 const MAX_REPEAT_BYTES: usize = 4 * 1024 * 1024;
                 let copies = (session.repeat - 1).min(MAX_REPEAT_BYTES / segment.len().max(1));
                 let extra = segment.repeat(copies);
-                let extra_chars: Vec<char> = extra.chars().collect();
-                let mut chars = to_chars(&self.text);
-                let extra_len = extra_chars.len();
-                for (i, ch) in extra_chars.into_iter().enumerate() {
-                    chars.insert(self.cursor + i, ch);
-                }
-                self.text = chars.iter().collect();
+                let extra_len = char_len(&extra);
+                let at = byte_of_char(&self.text, self.cursor);
+                self.text.insert_str(at, &extra);
                 self.cursor += extra_len;
             }
         }
@@ -2630,12 +2651,11 @@ impl VimState {
         }
         self.mode = crate::Mode::Normal;
         // Vim steps the cursor back one char on leaving Insert.
-        let chars = to_chars(&self.text);
-        let ls = line_start(&chars, self.cursor);
+        let ls = line_start_char(&self.text, self.cursor);
         if self.cursor > ls {
             self.cursor -= 1;
         }
-        self.cursor = clamp_normal_cursor(&chars, self.cursor);
+        self.cursor = clamp_normal_cursor_str(&self.text, self.cursor);
         self.sync_goal();
     }
 
@@ -4172,7 +4192,6 @@ impl VimState {
         let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
             return;
         };
-        let chars = to_chars(&self.text);
         if range.kind == RangeKind::Linewise {
             if let Some(v) = &mut self.visual {
                 v.kind = VisualKind::Line;
@@ -4180,10 +4199,10 @@ impl VimState {
                 v.to_eol = false;
             }
             self.mode = crate::Mode::VisualLine;
-            self.cursor = clamp_normal_cursor(&chars, range.end.saturating_sub(1));
+            self.cursor = clamp_normal_cursor_str(&self.text, range.end.saturating_sub(1));
             // Head on the last line of the paragraph: park at its end.
-            let le = line_end(&chars, self.cursor);
-            if le > line_start(&chars, self.cursor) {
+            let le = line_end_char(&self.text, self.cursor);
+            if le > line_start_char(&self.text, self.cursor) {
                 self.cursor = le - 1;
             }
         } else {
@@ -4193,7 +4212,7 @@ impl VimState {
                 v.to_eol = false;
             }
             self.mode = crate::Mode::Visual;
-            self.cursor = clamp_normal_cursor(&chars, range.end.saturating_sub(1));
+            self.cursor = clamp_normal_cursor_str(&self.text, range.end.saturating_sub(1));
         }
         self.sync_goal();
     }
@@ -4205,19 +4224,25 @@ impl VimState {
         register: RegisterName,
         dot: DotParts,
     ) {
-        let pre = (self.text.clone(), self.cursor);
-        let pre_chars = to_chars(&self.text);
-        let large = range.is_large(&pre_chars);
-        let out = apply_operator(&self.text, self.cursor, op, range, self.shiftwidth);
-        let changed = out.changed || out.text != self.text;
-        self.text = out.text;
+        let large = range.is_large_str(&self.text);
+        // The undo snapshot is only needed for text-modifying
+        // operators that actually change something (a yank clones
+        // nothing); the borrow of the snapshot ends before the
+        // in-place apply below.
+        let pre = op.modifies_text().then(|| (self.text.clone(), self.cursor));
+        let out = apply_operator_in_place(&mut self.text, self.cursor, op, range, self.shiftwidth);
+        // `out.changed` already covers "text differs": every branch
+        // that alters the text sets it, and the delete/change branch
+        // sets it unconditionally (empty ranges included), exactly
+        // like the old `out.changed || out.text != self.text` test.
+        let changed = out.changed;
         self.cursor = out.cursor;
         if op.modifies_text() && changed {
             self.modified = true;
         }
         match op {
             Operator::Delete | Operator::Change | Operator::Yank => {
-                if let Some(content) = out.content.clone() {
+                if let Some(content) = out.content {
                     let action = match op {
                         Operator::Yank => Action::Yank,
                         Operator::Delete => Action::Delete,
@@ -4229,29 +4254,31 @@ impl VimState {
             _ => {}
         }
         if op.modifies_text() && changed {
-            if op.enters_insert() {
-                let dot_change = DotChange {
-                    prefix: dot.prefix.clone(),
-                    count: dot.count,
-                    body: dot.body_after.clone(),
-                    insert: String::new(),
-                    enter_insert: true,
-                };
-                self.start_insert_session(Some(dot_change), self.cursor, 1);
-                // Single undo unit back to the pre-change text (the
-                // session snapshot would otherwise be post-delete).
-                if let Some(session) = &mut self.insert_session {
-                    session.undo_snapshot = pre;
+            if let Some(pre) = pre {
+                if op.enters_insert() {
+                    let dot_change = DotChange {
+                        prefix: dot.prefix.clone(),
+                        count: dot.count,
+                        body: dot.body_after.clone(),
+                        insert: String::new(),
+                        enter_insert: true,
+                    };
+                    self.start_insert_session(Some(dot_change), self.cursor, 1);
+                    // Single undo unit back to the pre-change text (the
+                    // session snapshot would otherwise be post-delete).
+                    if let Some(session) = &mut self.insert_session {
+                        session.undo_snapshot = pre;
+                    }
+                } else {
+                    self.push_undo_snapshot_taken(pre);
+                    self.last_change = Some(DotChange {
+                        prefix: dot.prefix,
+                        count: dot.count,
+                        body: dot.body_after,
+                        insert: String::new(),
+                        enter_insert: false,
+                    });
                 }
-            } else {
-                self.push_undo_snapshot_taken(pre);
-                self.last_change = Some(DotChange {
-                    prefix: dot.prefix,
-                    count: dot.count,
-                    body: dot.body_after,
-                    insert: String::new(),
-                    enter_insert: false,
-                });
             }
         }
         self.sync_goal();
@@ -4263,9 +4290,8 @@ impl VimState {
     fn do_x(&mut self, backward: bool) {
         let count = self.count.take().unwrap_or(1);
         let (prefix, register) = self.take_register();
-        let chars = to_chars(&self.text);
         let range = if backward {
-            let ls = line_start(&chars, self.cursor);
+            let ls = line_start_char(&self.text, self.cursor);
             let start = (self.cursor.saturating_sub(count)).max(ls);
             if start == self.cursor {
                 return;
@@ -4276,7 +4302,7 @@ impl VimState {
                 kind: RangeKind::Charwise,
             }
         } else {
-            let le = line_end(&chars, self.cursor);
+            let le = line_end_char(&self.text, self.cursor);
             let end = self.cursor.saturating_add(count).min(le);
             if end == self.cursor {
                 return;
@@ -4307,16 +4333,15 @@ impl VimState {
     fn do_substitute_char(&mut self) {
         // `s` = delete count chars (like x) then insert.
         let count = self.count.take().unwrap_or(1);
-        let chars = to_chars(&self.text);
-        let le = line_end(&chars, self.cursor);
-        if self.cursor >= le && !chars.is_empty() {
+        let le = line_end_char(&self.text, self.cursor);
+        if self.cursor >= le && !self.text.is_empty() {
             return;
         }
         let end = self.cursor.saturating_add(count).min(le);
         let (prefix, register) = self.take_register();
         let range = OpRange {
             start: self.cursor,
-            end: end.max(self.cursor + 1).min(chars.len()),
+            end: end.max(self.cursor + 1).min(char_len(&self.text)),
             kind: RangeKind::Charwise,
         };
         self.execute_operator(
@@ -4398,31 +4423,37 @@ impl VimState {
 
     fn do_toggle_chars(&mut self) {
         let count = self.count.take().unwrap_or(1);
-        let mut chars = to_chars(&self.text);
-        let le = line_end(&chars, self.cursor);
+        let le = line_end_char(&self.text, self.cursor);
         let end = self
             .cursor
             .saturating_add(count)
             .min(le)
             .max(self.cursor + 1)
-            .min(chars.len());
-        let mut changed = false;
-        for c in &mut chars[self.cursor..end] {
-            let mapped = if c.is_lowercase() {
-                c.to_uppercase().next().unwrap_or(*c)
-            } else if c.is_uppercase() {
-                c.to_lowercase().next().unwrap_or(*c)
-            } else {
-                *c
-            };
-            if mapped != *c {
-                changed = true;
+            .min(char_len(&self.text));
+        let bs = byte_of_char(&self.text, self.cursor);
+        let be = byte_of_char(&self.text, end);
+        let (mapped_text, changed) = {
+            let src = &self.text[bs..be];
+            let mut mapped_text = String::with_capacity(src.len());
+            let mut changed = false;
+            for c in src.chars() {
+                let mapped = if c.is_lowercase() {
+                    c.to_uppercase().next().unwrap_or(c)
+                } else if c.is_uppercase() {
+                    c.to_lowercase().next().unwrap_or(c)
+                } else {
+                    c
+                };
+                if mapped != c {
+                    changed = true;
+                }
+                mapped_text.push(mapped);
             }
-            *c = mapped;
-        }
+            (mapped_text, changed)
+        };
         if changed {
             self.push_undo();
-            self.text = chars.iter().collect();
+            self.text.replace_range(bs..be, &mapped_text);
             self.modified = true;
             self.cursor = self
                 .cursor
@@ -4441,8 +4472,7 @@ impl VimState {
 
     fn do_replace_char(&mut self, c: char) {
         let count = self.count.take().unwrap_or(1);
-        let chars = to_chars(&self.text);
-        let le = line_end(&chars, self.cursor);
+        let le = line_end_char(&self.text, self.cursor);
         if self.cursor >= le {
             return;
         }
@@ -4453,11 +4483,10 @@ impl VimState {
         }
         let end = self.cursor.saturating_add(count);
         self.push_undo();
-        let mut out = chars.clone();
-        for slot in &mut out[self.cursor..end] {
-            *slot = c;
-        }
-        self.text = out.iter().collect();
+        let bs = byte_of_char(&self.text, self.cursor);
+        let be = byte_of_char(&self.text, end);
+        let replacement: String = std::iter::repeat_n(c, count).collect();
+        self.text.replace_range(bs..be, &replacement);
         self.modified = true;
         // Cursor lands on the last replaced char.
         self.cursor = end - 1;
@@ -5303,17 +5332,15 @@ impl VimState {
     }
 
     fn clamp_cursor(&mut self) {
-        let chars = to_chars(&self.text);
         if self.mode == crate::Mode::Insert || self.mode == crate::Mode::Replace {
-            self.cursor = self.cursor.min(chars.len());
+            self.cursor = self.cursor.min(char_len(&self.text));
         } else {
-            self.cursor = clamp_normal_cursor(&chars, self.cursor);
+            self.cursor = clamp_normal_cursor_str(&self.text, self.cursor);
         }
     }
 
     fn sync_goal(&mut self) {
-        let chars = to_chars(&self.text);
-        let col = col_of(&chars, self.cursor);
+        let col = col_of_char(&self.text, self.cursor);
         if self.motion_ctx.goal_column != GoalColumn::EndOfLine {
             self.motion_ctx.goal_column = GoalColumn::Column(col);
         }
@@ -5321,16 +5348,12 @@ impl VimState {
 }
 
 fn line_col_of(text: &str, pos: usize) -> (usize, usize) {
-    let chars = to_chars(text);
-    let pos = clamp_normal_cursor(&chars, pos);
-    (line_of(&chars, pos), col_of(&chars, pos))
+    let pos = clamp_normal_cursor_str(text, pos);
+    (line_of_char(text, pos), col_of_char(text, pos))
 }
 
 fn offset_of_line_col(text: &str, line_col: (usize, usize)) -> usize {
-    let chars = to_chars(text);
-    let ranges = line_ranges(&chars);
-    let li = line_col.0.min(ranges.len() - 1);
-    let (ls, le) = ranges[li];
+    let (ls, le) = line_range_by_index_char(text, line_col.0);
     let max_col = le.saturating_sub(ls).saturating_sub(1);
     let col = if le > ls { line_col.1.min(max_col) } else { 0 };
     ls + col
@@ -6060,6 +6083,75 @@ mod tests {
         s.feed(">>");
         assert_eq!(s.text().len(), 1025);
         assert!(s.text().ends_with('x'));
+    }
+
+    #[test]
+    fn filename_derives_shiftwidth_from_language() {
+        // Java/Gradle indent 4 (the Advent of Code day-in-the-life:
+        // `>>` on a fresh DayNN.java must not insert Vim's 8).
+        let mut s = st("int x;");
+        s.set_filename("src/main/java/Day01.java");
+        assert_eq!(s.shiftwidth(), 4);
+        s.feed(">>");
+        assert_eq!(s.text(), "    int x;");
+        s.feed("<<");
+        assert_eq!(s.text(), "int x;");
+
+        let mut s = st("plugins {}");
+        s.set_filename("build.gradle");
+        assert_eq!(s.shiftwidth(), 4);
+
+        // TypeScript-family files indent 2.
+        let mut s = st("x");
+        s.set_filename("Component.tsx");
+        assert_eq!(s.shiftwidth(), 2);
+
+        // Unknown extensions keep the current width (default 8).
+        let mut s = st("x");
+        s.set_filename("notes.txt");
+        assert_eq!(s.shiftwidth(), 8);
+        s.feed(">>");
+        assert_eq!(s.text(), "        x");
+    }
+
+    #[test]
+    fn explicit_shiftwidth_wins_over_filename_derivation() {
+        // An API choice made before the file name lands survives.
+        let mut s = st("int x;");
+        s.set_shiftwidth(2);
+        s.set_filename("Day01.java");
+        assert_eq!(s.shiftwidth(), 2);
+
+        // An ideavimrc choice survives too (the shell loads the
+        // shipped rc, then sets the file name).
+        let mut s = st("int x;");
+        s.load_ideavimrc("set shiftwidth=3\n");
+        s.set_filename("Day01.java");
+        assert_eq!(s.shiftwidth(), 3);
+        s.feed(">>");
+        assert_eq!(s.text(), "   int x;");
+
+        // A runtime `:set` after derivation wins, and a later
+        // unrelated `:set` does not reset the width to the
+        // options default.
+        let mut s = st("int x;");
+        s.set_filename("Day01.java");
+        s.feed(":set shiftwidth=6<CR>");
+        assert_eq!(s.shiftwidth(), 6);
+        s.feed(":set number<CR>");
+        assert_eq!(s.shiftwidth(), 6);
+        s.feed(">>");
+        assert_eq!(s.text(), "      int x;");
+    }
+
+    #[test]
+    fn derived_shiftwidth_survives_unrelated_set() {
+        let mut s = st("int x;");
+        s.set_filename("Day01.java");
+        s.feed(":set number<CR>");
+        assert_eq!(s.shiftwidth(), 4);
+        s.feed(">>");
+        assert_eq!(s.text(), "    int x;");
     }
 
     #[test]

@@ -370,6 +370,22 @@ typedef struct KestrelHighlightSpan {
 } KestrelHighlightSpan;
 
 /**
+ * Clipboard read callback: return non-zero and fill `out` with a
+ * core-owned string (`kestrel_string_clone`) to supply the current
+ * pasteboard text (kind is always charwise on read), or 0 for
+ * "empty/unavailable".
+ */
+typedef int32_t (*KestrelVimClipboardGetCallback)(void*, struct KestrelString*);
+
+/**
+ * Clipboard write callback: receives the register text as a
+ * NUL-terminated string (text containing interior NULs is skipped,
+ * never truncated) plus its kind code (0 charwise, 1 linewise,
+ * 2 blockwise) and block width in chars (0 unless blockwise).
+ */
+typedef void (*KestrelVimClipboardSetCallback)(void*, const char*, int32_t, size_t);
+
+/**
  * Supplies HTTPS credentials. Called on the fetch/pull/push thread
  * when the remote asks for authentication: return non-zero and fill
  * `username_out` / `password_out` with core-owned strings (allocate
@@ -439,22 +455,6 @@ typedef void (*KestrelRemoteEventCallback)(void*, const uint8_t*, size_t);
  * [`kestrel_task_runner_next_event`] sees the same events.
  */
 typedef void (*KestrelTaskEventCallback)(void*, const uint8_t*, size_t);
-
-/**
- * Clipboard read callback: return non-zero and fill `out` with a
- * core-owned string (`kestrel_string_clone`) to supply the current
- * pasteboard text (kind is always charwise on read), or 0 for
- * "empty/unavailable".
- */
-typedef int32_t (*KestrelVimClipboardGetCallback)(void*, struct KestrelString*);
-
-/**
- * Clipboard write callback: receives the register text as a
- * NUL-terminated string (text containing interior NULs is skipped,
- * never truncated) plus its kind code (0 charwise, 1 linewise,
- * 2 blockwise) and block width in chars (0 unless blockwise).
- */
-typedef void (*KestrelVimClipboardSetCallback)(void*, const char*, int32_t, size_t);
 
 /**
  * Returns the core version as a static NUL-terminated string.
@@ -1093,6 +1093,31 @@ enum KestrelStatus kestrel_editor_vim_status(struct KestrelEditor *ed, struct Ke
  */
 enum KestrelStatus kestrel_editor_vim_which_key_hints(struct KestrelEditor *ed,
                                                       struct KestrelString *out);
+
+/**
+ * Installs pasteboard callbacks for `clipboard=unnamedplus`
+ * routing on the editor's Vim engine (null callbacks restore
+ * the engine's in-memory clipboard). Same callback contracts
+ * as [`crate::vim::kestrel_vim_set_clipboard_callbacks`]:
+ * user-data pointers must stay valid while Vim mode is
+ * enabled on this editor (disabling Vim drops the bridge and
+ * its callbacks), callbacks run on the feeding thread, and
+ * without `unnamedplus` in force they are dormant. The
+ * installed backend survives bridge reseeds from external
+ * edits (#350). Reports [`KestrelStatus::InvalidArgument`]
+ * when Vim mode is disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported); callbacks
+ * must be valid C callbacks (or null) honouring the
+ * [`crate::vim::KestrelVimClipboardGetCallback`] /
+ * [`crate::vim::KestrelVimClipboardSetCallback`] contracts.
+ */
+enum KestrelStatus kestrel_editor_vim_set_clipboard_callbacks(struct KestrelEditor *ed,
+                                                              KestrelVimClipboardGetCallback get,
+                                                              void *get_user_data,
+                                                              KestrelVimClipboardSetCallback set,
+                                                              void *set_user_data);
 
 /**
  * Like [`kestrel_editor_vim_feed`], but sets the Vim engine clock
