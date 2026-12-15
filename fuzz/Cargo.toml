@@ -278,3 +278,10 @@ name = "remote_output_decode"
 path = "fuzz_targets/remote_output_decode.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "problem_match"
+path = "fuzz_targets/problem_match.rs"
+test = false
+doc = false
+bench = false

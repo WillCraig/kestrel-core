@@ -95,3 +95,7 @@ workspace = true
 [[bench]]
 name = "vim"
 harness = false
+
+[[bench]]
+name = "problems"
+harness = false
