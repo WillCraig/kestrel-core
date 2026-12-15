@@ -422,3 +422,11 @@ max_ns_per_iter = 2_000_000
 [[bench]]
 name = "editor/undo_multi_cursor_100"
 max_ns_per_iter = 500_000
+
+[[bench]]
+name = "vim/operator_delete_word"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "vim/visual_block_delete"
+max_ns_per_iter = 100000
