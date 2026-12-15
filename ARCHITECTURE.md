@@ -942,7 +942,9 @@ one key-sequence replay engine on top:
   the `WhichKeyDesc_*` globals are understood. Mappings are stored
   per-mode-scope in `MappingTable` and consulted by `VimState`
   before raw dispatch (with `timeoutlen` expiry honoured through
-  the `feed_at`/`poll_at` fake clock). `<Action>(…)` ids map to
+  the `feed_at`/`poll_at` fake clock; the C-API status JSON reports
+  both the base `timeout` and the mode-derived `timeout_effective`
+  — additive, #461). `<Action>(…)` ids map to
   Kestrel command ids via `keymap_vim::action_to_command`
   (`<Plug>` surround/commentary aliases resolve to engine
   behaviours); debugger/Copilot/blame actions are explicit stubs
