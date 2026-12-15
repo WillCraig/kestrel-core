@@ -577,7 +577,9 @@ pub trait Fs: Send + Sync {
     /// 25 ms (a real FSEvents/inotify watcher can replace it behind this
     /// same API), so bursts within one poll window coalesce into a single
     /// event per path. A directory's own mtime moving because a child
-    /// changed is not reported — the child's event says it. [`FakeFs`]
+    /// changed is not reported — the child's event says it — and neither
+    /// are [`LocalFs`]'s own atomic-save temp files, even when a poll
+    /// lands mid-save. [`FakeFs`]
     /// events are queued synchronously during the mutating call, which
     /// makes tests fully deterministic.
     fn watch<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<WatchStream, FsError>>;
@@ -1329,7 +1331,7 @@ impl LocalFs {
             .file_name()
             .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
         let temp_name = format!(
-            ".kestrel-tmp-{}-{}-{}",
+            "{ATOMIC_TEMP_PREFIX}{}-{}-{}",
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
             file_name.to_string_lossy()
@@ -1497,13 +1499,30 @@ struct Snap {
     permissions: u32,
 }
 
+/// File-name prefix of [`LocalFs`] atomic-save temp files, followed by
+/// `<pid>-`. Watchers in this process recognise (and never report) their
+/// own temp files: a poll landing between temp creation and the rename
+/// would otherwise surface the temp file as a spurious creation.
+const ATOMIC_TEMP_PREFIX: &str = ".kestrel-tmp-";
+
+fn own_temp_prefix() -> String {
+    format!("{ATOMIC_TEMP_PREFIX}{}-", std::process::id())
+}
+
 fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Snap> {
     let mut map = BTreeMap::new();
-    snapshot_into(root, &mut map);
+    snapshot_into(root, &own_temp_prefix(), true, &mut map);
     map
 }
 
-fn snapshot_into(path: &Path, map: &mut BTreeMap<PathBuf, Snap>) {
+fn snapshot_into(path: &Path, temp_prefix: &str, is_root: bool, map: &mut BTreeMap<PathBuf, Snap>) {
+    if !is_root
+        && path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(temp_prefix))
+    {
+        return;
+    }
     let Ok(md) = std::fs::symlink_metadata(path) else {
         return;
     };
@@ -1524,7 +1543,7 @@ fn snapshot_into(path: &Path, map: &mut BTreeMap<PathBuf, Snap>) {
     if is_dir {
         if let Ok(reader) = std::fs::read_dir(path) {
             for entry in reader.flatten() {
-                snapshot_into(&entry.path(), map);
+                snapshot_into(&entry.path(), temp_prefix, false, map);
             }
         }
     }
@@ -1960,6 +1979,29 @@ mod tests {
         block_on(fs.write_atomic(Path::new("script.sh"), b"#!/bin/sh\nexit 0\n")).unwrap();
         let md = block_on(fs.metadata(Path::new("script.sh"))).unwrap();
         assert_eq!(md.permissions & 0o777, 0o750);
+    }
+
+    #[test]
+    fn localfs_watch_never_reports_atomic_temp_files() {
+        // Regression: a poll landing between an atomic save's temp-file
+        // creation and its rename used to surface the temp file as the
+        // first watch event for the target.
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let mut stream = block_on(fs.watch(Path::new("."))).unwrap();
+        for i in 0..20u8 {
+            block_on(fs.write_atomic(Path::new("target.txt"), &[i; 64])).unwrap();
+            let event = block_on(stream.next()).expect("event per atomic save");
+            assert_eq!(file_name_of(&event.path), "target.txt");
+            assert_eq!(
+                event.kind,
+                if i == 0 {
+                    WatchEventKind::Created
+                } else {
+                    WatchEventKind::Modified
+                }
+            );
+        }
     }
 
     #[test]
