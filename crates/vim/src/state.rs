@@ -484,6 +484,11 @@ pub struct VimState {
     /// Recursive-mapping expansion depth (also suppresses macro
     /// recording capture for expanded keys).
     mapping_depth: usize,
+    /// The last config applied via `load_ideavimrc`/`apply_config`
+    /// (#305), retained so a bridge reseed after an external edit
+    /// can restore mappings/options instead of reverting to Vim
+    /// defaults.
+    applied_config: Option<crate::config::VimConfig>,
     /// `InsertEnter` autocmd timeout override, if configured.
     insert_timeout: Option<bool>,
     /// `InsertLeave` autocmd timeout override, if configured.
@@ -570,6 +575,7 @@ impl VimState {
             mapping_since_ms: 0,
             now_ms: 0,
             mapping_depth: 0,
+            applied_config: None,
             insert_timeout: None,
             normal_timeout: None,
             pending_ctrl_w: false,
@@ -778,6 +784,7 @@ impl VimState {
     /// registers and shift width), mappings, Which-Key model and the
     /// autocmd timeout overrides.
     pub fn apply_config(&mut self, config: VimConfig) {
+        self.applied_config = Some(config.clone());
         self.options = config.options;
         self.mapping_table = config.mappings;
         self.which_key_model = config.which_key;
@@ -807,6 +814,37 @@ impl VimState {
     pub fn set_options(&mut self, options: VimOptions) {
         self.options = options;
         self.sync_options();
+        if let Some(config) = &mut self.applied_config {
+            config.options = self.options.clone();
+        }
+    }
+
+    /// The config last applied via [`Self::load_ideavimrc`] /
+    /// [`Self::apply_config`], if any (#305). The bridge re-applies
+    /// it after an external-edit reseed.
+    pub fn applied_config(&self) -> Option<&crate::config::VimConfig> {
+        self.applied_config.as_ref()
+    }
+
+    /// The buffer filename set via [`Self::set_filename`], if any.
+    pub fn filename(&self) -> Option<&str> {
+        self.filename.as_deref()
+    }
+
+    /// Whether the commentstring was set explicitly (vs derived
+    /// from the filename).
+    pub fn commentstring_is_explicit(&self) -> bool {
+        self.commentstring_explicit
+    }
+
+    /// The indent width in columns.
+    pub fn shiftwidth(&self) -> usize {
+        self.shiftwidth
+    }
+
+    /// The page size (lines) for `<C-f>`/`<C-b>`.
+    pub fn page_lines(&self) -> usize {
+        self.page_lines
     }
 
     fn sync_options(&mut self) {
