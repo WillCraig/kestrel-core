@@ -5082,6 +5082,50 @@ mod tests {
     }
 
     #[test]
+    fn replay_bracket_count_clamps_to_outermost() {
+        // Regression (#251): `d2i(`/`d5i(`/`2di(` on a single pair
+        // clamped to that pair instead of silently cancelling.
+        for keys in ["lld2i(", "lld5i(", "ll2di("] {
+            let mut s = st("f(a, b) g");
+            s.feed(keys);
+            assert_eq!(s.text(), "f() g", "{keys}");
+        }
+        // Cascade: `c2i(` must enter Insert so the typed text is
+        // inserted rather than replayed as Normal-mode commands.
+        let mut s = st("f(a, b) g");
+        s.feed("llc2i(xyz");
+        assert_eq!(s.mode(), crate::Mode::Insert);
+        s.feed("<Esc>");
+        assert_eq!(s.text(), "f(xyz) g");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn replay_visual_put_on_empty_buffer_does_not_panic() {
+        // Regression (#251): char-visual `p` on an empty buffer (and
+        // on the trailing empty line) panicked on the `0..1` range.
+        let mut s = st("");
+        s.feed("v");
+        assert_eq!(s.visual_selections(), vec![0..0]);
+        s.feed("p");
+        assert_eq!(s.text(), "");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        let mut s = st("abc\n");
+        s.feed("jv");
+        assert_eq!(s.visual_selections(), vec![4..4]);
+        s.feed("p");
+        assert_eq!(s.text(), "abc\n");
+        // With register content present the put still lands (the
+        // insertion point is the clamped empty range).
+        let mut s = st("xy");
+        s.feed("yiw");
+        s.feed("daw");
+        assert_eq!(s.text(), "");
+        s.feed("vp");
+        assert_eq!(s.text(), "xy");
+    }
+
+    #[test]
     fn replay_counts_multiply_and_dot_count() {
         let mut s = st("a b c d e f g h");
         s.feed("2d2w");
