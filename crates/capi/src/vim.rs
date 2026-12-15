@@ -276,6 +276,37 @@ fn buffer_delete_value(
     let mut obj = serde_json::Map::new();
     obj.insert("kind".to_string(), serde_json::json!("command"));
     obj.insert("id".to_string(), serde_json::json!("buffer.close"));
+    insert_buffer_target(&mut obj, range, name, force);
+    serde_json::Value::Object(obj)
+}
+
+/// `:buffer {name}` effect JSON (#739): `{"kind":"buffer_switch",…}`
+/// with the same additive target fields as `:bd` (`"buffer":n` /
+/// `"range":{start,end}` / `"name":…` / `"force":true`). Unlike
+/// `:bd` there is no pre-existing shell shape to preserve (the
+/// command was E492 before), so the kind is its own rather than a
+/// `buffer.alternate`-style command id.
+fn buffer_switch_value(
+    range: Option<&AddressRange>,
+    name: Option<&str>,
+    force: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("kind".to_string(), serde_json::json!("buffer_switch"));
+    insert_buffer_target(&mut obj, range, name, force);
+    serde_json::Value::Object(obj)
+}
+
+/// The shared verbatim-target fields of the `:bd`/`:buffer`
+/// effect encodings (`"buffer":n` for a single absolute count,
+/// `"range":{start,end}` for any other leading address,
+/// `"name":…`, `"force":true`).
+fn insert_buffer_target(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    range: Option<&AddressRange>,
+    name: Option<&str>,
+    force: bool,
+) {
     if let Some(range) = range {
         let single_absolute = if range.start == range.end {
             match range.start.base {
@@ -306,7 +337,6 @@ fn buffer_delete_value(
     if force {
         obj.insert("force".to_string(), serde_json::json!(true));
     }
-    serde_json::Value::Object(obj)
 }
 
 pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
@@ -340,6 +370,9 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
             }),
             VimEffect::BufferDelete { range, name, force } => {
                 buffer_delete_value(range.as_ref(), name.as_deref(), *force)
+            }
+            VimEffect::BufferSwitch { range, name, force } => {
+                buffer_switch_value(range.as_ref(), name.as_deref(), *force)
             }
             VimEffect::Message(text) => {
                 serde_json::json!({"kind": "message", "text": text})
@@ -1748,6 +1781,40 @@ mod tests {
                         "end": {"absolute": 3, "offset": 0},
                     },
                 }])
+            );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn buffer_switch_effects_carry_target() {
+        // #739: `:buffer {name}` emits a typed buffer_switch
+        // effect with the same verbatim target fields as `:bd`;
+        // navigation commands ride the plain command shape.
+        let vim = unsafe { kestrel_vim_new(c"hello".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(
+                feed_json(vim, ":buffer<CR>"),
+                serde_json::json!([{"kind": "buffer_switch"}])
+            );
+            assert_eq!(
+                feed_json(vim, ":2buffer<CR>"),
+                serde_json::json!([{"kind": "buffer_switch", "buffer": 2}])
+            );
+            assert_eq!(
+                feed_json(vim, ":b foo.txt<CR>"),
+                serde_json::json!([{
+                    "kind": "buffer_switch", "name": "foo.txt",
+                }])
+            );
+            assert_eq!(
+                feed_json(vim, ":bnext<CR>"),
+                serde_json::json!([{"kind": "command", "id": "buffer.nextTab"}])
+            );
+            assert_eq!(
+                feed_json(vim, ":split<CR>"),
+                serde_json::json!([{"kind": "command", "id": "window.splitBelow"}])
             );
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }

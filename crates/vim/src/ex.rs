@@ -639,6 +639,58 @@ pub enum ExCommand {
         /// `!` — delete even when the target buffer is modified.
         force: bool,
     },
+    /// `:bnext`/`bn[ext]`, `:bprevious`/`bp[revious]`,
+    /// `:bfirst`/`bf[irst]`, `:blast`/`bl[ast]` (#739): buffer
+    /// navigation. A leading address range is legal Vim (start
+    /// from that buffer) but is parsed and dropped — the
+    /// shell-facing tab commands have no addressed channel yet;
+    /// `:buffer N` covers addressed switching.
+    BufferNext,
+    /// See [`ExCommand::BufferNext`].
+    BufferPrevious,
+    /// See [`ExCommand::BufferNext`].
+    BufferFirst,
+    /// See [`ExCommand::BufferNext`].
+    BufferLast,
+    /// `:buffer {name}` / `:b{uffer} {name}` (#739): like
+    /// [`ExCommand::BufferDelete`], the leading address is a
+    /// buffer number/range carried verbatim for the shell to
+    /// resolve against its buffer list, and `name` is the
+    /// verbatim buffer-name argument; both `None` means the
+    /// current buffer.
+    BufferSwitch {
+        /// Leading buffer-number address range, if typed.
+        range: Option<AddressRange>,
+        /// Optional buffer-name argument, verbatim.
+        name: Option<String>,
+        /// `!` was given.
+        force: bool,
+    },
+    /// `:split [file]` / `:sp[lit]`, `:vsplit [file]` /
+    /// `:vs[plit]` (#739).
+    Split {
+        /// `:vsplit` when true, `:split` when false.
+        vertical: bool,
+        /// Optional file to open in the new split.
+        path: Option<String>,
+    },
+    /// `:close` / `clo[se]` (#739).
+    WindowClose,
+    /// `:only` / `on[ly]` (#739).
+    WindowOnly,
+    /// `:tabnext` / `tabn[ext]` (#739): routed to the same
+    /// buffer-tab command `gt` emits. A typed tab number/range
+    /// is rejected with E481 by the parser (like `:split`).
+    TabNext,
+    /// `:tabprevious` / `tabp[revious]` (#739). See
+    /// [`ExCommand::TabNext`].
+    TabPrevious,
+    /// `:tabfirst` / `tabf[irst]` (#739). See
+    /// [`ExCommand::TabNext`].
+    TabFirst,
+    /// `:tablast` / `tabl[ast]` (#739). See
+    /// [`ExCommand::TabNext`].
+    TabLast,
     /// `:s/pat/repl/flags`, with optional address range.
     Substitute {
         /// Address range; `None` means the cursor line.
@@ -830,6 +882,78 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
             name: nonempty(args),
             force,
         },
+        // Buffer/window/tab navigation (#739; Vim-probed
+        // progressive abbreviations: every prefix down to the
+        // minimum works). Bare `b` is `:buffer`. `:split`/
+        // `:close`/`:only`/`:tab*` take no range (E481, like
+        // `:quit` above); `:bnext` &co accept a range but drop
+        // it (see the variant docs).
+        "b" | "bu" | "buf" | "buff" | "buffe" | "buffer" => ExCommand::BufferSwitch {
+            range,
+            name: nonempty(args),
+            force,
+        },
+        "bn" | "bne" | "bnex" | "bnext" => ExCommand::BufferNext,
+        "bp" | "bpr" | "bpre" | "bprev" | "bprevi" | "bprevio" | "bpreviou" | "bprevious" => {
+            ExCommand::BufferPrevious
+        }
+        "bf" | "bfi" | "bfir" | "bfirs" | "bfirst" => ExCommand::BufferFirst,
+        "bl" | "bla" | "blas" | "blast" => ExCommand::BufferLast,
+        "sp" | "spl" | "spli" | "split" => {
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::Split {
+                vertical: false,
+                path: nonempty(args),
+            }
+        }
+        "vs" | "vsp" | "vspl" | "vspli" | "vsplit" => {
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::Split {
+                vertical: true,
+                path: nonempty(args),
+            }
+        }
+        "cl" | "clo" | "clos" | "close" => {
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::WindowClose
+        }
+        "on" | "onl" | "only" => {
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::WindowOnly
+        }
+        "tabn" | "tabne" | "tabnex" | "tabnext" => {
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::TabNext
+        }
+        "tabp" | "tabpr" | "tabpre" | "tabprev" | "tabprevi" | "tabprevio" | "tabpreviou"
+        | "tabprevious" => {
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::TabPrevious
+        }
+        "tabf" | "tabfi" | "tabfir" | "tabfirs" | "tabfirst" => {
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::TabFirst
+        }
+        "tabl" | "tabla" | "tablas" | "tablast" => {
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::TabLast
+        }
         "noh" | "nohl" | "nohls" | "nohlse" | "nohlsearch" => {
             // Vim E481 (issue #645): :noh takes no range — `:2noh`
             // must error instead of silently clearing highlight.
@@ -1400,6 +1524,23 @@ pub enum ExEffect {
         /// `!` was given (delete even if modified).
         force: bool,
     },
+    /// Run a shell command by registry id (#739): buffer/window/
+    /// tab navigation (`buffer.nextTab`, `window.splitBelow`,
+    /// `window.closeOthers`, … — the ids `gt`/`<C-w>` sequences
+    /// already emit).
+    Command(&'static str),
+    /// Switch to a buffer (`:buffer {name}`, #739). Carries the
+    /// parsed target verbatim like [`ExEffect::BufferDelete`]
+    /// (both `None` = the current buffer) for the shell to
+    /// resolve against its buffer list.
+    BufferSwitch {
+        /// Leading buffer-number address range, if typed.
+        range: Option<AddressRange>,
+        /// Verbatim buffer-name argument, if typed.
+        name: Option<String>,
+        /// `!` was given.
+        force: bool,
+    },
     /// Clear search highlighting (`:noh`).
     ClearHighlight,
 }
@@ -1558,6 +1699,60 @@ pub fn execute_ex(
                 name: name.clone(),
                 force: *force,
             }],
+            ..ExOutcome::unchanged(text, cursor)
+        },
+        // Buffer/window/tab navigation (#739): shell commands by
+        // the same ids `gt`/`gT`/`<C-w>` sequences emit.
+        ExCommand::BufferNext | ExCommand::TabNext => ExOutcome {
+            effects: vec![ExEffect::Command("buffer.nextTab")],
+            ..ExOutcome::unchanged(text, cursor)
+        },
+        ExCommand::BufferPrevious | ExCommand::TabPrevious => ExOutcome {
+            effects: vec![ExEffect::Command("buffer.previousTab")],
+            ..ExOutcome::unchanged(text, cursor)
+        },
+        ExCommand::BufferFirst | ExCommand::TabFirst => ExOutcome {
+            effects: vec![ExEffect::Command("buffer.firstTab")],
+            ..ExOutcome::unchanged(text, cursor)
+        },
+        ExCommand::BufferLast | ExCommand::TabLast => ExOutcome {
+            effects: vec![ExEffect::Command("buffer.lastTab")],
+            ..ExOutcome::unchanged(text, cursor)
+        },
+        ExCommand::BufferSwitch { range, name, force } => ExOutcome {
+            // Same verbatim-target contract as `:bd` (#532).
+            effects: vec![ExEffect::BufferSwitch {
+                range: range.clone(),
+                name: name.clone(),
+                force: *force,
+            }],
+            ..ExOutcome::unchanged(text, cursor)
+        },
+        ExCommand::Split { vertical, path } => {
+            let mut effects = vec![ExEffect::Command(if *vertical {
+                "window.splitRight"
+            } else {
+                "window.splitBelow"
+            })];
+            if let Some(path) = path {
+                // `:split file`: split first, then open the file
+                // in the new split (effect order is the order).
+                effects.push(ExEffect::Edit {
+                    path: Some(path.clone()),
+                    force: false,
+                });
+            }
+            ExOutcome {
+                effects,
+                ..ExOutcome::unchanged(text, cursor)
+            }
+        }
+        ExCommand::WindowClose => ExOutcome {
+            effects: vec![ExEffect::Command("window.close")],
+            ..ExOutcome::unchanged(text, cursor)
+        },
+        ExCommand::WindowOnly => ExOutcome {
+            effects: vec![ExEffect::Command("window.closeOthers")],
             ..ExOutcome::unchanged(text, cursor)
         },
         ExCommand::Edit { path, force } => {
@@ -3000,14 +3195,22 @@ mod tests {
                 force: false,
             }
         );
-        // `bd[elete]` truncations all parse (bare `b` does not).
+        // `bd[elete]` truncations all parse (bare `b` is
+        // `:buffer`, issue #739).
         for abbrev in ["bde", "bdel", "bdele", "bdelet"] {
             assert!(
                 matches!(parse_ex(abbrev).unwrap(), ExCommand::BufferDelete { .. }),
                 "{abbrev}"
             );
         }
-        assert!(matches!(parse_ex(":b").unwrap(), ExCommand::Unknown { .. }));
+        assert!(matches!(
+            parse_ex(":b").unwrap(),
+            ExCommand::BufferSwitch {
+                range: None,
+                name: None,
+                force: false
+            }
+        ));
         // Leading count: the address parser's range carries the
         // buffer number (start == end for a single address). This
         // used to fall through to Unknown -> E492.
@@ -3701,6 +3904,180 @@ mod tests {
         let out = run("a a", ":s/a/b/&");
         assert_eq!(out.text, "b a");
         assert_eq!(out.last_substitute.as_deref(), Some("/a/b/"));
+    }
+
+    #[test]
+    fn buffer_window_tab_navigation_parses() {
+        // Issue #739: Vim-probed progressive abbreviations.
+        for name in ["bn", "bne", "bnex", "bnext"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::BufferNext),
+                "{name}"
+            );
+        }
+        for name in ["bp", "bpr", "bpre", "bprev", "bprevious"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::BufferPrevious),
+                "{name}"
+            );
+        }
+        for name in ["bf", "bfi", "bfir", "bfirst"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::BufferFirst),
+                "{name}"
+            );
+        }
+        for name in ["bl", "bla", "blast"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::BufferLast),
+                "{name}"
+            );
+        }
+        for name in ["b", "bu", "buf", "buffer"] {
+            assert!(
+                matches!(
+                    parse_ex(&format!("{name} foo.txt")).unwrap(),
+                    ExCommand::BufferSwitch {
+                        name: Some(ref n),
+                        ..
+                    } if n == "foo.txt"
+                ),
+                "{name}"
+            );
+        }
+        // The leading address is a buffer number, verbatim.
+        match parse_ex("2buffer").unwrap() {
+            ExCommand::BufferSwitch { range, .. } => {
+                let range = range.expect("range");
+                assert_eq!(range.start.base, LineBase::Absolute(2));
+                assert_eq!(range.start.offset, 0);
+            }
+            other => panic!("expected BufferSwitch, got {other:?}"),
+        }
+        for name in ["sp", "spl", "split"] {
+            assert!(
+                matches!(
+                    parse_ex(name).unwrap(),
+                    ExCommand::Split {
+                        vertical: false,
+                        path: None
+                    }
+                ),
+                "{name}"
+            );
+        }
+        for name in ["vs", "vsp", "vsplit"] {
+            assert!(
+                matches!(
+                    parse_ex(name).unwrap(),
+                    ExCommand::Split {
+                        vertical: true,
+                        path: None
+                    }
+                ),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            parse_ex("split foo.txt").unwrap(),
+            ExCommand::Split {
+                vertical: false,
+                path: Some(ref p)
+            } if p == "foo.txt"
+        ));
+        for name in ["cl", "clo", "close"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::WindowClose),
+                "{name}"
+            );
+        }
+        for name in ["on", "onl", "only"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::WindowOnly),
+                "{name}"
+            );
+        }
+        for name in ["tabn", "tabnext"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::TabNext),
+                "{name}"
+            );
+        }
+        for name in ["tabp", "tabprev", "tabprevious"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::TabPrevious),
+                "{name}"
+            );
+        }
+        for name in ["tabf", "tabfirst"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::TabFirst),
+                "{name}"
+            );
+        }
+        for name in ["tabl", "tablast"] {
+            assert!(
+                matches!(parse_ex(name).unwrap(), ExCommand::TabLast),
+                "{name}"
+            );
+        }
+        // `:split`/`:close`/`:only`/`:tab*` take no range.
+        for cmd in ["2split", "1,2close", "2only", "2tabnext"] {
+            assert_eq!(
+                parse_ex(cmd).unwrap_err(),
+                "E481: No range allowed",
+                "{cmd}"
+            );
+        }
+        // `:bnext` accepts (and drops) a leading address.
+        assert!(matches!(parse_ex("2bnext").unwrap(), ExCommand::BufferNext));
+    }
+
+    #[test]
+    fn buffer_window_tab_navigation_executes_to_shell_commands() {
+        // Issue #739: the same command ids `gt`/`<C-w>` emit.
+        let cases: [(&str, &[ExEffect]); 10] = [
+            (":bnext", &[ExEffect::Command("buffer.nextTab")]),
+            (":bprevious", &[ExEffect::Command("buffer.previousTab")]),
+            (":bfirst", &[ExEffect::Command("buffer.firstTab")]),
+            (":blast", &[ExEffect::Command("buffer.lastTab")]),
+            (":split", &[ExEffect::Command("window.splitBelow")]),
+            (":vsplit", &[ExEffect::Command("window.splitRight")]),
+            (":close", &[ExEffect::Command("window.close")]),
+            (":only", &[ExEffect::Command("window.closeOthers")]),
+            (":tabnext", &[ExEffect::Command("buffer.nextTab")]),
+            (":tablast", &[ExEffect::Command("buffer.lastTab")]),
+        ];
+        for (cmd, want) in cases {
+            let out = run("one\ntwo", cmd);
+            assert_eq!(out.effects.as_slice(), want, "{cmd}");
+            assert_eq!(out.text, "one\ntwo", "{cmd}");
+            assert_eq!(out.message, None, "{cmd}");
+        }
+        // `:split file` splits first, then edits the file.
+        let out = run("one\ntwo", ":vsplit foo.txt");
+        assert_eq!(
+            out.effects.as_slice(),
+            [
+                ExEffect::Command("window.splitRight"),
+                ExEffect::Edit {
+                    path: Some("foo.txt".to_string()),
+                    force: false,
+                },
+            ]
+            .as_slice()
+        );
+        // `:buffer` carries its target verbatim.
+        let out = run("one", ":buffer foo.txt");
+        assert_eq!(
+            out.effects.as_slice(),
+            [ExEffect::BufferSwitch {
+                range: None,
+                name: Some("foo.txt".to_string()),
+                force: false,
+            }]
+            .as_slice()
+        );
     }
 
     #[test]

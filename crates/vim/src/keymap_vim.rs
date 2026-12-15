@@ -854,6 +854,8 @@ pub fn ideavim_command_specs() -> Vec<CommandSpec> {
         ("buffer.close", "Close Buffer", "buffer"),
         ("buffer.previousTab", "Previous Tab", "buffer"),
         ("buffer.nextTab", "Next Tab", "buffer"),
+        ("buffer.firstTab", "First Tab", "buffer"),
+        ("buffer.lastTab", "Last Tab", "buffer"),
         ("window.focusLeft", "Focus Split Left", "window"),
         ("window.focusDown", "Focus Split Below", "window"),
         ("window.focusUp", "Focus Split Above", "window"),

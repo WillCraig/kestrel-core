@@ -843,6 +843,68 @@ fn set_query_and_bare_listing() {
 }
 
 #[test]
+fn ex_buffer_window_tab_navigation() {
+    // Issue #739: the ex forms emit the same shell commands as
+    // `gt`/`gT`/`<C-w>` sequences instead of E492.
+    let mut s = shipped("one\ntwo");
+    for (keys, id) in [
+        (":bnext<CR>", "buffer.nextTab"),
+        (":bn<CR>", "buffer.nextTab"),
+        (":bprevious<CR>", "buffer.previousTab"),
+        (":bfirst<CR>", "buffer.firstTab"),
+        (":blast<CR>", "buffer.lastTab"),
+        (":split<CR>", "window.splitBelow"),
+        (":vsplit<CR>", "window.splitRight"),
+        (":close<CR>", "window.close"),
+        (":only<CR>", "window.closeOthers"),
+        (":tabnext<CR>", "buffer.nextTab"),
+        (":tabprevious<CR>", "buffer.previousTab"),
+        (":tabfirst<CR>", "buffer.firstTab"),
+        (":tablast<CR>", "buffer.lastTab"),
+    ] {
+        let fx = s.feed(keys);
+        assert_eq!(commands(&fx), vec![id], "{keys}");
+        assert!(messages(&fx).is_empty(), "{keys}: {:?}", messages(&fx));
+    }
+
+    // `:buffer N` carries its target verbatim, like `:bd` (#532):
+    // a leading address is the buffer-number range…
+    let fx = s.feed(":2buffer<CR>");
+    assert_eq!(fx.len(), 1, "{fx:?}");
+    match &fx[0] {
+        VimEffect::BufferSwitch { range, name, force } => {
+            assert!(range.is_some());
+            assert_eq!(name.as_deref(), None);
+            assert!(!force);
+        }
+        other => panic!("expected BufferSwitch, got {other:?}"),
+    }
+    // …while a trailing argument is the buffer name.
+    let fx = s.feed(":buffer 2<CR>");
+    match &fx[0] {
+        VimEffect::BufferSwitch { name, .. } => {
+            assert_eq!(name.as_deref(), Some("2"));
+        }
+        other => panic!("expected BufferSwitch, got {other:?}"),
+    }
+    let fx = s.feed(":b foo.txt<CR>");
+    match &fx[0] {
+        VimEffect::BufferSwitch { name, .. } => {
+            assert_eq!(name.as_deref(), Some("foo.txt"));
+        }
+        other => panic!("expected BufferSwitch, got {other:?}"),
+    }
+
+    // `<C-w>T` speaks up like the other unavailable subcommands
+    // instead of being silently consumed.
+    let fx = s.feed("<C-w>T");
+    assert_eq!(
+        messages(&fx),
+        vec!["Not available yet: Move Split to New Tab"]
+    );
+}
+
+#[test]
 fn which_key_model_from_shipped_file() {
     let cfg = VimConfig::shipped();
     let model = &cfg.which_key;

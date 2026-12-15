@@ -376,6 +376,19 @@ pub enum VimEffect {
         /// `!` was given.
         force: bool,
     },
+    /// `:buffer {name}` — switch to a buffer (#739). Same
+    /// verbatim-target contract as [`VimEffect::BufferDelete`]:
+    /// `range` is the leading buffer-number address (`:2buffer`),
+    /// `name` the buffer-name argument; both `None` means the
+    /// current buffer.
+    BufferSwitch {
+        /// Leading buffer-number address range, if typed.
+        range: Option<AddressRange>,
+        /// Verbatim buffer-name argument, if typed.
+        name: Option<String>,
+        /// `!` was given.
+        force: bool,
+    },
     /// A status-bar message (errors, counts).
     Message(String),
     /// A Kestrel command for the shell to run (tab/window switching,
@@ -445,6 +458,12 @@ impl From<&ExEffect> for VimEffect {
                 name: name.clone(),
                 force: *force,
             },
+            ExEffect::BufferSwitch { range, name, force } => VimEffect::BufferSwitch {
+                range: range.clone(),
+                name: name.clone(),
+                force: *force,
+            },
+            ExEffect::Command(id) => VimEffect::Command((*id).to_string()),
             ExEffect::ClearHighlight => VimEffect::Message(String::new()),
         }
     }
@@ -3349,6 +3368,7 @@ impl VimState {
             'r' => Some("Rotate Splits"),
             'x' => Some("Exchange Splits"),
             't' => Some("Open Tab"),
+            'T' => Some("Move Split to New Tab"),
             '+' | '-' | '<' | '>' | '_' | '|' => Some("Resize Split"),
             _ => None,
         };
