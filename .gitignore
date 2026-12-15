@@ -1,3 +1,4 @@
 /target
+/fuzz/target
 **/*.rs.bk
 .DS_Store

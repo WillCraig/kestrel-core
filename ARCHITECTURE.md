@@ -115,6 +115,38 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
 
+### Project search (`kestrel-search::project`)
+
+The ripgrep-class engine behind project search (issue #20), built on the
+MIT/Unlicense `grep-searcher` / `grep-regex` / `grep-matcher` crates over the
+`ignore` walker (which honours `.gitignore`/`.ignore`, hidden rules, and never
+searches `.git` internals):
+
+- **Streaming by default.** `search_streaming` runs on a background thread and
+  delivers one `SearchMatch` (file, 1-based line, line text, byte ranges) at a
+  time over a bounded channel, so first results render long before a huge tree
+  is fully scanned — the budget is "first result < 200 ms" for a 1 GB remote
+  tree. `search_with_sink` is the sequential, deterministic variant;
+  `collect_matches` is a convenience collector.
+- **Cooperative cancellation.** A cloneable `CancellationToken` (one atomic
+  flag) stops the search at the next file boundary; cancellation is reported
+  in `SearchStats`, never as an error. The bounded channel gives
+  backpressure: the search thread blocks rather than buffering unbounded
+  results in memory.
+- **Options:** literal (fixed-string, the fast path) or regex patterns; smart /
+  sensitive / insensitive case (smart uses the matcher's literal-aware
+  analysis); whole-word; include/exclude globs (`*.rs` matches basenames at any
+  depth, globs with `/` match root-relative paths); a result cap; symlink and
+  hidden/ignore toggles. Binary files are auto-detected and skipped.
+- **Replace preview, no writes.** `preview_replace` /
+  `preview_replace_with_options` compute the per-file, per-line effect of a
+  replacement (literal text, or `$`-template expansion for regex searches)
+  without touching the filesystem. Applying replacements is a separate issue
+  that consumes this model.
+- **Perf:** `search/project_50k_files/*` benches in `crates/bench` (50,000-file
+  generated tree) with entries in `crates/bench/budgets.toml`. Fuzz targets in
+  `fuzz/` cover untrusted contents/patterns and the preview builder.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.

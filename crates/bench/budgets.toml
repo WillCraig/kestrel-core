@@ -42,3 +42,21 @@ max_ns_per_iter = 100000000
 [[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
 max_ns_per_iter = 5000000
+
+# Project search over a generated 50,000-file tree (~200 MB, every file
+# matching twice). Measured 2026-12-15 on a 4-core Linux VM (criterion,
+# sample-size 10): literal ~273ms, regex ~266ms, streaming parallel
+# ~152ms per iteration. Budgets leave generous headroom for slower CI
+# runners.
+
+[[bench]]
+name = "search/project_50k_files/literal/50000"
+max_ns_per_iter = 3_000_000_000
+
+[[bench]]
+name = "search/project_50k_files/regex/50000"
+max_ns_per_iter = 3_000_000_000
+
+[[bench]]
+name = "search/project_50k_files/streaming_parallel/50000"
+max_ns_per_iter = 3_000_000_000

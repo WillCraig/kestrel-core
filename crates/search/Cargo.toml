@@ -8,7 +8,14 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+globset = { workspace = true }
+grep-matcher = { workspace = true }
+grep-regex = { workspace = true }
+grep-searcher = { workspace = true }
+ignore = { workspace = true }
 
+[dev-dependencies]
+proptest = "1"
 
 [lints]
 workspace = true

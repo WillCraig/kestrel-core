@@ -1,7 +1,13 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kestrel_bench::sample_text;
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
 use kestrel_search::fuzzy_score;
+use kestrel_search::project::{
+    collect_matches, search_streaming, CancellationToken, CaseSensitivity, SearchOptions,
+};
 
 fn buffer_benches(c: &mut Criterion) {
     let text = sample_text(100_000);
@@ -192,11 +198,88 @@ fn anchor_benches(c: &mut Criterion) {
     });
 }
 
+/// Generates (once per machine, cached in the temp dir) a 50,000-file tree
+/// for the project-search benches: 250 directories × 200 small Rust files,
+/// ~10 lines each, every file containing `needle_value` twice.
+fn project_search_tree_50k() -> &'static PathBuf {
+    static TREE: OnceLock<PathBuf> = OnceLock::new();
+    TREE.get_or_init(|| {
+        let root = std::env::temp_dir().join("kestrel-project-search-50k");
+        let marker = root.join(".kestrel-bench-complete");
+        if marker.exists() {
+            return root;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let mut dirs = Vec::new();
+        for group in 0..250 {
+            let dir = root.join(format!("src/group_{group}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dirs.push(dir);
+        }
+        for i in 0..50_000usize {
+            let contents = format!(
+                "fn function_{i}() {{}}\n\
+                 let needle_value = {i};\n\
+                 let other = compute_{i}(needle_value);\n\
+                 let filler_one = alpha_{i};\n\
+                 let filler_two = beta_{i};\n\
+                 let filler_three = gamma_{i};\n\
+                 let filler_four = delta_{i};\n\
+                 // end of file {i}\n",
+            );
+            std::fs::write(dirs[i % 250].join(format!("file_{i}.rs")), contents).unwrap();
+        }
+        std::fs::write(&marker, "50000").unwrap();
+        root
+    })
+}
+
+fn project_search_benches(c: &mut Criterion) {
+    let root = project_search_tree_50k();
+    let mut group = c.benchmark_group("search/project_50k_files");
+    // Each sample is a full 50k-file scan; 10 samples keep a measurement run
+    // bounded while still averaging out noise.
+    group.sample_size(10);
+
+    let literal = SearchOptions::literal("needle_value").with_case(CaseSensitivity::Sensitive);
+    group.bench_with_input(BenchmarkId::new("literal", 50_000), root, |b, root| {
+        b.iter(|| {
+            let (matches, stats) =
+                collect_matches(root, &literal, &CancellationToken::new()).unwrap();
+            black_box((matches.len(), stats.total_matches))
+        })
+    });
+
+    let regex = SearchOptions::regex(r"needle_value = \d+").with_case(CaseSensitivity::Sensitive);
+    group.bench_with_input(BenchmarkId::new("regex", 50_000), root, |b, root| {
+        b.iter(|| {
+            let (matches, stats) =
+                collect_matches(root, &regex, &CancellationToken::new()).unwrap();
+            black_box((matches.len(), stats.total_matches))
+        })
+    });
+
+    group.bench_with_input(
+        BenchmarkId::new("streaming_parallel", 50_000),
+        root,
+        |b, root| {
+            b.iter(|| {
+                let stream = search_streaming(root, &literal, &CancellationToken::new()).unwrap();
+                let lines: usize = stream.receiver.iter().count();
+                let stats = stream.join().unwrap();
+                black_box((lines, stats.total_matches))
+            })
+        },
+    );
+    group.finish();
+}
+
 criterion_group!(
     benches,
     buffer_benches,
     index_benches,
     search_benches,
-    anchor_benches
+    anchor_benches,
+    project_search_benches
 );
 criterion_main!(benches);

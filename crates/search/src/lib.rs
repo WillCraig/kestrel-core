@@ -1,5 +1,9 @@
 //! Search: fuzzy matching for the file finder and project-wide text search.
 
+/// Project-wide text search: literal/regex search over a worktree with
+/// streaming results, cancellation, and a replace-preview model.
+pub mod project;
+
 /// Scores "candidate" against "query" as a case-insensitive subsequence.
 /// Returns None when it doesn't match. Higher is better.
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<u32> {
