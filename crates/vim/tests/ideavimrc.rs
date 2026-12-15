@@ -405,6 +405,31 @@ fn surround_ys_cs_ds_visual_and_aliases() {
 }
 
 #[test]
+fn surround_bbra_alias_replay() {
+    // Issue #458: b/B/r/a alias ), }, ], > (documented
+    // vim-surround targets/replacements) through the shipped
+    // config's ys/ds/cs/S gestures.
+    let mut s = shipped("hello world");
+    s.feed("ysiwb");
+    assert_eq!(s.text(), "(hello) world");
+    let mut s = shipped("hello world");
+    s.feed("yssB");
+    assert_eq!(s.text(), "{hello world}");
+    let mut s = shipped("hello world");
+    s.feed("viwSr");
+    assert_eq!(s.text(), "[hello] world");
+    let mut s = shipped("(hi) ok");
+    s.feed("dsb");
+    assert_eq!(s.text(), "hi ok");
+    let mut s = shipped("{hi} ok");
+    s.feed("dsB");
+    assert_eq!(s.text(), "hi ok");
+    let mut s = shipped("\"hi\" ok");
+    s.feed("cs\"a");
+    assert_eq!(s.text(), "<hi> ok");
+}
+
+#[test]
 fn surround_plugin_without_mappings_fallback() {
     // `set surround` alone (no ys/cs/ds mappings): the built-in
     // operator+S handling still provides the gestures.
@@ -779,6 +804,60 @@ fn operator_search_motion() {
     // match, exclusive of it — "one " + the target "two" remains.
     assert_eq!(s.text(), "one two");
     assert_eq!(s.cursor(), 4);
+}
+
+#[test]
+fn uncommented_move_line_action_mappings_move_lines() {
+    // Issue #457: the shipped file's optional <A-j>/<A-k> block,
+    // with the comment markers removed, must move lines (the
+    // engine's built-in move-line), not emit a bare
+    // editor.moveLineDown/Up command the shell cannot fulfil.
+    const CFG: &str = "nmap <A-j> <Action>(MoveLineDown)\n\
+nmap <A-k> <Action>(MoveLineUp)\n\
+xmap <A-j> <Action>(MoveLineDown)\n\
+xmap <A-k> <Action>(MoveLineUp)\n\
+imap <A-j> <Action>(MoveLineDown)\n\
+imap <A-k> <Action>(MoveLineUp)\n";
+    let load = |text: &str| {
+        let mut s = VimState::new(text);
+        assert!(s.load_ideavimrc(CFG).is_empty());
+        s
+    };
+
+    let mut s = load("one\ntwo\nthree");
+    let fx = s.feed("<A-j>");
+    assert_eq!(s.text(), "two\none\nthree");
+    assert!(commands(&fx).is_empty(), "no command effect: {fx:?}");
+    s.feed("<A-k>");
+    assert_eq!(s.text(), "one\ntwo\nthree");
+    // Counts still apply through the mapping.
+    s.feed("2<A-j>");
+    assert_eq!(s.text(), "two\nthree\none");
+    // And the plain-Normal form dot-repeats like the built-in.
+    let mut s = load("one\ntwo\nthree\nfour");
+    s.feed("<A-j>.");
+    assert_eq!(s.text(), "two\nthree\none\nfour");
+
+    // Visual: selected lines move and stay selected.
+    let mut s = load("one\ntwo\nthree");
+    s.feed("Vj");
+    let fx = s.feed("<A-j>");
+    assert_eq!(s.text(), "three\none\ntwo");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert!(commands(&fx).is_empty(), "no command effect: {fx:?}");
+    s.feed("<A-k>");
+    assert_eq!(s.text(), "one\ntwo\nthree");
+
+    // Insert: line moves, Insert mode retained.
+    let mut s = load("one\ntwo");
+    s.feed("i");
+    let fx = s.feed("<A-j>");
+    assert_eq!(s.text(), "two\none");
+    assert_eq!(s.mode(), Mode::Insert);
+    assert!(commands(&fx).is_empty(), "no command effect: {fx:?}");
+    s.feed("<A-k><Esc>");
+    assert_eq!(s.text(), "one\ntwo");
+    assert_eq!(s.mode(), Mode::Normal);
 }
 
 #[test]
