@@ -29,5 +29,51 @@ fn search_benches(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, buffer_benches, search_benches);
+fn commands_benches(c: &mut Criterion) {
+    use kestrel_commands::{Binding, Context, Dispatcher, KeySequence, Keymap, Keystroke};
+    // A realistic keymap: 256 single-stroke bindings plus a chord.
+    let mut keymap = Keymap::new();
+    for i in 0..256 {
+        keymap.bind(Binding::new(
+            KeySequence::parse(&format!("cmd-f{i}")).unwrap(),
+            format!("bench.cmd{i}"),
+        ));
+    }
+    keymap.bind(Binding::new(
+        KeySequence::parse("cmd-k cmd-s").unwrap(),
+        "bench.chord",
+    ));
+    let ctx = Context::with("editor");
+    let bound = Keystroke::parse("cmd-f42").unwrap();
+    let first = Keystroke::parse("cmd-k").unwrap();
+    let second = Keystroke::parse("cmd-s").unwrap();
+
+    let mut dispatcher = Dispatcher::new(&keymap);
+    c.bench_function("commands/dispatch_bound", |b| {
+        b.iter(|| {
+            let out = dispatcher.dispatch(black_box(&bound), black_box(&ctx));
+            black_box(out);
+        })
+    });
+
+    let mut second_turn = false;
+    c.bench_function("commands/dispatch_chord", |b| {
+        b.iter(|| {
+            let stroke = if second_turn {
+                black_box(&second)
+            } else {
+                black_box(&first)
+            };
+            second_turn = !second_turn;
+            let out = dispatcher.dispatch(stroke, black_box(&ctx));
+            black_box(out);
+        })
+    });
+
+    c.bench_function("commands/parse_sequence", |b| {
+        b.iter(|| black_box(KeySequence::parse(black_box("cmd-k cmd-s"))))
+    });
+}
+
+criterion_group!(benches, buffer_benches, search_benches, commands_benches);
 criterion_main!(benches);

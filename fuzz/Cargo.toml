@@ -1,0 +1,15 @@
+[package]
+name = "kestrel-commands-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kestrel-commands = { path = "../crates/commands" }
+
+[workspace]
+
+[[bin]]
+name = "keymap_json"
+path = "targets/keymap_json.rs"

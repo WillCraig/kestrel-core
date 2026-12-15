@@ -1,0 +1,20 @@
+# Benchmark budgets for GitHub-hosted runners (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). The gate is tracked separately; until it lands
+# this file records the intended absolute budgets per criterion bench.
+#
+# Format: [[entries]] with `name` = criterion bench id, `max_ns` = maximum
+# acceptable mean time in nanoseconds on a GitHub-hosted runner. Values are
+# deliberately generous (orders of magnitude above typical local times) so the gate catches
+# real regressions, not runner noise.
+
+[[entries]]
+name = "commands/dispatch_bound"
+max_ns = 20_000
+
+[[entries]]
+name = "commands/dispatch_chord"
+max_ns = 20_000
+
+[[entries]]
+name = "commands/parse_sequence"
+max_ns = 20_000
