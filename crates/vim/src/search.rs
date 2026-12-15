@@ -798,6 +798,23 @@ impl SearchState {
         let Ok(re) = self.compiled(&self.pattern) else {
             return Vec::new();
         };
+        if text.contains("\r\n") && !pattern_mentions_cr(&re) {
+            // #744: match on the CRLF-collapsed haystack (so `$`
+            // anchors before CRLF pairs, as in `find_once`) and map
+            // ranges back with the monotonic walker — O(text) total,
+            // no offset index (the non-CRLF path below keeps its
+            // running-count conversion, issue #408).
+            let collapsed = text.replace("\r\n", "\n");
+            let mut map = CrlfCharMap::new(text);
+            let mut out = Vec::new();
+            for caps in re.captures_iter(&collapsed) {
+                let (gs, ge) = reported_range(&caps);
+                let cs = map.char_of_collapsed(gs);
+                let ce = map.char_of_collapsed(ge);
+                out.push((cs, ce));
+            }
+            return out;
+        }
         // Convert match byte ranges to char ranges with a running
         // count between successive matches: O(text) total, no
         // whole-document index (issue #408).
@@ -901,6 +918,77 @@ fn to_char_range(text: &str, byte_range: (usize, usize)) -> (usize, usize) {
     (start, end)
 }
 
+/// Whether the compiled pattern itself can match a `'\r'`, making
+/// the CRLF-collapsed haystack unusable for it (#744).
+fn pattern_mentions_cr(re: &Regex) -> bool {
+    re.as_str().contains("\\r") || re.as_str().contains('\r')
+}
+
+/// Byte offset in the CRLF-collapsed form of `text` corresponding
+/// to original byte offset `orig` (#744): each `"\r\n"` pair loses
+/// its `'\r'`. An `orig` between the pair counts the `'\r'` as
+/// already gone, landing on the `'\n'`.
+fn collapsed_byte_of(text: &str, orig: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut b = 0;
+    let mut i = 0;
+    let end = orig.min(bytes.len());
+    while i < end {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        b += 1;
+    }
+    b
+}
+
+/// Monotonic walker mapping collapsed-haystack byte offsets back
+/// to char offsets in the original CRLF text (#744). Each query
+/// advances from the previous position, so converting every match
+/// boundary stays O(text) overall — no offset index is built.
+struct CrlfCharMap<'a> {
+    text: &'a str,
+    orig_byte: usize,
+    collapsed_byte: usize,
+    char_idx: usize,
+}
+
+impl<'a> CrlfCharMap<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            orig_byte: 0,
+            collapsed_byte: 0,
+            char_idx: 0,
+        }
+    }
+
+    /// Char offset in the original text of collapsed byte `b`
+    /// (queries must be non-decreasing). A `b` landing on a
+    /// collapsed `'\n'` that came from CRLF maps to the `'\r'`
+    /// char index — the exclusive end of the line's content.
+    fn char_of_collapsed(&mut self, b: usize) -> usize {
+        while self.collapsed_byte < b {
+            let Some(ch) = self.text[self.orig_byte..].chars().next() else {
+                break;
+            };
+            if ch == '\r' && self.text.as_bytes().get(self.orig_byte + 1) == Some(&b'\n') {
+                // Deleted by the collapse: orig/char advance, the
+                // collapsed cursor does not.
+                self.orig_byte += 1;
+                self.char_idx += 1;
+                continue;
+            }
+            self.orig_byte += ch.len_utf8();
+            self.collapsed_byte += ch.len_utf8();
+            self.char_idx += 1;
+        }
+        self.char_idx
+    }
+}
+
 fn find_once(
     text: &str,
     re: &Regex,
@@ -912,6 +1000,38 @@ fn find_once(
     // `from` past the end clamps to the end (byte_of_char), as the
     // previous index-based version clamped to len_chars.
     let from_byte = byte_of_char(text, from);
+    if text.contains("\r\n") && !pattern_mentions_cr(re) {
+        // #744: search the CRLF-collapsed haystack so `$` anchors
+        // before a CRLF pair (the ex-address path already does this
+        // via `pattern_haystack`), then map the hit's byte range
+        // back to char offsets in the original text. Patterns that
+        // match `'\r'` explicitly keep the raw search below — their
+        // matches cannot exist in the collapsed form.
+        let collapsed = text.replace("\r\n", "\n");
+        let from_cb = collapsed_byte_of(text, from_byte);
+        if let Some((s, e)) = find_once_bytes(&collapsed, re, from_cb, dir, wrapscan, inclusive) {
+            let mut map = CrlfCharMap::new(text);
+            let cs = map.char_of_collapsed(s);
+            let ce = map.char_of_collapsed(e);
+            return Some((cs, ce));
+        }
+        return None;
+    }
+    find_once_bytes(text, re, from_byte, dir, wrapscan, inclusive)
+        .map(|bytes| to_char_range(text, bytes))
+}
+
+/// Byte-range core of [`find_once`] over an arbitrary haystack:
+/// `from_byte` is a byte offset into `text`; the result is a byte
+/// range in `text`.
+fn find_once_bytes(
+    text: &str,
+    re: &Regex,
+    from_byte: usize,
+    dir: SearchDirection,
+    wrapscan: bool,
+    inclusive: bool,
+) -> Option<(usize, usize)> {
     match dir {
         SearchDirection::Forward => {
             // First match whose (trimmed) start is > from (or >= when
@@ -930,7 +1050,7 @@ fn find_once(
                     let whole = caps.get(0).expect("group 0 always exists");
                     let (ws, we) = (whole.start(), whole.end());
                     if ws > from_byte || (inclusive && ws == from_byte) {
-                        return Some(to_char_range(text, (ws, we)));
+                        return Some((ws, we));
                     }
                     // Reported exactly at `from` (exclusive search):
                     // skip past this match and keep looking.
@@ -947,13 +1067,13 @@ fn find_once(
                 for caps in re.captures_iter(text) {
                     let (gs, ge) = reported_range(&caps);
                     if gs > from_byte || (inclusive && gs == from_byte) {
-                        return Some(to_char_range(text, (gs, ge)));
+                        return Some((gs, ge));
                     }
                 }
             }
             if wrapscan {
                 if let Some(caps) = re.captures(text) {
-                    return Some(to_char_range(text, reported_range(&caps)));
+                    return Some(reported_range(&caps));
                 }
             }
             None
@@ -976,14 +1096,14 @@ fn find_once(
                 }
             }
             if let Some(bytes) = best {
-                return Some(to_char_range(text, bytes));
+                return Some(bytes);
             }
             if wrapscan {
                 let mut last = None;
                 for caps in re.captures_iter(text) {
                     last = Some(reported_range(&caps));
                 }
-                return last.map(|bytes| to_char_range(text, bytes));
+                return last;
             }
             None
         }
@@ -1022,6 +1142,50 @@ mod tests {
         // Count.
         s.set_pattern("one", SearchDirection::Forward).unwrap();
         assert_eq!(s.next("one two one two one", 0, 2), Some((16, 19)));
+    }
+
+    #[test]
+    fn dollar_anchor_matches_before_crlf() {
+        // #744: `$` anchors before a CRLF pair, not only before LF,
+        // so `/foo$` finds `foo` in a dos file. Search runs over a
+        // CRLF-collapsed haystack; ranges map back to char offsets
+        // in the original text.
+        let mut s = SearchState::new(opts());
+        let text = "x\nfoo\r\nbar\r\n";
+        s.set_pattern("foo$", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next(text, 0, 1), Some((2, 5)));
+        // Backward (?foo$) finds the same match.
+        s.set_pattern("foo$", SearchDirection::Backward).unwrap();
+        assert_eq!(s.next(text, 12, 1), Some((2, 5)));
+        // Inclusive incsearch preview at the match start.
+        assert_eq!(
+            s.incsearch_match(text, 2, "foo$", SearchDirection::Forward),
+            Some((2, 5))
+        );
+        // A match ending exactly at a CRLF keeps exclusive-end
+        // semantics on the CR's char index.
+        s.set_pattern("o$", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next(text, 0, 1), Some((4, 5)));
+    }
+
+    #[test]
+    fn dollar_anchor_crlf_all_matches_highlight() {
+        // hlsearch ranges on CRLF text (#744): same haystack mapping
+        // as find_once, or highlights silently vanish under `$`.
+        let mut s = SearchState::new(opts());
+        s.set_pattern("o$", SearchDirection::Forward).unwrap();
+        assert_eq!(s.all_matches("foo\r\nboo\r\n"), vec![(2, 3), (7, 8)]);
+    }
+
+    #[test]
+    fn literal_cr_pattern_still_matches_crlf_text() {
+        // Patterns that explicitly match CR cannot match the
+        // collapsed haystack; they fall back to the raw text (#744)
+        // instead of regressing to never-match.
+        let mut s = SearchState::new(opts());
+        s.set_pattern("\\r", SearchDirection::Forward).unwrap();
+        assert_eq!(s.next("a\r\nb", 0, 1), Some((1, 2)));
+        assert_eq!(s.all_matches("a\r\nb\r\n"), vec![(1, 2), (4, 5)]);
     }
 
     #[test]

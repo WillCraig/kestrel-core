@@ -2587,9 +2587,20 @@ fn execute_substitute(
     let mut counted = 0usize;
     for (off, &(ls, le)) in ranges[first..=last].iter().enumerate() {
         let li = first + off;
-        let line_text: String = chars[ls..le].iter().collect();
+        let full_line: String = chars[ls..le].iter().collect();
+        // #744: a CRLF line's trailing `'\r'` is ending, not
+        // content — match against the content (Vim dos
+        // `:s/foo$/…/` works; `:s/\r//` is E486 there). The apply
+        // pass below strips the same CR, so planned byte offsets
+        // stay valid in both passes, and restores it on rebuild.
+        let had_cr = le > ls && chars[le - 1] == '\r' && le < chars.len() && chars[le] == '\n';
+        let line_text: &str = if had_cr {
+            &full_line[..full_line.len() - 1]
+        } else {
+            &full_line
+        };
         let mut planned: Vec<PlannedMatch> = Vec::new();
-        for (idx, caps) in re.captures_iter(&line_text).enumerate() {
+        for (idx, caps) in re.captures_iter(line_text).enumerate() {
             if !flags.global && idx > 0 {
                 break;
             }
@@ -2626,7 +2637,16 @@ fn execute_substitute(
         // from the regex matches, never char counts (#412).
         for (li, planned) in plans.iter().rev() {
             let (ls, le) = ranges[*li];
-            let line_text: String = chars[ls..le].iter().collect();
+            let full_line: String = chars[ls..le].iter().collect();
+            // Strip the CRLF CR exactly as the planning pass did
+            // (#744), so planned byte offsets index this text;
+            // the CR is restored below before the splice.
+            let had_cr = le > ls && chars[le - 1] == '\r' && le < chars.len() && chars[le] == '\n';
+            let line_text: &str = if had_cr {
+                &full_line[..full_line.len() - 1]
+            } else {
+                &full_line
+            };
             let mut rebuilt = String::new();
             let mut last_byte = 0usize;
             let mut line_count = 0usize;
@@ -2643,7 +2663,12 @@ fn execute_substitute(
                 rebuilt.push_str(&line_text[last_byte..]);
                 substituted += line_count;
                 if flags.print_lines {
+                    // Printed lines show content only (no CR), as
+                    // in Vim dos (#744).
                     printed_lines.push(rebuilt.clone());
+                }
+                if had_cr {
+                    rebuilt.push('\r');
                 }
                 let new_line: Vec<char> = rebuilt.chars().collect();
                 splice(&mut chars, ls..le, &new_line);
@@ -2980,6 +3005,23 @@ mod tests {
         assert_eq!(out.message.as_deref(), Some("E486: Pattern not found: zzz"));
         let out = run("foo foo", ":s/zzz/bar/e");
         assert_eq!(out.message, None);
+    }
+
+    #[test]
+    fn substitute_dollar_matches_before_crlf() {
+        // #744 sibling: :s matches per line, and a CRLF line's
+        // trailing CR is line ending, not content — `foo$` matches
+        // (Vim 9.1 dos), while an explicit `\r` never matches the
+        // ending (E486 there too).
+        let out = run("foo\r\nbar\r\n", ":%s/foo$/BAZ/");
+        assert_eq!(out.text, "BAZ\r\nbar\r\n");
+        assert_eq!(out.substituted, 1);
+        let out = run("foo\r\nfoo\r\n", ":%s/^foo$/x/g");
+        assert_eq!(out.text, "x\r\nx\r\n");
+        assert_eq!(out.substituted, 2);
+        let out = run("foo\r\n", ":%s/\\r//g");
+        assert_eq!(out.text, "foo\r\n");
+        assert_eq!(out.message.as_deref(), Some("E486: Pattern not found: \\r"));
     }
 
     #[test]
