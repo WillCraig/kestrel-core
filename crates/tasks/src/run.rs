@@ -58,7 +58,7 @@
 
 use std::collections::BTreeMap;
 
-use kestrel_remote_proto::{EnvEntry, ErrorCode, Request, Response};
+use kestrel_remote_proto::{EnvEntry, ErrorCode, Request, Response, Stream};
 
 use crate::problems::{Problem, ProblemParser};
 use crate::run_config::{RunConfig, RunPlan};
@@ -273,12 +273,54 @@ enum LastRun {
     Plan(RunPlan, Option<String>),
 }
 
-/// How a step starts: a fresh parser, or the compile step's parser
+/// Per-stream problem parsers with problems merged in completion
+/// order (issue #465). Diagnostics never span streams, and the
+/// daemon forwards stdout/stderr independently, so feeding both
+/// into one parser in frame-arrival order let one stream's lines
+/// land mid-diagnostic on the other stream and mangle the match
+/// (frame interleave is scheduler-dependent, so the mangling was
+/// nondeterministic).
+struct ParserSet {
+    stdout: ProblemParser,
+    stderr: ProblemParser,
+    problems: Vec<Problem>,
+}
+
+impl ParserSet {
+    fn new(program: &str) -> Self {
+        Self {
+            stdout: ProblemParser::for_program(program),
+            stderr: ProblemParser::for_program(program),
+            problems: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, stream: Stream, data: &str) {
+        let done = match stream {
+            Stream::Stdout => self.stdout.feed(data),
+            Stream::Stderr => self.stderr.feed(data),
+        };
+        self.problems.extend(done);
+    }
+
+    fn finish(&mut self) {
+        let mut out_done = self.stdout.finish();
+        let mut err_done = self.stderr.finish();
+        self.problems.append(&mut out_done);
+        self.problems.append(&mut err_done);
+    }
+
+    fn problems(&self) -> &[Problem] {
+        &self.problems
+    }
+}
+
+/// How a step starts: fresh parsers, or the compile step's parsers
 /// carried into the run step of a plan (problems accumulate across
 /// steps), plus the totals of already-finished steps.
 #[derive(Default)]
 struct StepStart {
-    existing_parser: Option<ProblemParser>,
+    existing_parsers: Option<ParserSet>,
     plan_run: Option<RunConfig>,
     prior_elapsed_ms: u64,
     prior_lines: usize,
@@ -290,7 +332,7 @@ struct Active {
     /// Overall label for the final summary.
     label: String,
     capture: RunCapture,
-    parser: ProblemParser,
+    parsers: ParserSet,
     /// Run step to start when a compile step succeeds.
     plan_run: Option<RunConfig>,
     /// Elapsed/line totals from finished earlier steps of the plan.
@@ -360,7 +402,7 @@ impl TaskRunner {
     pub fn problems(&self) -> &[Problem] {
         static EMPTY: &[Problem] = &[];
         match (&self.active, &self.last_summary) {
-            (Some(active), _) => active.parser.problems(),
+            (Some(active), _) => active.parsers.problems(),
             (None, Some(summary)) => &summary.problems,
             (None, None) => EMPTY,
         }
@@ -376,9 +418,9 @@ impl TaskRunner {
             id,
             label,
             capture: RunCapture::new(id, now_ms, 0),
-            parser: step
-                .existing_parser
-                .unwrap_or_else(|| ProblemParser::for_program(program)),
+            parsers: step
+                .existing_parsers
+                .unwrap_or_else(|| ParserSet::new(program)),
             plan_run: step.plan_run,
             prior_elapsed_ms: step.prior_elapsed_ms,
             prior_lines: step.prior_lines,
@@ -521,7 +563,7 @@ impl TaskRunner {
         } else {
             message
         };
-        active.parser.finish();
+        active.parsers.finish();
         active.capture.on_error(ErrorCode::Io, message, now_ms);
         let outcome = match active.capture.outcome().cloned() {
             Some(outcome) => outcome,
@@ -566,14 +608,14 @@ impl TaskRunner {
             return ApplyOutcome::Ignored;
         }
         match resp {
-            Response::Output { data, .. } => {
-                active.parser.feed(data);
+            Response::Output { stream, data, .. } => {
+                active.parsers.feed(*stream, data);
                 active.capture.apply(resp, now_ms);
                 ApplyOutcome::Consumed
             }
             Response::Exit { .. } | Response::Error { .. } => {
                 let mut active = self.active.take().unwrap();
-                active.parser.finish();
+                active.parsers.finish();
                 active.capture.apply(resp, now_ms);
                 let outcome = match active.capture.outcome().cloned() {
                     Some(o) => o,
@@ -607,7 +649,7 @@ impl TaskRunner {
                                 &run_cfg.program,
                                 now_ms,
                                 StepStart {
-                                    existing_parser: Some(active.parser),
+                                    existing_parsers: Some(active.parsers),
                                     prior_elapsed_ms: elapsed,
                                     prior_lines: lines,
                                     ..StepStart::default()
@@ -637,7 +679,7 @@ impl TaskRunner {
         let summary = RunSummary {
             label: active.label.clone(),
             outcome,
-            problems: active.parser.problems().to_vec(),
+            problems: active.parsers.problems().to_vec(),
             elapsed_ms: active.capture.elapsed_ms(now_ms) + active.prior_elapsed_ms,
             line_count: active.capture.line_count() + active.prior_lines,
         };
@@ -755,6 +797,62 @@ mod tests {
         );
         assert_eq!(runner.problems().len(), 1);
         assert_eq!(runner.last_summary().unwrap().exit_code(), Some(101));
+    }
+
+    /// Issue #465: the daemon forwards stdout/stderr independently,
+    /// so frames interleave in arrival order. Diagnostics never span
+    /// streams — chrome lines from the other stream landing between
+    /// a javac error line and its snippet must not mangle the match
+    /// (the pre-fix single parser produced one location-less problem
+    /// swallowing the whole output).
+    #[test]
+    fn interleaved_streams_do_not_mangle_diagnostics() {
+        let expanded = TaskSpec::new("Java: Run", "./gradlew").expand(&TaskContext::new("/aoc"));
+        let mut runner = TaskRunner::new();
+        let req = runner.start_task(&expanded, "/aoc", 1_000).unwrap();
+        let id = req.id();
+
+        let frames = [
+            (Stream::Stdout, "> Task :compileJava FAILED\n"),
+            // Gradle chrome on stdout first (its own reader thread
+            // wins the race): the single-parser pending-block state
+            // then swallows the stderr diagnostic that follows.
+            (
+                Stream::Stdout,
+                "* What went wrong:\nExecution failed for task ':compileJava'.\n> Compilation failed; see the compiler error output for details.\n",
+            ),
+            (
+                Stream::Stderr,
+                "/aoc/src/main/java/Day15.java:21: error: ';' expected\n        return totl\n                   ^\n1 error\n",
+            ),
+            (Stream::Stdout, "BUILD FAILED in 1s\n"),
+        ];
+        let mut now = 1_000;
+        for (stream, chunk) in frames {
+            now += 50;
+            assert_eq!(
+                runner.apply(&out(id, stream, chunk), now),
+                ApplyOutcome::Consumed
+            );
+        }
+        match runner.apply(&Response::Exit { id, code: 1 }, now + 50) {
+            ApplyOutcome::Finished(summary) => {
+                let located: Vec<&Problem> = summary
+                    .problems
+                    .iter()
+                    .filter(|p| p.file.is_some())
+                    .collect();
+                assert_eq!(located.len(), 1, "problems: {:?}", summary.problems);
+                assert!(located[0]
+                    .file
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("src/main/java/Day15.java"));
+                assert_eq!(located[0].line, Some(21));
+                assert!(located[0].message.contains("';' expected"));
+            }
+            other => panic!("expected Finished, got {other:?}"),
+        }
     }
 
     #[test]
