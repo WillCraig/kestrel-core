@@ -54,7 +54,7 @@ fn load_chunked(data: &[u8], chunk: usize) -> Buffer {
 /// save would bake in different bytes than the file held.
 #[test]
 fn chunk_split_equivalence_random_bytes() {
-    let mut rng = Lcg(0x1234_5678_9abc_def);
+    let mut rng = Lcg(0x0123_4567_89ab_cdef);
     for case in 0..300 {
         let len = (rng.next() % 600) as usize;
         let mut data = Vec::with_capacity(len);
