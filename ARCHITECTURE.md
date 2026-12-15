@@ -481,6 +481,11 @@ advertised.
   when supplied), maps Error/Warning/Note → 1/2/3, and queues location-less
   problems at line/col 0; `push_response`/`push_run_summary` stream daemon
   `Output` chunks and the exit notification as `TaskOutput` events.
+  File bytes cross length-prefixed (issue #342): `kestrel_editor_open_bytes` loads through
+  `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
+  returns `Buffer::to_bytes` in the original encoding for save/save-as, and
+  `kestrel_editor_replace_bytes` reseeds an open editor after an external edit (selections
+  clamped, undo reset, `BufferChanged` iff the text changed).
   Syntax highlighting crosses the same boundary (issue #329):
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
   display name for any builtin-registry grammar (Java first; JSON/Markdown/

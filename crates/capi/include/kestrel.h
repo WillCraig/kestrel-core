@@ -784,6 +784,68 @@ enum KestrelStatus kestrel_editor_selection_utf16(const struct KestrelEditor *ed
 enum KestrelStatus kestrel_editor_text(const struct KestrelEditor *ed, struct KestrelString *out);
 
 /**
+ * Opens an editor over raw file `bytes` (issue #342), decoding
+ * through `Buffer::load`: a BOM is stripped from the text and
+ * remembered, UTF-16 LE/BE (BOM or heuristic) is detected, line
+ * endings are preserved verbatim and classified, and invalid bytes
+ * become U+FFFD — content is never an error. `len == 0` (including
+ * a null `data`) opens an empty document. Returns null for a null
+ * `data` with non-zero `len`, or on panic. Free with
+ * [`kestrel_editor_close`].
+ *
+ * Prefer this over [`kestrel_editor_open`] for file contents: the
+ * C-string open truncates at the first interior NUL and folds a BOM
+ * into the editable text.
+ *
+ * # Safety
+ * `data` must point at `len` readable bytes, or be null with
+ * `len == 0`.
+ */
+struct KestrelEditor *kestrel_editor_open_bytes(const uint8_t *data, size_t len);
+
+/**
+ * Writes the editor's contents as encoded file bytes to `out`
+ * (issue #342, the save/save-as path): the encoding and BOM the
+ * buffer was loaded (or last reseeded) with, and line endings
+ * verbatim. Same ownership and error rules as
+ * [`kestrel_editor_text`]: on entry `*out` is zeroed; on success the
+ * caller owns the bytes and frees them once with
+ * [`kestrel_string_free`]. The bytes are binary (UTF-16 included),
+ * not valid UTF-8 in general.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_save_bytes(const struct KestrelEditor *ed,
+                                             struct KestrelString *out);
+
+/**
+ * Reseeds the editor from raw file `bytes` after the file changed
+ * on disk while open (issue #342; external edit, formatter,
+ * `git checkout`). Decoding matches [`kestrel_editor_open_bytes`].
+ * Selections carry over clamped into the new text, any IME
+ * composition ends, undo history resets, and a
+ * [`KestrelEventKind::BufferChanged`] event is queued iff the text
+ * changed (an encoding-only change with identical text still swaps
+ * the load metadata, so a later save uses the new encoding, but
+ * queues nothing). The indent language and Vim enablement survive;
+ * an enabled Vim bridge reseeds its snapshot on its next feed.
+ *
+ * Reports [`KestrelStatus::InvalidArgument`] for a null `data` with
+ * non-zero `len` (editor unchanged), [`KestrelStatus::NullHandle`]
+ * for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`, which
+ * reseeds to an empty document).
+ */
+enum KestrelStatus kestrel_editor_replace_bytes(struct KestrelEditor *ed,
+                                                const uint8_t *data,
+                                                size_t len);
+
+/**
  * Total UTF-16 code units in the document (`UITextInput` document
  * length), or 0 for a null handle / on panic.
  *
