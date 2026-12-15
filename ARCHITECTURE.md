@@ -174,7 +174,7 @@ whose target is unreadable there report `differs_from_target: true`, and
 against bytes it read itself). Corrupt or truncated entry files are skipped
 by `list()` and surface as a typed `RecoveryError::Corrupt` from `restore()`
 — never a panic — and caps (entry count and total payload bytes, oldest
-first) are enforced on every save without ever pruning the entry just saved.
+first by per-store save sequence, not wall-clock, issue #649) are enforced on every save without ever pruning the entry just saved.
 The shell owns the autosave trigger (debounced after buffer-changed events
 while dirty) and the restore prompt; the C API surface is
 `kestrel_recovery_save/list/restore/discard` in `kestrel-capi`.
