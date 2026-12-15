@@ -530,6 +530,34 @@ fn discard_hunk_in_symlink_is_refused() {
 }
 
 #[test]
+fn sequential_operations_on_one_handle_see_each_others_writes() {
+    // Regression: loading the index through gix's shared snapshot
+    // could resurrect the pre-write index for the next operation on
+    // the same handle when the atomic rewrite landed within the
+    // same mtime tick at the same file size. Every operation must
+    // observe the previous operation's write.
+    let repo = seeded_eight_line_repo();
+    repo.write("tracked.txt", EIGHT_LINES_EDITED);
+    let hunks = diff_texts(EIGHT_LINES, EIGHT_LINES_EDITED);
+    assert_eq!(hunks.len(), 2);
+
+    let handle = repo.open();
+    handle.stage_hunk("tracked.txt", &hunks[0]).unwrap();
+    handle.stage_hunk("tracked.txt", &hunks[1]).unwrap();
+    assert_eq!(
+        repo.index_content("tracked.txt"),
+        EIGHT_LINES_EDITED.trim_end_matches('\n'),
+        "second hunk staging must build on the first, not replace it"
+    );
+
+    handle.unstage_hunk("tracked.txt", &hunks[0]).unwrap();
+    assert_eq!(
+        repo.index_content("tracked.txt"),
+        ONLY_SECOND_EDIT.trim_end_matches('\n')
+    );
+}
+
+#[test]
 fn empty_hunk_selection_is_a_noop() {
     let repo = seeded_repo();
     repo.write("tracked.txt", "changed\n");
