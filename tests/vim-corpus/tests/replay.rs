@@ -479,18 +479,12 @@ fn replay_engine_motions(case: &Case) -> usize {
 fn vim_engine_motions_replay() {
     let corpus = load_corpus();
     let mut checked = 0_usize;
-    let mut deferred = 0_usize;
     let mut failures: Vec<String> = Vec::new();
     for case in &corpus.cases {
         if case.needs_issue() != Some(22) {
             continue;
         }
-        // `{n}|` (column motion) is outside `kestrel-vim::motion`'s scope
-        // for now; those cases stay in the ignored #22 group below.
-        if case.id.starts_with("motion-column-") {
-            deferred += 1;
-            continue;
-        }
+        // `{n}|` column cases replay live since the motion landed (#622).
         checked += 1;
         let pos = replay_engine_motions(case);
         if pos != case.expect_cursor
@@ -506,10 +500,6 @@ fn vim_engine_motions_replay() {
     assert!(
         checked > 50,
         "expected the #22 motion families to replay live"
-    );
-    assert!(
-        deferred > 0,
-        "column-motion cases should remain deferred to #22"
     );
     assert!(
         failures.is_empty(),
