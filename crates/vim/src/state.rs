@@ -2681,6 +2681,9 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::Sentence => 's',
         crate::operator::TextObjectKind::Quote(q) => q,
         crate::operator::TextObjectKind::Bracket(o) => o,
+        crate::operator::TextObjectKind::AnyQuote => 'q',
+        crate::operator::TextObjectKind::AnyBracket => 'b',
+        crate::operator::TextObjectKind::Argument => 'a',
     };
     format!("{inner}{c}")
 }
@@ -2929,6 +2932,73 @@ mod tests {
         let mut s = st("f(a, b) g");
         s.feed("f(da(");
         assert_eq!(s.text(), "f g");
+    }
+
+    #[test]
+    fn replay_mini_ai_text_objects() {
+        // `iq` picks the quote pair of any quote character (#98).
+        let mut s = st("x = \"hello\" + 'world' end");
+        s.set_cursor(6);
+        s.feed("diq");
+        assert_eq!(s.text(), "x = \"\" + 'world' end");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "hello"
+        );
+        // Between pairs, `iq` takes the nearest forward pair.
+        let mut s = st("x = \"hello\" + 'world' end");
+        s.set_cursor(12);
+        s.feed("diq");
+        assert_eq!(s.text(), "x = \"hello\" + '' end");
+        // `ib` picks the innermost bracket pair of any type.
+        let mut s = st("cfg = {key: [1, 2], other: 3}");
+        s.set_cursor(16);
+        s.feed("dib");
+        assert_eq!(s.text(), "cfg = {key: [], other: 3}");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "1, 2"
+        );
+        // Visual `iq` selects without an operator.
+        let mut s = st("run `make build` now");
+        s.set_cursor(6);
+        s.feed("viq");
+        assert_eq!(s.mode(), crate::Mode::Visual);
+        assert_eq!(s.visual_selections(), vec![5..15]);
+        s.feed("d");
+        assert_eq!(s.text(), "run `` now");
+    }
+
+    #[test]
+    fn replay_argtextobj() {
+        // `ia` deletes the trimmed current argument only.
+        let mut s = st("result = compute(alpha, beta, gamma)");
+        s.set_cursor(25);
+        s.feed("dia");
+        assert_eq!(s.text(), "result = compute(alpha, , gamma)");
+        assert_eq!(s.cursor(), 24);
+        // `aa` on the last argument leaves the preceding comma behind.
+        let mut s = st("result = compute(alpha, beta, gamma)");
+        s.set_cursor(31);
+        s.feed("daa");
+        assert_eq!(s.text(), "result = compute(alpha, beta,)");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            " gamma"
+        );
+        // Quote-aware splitting: the quoted comma does not split.
+        let mut s = st("log(\"value, with comma\", other)");
+        s.set_cursor(26);
+        s.feed("dia");
+        assert_eq!(s.text(), "log(\"value, with comma\", )");
+        // Visual `ia` selects the argument.
+        let mut s = st("vals = [one, two, three]");
+        s.set_cursor(14);
+        s.feed("via");
+        assert_eq!(s.visual_selections(), vec![13..16]);
+        s.feed("c");
+        assert_eq!(s.text(), "vals = [one, , three]");
+        assert_eq!(s.mode(), crate::Mode::Insert);
     }
 
     #[test]

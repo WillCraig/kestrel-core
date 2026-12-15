@@ -14584,7 +14584,7 @@
   {
    "id": "miniai-diq-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "x = \"hello\" + 'world' end",
    "cursor": 6,
@@ -14612,7 +14612,7 @@
   {
    "id": "miniai-ciq-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "x = \"hello\" + 'world' end",
    "cursor": 6,
@@ -14640,7 +14640,7 @@
   {
    "id": "miniai-yaq-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "x = \"hello\" + 'world' end",
    "cursor": 6,
@@ -14655,21 +14655,22 @@
     "q"
    ],
    "expect_buffer": "x = \"hello\" + 'world' end",
-   "expect_cursor": 6,
+   "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
-    6
+    4
    ],
    "expect_mode": "normal",
    "registers": {
     "\"": "\"hello\"",
     "0": "\"hello\""
-   }
+   },
+   "notes": "yank leaves the cursor at the start of the yanked region (Vim change.txt; probed yiw/yi\" on Vim 9.1)"
   },
   {
    "id": "miniai-daq-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "x = \"hello\" + 'world' end",
    "cursor": 16,
@@ -14698,7 +14699,7 @@
   {
    "id": "miniai-between-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "x = \"hello\" + 'world' end",
    "cursor": 12,
@@ -14724,7 +14725,7 @@
   {
    "id": "miniai-backtick-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "run `make build` now",
    "cursor": 6,
@@ -14753,7 +14754,7 @@
   {
    "id": "miniai-dib-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "f(a, (b, c), d)",
    "cursor": 6,
@@ -14782,7 +14783,7 @@
   {
    "id": "miniai-dab-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "f(a, (b, c), d)",
    "cursor": 6,
@@ -14810,7 +14811,7 @@
   {
    "id": "miniai-dib-outer-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "f(a, (b, c), d)",
    "cursor": 2,
@@ -14839,7 +14840,7 @@
   {
    "id": "miniai-dib-dict-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "cfg = {key: [1, 2], other: 3}",
    "cursor": 16,
@@ -14868,7 +14869,7 @@
   {
    "id": "miniai-yab-001",
    "category": "mini-ai",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "cfg = {key: [1, 2], other: 3}",
    "cursor": 8,
@@ -14883,21 +14884,79 @@
     "b"
    ],
    "expect_buffer": "cfg = {key: [1, 2], other: 3}",
-   "expect_cursor": 8,
+   "expect_cursor": 6,
    "expect_cursor_lc": [
     0,
-    8
+    6
    ],
    "expect_mode": "normal",
    "registers": {
     "\"": "{key: [1, 2], other: 3}",
     "0": "{key: [1, 2], other: 3}"
-   }
+   },
+   "notes": "yank leaves the cursor at the start of the yanked region (see miniai-yaq)"
+  },
+  {
+   "id": "miniai-yiq-001",
+   "category": "mini-ai",
+   "needs": null,
+   "live_mode": false,
+   "buffer": "x = \"hello\" + 'world' end",
+   "cursor": 6,
+   "cursor_lc": [
+    0,
+    6
+   ],
+   "mode": "normal",
+   "keys": [
+    "y",
+    "i",
+    "q"
+   ],
+   "expect_buffer": "x = \"hello\" + 'world' end",
+   "expect_cursor": 5,
+   "expect_cursor_lc": [
+    0,
+    5
+   ],
+   "expect_mode": "normal",
+   "registers": {
+    "\"": "hello",
+    "0": "hello"
+   },
+   "notes": "yank leaves the cursor at the start of the yanked region (see miniai-yaq)"
+  },
+  {
+   "id": "miniai-viq-001",
+   "category": "mini-ai",
+   "needs": null,
+   "live_mode": true,
+   "buffer": "x = \"hello\" + 'world' end",
+   "cursor": 6,
+   "cursor_lc": [
+    0,
+    6
+   ],
+   "mode": "normal",
+   "keys": [
+    "v",
+    "i",
+    "q"
+   ],
+   "expect_buffer": "x = \"hello\" + 'world' end",
+   "expect_cursor": 9,
+   "expect_cursor_lc": [
+    0,
+    9
+   ],
+   "expect_mode": "visual",
+   "expect_sel_anchor": 5,
+   "notes": "visual iq selects the inner quote text without an operator"
   },
   {
    "id": "arg-cia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -14925,7 +14984,7 @@
   {
    "id": "arg-dia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -14953,7 +15012,7 @@
   {
    "id": "arg-daa-mid-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -14982,7 +15041,7 @@
   {
    "id": "arg-daa-first-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 18,
@@ -15010,7 +15069,7 @@
   {
    "id": "arg-daa-last-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 31,
@@ -15039,7 +15098,7 @@
   {
    "id": "arg-yia-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "result = compute(alpha, beta, gamma)",
    "cursor": 25,
@@ -15054,21 +15113,22 @@
     "a"
    ],
    "expect_buffer": "result = compute(alpha, beta, gamma)",
-   "expect_cursor": 25,
+   "expect_cursor": 24,
    "expect_cursor_lc": [
     0,
-    25
+    24
    ],
    "expect_mode": "normal",
    "registers": {
     "\"": "beta",
     "0": "beta"
-   }
+   },
+   "notes": "yank leaves the cursor at the start of the yanked region (Vim change.txt; probed yiw/yi\" on Vim 9.1)"
   },
   {
    "id": "arg-dia-nested-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "outer(inner(x, y), z)",
    "cursor": 15,
@@ -15097,7 +15157,7 @@
   {
    "id": "arg-cia-list-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": true,
    "buffer": "vals = [one, two, three]",
    "cursor": 14,
@@ -15125,7 +15185,7 @@
   {
    "id": "arg-dia-brace-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "point = {x: 10, y: 20}",
    "cursor": 11,
@@ -15154,7 +15214,7 @@
   {
    "id": "arg-dia-quote-001",
    "category": "argtextobj",
-   "needs": "98",
+   "needs": null,
    "live_mode": false,
    "buffer": "log(\"value, with comma\", other)",
    "cursor": 26,
@@ -15179,6 +15239,62 @@
     "\"": "other"
    },
    "notes": "verify: commas inside quotes must not split arguments (implementation must be quote-aware)"
+  },
+  {
+   "id": "arg-daa-single-001",
+   "category": "argtextobj",
+   "needs": null,
+   "live_mode": false,
+   "buffer": "f(alpha)",
+   "cursor": 3,
+   "cursor_lc": [
+    0,
+    3
+   ],
+   "mode": "normal",
+   "keys": [
+    "d",
+    "a",
+    "a"
+   ],
+   "expect_buffer": "f()",
+   "expect_cursor": 2,
+   "expect_cursor_lc": [
+    0,
+    2
+   ],
+   "expect_mode": "normal",
+   "registers": {
+    "\"": "alpha"
+   },
+   "notes": "aa on a sole argument takes just the argument (no separator exists)"
+  },
+  {
+   "id": "arg-via-001",
+   "category": "argtextobj",
+   "needs": null,
+   "live_mode": true,
+   "buffer": "result = compute(alpha, beta, gamma)",
+   "cursor": 25,
+   "cursor_lc": [
+    0,
+    25
+   ],
+   "mode": "normal",
+   "keys": [
+    "v",
+    "i",
+    "a"
+   ],
+   "expect_buffer": "result = compute(alpha, beta, gamma)",
+   "expect_cursor": 27,
+   "expect_cursor_lc": [
+    0,
+    27
+   ],
+   "expect_mode": "visual",
+   "expect_sel_anchor": 24,
+   "notes": "visual ia selects the current argument without an operator"
   },
   {
    "id": "config-jj-001",
