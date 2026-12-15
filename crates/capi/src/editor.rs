@@ -2383,6 +2383,8 @@ fn encoding_name(encoding: Encoding) -> &'static str {
         Encoding::Utf8 => "utf8",
         Encoding::Utf16Le => "utf16le",
         Encoding::Utf16Be => "utf16be",
+        Encoding::Utf32Le => "utf32le",
+        Encoding::Utf32Be => "utf32be",
     }
 }
 
@@ -3725,7 +3727,8 @@ pub unsafe extern "C" fn kestrel_editor_save_to_path_guarded(
 
 /// Writes the buffer's load metadata as a JSON object to `out`
 /// (issue #452; caller frees with [`kestrel_string_free`], errors
-/// zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"`),
+/// zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"` /
+/// `"utf32le"` / `"utf32be"`),
 /// `had_bom`, `replacement_count` (U+FFFD substitutions made while
 /// loading — warn before saving bakes them in),
 /// `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
@@ -4835,6 +4838,48 @@ mod tests {
         unsafe {
             assert_eq!(ffi_save_bytes(ed), bytes);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn open_bytes_round_trips_utf32_through_save_bytes_and_load_info() {
+        // Regression (issue #679): UTF-32 BOM files decoded as
+        // interleaved-NUL UTF-16 and silently transcoded on save.
+        for big_endian in [false, true] {
+            let text = "héllo😀\n";
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(if big_endian {
+                &[0x00, 0x00, 0xFE, 0xFF]
+            } else {
+                &[0xFF, 0xFE, 0x00, 0x00]
+            });
+            for c in text.chars() {
+                bytes.extend_from_slice(&if big_endian {
+                    (c as u32).to_be_bytes()
+                } else {
+                    (c as u32).to_le_bytes()
+                });
+            }
+            let ed = unsafe { kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len()) };
+            assert!(!ed.is_null(), "big_endian={big_endian}");
+            unsafe {
+                assert_eq!(ffi_editor_text(ed), text);
+                assert_eq!(ffi_save_bytes(ed), bytes);
+                let mut out = KestrelString::EMPTY;
+                assert_eq!(kestrel_editor_load_info(ed, &mut out), KestrelStatus::Ok);
+                let json_bytes = std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len).to_vec();
+                assert_eq!(kestrel_string_free(&out), KestrelStatus::Ok);
+                let json = String::from_utf8(json_bytes).unwrap();
+                let value: serde_json::Value =
+                    serde_json::from_str(&json).expect("load_info is JSON");
+                assert_eq!(
+                    value["encoding"],
+                    if big_endian { "utf32be" } else { "utf32le" },
+                    "load_info JSON: {json}"
+                );
+                assert_eq!(value["binary"], false);
+                assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+            }
         }
     }
 
