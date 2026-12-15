@@ -281,3 +281,29 @@ max_ns_per_iter = 3_000_000_000
 [[bench]]
 name = "search/project_50k_files/streaming_parallel/50000"
 max_ns_per_iter = 3_000_000_000
+
+# Editor find/replace (issue #55), measured 2026-12-15 on a cloud VM,
+# criterion sample-size 20. ~4x headroom over measured means:
+# literal 10MB ~16ms, case-insensitive 10MB ~51ms, regex 10MB ~35ms,
+# literal 100MB ~184ms (~634 MiB/s), replace-all 10MB ~247ms
+# (300k replacements, one transaction).
+
+[[bench]]
+name = "find/find_all_literal_compute_10mb"
+max_ns_per_iter = 80_000_000
+
+[[bench]]
+name = "find/find_all_case_insensitive_10mb"
+max_ns_per_iter = 220_000_000
+
+[[bench]]
+name = "find/find_all_regex_10mb"
+max_ns_per_iter = 160_000_000
+
+[[bench]]
+name = "find/find_all_literal_compute_100mb"
+max_ns_per_iter = 800_000_000
+
+[[bench]]
+name = "find/replace_all_literal_compute_10mb"
+max_ns_per_iter = 1_000_000_000

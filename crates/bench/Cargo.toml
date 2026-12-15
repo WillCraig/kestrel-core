@@ -51,5 +51,9 @@ harness = false
 name = "workloads"
 harness = false
 
+[[bench]]
+name = "find"
+harness = false
+
 [lints]
 workspace = true
