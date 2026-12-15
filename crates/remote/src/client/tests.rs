@@ -10,11 +10,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use kestrel_remote_proto::{decode, encode, Request, Response, PROTOCOL_VERSION};
-use russh::keys::key::{KeyPair, PublicKey, SignatureHash};
-use russh::server::{self, Auth, Server as _, Session};
-use russh::{Channel, ChannelId, CryptoVec};
+use russh::keys::PublicKey;
+use russh::server::{self, Auth, ChannelOpenHandle, Server as _, Session, VerifiedPublicKey};
+use russh::{Channel, ChannelId};
 
 use super::backoff::BackoffPolicy;
 use super::bootstrap::{ensure_daemon, BootstrapConfig};
@@ -22,7 +21,8 @@ use super::config::{ConnectionConfig, Identity, IdentityKind};
 use super::error::Error;
 use super::host::{DaemonBinary, HostArch, HostOs};
 use super::known_hosts::{
-    AcceptNewHost, FixedHostKeyVerifier, HostKeyVerifier, KnownHostsVerifier, RejectUnknownHost,
+    fingerprint_of, AcceptNewHost, FixedHostKeyVerifier, HostKeyVerifier, KnownHostsVerifier,
+    RejectUnknownHost,
 };
 use super::transport::{connect_with_backoff, SshConnection};
 
@@ -85,37 +85,36 @@ impl server::Server for FakeServer {
 
 fn reply_and_close(session: &mut Session, channel: ChannelId, stdout: Option<String>, status: u32) {
     if let Some(out) = stdout {
-        session.data(channel, CryptoVec::from(out));
+        let _ = session.data(channel, out.into_bytes());
     }
-    session.exit_status_request(channel, status);
-    session.eof(channel);
-    session.close(channel);
+    let _ = session.exit_status_request(channel, status);
+    let _ = session.eof(channel);
+    let _ = session.close(channel);
 }
 
-#[async_trait]
 impl server::Handler for FakeHandler {
     type Error = russh::Error;
 
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _key: &PublicKey,
+        _key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, russh::Error> {
         if self.state.accept_auth {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
     async fn channel_open_session(
         &mut self,
         _channel: Channel<server::Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, russh::Error> {
-        Ok(true)
+    ) -> Result<(), russh::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn exec_request(
@@ -126,7 +125,7 @@ impl server::Handler for FakeHandler {
     ) -> Result<(), russh::Error> {
         let cmd = String::from_utf8_lossy(data).into_owned();
         self.state.commands.lock().unwrap().push(cmd.clone());
-        session.channel_success(channel);
+        let _ = session.channel_success(channel);
         if cmd.contains("uname -sm") {
             reply_and_close(session, channel, Some(self.state.uname.clone()), 0);
         } else if cmd.contains("printf %s") {
@@ -170,7 +169,7 @@ impl server::Handler for FakeHandler {
                                 protocol: self.state.protocol,
                                 version: self.state.daemon_version.clone(),
                             };
-                            session.data(channel, CryptoVec::from(encode(&pong)));
+                            let _ = session.data(channel, encode(&pong));
                         }
                         Ok(Some((_, used))) => {
                             buf.drain(..used);
@@ -190,8 +189,8 @@ impl server::Handler for FakeHandler {
         session: &mut Session,
     ) -> Result<(), russh::Error> {
         if self.modes.get(&channel) == Some(&Mode::Upload) {
-            session.exit_status_request(channel, 0);
-            session.close(channel);
+            let _ = session.exit_status_request(channel, 0);
+            let _ = session.close(channel);
         }
         Ok(())
     }
@@ -200,8 +199,9 @@ impl server::Handler for FakeHandler {
 /// Starts a fake server on an ephemeral port. Returns the address, the
 /// shared state (for assertions), and the server host public key.
 async fn start_fake_server(state: FakeState) -> (SocketAddr, Arc<FakeState>, PublicKey) {
-    let host_key = KeyPair::generate_ed25519().unwrap();
-    let host_pub = host_key.clone_public_key().unwrap();
+    let host_identity = Identity::generate_ed25519().unwrap();
+    let host_key = (*host_identity.private_key()).clone();
+    let host_pub = host_identity.public_key();
     let state = Arc::new(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -217,13 +217,14 @@ async fn start_fake_server(state: FakeState) -> (SocketAddr, Arc<FakeState>, Pub
     let state2 = Arc::clone(&state);
     tokio::spawn(async move {
         let mut srv = FakeServer { state: state2 };
-        let _ = srv.run_on_socket(config, &listener).await;
+        let running = srv.run_on_socket(config, &listener);
+        let _ = running.await;
     });
     (addr, state, host_pub)
 }
 
 fn fixed_verifier(host_pub: &PublicKey) -> Arc<dyn HostKeyVerifier> {
-    Arc::new(FixedHostKeyVerifier::new(host_pub.fingerprint()))
+    Arc::new(FixedHostKeyVerifier::new(fingerprint_of(host_pub)))
 }
 
 fn config_for(
@@ -296,11 +297,41 @@ async fn ed25519_connects_and_detects_host() {
     conn.disconnect().await;
 }
 
+/// Throwaway RSA test key (generated for this suite only).
+const RSA_TEST_KEY: &str = r#"
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAQEAt0dMl8g6+IXcNrftNZAI5U2ULdPg25+C2zTzqCr1wep2pIpF6ptN
+0+HbYFdg5Lr7V6YUChzZKmyOGHZT9S2b/GRb60GvnIvMPKVrXH656qrUvAMrCEOb4w5Ayq
+uvJmROFqeiP/l8SMK1/VCh0R+zmEjYlXufTbPLHAL0idc15Ujft5uid53s3Zoz1rzl69t+
+UxWtxEqTCofwP31AuhoiPriN+icfuP1m4wkKg5T842eOrSM7xbhuVltP9ty7mgLLZA9Pg+
+qlM6QSfFjxLTldEFbj/Dogx8BDee8rXiLIZ86NyqHU3EgOQt+Rma/LlP6rO+9Jmccdqf+B
+jwrlW1+KlQAAA8hJatRQSWrUUAAAAAdzc2gtcnNhAAABAQC3R0yXyDr4hdw2t+01kAjlTZ
+Qt0+Dbn4LbNPOoKvXB6nakikXqm03T4dtgV2DkuvtXphQKHNkqbI4YdlP1LZv8ZFvrQa+c
+i8w8pWtcfrnqqtS8AysIQ5vjDkDKq68mZE4Wp6I/+XxIwrX9UKHRH7OYSNiVe59Ns8scAv
+SJ1zXlSN+3m6J3nezdmjPWvOXr235TFa3ESpMKh/A/fUC6GiI+uI36Jx+4/WbjCQqDlPzj
+Z46tIzvFuG5WW0/23LuaAstkD0+D6qUzpBJ8WPEtOV0QVuP8OiDHwEN57yteIshnzo3Kod
+TcSA5C35GZr8uU/qs770mZxx2p/4GPCuVbX4qVAAAAAwEAAQAAAQANYdwemAzwQQvphegA
+2XXA0nePmhEo0B6UpWrmHE7p/BXyITOGNBVMc4kaYX7ubJW2GmcLrvwPXDJK6HbsZ8pkNS
+q+BIOPVWjSA80RSaKHFzalzMBrX85l15BVDBCjp77I6jAPZkbUJD14E9dg5uTs6WLBFW/2
+EzrxHmkfGHLzvQ0GkHShyw0KI50lfdfhnfpI3xYfMUZZuUL2F+1YaDiz9zbFtj2rNaZmte
+wTYRksmEHRJ1lgDWDBo/+nEdrYMeFyhLkO2Tvv/KQQjIF/4B1ykEUnSK0zgGJYlTc5tHCz
+wZ/hODcpdBykBRdoQZxylcHA7WYTrT43TopYShprWgx5AAAAgQCr0T3Ij2qYSOAXeolWaw
+t4EPTXmcWD2eKYH3wgUWZqADF7Nou653RkxBcJHgRPBdzIIO4/z1tgwkQjAW0MMf3TbJLx
+XXLO5PZmHB+NwTG962kpAphoEjhNkk2cnyYZTX+Pv0CvVw+Z1ePjt2fv1QD10ypyymU0uB
+nOALg1C5vl9gAAAIEA49RM6j8A6bpwdjhQAUY/HJSDXxFtqee0+14Rrqgp+vjDgeUtYg/f
+Vj5+tOoQISMhS6ME5A27Rio21Fd0HPydsZrkJZ/iwdTpMHRm4Mm3WxAEJRXpSQJs1JUg9T
+/+j7b8j2iU/ANJhHowE3iShdoc/6AbfWk6M/kjtlmqs3kCfm0AAACBAM3wyjjUammP3LqT
+xDi77U1o9I5tIlkzUnVgYFNyTBwwcTPjYehGMktq3asjybUFkjF4ZSwOdFVWPrU1lvredn
+5F+D46vCkDI0EWGvXfoTuzz1EiAGjp+wy6Kh4MSofiMdBv0hzmrNC92mpGxphcMWdqfokP
+MNzEu42kR4IDSwPJAAAADXVidW50dUBjdXJzb3IBAgMEBQ==
+-----END OPENSSH PRIVATE KEY-----
+"#;
+
 #[tokio::test]
 async fn rsa_identity_authenticates() {
     let (addr, _state, host_pub) = start_fake_server(test_state()).await;
-    let pair = KeyPair::generate_rsa(2048, SignatureHash::SHA2_256).unwrap();
-    let identity = Identity::from_key_pair(pair);
+    let identity = Identity::from_openssh(RSA_TEST_KEY, None).unwrap();
     assert_eq!(identity.kind(), IdentityKind::Rsa);
     let conn = SshConnection::connect(&config_for(addr, identity, fixed_verifier(&host_pub)))
         .await
@@ -322,7 +353,7 @@ async fn unknown_host_key_rejected_with_strict_verifier() {
     );
     match SshConnection::connect(&config).await {
         Err(Error::HostKeyRejected { fingerprint }) => {
-            assert_eq!(fingerprint, host_pub.fingerprint());
+            assert_eq!(fingerprint, fingerprint_of(&host_pub));
         }
         Err(e) => panic!("expected HostKeyRejected, got {e:?}"),
         Ok(_) => panic!("expected HostKeyRejected, connected"),
@@ -383,11 +414,9 @@ async fn changed_host_key_fails_over_the_wire() {
     let tmp = TempDir::new();
     let path = tmp.known_hosts();
     // Pre-seed known_hosts with a *different* key for this host:port.
-    let other = KeyPair::generate_ed25519()
-        .unwrap()
-        .clone_public_key()
+    let other = Identity::generate_ed25519().unwrap().public_key();
+    russh::keys::known_hosts::learn_known_hosts_path("127.0.0.1", addr.port(), &other, &path)
         .unwrap();
-    russh::keys::learn_known_hosts_path("127.0.0.1", addr.port(), &other, &path).unwrap();
 
     let config = config_for(
         addr,
@@ -396,7 +425,7 @@ async fn changed_host_key_fails_over_the_wire() {
     );
     match SshConnection::connect(&config).await {
         Err(Error::HostKeyChanged { fingerprint, .. }) => {
-            assert_eq!(fingerprint, host_pub.fingerprint());
+            assert_eq!(fingerprint, fingerprint_of(&host_pub));
         }
         Err(e) => panic!("expected HostKeyChanged, got {e:?}"),
         Ok(_) => panic!("expected HostKeyChanged, connected"),

@@ -12,9 +12,34 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use russh::keys::key::PublicKey;
+use russh::keys::{HashAlg, PublicKey};
 
 use super::error::{Error, Result};
+
+/// SHA-256 fingerprint of `key`: unpadded base64, no `SHA256:` prefix
+/// (the format `ssh-keygen -lf` prints after the prefix).
+#[must_use]
+pub(crate) fn fingerprint_of(key: &PublicKey) -> String {
+    let rendered = key.fingerprint(HashAlg::Sha256).to_string();
+    rendered
+        .strip_prefix("SHA256:")
+        .unwrap_or(&rendered)
+        .to_string()
+}
+
+/// Canonical form for known_hosts matching.
+///
+/// SSH negotiates RSA host-key algorithms by hash (`rsa-sha2-256` /
+/// `rsa-sha2-512`) while known_hosts records `ssh-rsa`. Rebuilding the
+/// public key from its key data yields the canonical `ssh-rsa` algorithm
+/// so recorded entries match regardless of the negotiated hash.
+fn canonical_key(key: &PublicKey) -> PublicKey {
+    if key.algorithm().is_rsa() {
+        PublicKey::new(key.key_data().clone(), "")
+    } else {
+        key.clone()
+    }
+}
 
 /// Decides whether a server's host key is trusted.
 ///
@@ -91,7 +116,7 @@ impl<F: Fn(&str, u16, &str) -> bool + Send + Sync> HostKeyCallback for FnHostKey
 /// [`HostKeyVerifier`] backed by a `known_hosts` file.
 ///
 /// Parsing (including hashed `|1|` host entries) is delegated to
-/// `russh-keys`, which implements the OpenSSH format. The default file in
+/// `russh::keys`, which implements the OpenSSH format. The default file in
 /// the app is `~/.ssh/known_hosts`; tests pass a temporary path.
 pub struct KnownHostsVerifier {
     path: PathBuf,
@@ -155,23 +180,24 @@ impl KnownHostsVerifier {
 
 impl HostKeyVerifier for KnownHostsVerifier {
     fn verify(&self, host: &str, port: u16, key: &PublicKey) -> Result<bool> {
-        match russh::keys::check_known_hosts_path(host, port, key, &self.path) {
+        let key = canonical_key(key);
+        match russh::keys::check_known_hosts_path(host, port, &key, &self.path) {
             Ok(true) => Ok(true),
             Ok(false) => {
                 let Some(callback) = &self.callback else {
                     return Ok(false);
                 };
-                if !callback.confirm_unknown_host(host, port, &key.fingerprint()) {
+                if !callback.confirm_unknown_host(host, port, &fingerprint_of(&key)) {
                     return Ok(false);
                 }
                 if self.learn_on_trust {
-                    russh::keys::learn_known_hosts_path(host, port, key, &self.path)
+                    russh::keys::known_hosts::learn_known_hosts_path(host, port, &key, &self.path)
                         .map_err(Error::KnownHosts)?;
                 }
                 Ok(true)
             }
             Err(russh::keys::Error::KeyChanged { line }) => Err(Error::HostKeyChanged {
-                fingerprint: key.fingerprint(),
+                fingerprint: fingerprint_of(&key),
                 line,
             }),
             Err(e) => Err(Error::KnownHosts(e)),
@@ -209,14 +235,14 @@ impl FixedHostKeyVerifier {
 
 impl HostKeyVerifier for FixedHostKeyVerifier {
     fn verify(&self, _host: &str, _port: u16, key: &PublicKey) -> Result<bool> {
-        Ok(key.fingerprint().trim_end_matches('=') == self.fingerprint)
+        Ok(fingerprint_of(key) == self.fingerprint)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::keys::key::KeyPair;
+    use crate::client::Identity;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -246,10 +272,7 @@ mod tests {
     }
 
     fn fresh_key() -> PublicKey {
-        KeyPair::generate_ed25519()
-            .unwrap()
-            .clone_public_key()
-            .unwrap()
+        Identity::generate_ed25519().unwrap().public_key()
     }
 
     #[test]
@@ -300,7 +323,7 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, "builder.lan");
         assert_eq!(seen[0].1, 2222);
-        assert_eq!(seen[0].2, key.fingerprint());
+        assert_eq!(seen[0].2, fingerprint_of(&key));
     }
 
     #[test]
@@ -312,7 +335,7 @@ mod tests {
         let impostor = fresh_key();
         match v.verify("host.local", 22, &impostor) {
             Err(Error::HostKeyChanged { fingerprint, line }) => {
-                assert_eq!(fingerprint, impostor.fingerprint());
+                assert_eq!(fingerprint, fingerprint_of(&impostor));
                 assert!(line >= 1, "line numbers are 1-based, got {line}");
             }
             other => panic!("expected HostKeyChanged, got {other:?}"),
@@ -335,7 +358,7 @@ mod tests {
     #[test]
     fn fixed_verifier_pins_fingerprint() {
         let key = fresh_key();
-        let fp = key.fingerprint();
+        let fp = fingerprint_of(&key);
         let v = FixedHostKeyVerifier::new(format!("SHA256:{fp}"));
         assert!(v.verify("anything", 22, &key).unwrap());
         assert!(!v.verify("anything", 22, &fresh_key()).unwrap());

@@ -72,7 +72,7 @@ fn backoff_benches(c: &mut Criterion) {
 
 fn known_hosts_benches(c: &mut Criterion) {
     // Build a 1,000-entry known_hosts file once; lookup reads it per call
-    // (russh-keys semantics), matching the per-connection cost.
+    // (russh semantics), matching the per-connection cost.
     let dir =
         std::env::temp_dir().join(format!("kestrel-bench-known-hosts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -81,7 +81,7 @@ fn known_hosts_benches(c: &mut Criterion) {
     let mut target_key = None;
     for i in 0..1000 {
         let identity = Identity::generate_ed25519().unwrap();
-        let key = identity.public_key().unwrap();
+        let key = identity.public_key();
         let host = if i == 999 {
             target_key = Some(key.clone());
             "builder.local".to_string()

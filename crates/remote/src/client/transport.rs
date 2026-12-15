@@ -11,15 +11,14 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use russh::keys::key::PublicKey;
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 
 use super::channel::CommandOutput;
-use super::config::ConnectionConfig;
+use super::config::{ConnectionConfig, IdentityKind};
 use super::error::{Error, Result};
 use super::host::shell_quote;
-use super::known_hosts::HostKeyVerifier;
+use super::known_hosts::{fingerprint_of, HostKeyVerifier};
 
 /// russh client handler: forwards host-key checks to the
 /// [`HostKeyVerifier`] from the connection config.
@@ -29,24 +28,21 @@ pub struct ClientHandler {
     verifier: Arc<dyn HostKeyVerifier>,
 }
 
-#[async_trait]
 impl russh::client::Handler for ClientHandler {
     type Error = Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Error> {
+        let public_key = server_public_key.public_key();
         // russh would turn a plain `false` into its generic UnknownKey
         // error; raising our typed error keeps the fingerprint available
         // to the caller (and to the UI prompt flow).
-        match self
-            .verifier
-            .verify(&self.host, self.port, server_public_key)
-        {
+        match self.verifier.verify(&self.host, self.port, &public_key) {
             Ok(true) => Ok(true),
             Ok(false) => Err(Error::HostKeyRejected {
-                fingerprint: server_public_key.fingerprint(),
+                fingerprint: fingerprint_of(&public_key),
             }),
             Err(e) => Err(e),
         }
@@ -96,10 +92,24 @@ impl SshConnection {
                 Err(_) => return Err(Error::Timeout),
             }
         };
-        let authenticated = handle
-            .authenticate_publickey(config.username.clone(), config.identity.key_pair())
+        // RSA signatures must use a hash the server advertised in
+        // `server-sig-algs` (legacy SHA-1 `ssh-rsa` is widely rejected);
+        // other key types ignore the hash argument.
+        let hash_alg = if config.identity.kind() == IdentityKind::Rsa {
+            match handle.best_supported_rsa_hash().await {
+                Ok(Some(Some(alg))) => Some(alg),
+                _ => Some(HashAlg::Sha256),
+            }
+        } else {
+            None
+        };
+        let auth = handle
+            .authenticate_publickey(
+                config.username.clone(),
+                PrivateKeyWithHashAlg::new(config.identity.private_key(), hash_alg),
+            )
             .await?;
-        if !authenticated {
+        if !auth.success() {
             return Err(Error::AuthFailed);
         }
         Ok(SshConnection { handle })

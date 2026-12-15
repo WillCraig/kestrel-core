@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::keys::key::{KeyPair, PublicKey};
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
 
 use super::error::{Error, Result};
 use super::known_hosts::HostKeyVerifier;
@@ -31,7 +31,7 @@ pub enum IdentityKind {
 /// clone into a [`ConnectionConfig`](super::ConnectionConfig). The secret
 /// itself is never exposed: [`Debug`] prints only the kind and fingerprint.
 pub struct Identity {
-    pair: Arc<KeyPair>,
+    pair: Arc<PrivateKey>,
 }
 
 impl Clone for Identity {
@@ -44,16 +44,45 @@ impl Clone for Identity {
 
 impl std::fmt::Debug for Identity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let fingerprint = self
-            .public_key()
-            .map(|k| k.fingerprint())
-            .unwrap_or_else(|_| "<unavailable>".to_string());
+        let fingerprint = self.fingerprint();
         f.debug_struct("Identity")
             .field("kind", &self.kind())
             .field("fingerprint", &fingerprint)
             .finish_non_exhaustive()
     }
 }
+
+/// OS randomness from `/dev/urandom` (present on Linux, macOS and iOS).
+///
+/// `rand_core` 0.10 no longer ships an `OsRng`; like the historical
+/// `OsRng`, this panics if OS randomness is unavailable.
+struct SystemRng;
+
+impl russh::keys::ssh_key::rand_core::TryRng for SystemRng {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        use std::io::Read;
+        let mut file = std::fs::File::open("/dev/urandom").expect("/dev/urandom unavailable");
+        file.read_exact(dst).expect("/dev/urandom read failed");
+        Ok(())
+    }
+}
+
+// `Rng` and `CryptoRng` are blanket-implemented for infallible `TryRng`s.
+impl russh::keys::ssh_key::rand_core::TryCryptoRng for SystemRng {}
 
 impl Identity {
     /// Loads a private key from OpenSSH / PKCS#8 PEM text.
@@ -96,9 +125,9 @@ impl Identity {
         })
     }
 
-    /// Wraps an already-parsed russh key pair.
+    /// Wraps an already-parsed private key.
     #[must_use]
-    pub fn from_key_pair(pair: KeyPair) -> Self {
+    pub fn from_private_key(pair: PrivateKey) -> Self {
         Identity {
             pair: Arc::new(pair),
         }
@@ -114,41 +143,42 @@ impl Identity {
     ///
     /// [`Error::BadKey`] in the unlikely event key generation fails.
     pub fn generate_ed25519() -> Result<Self> {
-        let pair = KeyPair::generate_ed25519()
-            .ok_or_else(|| Error::BadKey(russh::keys::Error::CouldNotReadKey))?;
-        Ok(Identity::from_key_pair(pair))
+        let pair = PrivateKey::random(&mut SystemRng, Algorithm::Ed25519)
+            .map_err(|_| Error::BadKey(russh::keys::Error::CouldNotReadKey))?;
+        Ok(Identity::from_private_key(pair))
     }
 
     /// Algorithm family of this key.
     #[must_use]
     pub fn kind(&self) -> IdentityKind {
-        match &*self.pair {
-            KeyPair::Ed25519(_) => IdentityKind::Ed25519,
-            KeyPair::RSA { .. } => IdentityKind::Rsa,
-            KeyPair::EC { .. } => IdentityKind::Ecdsa,
+        let algorithm = self.pair.algorithm();
+        let is_ed25519 = matches!(
+            &algorithm,
+            Algorithm::Ed25519 | Algorithm::SkEd25519 | Algorithm::MlDsa44Ed25519
+        );
+        if algorithm.is_rsa() {
+            IdentityKind::Rsa
+        } else if is_ed25519 {
+            IdentityKind::Ed25519
+        } else {
+            IdentityKind::Ecdsa
         }
     }
 
     /// The public half of this key (safe to share with the server).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::BadKey`] if the public key cannot be derived.
-    pub fn public_key(&self) -> Result<PublicKey> {
-        self.pair.clone_public_key().map_err(Error::BadKey)
+    #[must_use]
+    pub fn public_key(&self) -> PublicKey {
+        self.pair.public_key().clone()
     }
 
     /// SHA-256 fingerprint of the public key, base64 without padding
-    /// (the format `ssh-keygen -lf` prints after `SHA256:`).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::BadKey`] if the public key cannot be derived.
-    pub fn fingerprint(&self) -> Result<String> {
-        Ok(self.public_key()?.fingerprint())
+    /// (the part after `SHA256:` in `ssh-keygen -lf` output).
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        super::known_hosts::fingerprint_of(&self.public_key())
     }
 
-    pub(crate) fn key_pair(&self) -> Arc<KeyPair> {
+    pub(crate) fn private_key(&self) -> Arc<PrivateKey> {
         Arc::clone(&self.pair)
     }
 }
@@ -250,15 +280,16 @@ mod tests {
         -----END OPENSSH PRIVATE KEY-----\n\
         ";
     // RSA identities are exercised end-to-end (authentication) in the
-    // integration tests via a generated key pair; PEM decoding itself is
+    // integration tests via an embedded PEM key; PEM decoding itself is
     // shared with the Ed25519 cases above.
 
     #[test]
     fn ed25519_openssh_key_loads() {
         let id = Identity::from_openssh(ED25519_KEY, None).unwrap();
         assert_eq!(id.kind(), IdentityKind::Ed25519);
-        assert!(!id.fingerprint().unwrap().is_empty());
-        assert!(id.public_key().is_ok());
+        assert!(!id.fingerprint().is_empty());
+        // SHA-256 fingerprints are 43-char unpadded base64.
+        assert_eq!(id.fingerprint().len(), 43);
     }
 
     #[test]
