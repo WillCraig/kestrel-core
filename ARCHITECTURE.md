@@ -91,7 +91,10 @@ Budgets are enforced, not aspirational:
 The gate itself is the `bench-gate` binary in `kestrel-bench` (`crates/bench/src/gate.rs`, wrapped by
 `scripts/bench-gate`), driven by `.github/workflows/bench.yml` on a single `ubuntu-latest` job so
 base and head are measured on the same class of runner. "Noise-adjusted" means a >5% mean move only
-fails when the 95% confidence intervals no longer overlap; overlapping moves are reported as noise.
+fails when the lower bound of the change computed from the two 95% confidence intervals is itself
+over 5%; moves that don't clear that bar are reported as noise (mere interval non-overlap is not
+enough — sequential-run drift on a shared runner produces borderline +5% point estimates with tight
+within-run intervals and no code change behind them).
 New, removed, and not-yet-run benches are warnings, so budget entries can land ahead of their bench
 (parallel PRs union `budgets.toml`; unknown fields and duplicate names are tolerated, strictest
 budget wins). The gate runs a self-test with a deliberately slowed bench on every run

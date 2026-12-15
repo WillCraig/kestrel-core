@@ -17,12 +17,17 @@
 //!    headroom over local numbers, so they catch order-of-magnitude
 //!    regressions rather than jitter.
 //! 2. **Regression (frame-path benches only).** A bench regresses when
-//!    *both* hold: the mean grew by more than the threshold (default
+//!    the mean grew by more than the threshold (default
 //!    [`DEFAULT_THRESHOLD`](crate::gate::DEFAULT_THRESHOLD) = 5%) over the baseline run in the same job,
-//!    *and* the increase is statistically significant — the head mean's
-//!    95% confidence-interval lower bound sits above the baseline's upper
-//!    bound, so the intervals do not overlap. A >5% move with overlapping
-//!    intervals is reported as noise-suspect, not a failure.
+//!    *and* that conclusion survives the noise adjustment: the lower
+//!    bound of the change — `(head CI lower bound − baseline CI upper
+//!    bound) / baseline mean`, using each run's 95% confidence interval
+//!    — is itself over the threshold. Requiring the adjusted bound, not
+//!    merely non-overlapping intervals, matters on shared runners: a
+//!    bench whose point estimate lands at +5.02% with tight within-run
+//!    intervals but no code change behind it is sequential-run drift,
+//!    not a proven >5% regression. Moves past the threshold that don't
+//!    survive the adjustment are reported as noise-suspect, not failed.
 //!
 //! Benches that are new (no baseline), removed (no head result), or listed
 //! in `budgets.toml` but not run (no head result) are reported as warnings.
@@ -573,13 +578,15 @@ fn load_one(estimates_path: &Path) -> Result<BenchResult, String> {
 pub enum Verdict {
     /// Within budget and not regressed.
     Pass,
-    /// Grew by more than the threshold on a frame-path bench with
-    /// non-overlapping confidence intervals. Fails the gate.
+    /// Grew by more than the threshold on a frame-path bench, proven
+    /// past the threshold by the noise-adjusted (CI lower-bound) change.
+    /// Fails the gate.
     Regression,
     /// Mean time exceeds the absolute `max_ms` budget. Fails the gate.
     BudgetExceeded,
-    /// Grew by more than the threshold, but the confidence intervals
-    /// overlap, so the move may be noise. Reported, does not fail.
+    /// Grew by more than the threshold on point estimates, but the
+    /// noise-adjusted change does not clear it, so the move may be
+    /// drift/noise. Reported, does not fail.
     WithinNoise,
     /// Present in the head run with no baseline to compare against.
     NewBench,
@@ -666,9 +673,9 @@ impl Report {
             out.push_str("**Result: FAIL**");
         }
         out.push_str(&format!(
-            " — frame-path regressions fail at >{:.0}% (noise-adjusted: mean grew past the threshold \
-             and the 95% confidence intervals no longer overlap); every listed bench must also stay \
-             within its absolute budget in `crates/bench/budgets.toml`.\n\n",
+            " — frame-path regressions fail at >{:.0}% (noise-adjusted: the lower bound of the \
+             change from the 95% confidence intervals is itself over the threshold); every listed \
+             bench must also stay within its absolute budget in `crates/bench/budgets.toml`.\n\n",
             self.threshold * 100.0
         ));
         if let Some(justification) = &self.override_justification {
@@ -780,10 +787,15 @@ pub fn compare(
             (Some(b), Some(h)) => {
                 let over_budget = budget.is_some_and(|budget| h.estimate.mean_ms() > budget.max_ms);
                 let grew_past_threshold = change.is_some_and(|c| c > threshold);
-                let significant = h.estimate.significantly_above(&b.estimate);
+                let proven_past_threshold = match noise_adjusted_change(&b.estimate, &h.estimate) {
+                    Some(adjusted) => adjusted > threshold,
+                    // Zero baseline: any head time with a CI entirely
+                    // above the baseline's is a proven (infinite) regression.
+                    None => h.estimate.mean_ns > 0.0 && h.estimate.lower_ns > b.estimate.upper_ns,
+                };
                 if over_budget {
                     Verdict::BudgetExceeded
-                } else if frame_path && grew_past_threshold && significant {
+                } else if frame_path && grew_past_threshold && proven_past_threshold {
                     Verdict::Regression
                 } else if frame_path && grew_past_threshold {
                     Verdict::WithinNoise
@@ -839,6 +851,21 @@ fn percent_change(base: f64, head: f64) -> f64 {
     } else {
         (head - base) / base
     }
+}
+
+/// Noise-adjusted change: the lower bound of the fractional change,
+/// `(head lower bound − baseline upper bound) / baseline mean`, from
+/// the two 95% confidence intervals. A regression is proven only when
+/// this bound itself exceeds the threshold — point estimates a hair
+/// over 5% with tight within-run intervals are sequential-run drift on
+/// shared runners (observed in CI: +5.02% on an unchanged bench).
+/// Returns `None` exactly when the baseline mean is zero (handled by
+/// the infinite-change path in [`compare`]).
+fn noise_adjusted_change(baseline: &Estimate, head: &Estimate) -> Option<f64> {
+    if baseline.mean_ns == 0.0 {
+        return None;
+    }
+    Some((head.lower_ns - baseline.upper_ns) / baseline.mean_ns)
 }
 
 /// Parses a `--threshold` argument: `5`, `5%`, or `0.05` all mean 5%.
@@ -1329,6 +1356,50 @@ mod tests {
     }
 
     #[test]
+    fn borderline_point_estimate_with_disjoint_cis_is_noise_suspect() {
+        // The incident from this gate's first CI run: an unchanged bench
+        // measured +5.02% (33.356 ms -> 35.029 ms) with tight, disjoint
+        // within-run intervals. The noise-adjusted lower bound of the
+        // change is (34929 - 33456) / 33356 = 4.4%, under the 5%
+        // threshold, so sequential-run drift must not fail the gate.
+        let budgets = one_budget("text/display_columns_100k_mixed_lines", 500.0, Some(true));
+        let base = map_of(vec![result(
+            "text/display_columns_100k_mixed_lines",
+            33_356.0,
+            100.0,
+        )]);
+        let head = map_of(vec![result(
+            "text/display_columns_100k_mixed_lines",
+            35_029.0,
+            100.0,
+        )]);
+        assert!(head["text/display_columns_100k_mixed_lines"]
+            .estimate
+            .significantly_above(&base["text/display_columns_100k_mixed_lines"].estimate));
+        let report = compare(&base, &head, &budgets, DEFAULT_THRESHOLD).unwrap();
+        assert!(report.passed());
+        assert_eq!(report.rows[0].verdict, Verdict::WithinNoise);
+        assert!((report.rows[0].change.unwrap() - 0.0502).abs() < 0.001);
+    }
+
+    #[test]
+    fn proven_regression_needs_adjusted_change_past_threshold() {
+        // +20% point estimate with intervals so wide the adjusted bound
+        // ((108-120)/100 < 0) cannot prove anything: noise-suspect.
+        let budgets = one_budget("a/b", 100.0, Some(true));
+        let base = map_of(vec![result("a/b", 100.0, 20.0)]);
+        let head = map_of(vec![result("a/b", 120.0, 12.0)]);
+        let report = compare(&base, &head, &budgets, DEFAULT_THRESHOLD).unwrap();
+        assert!(report.passed());
+        assert_eq!(report.rows[0].verdict, Verdict::WithinNoise);
+        // noise_adjusted_change agrees with the verdict inputs.
+        assert_eq!(
+            noise_adjusted_change(&base["a/b"].estimate, &head["a/b"].estimate),
+            Some(-0.12)
+        );
+    }
+
+    #[test]
     fn small_significant_move_under_threshold_passes() {
         let budgets = one_budget("buffer/insert_x", 100.0, Some(true));
         let base = map_of(vec![result("buffer/insert_x", 100.0, 0.5)]);
@@ -1573,7 +1644,12 @@ mod tests {
             if row.verdict == Verdict::WithinNoise {
                 prop_assert!(frame);
                 prop_assert!(row.change.unwrap() > DEFAULT_THRESHOLD);
-                prop_assert!(head_mean - head_half <= base_mean + base_half);
+                // Not proven past the threshold: the noise-adjusted
+                // lower bound of the change stays at or under it.
+                prop_assert!(
+                    (head_mean - head_half - (base_mean + base_half)) / base_mean
+                        <= DEFAULT_THRESHOLD
+                );
             }
             // Deterministic and total: formatting never panics.
             let _ = report.to_markdown();
