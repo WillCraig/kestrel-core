@@ -3810,6 +3810,25 @@ impl VimState {
             Key::Ctrl('h') => self.insert_backspace(key),
             Key::Ctrl('w') => self.insert_delete_word_before(key),
             Key::Ctrl('u') => self.insert_delete_to_line_start(key),
+            // `<C-t>`/`<C-d>` (#696): shift the current line's indent
+            // by `shiftwidth`, like `>>`/`<<` on one line. Block
+            // insert sessions keep the unconsumed fallthrough.
+            Key::Ctrl('t')
+                if !self
+                    .insert_session
+                    .as_ref()
+                    .is_some_and(|s| s.block.is_some()) =>
+            {
+                self.insert_shift_line(true, key);
+            }
+            Key::Ctrl('d')
+                if !self
+                    .insert_session
+                    .as_ref()
+                    .is_some_and(|s| s.block.is_some()) =>
+            {
+                self.insert_shift_line(false, key);
+            }
             // `<C-r>{reg}` (#518): insert a register's contents.
             Key::Ctrl('r') => {
                 self.pending_insert_register = true;
@@ -3880,6 +3899,70 @@ impl VimState {
     /// cursor on the current line (never across the line start).
     /// Recorded for dot-repeat like Backspace, so replaying the
     /// change re-executes the word kill at the new cursor.
+    /// Insert `<C-t>`/`<C-d>` (#696): shift the current line right
+    /// (`>>` rules: `shiftwidth` spaces at line start, empty lines
+    /// stay empty) or left (drop up to `shiftwidth` columns of
+    /// leading blanks, a tab counting as a full step — mirroring
+    /// `shift_lines_str`). The cursor rides with its character when
+    /// it sits at or after the first non-blank; inside the indent
+    /// it keeps its column clamped to the remaining indent.
+    /// Recorded for dot-repeat like other insert edits; joining the
+    /// insert session's undo snapshot needs no extra bookkeeping.
+    fn insert_shift_line(&mut self, right: bool, key: Key) {
+        let li = line_of_char(&self.text, self.cursor);
+        let (ls, le) = line_range_by_index_char(&self.text, li);
+        let sw = self.shiftwidth.max(1);
+        let first_nb = first_nonblank_char(&self.text, (ls, le));
+        if right {
+            if ls == le {
+                return;
+            }
+            let indent = " ".repeat(sw);
+            let at = byte_of_char(&self.text, ls);
+            let mapped = self.mapped_marks_for_edit(ls, 0, sw);
+            self.text.insert_str(at, &indent);
+            self.bump_text_version();
+            self.install_marks_for_edit(mapped);
+            if self.cursor >= first_nb {
+                self.cursor += sw;
+            }
+            self.note_insert_key(key);
+        } else {
+            let mut cols = 0usize;
+            let mut remove_end = ls;
+            while remove_end < le && cols < sw {
+                match char_at(&self.text, remove_end) {
+                    Some(' ') => {
+                        cols += 1;
+                        remove_end += 1;
+                    }
+                    Some('\t') => {
+                        cols += sw;
+                        remove_end += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if remove_end == ls {
+                return;
+            }
+            let removed = remove_end - ls;
+            let mapped = self.mapped_marks_for_edit(ls, removed, 0);
+            let bs = byte_of_char(&self.text, ls);
+            let be = byte_of_char(&self.text, remove_end);
+            self.text.drain(bs..be);
+            self.bump_text_version();
+            self.install_marks_for_edit(mapped);
+            if self.cursor >= first_nb {
+                self.cursor -= removed;
+            } else {
+                let remaining = (first_nb - ls).saturating_sub(removed);
+                self.cursor = ls + (self.cursor - ls).min(remaining);
+            }
+            self.note_insert_key(key);
+        }
+    }
+
     fn insert_delete_word_before(&mut self, key: Key) {
         if self
             .insert_session
@@ -8647,6 +8730,53 @@ mod tests {
             s.registers().get(RegisterName::InsertText).unwrap().text,
             "xx"
         );
+    }
+
+    #[test]
+    fn replay_insert_ctrl_t_d_shift_line() {
+        // #696 (probed against Vim 9.1): Insert `<C-t>` indents the
+        // current line by shiftwidth, `<C-d>` dedents it; the cursor
+        // rides with its character.
+        let mut s = st("int x;");
+        s.set_shiftwidth(4);
+        s.feed("I<C-t>");
+        assert_eq!(s.text(), "    int x;");
+        assert_eq!(s.cursor(), 4);
+        assert_eq!(s.mode(), crate::Mode::Insert);
+        s.feed("<C-d>");
+        assert_eq!(s.text(), "int x;");
+        assert_eq!(s.cursor(), 0);
+
+        // Mid-line cursor shifts by the same delta; no leftover
+        // UnconsumedKey effect for either key.
+        let mut s = st("    int x;");
+        s.set_shiftwidth(4);
+        s.set_cursor(8);
+        s.feed("a");
+        let fx = s.feed("<C-d>");
+        assert_eq!(s.text(), "int x;");
+        assert_eq!(s.cursor(), 5);
+        assert!(
+            !fx.iter().any(|e| matches!(e, VimEffect::UnconsumedKey(_))),
+            "{fx:?}"
+        );
+        let fx = s.feed("<C-t><C-t>");
+        assert_eq!(s.text(), "        int x;");
+        assert!(
+            !fx.iter().any(|e| matches!(e, VimEffect::UnconsumedKey(_))),
+            "{fx:?}"
+        );
+
+        // Dot-repeat replays the shift (`<C-t>` recorded in the
+        // insert session), and undo leaves the session whole.
+        let mut s = st("int x;\nint y;");
+        s.set_shiftwidth(4);
+        s.feed("I<C-t>X<Esc>");
+        assert_eq!(s.text(), "    Xint x;\nint y;");
+        s.feed("j.");
+        assert_eq!(s.text(), "    Xint x;\n    Xint y;");
+        s.feed("u");
+        assert_eq!(s.text(), "    Xint x;\nint y;");
     }
 
     #[test]
