@@ -498,9 +498,14 @@ advertised.
   untouched); highlighting is lazy and incremental against Kestrel Night
   (issue #407): the first frame after install (or after a reseed) parses
   once and colours the viewport ± margin, edits byte-diff against the
-  last synced source for one incremental reparse, and scrolls
+  newest issued source for one incremental reparse, and scrolls
   re-highlight from the cached tree — no frame re-highlights the whole
-  document. It also enables language-aware newline indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
+  document. Since #411 that reparse runs on a background job
+  (`ReparseJob::spawn`, one in flight plus one coalesced stash):
+  frames poll for its result and meanwhile serve the spans installed
+  at issue time with the edited region invalidated, so highlighted
+  typing never waits on a reparse either (closing/reseeding cancels
+  the job's token). It also enables language-aware newline indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
   byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
   chars in core; empty/reversed/stale spans dropped). Either install
   replaces the other; `kestrel_frame` glyph runs then carry the colours.
@@ -861,6 +866,10 @@ line-ending conversion are applied — blobs are the exact worktree bytes, which
 editor that loads/saves files itself. Hunk splicing is line-range based and validated
 (bounds/order/overlap); discarding hunks rewrites the worktree file, never the index, and
 requires an explicit confirmation flag because the reverted edits exist nowhere in git.
+Every worktree rewrite in this crate (discard, checkout's dirty-file restore, tree
+checkout) goes through the shared `repo::write_atomic` helper — sibling temp file, fsync,
+rename, directory fsync, permissions preserved — so a crash leaves the old file or the new
+file, never a torn one (issue #453).
 
 ## Commits (`kestrel-git::commit`)
 
@@ -976,7 +985,12 @@ one key-sequence replay engine on top:
   applies the minimal common-prefix/suffix diff to the editor via
   `Editor::apply_replace_range` — one feed is one undo transaction
   (standalone), except single-char insert-mode insertions which
-  group like typed input. Selections come from
+  group like typed input. When neither side's text changed since
+  the last sync (editor buffer version + `VimState::text_version()`
+  counters, issue #410) the apply installs selections only, so
+  motion-only feeds never copy the document; the C-API
+  `feed_at`/`poll_at` paths detect changes by buffer-version delta
+  the same way (#326). Selections come from
   `VimState::visual_selections()` (blockwise = per-line
   multi-cursors; the segment containing the Vim cursor carries it as
   its head). External editor changes reconcile in
