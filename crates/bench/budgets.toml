@@ -35,6 +35,14 @@ max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
 name = "index/char_to_byte_1m"
 max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
 
+[[bench]]
+name = "buffer/anchor_resolve_10k_after_1k_edits"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_no_edits"
+max_ns_per_iter = 5000000
+
 # git diff engine (kestrel-core#13). Measured on a Linux CI-class VM,
 # criterion --sample-size 30 (2026-12-15, see PR #75); caps leave
 # headroom for slower/shared runners. diff_texts' cap is ~4x its
