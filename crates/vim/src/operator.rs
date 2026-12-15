@@ -906,7 +906,8 @@ fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
     first_nonblank(chars, new_ranges[idx])
 }
 
-/// Linewise change helper: replaces whole lines with one empty line.
+/// Linewise change helper: replaces whole lines with one empty line
+/// carrying the first deleted line's indent.
 /// Used by the state layer for `cc`/`c` on a linewise range; exposed
 /// because [`apply_operator`] with `Change` + linewise range deletes
 /// the lines entirely, so the state calls this instead when it wants
@@ -920,6 +921,14 @@ pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
         range.end.min(chars.len())
     };
     let start = range.start;
+    // Vim's linewise change keeps the first deleted line's indent on
+    // the replacement line (`cc` on an indented line starts Insert
+    // after that indent; probed against Vim 9.1 with autoindent).
+    let mut indent_end = start;
+    while indent_end < range.end.min(chars.len()) && is_blank(chars[indent_end]) {
+        indent_end += 1;
+    }
+    let indent: Vec<char> = chars[start..indent_end].to_vec();
     splice(chars, start..del_end, &[]);
     // Vim's linewise change replaces the lines with ONE empty line to
     // type into. When the deleted lines carried their trailing
@@ -929,8 +938,9 @@ pub fn change_linewise(chars: &mut Vec<char>, range: OpRange) -> usize {
     if had_trailing_newline {
         chars.insert(start, '\n');
     }
-    // Insert point: may be EOF on the empty trailing line.
-    start.min(chars.len())
+    splice(chars, start..start, &indent);
+    // Insert point: after the retained indent (may be EOF).
+    (start + indent.len()).min(chars.len())
 }
 
 fn shift_lines(
