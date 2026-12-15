@@ -9,6 +9,10 @@ publish = false
 
 [dependencies]
 regex = { workspace = true }
+# Editor bridge (issue #205): `bridge` applies VimState changes onto a
+# kestrel-editor Editor as single undo transactions. Workspace-internal
+# (MIT, this repo); no new external dependencies.
+kestrel-editor = { path = "../editor" }
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
