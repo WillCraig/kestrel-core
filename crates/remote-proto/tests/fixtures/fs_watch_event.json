@@ -1,0 +1,9 @@
+{
+  "type": "fs_watch_event",
+  "id": 35,
+  "event": {
+    "type": "renamed",
+    "from": "/work/app/src/a.rs",
+    "to": "/work/app/src/b.rs"
+  }
+}

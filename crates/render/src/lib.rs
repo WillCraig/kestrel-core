@@ -1,5 +1,7 @@
 //! Render: a GPU-agnostic display list the iPad shell draws with Metal.
 
+pub mod encode;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Primitive {
     Rect {

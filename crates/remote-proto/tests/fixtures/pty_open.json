@@ -1,0 +1,12 @@
+{
+  "type": "pty_open",
+  "id": 11,
+  "command": "/bin/zsh",
+  "args": [
+    "-l"
+  ],
+  "cwd": "/work/app",
+  "env": [],
+  "cols": 120,
+  "rows": 40
+}
