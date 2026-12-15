@@ -6738,12 +6738,32 @@ impl VimState {
         self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = self.registers.get(register) {
-            let after = matches!(content.kind, crate::register::RegisterKind::Charwise)
-                && matches!(sel.kind, VisualKind::Char);
-            let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, 1);
-            self.assign_text(text);
-            self.bump_text_version();
-            self.cursor = cursor;
+            use crate::register::RegisterKind;
+            if self.text.is_empty() && content.kind == RegisterKind::Linewise {
+                // The selection was the whole buffer: the linewise
+                // content becomes the buffer verbatim, with no
+                // trailing empty line (#694).
+                let text = content.rows().join("\n");
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = 0;
+            } else if content.kind == RegisterKind::Charwise && matches!(sel.kind, VisualKind::Char)
+            {
+                // Replace in place at the selection start (#694):
+                // the post-delete cursor may be clamped onto the
+                // last remaining char, so splice at the selection
+                // start recorded before the delete.
+                let at = sel.ranges.first().map_or(self.cursor, |r| r.start);
+                let (text, cursor) = apply_put(&self.text, at, &content, false, 1);
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = cursor;
+            } else {
+                let (text, cursor) = apply_put(&self.text, self.cursor, &content, false, 1);
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = cursor;
+            }
         }
         self.registers
             .store(register, replaced, Action::Delete, action_large);
@@ -8284,6 +8304,39 @@ mod tests {
         assert_eq!(s.text(), "");
         s.feed("vp");
         assert_eq!(s.text(), "xy");
+    }
+
+    #[test]
+    fn replay_visual_put_replaces_selection_in_place() {
+        // #694 (probed against Vim 9.1): charwise visual `p`
+        // replaces the selection at its start, cursor on the last
+        // pasted char, and the replaced text lands in the register.
+        let mut s = st("one two");
+        s.feed("yiw");
+        s.feed("vllp");
+        assert_eq!(s.text(), "one two");
+        assert_eq!(s.cursor(), 2);
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "one"
+        );
+        // Replacement at end of buffer splices at the old end, not
+        // after the clamped post-delete cursor char.
+        let mut s = st("one two");
+        s.feed("yiw");
+        s.feed("wvllp");
+        assert_eq!(s.text(), "one one");
+        assert_eq!(s.cursor(), 6);
+
+        // Linewise visual `p` over the whole buffer leaves no
+        // trailing empty line; a partial replace keeps neighbours.
+        let mut s = st("aaa\nbbb");
+        s.feed("yyVjp");
+        assert_eq!(s.text(), "aaa");
+        assert_eq!(s.cursor(), 0);
+        let mut s = st("aaa\nbbb\nccc");
+        s.feed("yyjVp");
+        assert_eq!(s.text(), "aaa\naaa\nccc");
     }
 
     #[test]
