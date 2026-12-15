@@ -10,5 +10,9 @@ publish = false
 [dependencies]
 ropey = { workspace = true }
 
+[dev-dependencies]
+# Property tests for anchor resolution (MIT / Apache-2.0, tests only).
+proptest = { workspace = true }
+
 [lints]
 workspace = true

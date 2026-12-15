@@ -1,23 +1,33 @@
-# cargo-fuzz harness for untrusted terminal output.
-# Build/run with: cargo +nightly fuzz run terminal
-# (Standalone workspace: excluded from the main workspace on purpose,
-# so `cargo test --workspace` never builds libFuzzer.)
 [package]
-name = "kestrel-terminal-fuzz"
+name = "kestrel-fuzz"
 version = "0.0.0"
-edition = "2021"
 publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
 
 [dependencies]
-kestrel-terminal = { path = "../crates/terminal" }
 libfuzzer-sys = "0.4"
+unicode-segmentation = "1"
+kestrel-text = { path = "../crates/text" }
+kestrel-terminal = { path = "../crates/terminal" }
+
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
+[workspace]
+
+[[bin]]
+name = "width"
+path = "fuzz_targets/width.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "terminal"
 path = "fuzz_targets/terminal.rs"
-
-# Standalone workspace so the main workspace ignores this package.
-[workspace]
+test = false
+doc = false
 
 [profile.release]
 debug = 1
