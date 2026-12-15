@@ -55,7 +55,8 @@
 //! effects) are drained with [`kestrel_editor_vim_effects`] (#306).
 //! Enabling Vim loads the shipped `.ideavimrc` (issue #304);
 //! [`kestrel_editor_vim_load_ideavimrc`] replaces it with the shell's
-//! own config text.
+//! own config text, and [`kestrel_editor_vim_load_shipped_ideavimrc`]
+//! reloads the shipped default.
 //! [`kestrel_editor_vim_feed_at`] / [`kestrel_editor_vim_poll_at`] carry
 //! the shell's monotonic clock for `timeoutlen` expiry, and
 //! [`kestrel_editor_vim_set_filename`] supplies the commentstring
@@ -1478,6 +1479,28 @@ fn vim_load_ideavimrc_impl(
     unsafe { json_out(out, &value) }
 }
 
+fn vim_load_shipped_ideavimrc_impl(
+    ed: *mut KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    let diagnostics = bridge.vim_mut().load_shipped_ideavimrc();
+    let value = crate::vim::diagnostics_value(&diagnostics);
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { json_out(out, &value) }
+}
+
 fn vim_effects_impl(ed: *mut KestrelEditor, out: *mut KestrelString) -> KestrelStatus {
     if out.is_null() {
         return KestrelStatus::InvalidArgument;
@@ -2289,6 +2312,30 @@ pub unsafe extern "C" fn kestrel_editor_vim_load_ideavimrc(
     out: *mut KestrelString,
 ) -> KestrelStatus {
     guard_status(|| vim_load_ideavimrc_impl(ed, text, out))
+}
+
+/// Reloads the shipped `.ideavimrc` into the editor's Vim engine,
+/// replacing whatever configuration is currently loaded, and writes
+/// the loader diagnostics as a JSON array (`[{"line", "message"}]`,
+/// empty for a clean file) to `out`. `*out` is zeroed first, so on
+/// error it holds [`KestrelString::EMPTY`]. Reports
+/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled or
+/// `out` is null. Mirrors
+/// [`crate::vim::kestrel_vim_load_shipped_ideavimrc`] on the
+/// standalone handle; enabling Vim already loads the shipped config
+/// once, so this is the explicit reset-to-shipped after a
+/// shell-supplied config was loaded via
+/// [`kestrel_editor_vim_load_ideavimrc`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` must be
+/// writable for one [`KestrelString`] (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_vim_load_shipped_ideavimrc(
+    ed: *mut KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| vim_load_shipped_ideavimrc_impl(ed, out))
 }
 
 /// Drains the effects of the most recent [`kestrel_editor_vim_feed`]
@@ -4506,6 +4553,76 @@ BUILD FAILED in 2s\n";
                 KestrelStatus::Ok
             );
             assert_eq!(status_json(ed)["ex_input"], "bd");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_load_shipped_ideavimrc_export_restores_shipped_config() {
+        // #360 remainder: the explicit reload-to-shipped export
+        // mirrors the standalone handle. Enabling Vim loads the
+        // shipped config (#304); a shell-supplied empty config
+        // drops `jj`; reloading the shipped config restores it.
+        let ed = unsafe { kestrel_editor_open(c"one two".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            // Disabled: refuses and zeroes the out-string.
+            assert_eq!(
+                kestrel_editor_vim_load_shipped_ideavimrc(ed, &mut out),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+
+            // Replace the shipped config with an empty one: `jj`
+            // no longer escapes, the presses insert literally.
+            assert_eq!(
+                kestrel_editor_vim_load_ideavimrc(ed, c"\n".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(take_ffi_string(&out), "[]");
+            for keys in ["i", "j", "j"] {
+                assert_eq!(
+                    kestrel_editor_vim_feed(ed, CString::new(keys).unwrap().as_ptr()),
+                    KestrelStatus::Ok
+                );
+            }
+            let mut mode = 99;
+            assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
+            assert_eq!(mode, 1, "without the shipped mapping jj inserts");
+            assert_eq!(ffi_editor_text(ed), "jjone two");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"<Esc>".as_ptr()),
+                KestrelStatus::Ok
+            );
+
+            // Reload the shipped config: clean diagnostics, and
+            // `jj` escapes again without inserting.
+            assert_eq!(
+                kestrel_editor_vim_load_shipped_ideavimrc(ed, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(take_ffi_string(&out), "[]");
+            for keys in ["i", "j", "j"] {
+                assert_eq!(
+                    kestrel_editor_vim_feed(ed, CString::new(keys).unwrap().as_ptr()),
+                    KestrelStatus::Ok
+                );
+            }
+            assert_eq!(kestrel_editor_vim_mode(ed, &mut mode), KestrelStatus::Ok);
+            assert_eq!(mode, 0, "jj left Insert mode after shipped reload");
+            assert_eq!(ffi_editor_text(ed), "jjone two");
+
+            // Null out / null handle reporting.
+            assert_eq!(
+                kestrel_editor_vim_load_shipped_ideavimrc(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_vim_load_shipped_ideavimrc(std::ptr::null_mut(), &mut out),
+                KestrelStatus::NullHandle
+            );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
