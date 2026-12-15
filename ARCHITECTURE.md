@@ -10,7 +10,7 @@ over a C ABI.
 1. **Speed first.** Every feature ships with a budget and a benchmark.
 2. **Real development on an iPad.** Edit locally; build, run, test and host language servers on a
    remote Mac or Linux box through `kestrel-remote`.
-3. **Seven languages at launch:** Swift, Blood, Rust, C++, C, Python, TypeScript.
+3. **Seven languages at launch, plus Java:** Swift, Blood, Rust, C++, C, Python, TypeScript, and Java (added for Will's Gradle-based Advent of Code repo, issue #103).
 4. **Git built in:** status, diff gutter, stage, commit, branch, push/pull (SSH and HTTPS).
 5. **Keyboard-first** with hardware keyboard support and an optional Vim mode; touch and Pencil friendly.
 6. **MIT, App Store-shippable.** See LICENSING.md.
@@ -592,6 +592,7 @@ a host running **`kestrel-remote`** (macOS or Linux).
 | C | tree-sitter-c 0.24 (MIT) — wired, hand-written query | clangd | make / custom |
 | Python | tree-sitter-python 0.25 (MIT) — wired, hand-written query | pyright or basedpyright / pylsp | `python` / `pytest` |
 | TypeScript | tree-sitter-typescript 0.23 (MIT) — wired for `.ts` and TSX (`.tsx`) with hand-written queries | typescript-language-server | `node` / `bun` / `npm run` |
+| Java | tree-sitter-java 0.23 (MIT) — wired, hand-written query | Eclipse JDT LS (`jdtls`) | Gradle (`./gradlew build/run/test`) |
 
 Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
 an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.

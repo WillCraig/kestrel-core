@@ -432,6 +432,10 @@ name = "syntax/tsx/parse_highlight_5k_lines"
 max_ns_per_iter = 200000000 # measured 49ms
 
 [[bench]]
+name = "syntax/java/parse_highlight_5k_lines"
+max_ns_per_iter = 110000000 # measured 27.4ms (--quick, cloud VM, issue #103); ~4x headroom
+
+[[bench]]
 name = "syntax/blood/fallback_highlight_5k_lines"
 max_ns_per_iter = 3000000 # measured 0.59ms (lexer, no tree-sitter parse)
 
@@ -582,6 +586,10 @@ frame_path = true
 
 # Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
 # Whole-file loads are not frame-path work.
+
+[[bench]]
+name = "git/gutter_rediff_50k_lines_1_edit"
+max_ns_per_iter = 5_000_000 # <5ms budget (ARCHITECTURE.md gutter engine); bench smoke run in PR
 
 [[bench]]
 name = "git/status_10k_files"
