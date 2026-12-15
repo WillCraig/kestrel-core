@@ -8,6 +8,7 @@
 //! [`diff`]; the rest of this module holds pure types.
 
 pub mod branch;
+pub mod commit;
 pub mod diff;
 pub mod gutter;
 pub mod log;
@@ -16,6 +17,9 @@ pub mod stage;
 pub mod status;
 
 pub use branch::BranchInfo;
+pub use commit::{
+    clean_commit_message, default_commit_template, CommitDetails, CommitOptions, Identity,
+};
 pub use diff::{diff_lines, diff_texts, diff_window, EditWindow, Hunk, LineDiffer};
 pub use gutter::{BaseSource, BufferGutter, GutterTask, GutterUpdate, HunkPreview};
 pub use log::{CommitInfo, LogOptions};

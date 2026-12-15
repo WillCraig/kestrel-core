@@ -75,9 +75,26 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/head-target
         run: |
-          # Every file in crates/bench/benches/ is a bench target (harness = false);
-          # derive the list so new benches are gated without editing this workflow.
-          benches=$(for f in crates/bench/benches/*.rs; do printf -- '--bench %s ' "$(basename "$f" .rs)"; done)
+          # Criterion targets = benches whose Cargo.toml entry sets
+          # harness = false. Anything else runs under libtest, which
+          # rejects criterion's flags and kills the whole run before
+          # any results exist (frame.rs, exit 101) — skip those with a
+          # loud warning instead (their budgets report as not-run).
+          python3 -c '
+          import pathlib, tomllib
+          doc = tomllib.loads(pathlib.Path("crates/bench/Cargo.toml").read_text())
+          names = [b["name"] for b in doc.get("bench", []) if b.get("harness") is False]
+          print(" ".join(names))
+          ' > /tmp/bench-targets.txt
+          benches=""
+          for name in $(cat /tmp/bench-targets.txt); do benches="$benches --bench $name"; done
+          if [ -z "$benches" ]; then echo "::error::no harness=false bench targets found"; exit 1; fi
+          for f in crates/bench/benches/*.rs; do
+            stem=$(basename "$f" .rs)
+            case " $benches " in *" --bench $stem "*) ;; *)
+              echo "::warning title=bench-gate::bench target $stem has no harness=false entry in crates/bench/Cargo.toml; skipped by the gate (its budgets will report as not-run)" ;;
+            esac
+          done
           cargo bench -p kestrel-bench $benches -- \
             --sample-size 20 --measurement-time 3 --warm-up-time 1 \
             --save-baseline gate-head
@@ -95,9 +112,26 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/base-target
         run: |
-          # Every file in crates/bench/benches/ is a bench target (harness = false);
-          # derive the list so new benches are gated without editing this workflow.
-          benches=$(for f in crates/bench/benches/*.rs; do printf -- '--bench %s ' "$(basename "$f" .rs)"; done)
+          # Criterion targets = benches whose Cargo.toml entry sets
+          # harness = false. Anything else runs under libtest, which
+          # rejects criterion's flags and kills the whole run before
+          # any results exist (frame.rs, exit 101) — skip those with a
+          # loud warning instead (their budgets report as not-run).
+          python3 -c '
+          import pathlib, tomllib
+          doc = tomllib.loads(pathlib.Path("crates/bench/Cargo.toml").read_text())
+          names = [b["name"] for b in doc.get("bench", []) if b.get("harness") is False]
+          print(" ".join(names))
+          ' > /tmp/bench-targets.txt
+          benches=""
+          for name in $(cat /tmp/bench-targets.txt); do benches="$benches --bench $name"; done
+          if [ -z "$benches" ]; then echo "::error::no harness=false bench targets found"; exit 1; fi
+          for f in crates/bench/benches/*.rs; do
+            stem=$(basename "$f" .rs)
+            case " $benches " in *" --bench $stem "*) ;; *)
+              echo "::warning title=bench-gate::bench target $stem has no harness=false entry in crates/bench/Cargo.toml; skipped by the gate (its budgets will report as not-run)" ;;
+            esac
+          done
           cargo bench -p kestrel-bench $benches -- \
             --sample-size 20 --measurement-time 3 --warm-up-time 1 \
             --save-baseline gate-base

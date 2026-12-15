@@ -684,6 +684,22 @@ editor that loads/saves files itself. Hunk splicing is line-range based and vali
 (bounds/order/overlap); discarding hunks rewrites the worktree file, never the index, and
 requires an explicit confirmation flag because the reverted edits exist nowhere in git.
 
+## Commits (`kestrel-git::commit`)
+
+`Repository::commit` writes the index tree (nested tree objects built from the index in
+git's entry order; unmerged entries are rejected) and advances HEAD via gix's
+`commit_as`, with author/committer from config (`user.*`, `author.*`/`committer.*`,
+`GIT_AUTHOR_*`/`GIT_COMMITTER_*`) or per-commit `Identity` overrides, and a message from
+an explicit string or a comment-stripped template (`clean_commit_message` mirrors git's
+default cleanup). `Repository::amend` preserves the replaced commit's parents, author
+identity and author timestamp (committer is fresh), taking its tree from the index and
+its message from the new options or the old message; it writes the commit object and
+moves HEAD with a compare-and-swap ref edit (`MustExistAndMatch` on the old HEAD),
+because `commit_as`'s parent check cannot express replacing HEAD — notably for root
+commits. Empty results are refused (`NothingToCommit`) unless `allow_empty`. Git hooks
+and GPG signing are **not** run/supported on iOS (no subprocesses in the sandbox);
+`head_commit`/`commit_info` read commits back through gix for the UI.
+
 ### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
 
 The Vim mode is layered pure functions over `&str` + char offsets, with
