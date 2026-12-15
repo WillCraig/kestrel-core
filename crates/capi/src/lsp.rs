@@ -17,6 +17,8 @@
 //!   reduces any `GotoDefinitionResponse` variant to a flat target
 //!   array. JSON `null` results (server returned nothing) are
 //!   well-defined empty answers, not errors.
+//! - `kestrel_lsp_did_*_params_json` builders (issue #298) cover the
+//!   text-document sync notifications (full-sync model).
 //!
 //! All JSON in/out; outs are zeroed on error per the crate
 //! contract. Nothing here performs I/O.
@@ -390,6 +392,222 @@ pub unsafe extern "C" fn kestrel_lsp_normalize_goto_json(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Text-document sync notification params (issue #298)
+// ---------------------------------------------------------------------------
+
+fn parse_uri_arg(text: &str) -> Result<lsp_types::Uri, KestrelStatus> {
+    lsp_types::Uri::from_str(text).map_err(|_| KestrelStatus::InvalidArgument)
+}
+
+/// Removes object keys whose value is JSON `null`. Full-sync change
+/// events must omit `range`/`rangeLength` entirely rather than send
+/// nulls some servers reject.
+fn prune_null_keys(value: &mut Value, keys: &[&str]) {
+    if let Value::Object(map) = value {
+        for key in keys {
+            if matches!(map.get(*key), Some(Value::Null)) {
+                map.remove(*key);
+            }
+        }
+    }
+}
+
+/// Builds `DidOpenTextDocumentParams` JSON for a newly opened
+/// buffer, ready to wrap as a `textDocument/didOpen` notification.
+///
+/// # Safety
+/// `uri`/`language_id`/`text` must be valid NUL-terminated strings
+/// or null (reported); `out` must be writable or null (reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_lsp_did_open_params_json(
+    uri: *const c_char,
+    language_id: *const c_char,
+    version: i32,
+    text: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if let Err(status) = unsafe { zero_out_checked(out) } {
+            return status;
+        }
+        let uri = match unsafe { required_arg(uri) } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let language_id = match unsafe { required_arg(language_id) } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        if language_id.is_empty() {
+            return KestrelStatus::InvalidArgument;
+        }
+        let text = match unsafe { required_arg(text) } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let parsed = match parse_uri_arg(&uri) {
+            Ok(uri) => uri,
+            Err(status) => return status,
+        };
+        let params = lsp_types::DidOpenTextDocumentParams {
+            text_document: lsp_types::TextDocumentItem {
+                uri: parsed,
+                language_id,
+                version,
+                text,
+            },
+        };
+        match serde_json::to_value(&params) {
+            Ok(document) => {
+                // SAFETY: `out` checked writable above.
+                unsafe { json_out(out, &document) }
+            }
+            Err(_) => KestrelStatus::InvalidArgument,
+        }
+    })
+}
+
+/// Builds `DidChangeTextDocumentParams` JSON carrying one
+/// full-document content change (the whole buffer `text`, no
+/// `range`), matching full-sync (`textDocumentSyncKind` 1)
+/// declarations. Incremental range sync remains the shell's own
+/// construction when it negotiates it.
+///
+/// # Safety
+/// `uri`/`text` must be valid NUL-terminated strings or null
+/// (reported); `out` must be writable or null (reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_lsp_did_change_params_json(
+    uri: *const c_char,
+    version: i32,
+    text: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if let Err(status) = unsafe { zero_out_checked(out) } {
+            return status;
+        }
+        let uri = match unsafe { required_arg(uri) } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let text = match unsafe { required_arg(text) } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let parsed = match parse_uri_arg(&uri) {
+            Ok(uri) => uri,
+            Err(status) => return status,
+        };
+        let params = lsp_types::DidChangeTextDocumentParams {
+            text_document: lsp_types::VersionedTextDocumentIdentifier {
+                uri: parsed,
+                version,
+            },
+            content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text,
+            }],
+        };
+        match serde_json::to_value(&params) {
+            Ok(mut document) => {
+                if let Some(change) = document
+                    .get_mut("contentChanges")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|changes| changes.first_mut())
+                {
+                    prune_null_keys(change, &["range", "rangeLength"]);
+                }
+                // SAFETY: `out` checked writable above.
+                unsafe { json_out(out, &document) }
+            }
+            Err(_) => KestrelStatus::InvalidArgument,
+        }
+    })
+}
+
+/// Builds `DidCloseTextDocumentParams` JSON (`textDocument/didClose`).
+///
+/// # Safety
+/// `uri` must be a valid NUL-terminated string or null (reported);
+/// `out` must be writable or null (reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_lsp_did_close_params_json(
+    uri: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if let Err(status) = unsafe { zero_out_checked(out) } {
+            return status;
+        }
+        let uri = match unsafe { required_arg(uri) } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let parsed = match parse_uri_arg(&uri) {
+            Ok(uri) => uri,
+            Err(status) => return status,
+        };
+        let params = lsp_types::DidCloseTextDocumentParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: parsed },
+        };
+        match serde_json::to_value(&params) {
+            Ok(document) => {
+                // SAFETY: `out` checked writable above.
+                unsafe { json_out(out, &document) }
+            }
+            Err(_) => KestrelStatus::InvalidArgument,
+        }
+    })
+}
+
+/// Builds `DidSaveTextDocumentParams` JSON (`textDocument/didSave`).
+/// `text_or_null` is included as the `text` field only when
+/// non-null (servers that did not negotiate save-text omit it).
+///
+/// # Safety
+/// `uri`/`text_or_null` must be valid NUL-terminated strings or
+/// null (`text_or_null` only; reported); `out` must be writable or
+/// null (reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_lsp_did_save_params_json(
+    uri: *const c_char,
+    text_or_null: *const c_char,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if let Err(status) = unsafe { zero_out_checked(out) } {
+            return status;
+        }
+        let uri = match unsafe { required_arg(uri) } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let text = match unsafe { optional_arg(text_or_null) } {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let parsed = match parse_uri_arg(&uri) {
+            Ok(uri) => uri,
+            Err(status) => return status,
+        };
+        let params = lsp_types::DidSaveTextDocumentParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: parsed },
+            text,
+        };
+        match serde_json::to_value(&params) {
+            Ok(mut document) => {
+                prune_null_keys(&mut document, &["text"]);
+                // SAFETY: `out` checked writable above.
+                unsafe { json_out(out, &document) }
+            }
+            Err(_) => KestrelStatus::InvalidArgument,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,5 +869,137 @@ mod tests {
         for bad in ["not json", "{}"] {
             assert_eq!(goto(bad).0, KestrelStatus::InvalidArgument, "{bad}");
         }
+    }
+
+    #[test]
+    fn did_open_params_shape_and_errors() {
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_did_open_params_json(
+                    c(URI).as_ptr(),
+                    c("java").as_ptr(),
+                    3,
+                    c("class Day01 {}\n").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let doc: Value = serde_json::from_str(&unsafe { read_out(&out) }).unwrap();
+        assert_eq!(doc["textDocument"]["uri"], URI);
+        assert_eq!(doc["textDocument"]["languageId"], "java");
+        assert_eq!(doc["textDocument"]["version"], 3);
+        assert_eq!(doc["textDocument"]["text"], "class Day01 {}\n");
+
+        // Empty language id rejected; null language id reported.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_did_open_params_json(
+                    c(URI).as_ptr(),
+                    c("").as_ptr(),
+                    1,
+                    c("").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_did_open_params_json(
+                    c(URI).as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    c("").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::NullString
+        );
+
+        // Bad URI rejected with a zeroed out.
+        let mut out = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_did_open_params_json(
+                    c("::bad").as_ptr(),
+                    c("java").as_ptr(),
+                    1,
+                    c("").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::InvalidArgument
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+    }
+
+    #[test]
+    fn did_change_close_save_params_shapes() {
+        // didChange: one full-document change, range keys omitted.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_did_change_params_json(
+                    c(URI).as_ptr(),
+                    4,
+                    c("class Day02 {}\n").as_ptr(),
+                    &mut out,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        let doc: Value = serde_json::from_str(&unsafe { read_out(&out) }).unwrap();
+        assert_eq!(doc["textDocument"]["uri"], URI);
+        assert_eq!(doc["textDocument"]["version"], 4);
+        let changes = doc["contentChanges"].as_array().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["text"], "class Day02 {}\n");
+        assert!(changes[0].get("range").is_none(), "{doc}");
+        assert!(changes[0].get("rangeLength").is_none(), "{doc}");
+
+        // didClose: bare identifier.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_lsp_did_close_params_json(c(URI).as_ptr(), &mut out) },
+            KestrelStatus::Ok
+        );
+        let doc: Value = serde_json::from_str(&unsafe { read_out(&out) }).unwrap();
+        assert_eq!(doc, json!({"textDocument": {"uri": URI}}));
+
+        // didSave without text: no text field.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_did_save_params_json(c(URI).as_ptr(), std::ptr::null(), &mut out)
+            },
+            KestrelStatus::Ok
+        );
+        let doc: Value = serde_json::from_str(&unsafe { read_out(&out) }).unwrap();
+        assert_eq!(doc["textDocument"]["uri"], URI);
+        assert!(doc.get("text").is_none(), "{doc}");
+
+        // didSave with text: field present.
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_lsp_did_save_params_json(c(URI).as_ptr(), c("saved\n").as_ptr(), &mut out)
+            },
+            KestrelStatus::Ok
+        );
+        let doc: Value = serde_json::from_str(&unsafe { read_out(&out) }).unwrap();
+        assert_eq!(doc["text"], "saved\n");
+
+        // Null out reported.
+        assert_eq!(
+            unsafe { kestrel_lsp_did_close_params_json(c(URI).as_ptr(), std::ptr::null_mut()) },
+            KestrelStatus::InvalidArgument
+        );
     }
 }
