@@ -38,6 +38,10 @@ struct FakeState {
     installed_version: Option<String>,
     protocol: u32,
     daemon_version: String,
+    /// When set, the `--stdio` channel immediately reports this
+    /// (stderr, exit status) and closes, like a daemon that failed
+    /// startup validation (e.g. a bad `--root`).
+    daemon_startup_failure: Option<(String, u32)>,
     uploaded: Arc<Mutex<Vec<u8>>>,
     commands: Arc<Mutex<Vec<String>>>,
 }
@@ -50,6 +54,7 @@ fn test_state() -> FakeState {
         installed_version: None,
         protocol: PROTOCOL_VERSION,
         daemon_version: "0.2.0".to_string(),
+        daemon_startup_failure: None,
         uploaded: Arc::new(Mutex::new(Vec::new())),
         commands: Arc::new(Mutex::new(Vec::new())),
     }
@@ -138,7 +143,14 @@ impl server::Handler for FakeHandler {
                 None => reply_and_close(session, channel, None, 127),
             }
         } else if cmd.contains("--stdio") {
-            self.modes.insert(channel, Mode::Daemon);
+            if let Some((stderr, status)) = &self.state.daemon_startup_failure {
+                let _ = session.extended_data(channel, 1, stderr.clone().into_bytes());
+                let _ = session.exit_status_request(channel, *status);
+                let _ = session.eof(channel);
+                let _ = session.close(channel);
+            } else {
+                self.modes.insert(channel, Mode::Daemon);
+            }
         } else if cmd.contains("cat >") {
             self.modes.insert(channel, Mode::Upload);
         } else {
@@ -623,6 +635,40 @@ async fn ensure_daemon_rejects_protocol_mismatch() {
         }
         Err(e) => panic!("expected ProtocolMismatch, got {e:?}"),
         Ok(_) => panic!("expected ProtocolMismatch, bootstrapped"),
+    }
+    conn.disconnect().await;
+}
+
+#[tokio::test]
+async fn ensure_daemon_surfaces_daemon_startup_stderr() {
+    // A daemon that exits at startup (here: a bad --root, exit 2)
+    // must fail bootstrap with its own diagnostic, not a bare Closed.
+    let mut state = test_state();
+    state.installed_version = Some("0.2.0".to_string());
+    state.daemon_startup_failure = Some((
+        "kestrel-remote: --root /definitely/not/a/root: no such directory\n".to_string(),
+        2,
+    ));
+    let (addr, _state, host_pub) = start_fake_server(state).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let binaries = [linux_binary()];
+    match ensure_daemon(&conn, &binaries, &BootstrapConfig::default()).await {
+        Err(Error::RemoteCommand { status, stderr, .. }) => {
+            assert_eq!(status, Some(2));
+            assert!(
+                stderr.contains("no such directory"),
+                "daemon stderr surfaced: {stderr:?}"
+            );
+        }
+        Err(e) => panic!("expected RemoteCommand with daemon stderr, got {e:?}"),
+        Ok(_) => panic!("expected startup failure, bootstrapped"),
     }
     conn.disconnect().await;
 }
