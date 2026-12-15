@@ -244,10 +244,26 @@ pub enum VimEffect {
         /// `!` discards changes.
         force: bool,
     },
+    /// `:bd[elete]` — delete a buffer (#532). The target is carried
+    /// verbatim for the shell, which owns the buffer list: `range`
+    /// is the leading buffer-number address (`:2bd`, `:%bd`), `name`
+    /// the buffer-name argument (`:bd foo.txt`); both `None` means
+    /// the current buffer. `force` is `!`. (Replaces the former
+    /// argument-discarding `buffer.close` command emission, which
+    /// closed the current buffer even for `:bd <file>`.)
+    BufferDelete {
+        /// Leading buffer-number address range, if typed.
+        range: Option<AddressRange>,
+        /// Verbatim buffer-name argument, if typed.
+        name: Option<String>,
+        /// `!` was given.
+        force: bool,
+    },
     /// A status-bar message (errors, counts).
     Message(String),
     /// A Kestrel command for the shell to run (tab/window switching,
-    /// `<Action>` translations, history/register listings, `:bd`, …).
+    /// `<Action>` translations, history/register listings, …).
+    /// (`:bd` is the typed [`VimEffect::BufferDelete`] since #532.)
     /// Command ids are the registry ids in
     /// [`crate::keymap_vim::ideavim_command_specs`].
     Command(String),
@@ -285,6 +301,11 @@ impl From<&ExEffect> for VimEffect {
             },
             ExEffect::Edit { path, force } => VimEffect::Edit {
                 path: path.clone(),
+                force: *force,
+            },
+            ExEffect::BufferDelete { range, name, force } => VimEffect::BufferDelete {
+                range: range.clone(),
+                name: name.clone(),
                 force: *force,
             },
             ExEffect::ClearHighlight => VimEffect::Message(String::new()),
@@ -2390,8 +2411,11 @@ impl VimState {
         }
     }
 
-    /// Config-layer ex commands handled here (`:set`, `:bd`,
+    /// Config-layer ex commands handled here (`:set`,
     /// `:history`, `:registers`, `:jumps`, `:marks`, `:nmap`).
+    /// `:bd[elete]` is *not* handled here since #532: it parses in
+    /// `ex.rs` (leading buffer-number address + optional name/`!`)
+    /// and surfaces as [`VimEffect::BufferDelete`].
     /// Returns true when the command was fully handled.
     fn run_ex_config_command(&mut self, input: &str) -> bool {
         let trimmed = input.trim();
@@ -2452,11 +2476,6 @@ impl VimState {
                     }
                 }
                 self.sync_options();
-                true
-            }
-            "bd" | "bdelete" => {
-                self.effects
-                    .push(VimEffect::Command("buffer.close".to_string()));
                 true
             }
             "history" => {
