@@ -43,6 +43,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 
 use gix::bstr::BStr;
@@ -1723,7 +1726,12 @@ fn write_blob_path(abs: &Path, data: &[u8], mode_bits: u32) -> Result<(), GitErr
         let _ = std::fs::remove_file(abs);
         #[cfg(unix)]
         {
-            let target = String::from_utf8_lossy(data).into_owned();
+            // Byte-exact target (issue #588): symlink targets are
+            // arbitrary bytes on Unix, and staging already preserves
+            // them via os_str_bytes — a lossy UTF-8 decode here
+            // mangled non-UTF8 targets into U+FFFD on checkout, so
+            // stage -> checkout was not a round trip.
+            let target = std::ffi::OsString::from_vec(data.to_vec());
             std::os::unix::fs::symlink(target, abs)
                 .map_err(|e| GitError::Object(format!("{e}")))?;
         }
@@ -1908,6 +1916,38 @@ mod tests {
             "100755 checkout must set exec bits, mode is {:o}",
             mode_of(&file)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_blob_path_symlink_target_is_byte_exact() {
+        // Regression (issue #588): the target was built with
+        // String::from_utf8_lossy, mangling non-UTF8 target bytes
+        // into U+FFFD — while staging (stage_one_worktree_file)
+        // preserves them byte-exactly, so a round trip corrupted
+        // the link.
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-git-symlink-bytes-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("link");
+        let target: &[u8] = &[0xFF, b'-', 0x80, b'x'];
+        write_blob_path(&link, target, 0o120000).unwrap();
+        let got = std::fs::read_link(&link).unwrap();
+        assert_eq!(got.as_os_str().as_bytes(), target);
+        // And replacing an existing regular file with the symlink
+        // blob works (remove + create path).
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"plain").unwrap();
+        write_blob_path(&link, b"other", 0o120000).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("other"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
