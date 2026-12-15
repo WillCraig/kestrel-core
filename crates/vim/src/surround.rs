@@ -50,13 +50,14 @@ pub struct SurroundPair {
 }
 
 /// The bracket characters for a surround target, when it names a
-/// bracket pair (either side).
+/// bracket pair (either side, or the documented `b`/`B`/`r`/`a`
+/// aliases for `)`/`}`/`]`/`>`, issue #458).
 fn bracket_type(target: char) -> Option<(char, char)> {
     match target {
-        '(' | ')' => Some(('(', ')')),
-        '[' | ']' => Some(('[', ']')),
-        '{' | '}' => Some(('{', '}')),
-        '<' | '>' => Some(('<', '>')),
+        '(' | ')' | 'b' => Some(('(', ')')),
+        '[' | ']' | 'r' => Some(('[', ']')),
+        '{' | '}' | 'B' => Some(('{', '}')),
+        '<' | '>' | 'a' => Some(('<', '>')),
         _ => None,
     }
 }
