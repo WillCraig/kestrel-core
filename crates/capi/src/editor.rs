@@ -964,7 +964,12 @@ fn strip_root(file: &str, root: &str) -> String {
 
 /// Converts a 1-based char column on 0-based `line` of `buffer` to
 /// a UTF-16 column, measuring the buffer's own line text (clamped
-/// to the line). Out-of-range lines fall back to `col - 1`.
+/// to the line). The clamp stops at the line's content end — the
+/// `len + 1` caret position just before the terminator — never
+/// counting the terminator itself, so an overshooting column
+/// (#771: stale problems after the file shrank) resolves to this
+/// line's end instead of the next line's start. Out-of-range lines
+/// fall back to `col - 1`.
 #[allow(dead_code)] // only called from the producer API above (see impl note)
 fn char_col_to_utf16(buffer: &Buffer, line: usize, col1: u32) -> usize {
     let by_chars = usize::try_from(col1.saturating_sub(1)).unwrap_or(0);
@@ -983,10 +988,20 @@ fn char_col_to_utf16(buffer: &Buffer, line: usize, col1: u32) -> usize {
     } else {
         buffer.len_chars()
     };
-    buffer
-        .slice(start..end)
+    let text = buffer.slice(start..end);
+    // The slice to the next line's start includes the terminator
+    // (`\n`, `\r`, or `\r\n`); content ends before it. A trailing
+    // `\r`/`\n` here can only be that terminator (the slice stops
+    // at the next line's start), matching `cr_lines` breaks.
+    let content_chars = text
         .chars()
-        .take(by_chars)
+        .count()
+        .saturating_sub(usize::from(
+            text.ends_with("\r\n") || text.ends_with('\n') || text.ends_with('\r'),
+        ))
+        .saturating_sub(usize::from(text.ends_with("\r\n")));
+    text.chars()
+        .take(by_chars.min(content_chars))
         .map(|c| c.len_utf16())
         .sum()
 }
@@ -5968,10 +5983,14 @@ mod tests {
             // col <= 1 (incl. the -1 "no column" shell sends) = line start.
             assert_eq!(offset(2, 0), (KestrelStatus::Ok, 3));
             assert_eq!(offset(2, -1), (KestrelStatus::Ok, 3));
-            // Overshooting col clamps like the buffer index: to the
-            // line end including its terminator (offset 9, the start
-            // of the final empty line).
-            assert_eq!(offset(2, 99), (KestrelStatus::Ok, 9));
+            // Overshooting col clamps to the line's own end (#771):
+            // the len+1 caret position just before the terminator
+            // (offset 8), never into the next line (offset 9 would
+            // be line 3 col 1 — a stale problem on line 2 must not
+            // jump the caret a line too far).
+            assert_eq!(offset(2, 5), (KestrelStatus::Ok, 8), "char col 5 = EOL");
+            assert_eq!(offset(2, 6), (KestrelStatus::Ok, 8), "one past EOL clamps");
+            assert_eq!(offset(2, 99), (KestrelStatus::Ok, 8));
             // Overshooting line clamps to the last line (empty, at 9).
             assert_eq!(offset(99, 5), (KestrelStatus::Ok, 9));
             // line < 1 is InvalidArgument with the out zeroed.
@@ -6014,6 +6033,67 @@ mod tests {
                 kestrel_editor_set_selection_line_col(std::ptr::null_mut(), 1, 1),
                 KestrelStatus::NullHandle
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn jump_to_error_overshoot_col_clamps_to_same_line_eol() {
+        // Issue #771 (AoC live flow): a stale problem whose column
+        // now overshoots the (shrunk) line — or a gcc display
+        // column past EOL — must land the caret at that line's end,
+        // not at the next line's start. Covers LF and CRLF lines
+        // (CRLF terminator is two chars; neither may be counted).
+        for src in ["ab\ncd\nef", "ab\r\ncd\r\nef"] {
+            let ed = unsafe { kestrel_editor_open_bytes(src.as_ptr(), src.len()) };
+            assert!(!ed.is_null());
+            unsafe {
+                let mut out = usize::MAX;
+                assert_eq!(
+                    kestrel_editor_offset_utf16_for_line_col(ed, 2, 3, &mut out),
+                    KestrelStatus::Ok
+                );
+                let eol = out;
+                for col in [4, 5, 99] {
+                    assert_eq!(
+                        kestrel_editor_offset_utf16_for_line_col(ed, 2, col, &mut out),
+                        KestrelStatus::Ok
+                    );
+                    assert_eq!(out, eol, "{src:?} col {col} clamps to line 2 EOL");
+                }
+                // The jump itself stays on line 2 at its EOL.
+                assert_eq!(
+                    kestrel_editor_set_selection_line_col(ed, 2, 99),
+                    KestrelStatus::Ok
+                );
+                let (mut anchor, mut head) = (0usize, 0usize);
+                assert_eq!(
+                    kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                    KestrelStatus::Ok
+                );
+                let (mut line, mut col) = (0usize, 0usize);
+                assert_eq!(
+                    kestrel_editor_line_col_for_offset_utf16(ed, head, &mut line, &mut col),
+                    KestrelStatus::Ok
+                );
+                assert_eq!((line, col), (2, 3), "{src:?} caret at line 2 EOL");
+                assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+            }
+        }
+        // Last line (no terminator): overshoot clamps to EOF.
+        let ed = unsafe { kestrel_editor_open(c"ab\ncd".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_selection_line_col(ed, 2, 99),
+                KestrelStatus::Ok
+            );
+            let (mut anchor, mut head) = (0usize, 0usize);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!(head, 5, "EOF");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
