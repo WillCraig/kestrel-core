@@ -105,7 +105,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
 | `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
 | `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
-| `kestrel-theme` | Theme model and the default "Kestrel Night" (Dracula Colorful-inspired) | — |
+| `kestrel-theme` | Theme model (UI colors + scope→style JSON in `assets/themes/`) and built-ins: "Kestrel Night", its WCAG-AA high-contrast variant, and light "Kestrel Day" | serde |
 | `kestrel-render` | GPU-agnostic display list: rects, glyph runs, carets, quads | text, theme |
 | `kestrel-tasks` | Run/build task definitions and execution (local stub, remote real) | remote-proto |
 | `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | — |
@@ -114,6 +114,20 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 
 Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
 nothing in core depends on UIKit, Metal or Swift.
+
+### Settings contract (`kestrel-settings`)
+
+Settings files are JSONC (comments and trailing commas; `crates/settings/src/jsonc.rs`
+is a span-carrying parser, so every value and key knows its byte range and
+line/column). Layers merge coded defaults < user < project: objects deep-merge,
+scalars and arrays replace, and `null` in a higher layer clears that layer's
+value, revealing the layer below. `languages.<name>` (case-insensitive) carries
+per-language `tab_width`, `formatter` and `lsp` overrides. Each layer is validated
+when loaded — unknown keys, wrong types and out-of-range values error with the
+layer name, dotted key path and source span — and reload is atomic (a bad new
+file leaves the old settings in place, reporting the effective keys that changed).
+`Settings::json_schema()` emits the JSON Schema editors use to complete a
+settings file.
 
 ### Text layout contract (`kestrel-text::layout`)
 
