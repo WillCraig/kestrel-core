@@ -896,6 +896,9 @@ chunk (2 KiB) and after every chunk with the partially-loaded buffer, so the fir
 paint before the full load completes; peak memory during load is the rope plus one chunk.
 Line endings (LF/CRLF/CR/mixed) are preserved verbatim in the rope and detected into the load
 metadata, so saving reproduces the file's original bytes in its original encoding.
+Binary data is flagged (`LoadMetadata::is_binary`, git's NUL rule over the whole
+stream, UTF-16 exempt; issue #508) and exported as `binary` in
+`kestrel_editor_load_info`, so the shell can warn or refuse before a lossy save.
 `LargeFileMode` (threshold + feature policy: soft wrap off, viewport-only highlight, LSP off by
 default above the threshold) classifies the loaded file; benches and budgets for 10 MB / 100 MB
 loads live in `crates/bench`.

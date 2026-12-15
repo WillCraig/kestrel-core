@@ -1080,8 +1080,10 @@ enum KestrelStatus kestrel_editor_save_to_path(struct KestrelEditor *ed, const c
  * loading — warn before saving bakes them in),
  * `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
  * evidence), `line_ending` of the *current* text (`"lf"` / `"crlf"`
- * / `"cr"` / `"mixed"` / `"none"`), `source_bytes`, and
- * `is_large_file`. Reports [`KestrelStatus::InvalidArgument`] for a
+ * / `"cr"` / `"mixed"` / `"none"`), `source_bytes`, `is_large_file`,
+ * and `binary` (source looked like binary data — NUL bytes in a
+ * UTF-8 stream, issue #508; warn or refuse rather than saving
+ * lossy replacements over it). Reports [`KestrelStatus::InvalidArgument`] for a
  * null `out`, [`KestrelStatus::NullHandle`] for a null editor.
  *
  * # Safety

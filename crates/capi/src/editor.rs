@@ -2355,6 +2355,7 @@ fn load_info_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelS
         "line_ending": line_ending_name(meta.line_ending()),
         "source_bytes": meta.source_bytes,
         "is_large_file": meta.is_large_file,
+        "binary": meta.is_binary,
     });
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { json_out(out, &value) }
@@ -3601,8 +3602,10 @@ pub unsafe extern "C" fn kestrel_editor_save_to_path(
 /// loading — warn before saving bakes them in),
 /// `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
 /// evidence), `line_ending` of the *current* text (`"lf"` / `"crlf"`
-/// / `"cr"` / `"mixed"` / `"none"`), `source_bytes`, and
-/// `is_large_file`. Reports [`KestrelStatus::InvalidArgument`] for a
+/// / `"cr"` / `"mixed"` / `"none"`), `source_bytes`, `is_large_file`,
+/// and `binary` (source looked like binary data — NUL bytes in a
+/// UTF-8 stream, issue #508; warn or refuse rather than saving
+/// lossy replacements over it). Reports [`KestrelStatus::InvalidArgument`] for a
 /// null `out`, [`KestrelStatus::NullHandle`] for a null editor.
 ///
 /// # Safety
@@ -5142,7 +5145,7 @@ mod tests {
             let ed = kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len());
             assert!(!ed.is_null());
             let value = load_info_value(ed);
-            assert_eq!(value.as_object().unwrap().len(), 7);
+            assert_eq!(value.as_object().unwrap().len(), 8);
             assert_eq!(value["encoding"], "utf8");
             assert_eq!(value["had_bom"], true);
             assert_eq!(value["replacement_count"], 0);
@@ -5150,6 +5153,7 @@ mod tests {
             assert_eq!(value["line_ending"], "crlf");
             assert_eq!(value["source_bytes"], bytes.len() as u64);
             assert_eq!(value["is_large_file"], false);
+            assert_eq!(value["binary"], false);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
 
             // Invalid bytes are replaced and counted.
@@ -5159,6 +5163,16 @@ mod tests {
             assert_eq!(value["encoding"], "utf8");
             assert_eq!(value["replacement_count"], 2);
             assert_eq!(value["line_ending"], "lf");
+            assert_eq!(value["binary"], false);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Binary source (NUL bytes): flagged so the shell can
+            // warn/refuse instead of lossily saving over it (#508).
+            let bin: &[u8] = b"\x89PNG\r\n\x1a\nIHDR\0\0\0\x0dend";
+            let ed = kestrel_editor_open_bytes(bin.as_ptr(), bin.len());
+            assert!(!ed.is_null());
+            let value = load_info_value(ed);
+            assert_eq!(value["binary"], true);
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
 
             // BOM-less short UTF-16 heuristic: low confidence.
