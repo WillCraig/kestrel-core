@@ -8,13 +8,24 @@
 //!   `Default`/`User` layers, loadable from JSON.
 //! * [`Dispatcher`] — the pending-state/timeout state machine fed one
 //!   keystroke at a time.
+//! * [`CommandPalette`] — fuzzy palette search ranked by fuzzy score
+//!   plus recency/frequency of use, with persistable history.
+//! * [`discoverability_entries`] — the Cmd-hold overlay export: every
+//!   registered command's effective binding, formatted for display.
 
+pub mod discoverability;
 pub mod keymap;
+pub mod palette;
 pub mod registry;
 
+pub use discoverability::{discoverability_entries, display_sequence, DiscoverabilityEntry};
 pub use keymap::{
     Binding, Conflict, Context, DispatchOutcome, Dispatcher, KeySequence, Keymap, Layer, LoadError,
-    LoadReport, Predicate, PredicateParseError, SequenceParseError,
+    LoadReport, Predicate, PredicateParseError, SequenceParseError, DEFAULT_KEYMAP_JSON,
+    VIM_KEYMAP_JSON,
+};
+pub use palette::{
+    CommandPalette, MatchedField, PaletteConfig, PaletteHit, PaletteUsage, UsageRecord,
 };
 pub use registry::{Category, Command, CommandId, CommandRegistry, RegisterError};
 

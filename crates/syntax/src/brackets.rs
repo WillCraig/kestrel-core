@@ -481,7 +481,8 @@ fn family_of(language: Language) -> Family {
         | Language::Cpp
         | Language::C
         | Language::TypeScript
-        | Language::Tsx => Family::CStyle,
+        | Language::Tsx
+        | Language::Java => Family::CStyle,
     }
 }
 
@@ -818,7 +819,7 @@ impl<'a> Scanner<'a> {
                     .cpp_raw_string_end()
                     .or_else(|| self.c_style_string_end(true)),
                 Language::Swift => self.swift_string_end(),
-                Language::C | Language::Blood => self.c_style_string_end(true),
+                Language::C | Language::Blood | Language::Java => self.c_style_string_end(true),
                 Language::TypeScript | Language::Tsx => self.c_style_string_end(false),
                 Language::Rust | Language::Python => unreachable!("family dispatched above"),
             },

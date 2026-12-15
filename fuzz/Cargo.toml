@@ -140,6 +140,10 @@ name = "lsp_framing"
 path = "fuzz_targets/lsp_framing.rs"
 
 [[bin]]
+name = "lsp_remote_mapping"
+path = "fuzz_targets/lsp_remote_mapping.rs"
+
+[[bin]]
 name = "snippet_parse"
 path = "fuzz_targets/snippet_parse.rs"
 test = false

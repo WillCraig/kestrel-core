@@ -268,6 +268,31 @@ const limit{i}: number = 42;
     s
 }
 
+/// Generates exactly "lines" lines of valid Java code (method,
+/// consts, comment) for parse/highlight benches.
+pub fn sample_java(lines: usize) -> String {
+    const BLOCK: &str = "\
+    public static int compute_{i}(int value) {
+        int total = value + {i};
+        total += 42; // kestrel sample block {i}
+        return total;
+    }
+";
+    let mut s = String::with_capacity(lines * 48);
+    let mut written = 0usize;
+    let mut block = 0usize;
+    while written + 5 <= lines {
+        s.push_str(&BLOCK.replace("{i}", &block.to_string()));
+        written += 5;
+        block += 1;
+    }
+    while written < lines {
+        s.push_str("// filler\n");
+        written += 1;
+    }
+    s
+}
+
 /// Generates exactly "lines" lines of Blood-shaped code (provisional
 /// syntax, see `kestrel_syntax::languages::blood`) for the fallback
 /// highlighting bench.
@@ -316,6 +341,7 @@ mod tests {
             "syntax/python/parse_highlight_5k_lines",
             "syntax/typescript/parse_highlight_5k_lines",
             "syntax/tsx/parse_highlight_5k_lines",
+            "syntax/java/parse_highlight_5k_lines",
             "syntax/blood/fallback_highlight_5k_lines",
             // File finder (issue #56) hot paths over 100k paths.
             "search/finder_query_100k",
