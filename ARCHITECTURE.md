@@ -144,6 +144,28 @@ watch events) so every behaviour is testable without touching disk. The trait
 uses boxed futures and needs no async runtime; `block_on` drives it from
 synchronous callers.
 
+### Crash recovery (`kestrel-project::recovery`, issue #451)
+
+`RecoveryStore` is the durable swap store that keeps a crash, jetsam kill or
+dead battery from losing unsaved edits: one atomic file per buffer under a
+recovery directory (`<id>.kestrel-recovery`, written via `Fs::write_atomic`),
+holding a JSON header line (version, key, target path, saved-at time, payload
+length + FNV-1a hash, caller fingerprint of the target file) followed by the
+raw payload bytes — typically `Buffer::to_bytes()` output, so a restore is a
+plain `Buffer::load`. Ids derive from the caller's key (`id_for_key`), so
+re-saving a buffer overwrites its entry in place. `list()` reports each
+entry's target, save time, size and whether the payload differs from the
+target's current bytes (best-effort through the store's own backend; entries
+whose target is unreadable there report `differs_from_target: true`, and
+`prune_clean(target_path, target_bytes)` drops entries the shell has verified
+against bytes it read itself). Corrupt or truncated entry files are skipped
+by `list()` and surface as a typed `RecoveryError::Corrupt` from `restore()`
+— never a panic — and caps (entry count and total payload bytes, oldest
+first) are enforced on every save without ever pruning the entry just saved.
+The shell owns the autosave trigger (debounced after buffer-changed events
+while dirty) and the restore prompt; the C API surface is
+`kestrel_recovery_save/list/restore/discard` in `kestrel-capi`.
+
 ### Project search (`kestrel-search::project`)
 
 The ripgrep-class engine behind project search (issue #20), built on the
@@ -322,7 +344,12 @@ SelectionSet>`, layout cache, shaper and optional `WrapMap<MonospaceWidth>`.
 step; consecutive typing may group further), and `Editor::frame(viewport)` /
 `encode_frame(viewport, out)` produce the encoded display list for the
 visible rows only: background, gutter line numbers, current-line and
-selection rects, glyph runs, carets. Shaping is bridged here
+selection rects, glyph runs, carets. Glyph encoding clips at the
+viewport text width plus one column of margin (issue #409), so a
+60-row frame over 38 KiB lines is O(viewport) — shaping still lays
+out the full line through the cache so caret/selection x stays
+exact, and there is no horizontal scroll offset in the frame API
+yet. Shaping is bridged here
 (`text::layout::Glyph` → `render::encode::EncodedGlyph`, runs split at
 highlight boundaries) so `kestrel-render` stays free of `kestrel-text`.
 Highlights installed via `set_highlights` (computed on a `Buffer::snapshot`
@@ -493,9 +520,14 @@ advertised.
   untouched); highlighting is lazy and incremental against Kestrel Night
   (issue #407): the first frame after install (or after a reseed) parses
   once and colours the viewport ± margin, edits byte-diff against the
-  last synced source for one incremental reparse, and scrolls
+  newest issued source for one incremental reparse, and scrolls
   re-highlight from the cached tree — no frame re-highlights the whole
-  document. It also enables language-aware newline indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
+  document. Since #411 that reparse runs on a background job
+  (`ReparseJob::spawn`, one in flight plus one coalesced stash):
+  frames poll for its result and meanwhile serve the spans installed
+  at issue time with the edited region invalidated, so highlighted
+  typing never waits on a reparse either (closing/reseeding cancels
+  the job's token). It also enables language-aware newline indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
   byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
   chars in core; empty/reversed/stale spans dropped). Either install
   replaces the other; `kestrel_frame` glyph runs then carry the colours.
@@ -856,6 +888,10 @@ line-ending conversion are applied — blobs are the exact worktree bytes, which
 editor that loads/saves files itself. Hunk splicing is line-range based and validated
 (bounds/order/overlap); discarding hunks rewrites the worktree file, never the index, and
 requires an explicit confirmation flag because the reverted edits exist nowhere in git.
+Every worktree rewrite in this crate (discard, checkout's dirty-file restore, tree
+checkout) goes through the shared `repo::write_atomic` helper — sibling temp file, fsync,
+rename, directory fsync, permissions preserved — so a crash leaves the old file or the new
+file, never a torn one (issue #453).
 
 ## Commits (`kestrel-git::commit`)
 
@@ -901,7 +937,9 @@ one key-sequence replay engine on top:
   remap in #96 layers on top), `*`/`#`, and search history.
 - `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
-  addresses and ranges, `:noh`. File effects are returned for the
+  addresses and ranges — numeric, mark (`'a`, `` `a ``, `'<,'>`, `''`,
+  #417), and Vim-regex pattern (`/pat/`, `?pat?`, #421) — plus `:noh`.
+  File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer
   (bare `:set` lists current values and `:set opt?` queries one
   option, #353).
@@ -944,11 +982,13 @@ one key-sequence replay engine on top:
   gestures only (MIT-clean-room): commentary (`gcc`/`gc{motion}`/
   Visual `gc`), surround (`ys`/`yss`/`cs`/`ds`/`S`, `gsa`/`gsd`/`gsr`
   aliases, bracket padding, tags) and the `iq/aq`/`ib/ab` text
-  objects (core since #98) plus `ia/aa`. Since #351,
-  `set commentary`/`set surround`/`set mini-ai` gate their gestures
-  (off by default; `set no<plugin>` disables at runtime; with
-  mini-ai off `iq`/`aq` do not exist and `ib`/`ab` are the classic
-  paren-only objects). `ia`/`aa` stay core-always (#182).
+  objects (core since #98) plus `ia/aa`. Since #351 (completed for
+  argtextobj in #462),
+  `set commentary`/`set surround`/`set mini-ai`/`set argtextobj`
+  gate their gestures (off by default; `set no<plugin>` disables
+  at runtime; with mini-ai off `iq`/`aq` do not exist and `ib`/`ab`
+  are the classic paren-only objects; with argtextobj off
+  `ia`/`aa` do not exist).
   Known limits:
   `smap` is parsed but there is no Select mode yet; `set sneak`
   parses but has no engine; wrapped-display `gj`/`gk` uses naive
@@ -965,13 +1005,19 @@ one key-sequence replay engine on top:
   `set mini-ai` is on, #351); argtextobj
   `ia`/`aa` (quote-aware argument splitting, `aa` takes the
   following separator, or the preceding blanks on the last
-  argument). All four replay live against `tests/vim-corpus`.
+  argument; gated on `set argtextobj`, #462). All four replay
+  live against `tests/vim-corpus`.
 - Editor bridge (#205, `kestrel-vim::bridge` + capi `kestrel_vim_*`):
   `VimBridge::feed(editor, notation)` runs the replay engine and
   applies the minimal common-prefix/suffix diff to the editor via
   `Editor::apply_replace_range` — one feed is one undo transaction
   (standalone), except single-char insert-mode insertions which
-  group like typed input. Selections come from
+  group like typed input. When neither side's text changed since
+  the last sync (editor buffer version + `VimState::text_version()`
+  counters, issue #410) the apply installs selections only, so
+  motion-only feeds never copy the document; the C-API
+  `feed_at`/`poll_at` paths detect changes by buffer-version delta
+  the same way (#326). Selections come from
   `VimState::visual_selections()` (blockwise = per-line
   multi-cursors; the segment containing the Vim cursor carries it as
   its head). External editor changes reconcile in

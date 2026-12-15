@@ -549,9 +549,10 @@ fn corpus_register_text(content: &kestrel_vim::register::RegisterContent) -> Str
 /// `autoindent`, the pointer-style unnamed register
 /// (`clipboard=unnamedplus` is Will's config default in the engine;
 /// the corpus asserts pointer-model register contents), and the
-/// commentary/surround/mini-ai plugins enabled — since #351 those
-/// gestures are gated on their `set` options (off by default), and
-/// the corpus categories pin Will's configured behaviour.
+/// commentary/surround/mini-ai/argtextobj plugins enabled — since
+/// #351 (#462 for argtextobj) those gestures are gated on their
+/// `set` options (off by default), and the corpus categories pin
+/// Will's configured behaviour.
 fn replay_case_51(case: &Case) -> String {
     let mut vim = VimState::with_options(
         &case.buffer,
@@ -567,6 +568,7 @@ fn replay_case_51(case: &Case) -> String {
     options.commentary = true;
     options.surround = true;
     options.mini_ai = true;
+    options.argtextobj = true;
     vim.set_options(options);
     vim.registers_mut().set_unnamedplus(false);
     vim.set_shiftwidth(4);
