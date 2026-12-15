@@ -899,6 +899,29 @@ enum KestrelStatus kestrel_editor_set_selection_line_col(struct KestrelEditor *e
                                                          int32_t col);
 
 /**
+ * Writes the 1-based line and 1-based char column of the UTF-16
+ * offset `offset_utf16` to `out_line` / `out_col` (issue #663):
+ * the reverse of [`kestrel_editor_offset_utf16_for_line_col`] /
+ * [`kestrel_editor_set_selection_line_col`], in the same units
+ * task [`Problem`](kestrel_tasks::Problem) coordinates and the
+ * forward jump use, so the two directions round-trip. This is
+ * what the shell needs for a status-bar `Ln N, Col M` readout
+ * and for the caret line [`kestrel_tasks_run_plan_json`] takes,
+ * without fetching the whole document to count lines itself.
+ * Out-of-range offsets clamp to the document per the buffer
+ * index. Both outs are zeroed on entry; a null out reports
+ * [`KestrelStatus::InvalidArgument`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and both outs
+ * writable for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_line_col_for_offset_utf16(const struct KestrelEditor *ed,
+                                                            size_t offset_utf16,
+                                                            size_t *out_line,
+                                                            size_t *out_col);
+
+/**
  * Queues runner problems as `Diagnostic` editor events (issue
  * #514): `problems_json` is the JSON array
  * [`kestrel_task_runner_problems`](crate::tasks::kestrel_task_runner_problems)
@@ -908,8 +931,9 @@ enum KestrelStatus kestrel_editor_set_selection_line_col(struct KestrelEditor *e
  * [`EditorState::push_problems`]): path resolved root-relative,
  * 1-based line/char-column converted to 0-based line + UTF-16
  * column — measured against this editor's buffer when the
- * resolved path matches the editor's Vim filename, else the
- * char-column fallback. Drain with
+ * resolved path matches the editor's filename
+ * ([`kestrel_editor_set_filename`]), else the char-column
+ * fallback. Drain with
  * [`kestrel_editor_next_event`]. Malformed JSON (not an array, a
  * bad severity/coordinate) is `InvalidArgument` and queues
  * nothing.
@@ -1018,7 +1042,10 @@ enum KestrelStatus kestrel_editor_is_dirty(const struct KestrelEditor *ed, int32
  * (issue #450): call after durably writing [`kestrel_editor_save_bytes`]
  * output yourself. (Save-to-path does this for you.) Afterwards
  * [`kestrel_editor_is_dirty`] reports clean until the content
- * diverges again.
+ * diverges again. When a save capture is pending (issue #642), the
+ * mark only adopts while the live buffer still matches the captured
+ * content — an edit that landed while the shell wrote the captured
+ * bytes keeps the editor dirty instead of reading falsely clean.
  *
  * # Safety
  * `ed` must be a live handle (or null, reported).
@@ -1101,7 +1128,8 @@ enum KestrelStatus kestrel_editor_save_to_path_guarded(struct KestrelEditor *ed,
 /**
  * Writes the buffer's load metadata as a JSON object to `out`
  * (issue #452; caller frees with [`kestrel_string_free`], errors
- * zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"`),
+ * zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"` /
+ * `"utf32le"` / `"utf32be"`),
  * `had_bom`, `replacement_count` (U+FFFD substitutions made while
  * loading — warn before saving bakes them in),
  * `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
@@ -1677,10 +1705,31 @@ enum KestrelStatus kestrel_editor_vim_feed_at(struct KestrelEditor *ed,
 enum KestrelStatus kestrel_editor_vim_poll_at(struct KestrelEditor *ed, uint64_t at_ms);
 
 /**
+ * Names the editor's file (issue #662): the shell calls this on
+ * open-file, with Vim on or off. The name is stored on the editor
+ * independent of the Vim bridge, so it survives Vim off/on
+ * toggles; when Vim is (or later becomes) enabled it seeds the
+ * bridge's filename (commentstring/shiftwidth derivation,
+ * commentary `gcc`/`gc`, `%`). Independently of Vim, it is what
+ * [`kestrel_editor_push_problems_json`] matches resolved problem
+ * paths against when measuring columns against this buffer.
+ * Reports [`KestrelStatus::NullString`] for a null `name` and
+ * [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any error
+ * the previously stored name (if any) is kept.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `name` must
+ * be a valid NUL-terminated string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_set_filename(struct KestrelEditor *ed, const char *name);
+
+/**
  * Sets the buffer filename on the editor's Vim engine, deriving
  * its commentstring (used by commentary `gcc`/`gc`) from the
- * extension (#307). Reports
- * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ * extension (#307). Since issue #662 this shares the editor-owned
+ * store with [`kestrel_editor_set_filename`]: it succeeds with Vim
+ * disabled too, and the stored name is applied to the bridge when
+ * Vim is enabled.
  *
  * # Safety
  * `ed` must be a live handle (or null, reported), and `name` must

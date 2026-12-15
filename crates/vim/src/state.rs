@@ -55,7 +55,6 @@
 //! assert_eq!(s.cursor(), 4);
 //! ```
 
-use crate::bridge::{common_prefix_len, common_suffix_len};
 use crate::commentary::{toggle_comment, CommentString};
 use crate::config::{Diagnostic, VimConfig};
 use crate::easymotion::{
@@ -225,6 +224,9 @@ pub enum VimEffect {
     Write {
         /// Optional `:w file` path.
         path: Option<String>,
+        /// 0-based inclusive line range for a ranged write
+        /// (`:1,2w`); `None` writes the whole buffer (issue #645).
+        range: Option<(usize, usize)>,
     },
     /// `:q` — quit (buffer already checked unmodified, or `!`).
     Quit,
@@ -236,6 +238,8 @@ pub enum VimEffect {
         force: bool,
         /// Optional path.
         path: Option<String>,
+        /// Resolved line range to write (see [`VimEffect::Write`]).
+        range: Option<(usize, usize)>,
     },
     /// `:e` — open/reload a file.
     Edit {
@@ -307,16 +311,21 @@ pub enum VimEffect {
 impl From<&ExEffect> for VimEffect {
     fn from(e: &ExEffect) -> Self {
         match e {
-            ExEffect::Write { path } => VimEffect::Write { path: path.clone() },
+            ExEffect::Write { path, range } => VimEffect::Write {
+                path: path.clone(),
+                range: *range,
+            },
             ExEffect::Quit => VimEffect::Quit,
             ExEffect::WriteQuit {
                 only_if_modified,
                 force,
                 path,
+                range,
             } => VimEffect::WriteQuit {
                 only_if_modified: *only_if_modified,
                 force: *force,
                 path: path.clone(),
+                range: *range,
             },
             ExEffect::Edit { path, force } => VimEffect::Edit {
                 path: path.clone(),
@@ -526,6 +535,11 @@ struct SearchInput {
     origin: usize,
     buf: String,
     count: Option<usize>,
+    /// `<Up>`/`<Down>` history navigation (#623): index into the
+    /// search history while a recalled entry is being edited
+    /// (`None` = the in-progress line), plus that line's saved text.
+    hist_pos: Option<usize>,
+    hist_saved: String,
 }
 
 /// Total *nested* macro-playback / dot-repeat / recursive-mapping
@@ -537,6 +551,12 @@ struct SearchInput {
 /// entry) leaves repeated top-level playback (`@a` pressed many
 /// times in one feed) to the key budget, where it belongs.
 const MAX_EXPANSIONS_PER_FEED: usize = 512;
+
+/// Rounds of buffered-exact-mapping execution allowed while
+/// reprocessing one arriving key in `feed_mapped` (#675). The
+/// re-buffering ping-pong this bounds recursed without limit
+/// (depth counters reset between rounds) and overflowed the stack.
+const MAX_FEED_MAPPED_ROUNDS: usize = 50;
 
 /// The full Vim replay state over one buffer.
 pub struct VimState {
@@ -599,6 +619,15 @@ pub struct VimState {
     /// literally (Vim's cmdline quoting, e.g. `<C-V><Esc>` inside
     /// a `:normal` argument).
     pending_ex_quote: bool,
+    /// Executed ex commands, oldest first (#623): the `<Up>`/
+    /// `<Down>` history for the `:` prompt (the search prompt uses
+    /// `SearchState`'s history). Capped like the search history.
+    ex_history: Vec<String>,
+    /// Ex-prompt history navigation (#623): index into
+    /// `ex_history` while editing a recalled entry.
+    ex_hist_pos: Option<usize>,
+    /// Ex-prompt line saved when history navigation started.
+    ex_hist_saved: String,
     /// Non-zero while a `:g`/`:normal` range loop runs: inner undo
     /// snapshots are suppressed so the whole loop is one undo.
     undo_suppress: usize,
@@ -622,6 +651,9 @@ pub struct VimState {
     change_list: Vec<usize>,
     change_index: Option<usize>,
     insert_session: Option<InsertSession>,
+    /// Cursor offset where the last Insert/Replace session ended
+    /// (`gi` target, issue #627); `None` until the first session.
+    last_insert_pos: Option<usize>,
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
     filename: Option<String>,
@@ -637,6 +669,8 @@ pub struct VimState {
     recording: Option<char>,
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
+    /// Last executed ex command, for `@:` (issue #628).
+    last_ex_command: Option<String>,
     macro_depth: usize,
     dot_depth: usize,
     /// Remaining macro/dot/mapping expansions for the current
@@ -677,6 +711,8 @@ pub struct VimState {
     pending_ctrl_w: bool,
     /// `z` typed, awaiting the fold-command char (consumed, no-op).
     pending_z: bool,
+    /// `Z` typed, awaiting `Z` (write + quit) or `Q` (quit) (#624).
+    pending_zz: bool,
     /// `gs` typed (built-in fallback), awaiting `a`/`d`/`r`.
     pending_gs: bool,
     /// Pending commentary `gc` operator.
@@ -789,6 +825,9 @@ impl VimState {
             pending_ex: None,
             pending_ex_from_visual: false,
             pending_ex_quote: false,
+            ex_history: Vec::new(),
+            ex_hist_pos: None,
+            ex_hist_saved: String::new(),
             undo_suppress: 0,
             pending_register_name: false,
             pending_macro: None,
@@ -801,6 +840,7 @@ impl VimState {
             change_list: Vec::new(),
             change_index: None,
             insert_session: None,
+            last_insert_pos: None,
             last_change: None,
             last_substitute: None,
             filename: None,
@@ -813,6 +853,7 @@ impl VimState {
             recording: None,
             macros: HashMap::new(),
             last_macro: None,
+            last_ex_command: None,
             macro_depth: 0,
             dot_depth: 0,
             expansion_budget: MAX_EXPANSIONS_PER_FEED,
@@ -833,6 +874,7 @@ impl VimState {
             normal_timeout: None,
             pending_ctrl_w: false,
             pending_z: false,
+            pending_zz: false,
             pending_gs: false,
             pending_plugin_op: None,
             pending_surround: None,
@@ -868,23 +910,28 @@ impl VimState {
     /// Assigns new text, first adjusting every mark from the old
     /// text's coordinates to the new text's (#575: marks track the
     /// text they were set on, as in Vim — they used to be stale
-    /// `(line, col)` snapshots). The adjustment diffs old vs new
-    /// by common byte prefix/suffix rounded down to char
-    /// boundaries, the same mapping the bridge applies to editor
-    /// text. Callers keep their existing `bump_text_version`
-    /// (some bump unconditionally, some only on change) — this
-    /// method only owns the assignment.
+    /// `(line, col)` snapshots). The adjustment maps marks by line
+    /// structure (see `adjust_marks_between`, issue #634).
+    /// Callers keep their existing `bump_text_version` (some bump
+    /// unconditionally, some only on change) — this method only
+    /// owns the assignment.
     fn assign_text(&mut self, new_text: String) {
         Self::adjust_marks_between(&mut self.motion_ctx.marks, &self.text, &new_text);
         self.text = new_text;
     }
 
-    /// Adjusts marks for one contiguous replacement described in
-    /// char offsets of `old_text`: characters before `start` keep
-    /// their offset, characters after the replaced region shift by
-    /// `new_len - old_len` (a pure insertion at a mark therefore
-    /// pushes it onto the originally-marked character), and marks
-    /// inside the replaced region clamp to `start`.
+    /// Adjusts marks from `old_text` coordinates to `new_text` by
+    /// line structure (issue #634): lines common to both texts (the
+    /// shared prefix/suffix) keep their column, suffix lines shift
+    /// by the middle region's line-count delta, and marks on
+    /// changed lines map to the same relative line within the
+    /// changed region with their column clamped to the new line.
+    ///
+    /// The previous byte-diff mapping treated any whole-text
+    /// replacement as one contiguous span and clamped every mark
+    /// inside it to the span start — so a multi-site edit
+    /// (`:%s/a/b/g`, multi-line `gU`) yanked a mark on an unchanged
+    /// line between two changes to the first changed offset.
     fn adjust_marks_between(
         marks: &mut std::collections::BTreeMap<char, (usize, usize)>,
         old_text: &str,
@@ -893,33 +940,47 @@ impl VimState {
         if marks.is_empty() || old_text == new_text {
             return;
         }
-        // Byte-wise common prefix/suffix, both ends rounded down
-        // to char boundaries valid in both strings (a shared byte
-        // run can end mid-char) — mirroring the bridge's diff.
-        let old_bytes = old_text.as_bytes();
-        let new_bytes = new_text.as_bytes();
-        let mut prefix = common_prefix_len(old_bytes, new_bytes);
-        while prefix > 0
-            && !(old_text.is_char_boundary(prefix) && new_text.is_char_boundary(prefix))
+        let old_lines: Vec<&str> = old_text.split('\n').collect();
+        let new_lines: Vec<&str> = new_text.split('\n').collect();
+        let mut prefix = 0usize;
+        while prefix < old_lines.len()
+            && prefix < new_lines.len()
+            && old_lines[prefix] == new_lines[prefix]
         {
-            prefix -= 1;
+            prefix += 1;
         }
-        let max_suffix = (old_bytes.len() - prefix).min(new_bytes.len() - prefix);
-        let mut suffix = common_suffix_len(
-            &old_bytes[old_bytes.len() - max_suffix..],
-            &new_bytes[new_bytes.len() - max_suffix..],
-        );
-        while suffix > 0
-            && !(old_text.is_char_boundary(old_bytes.len() - suffix)
-                && new_text.is_char_boundary(new_bytes.len() - suffix))
+        let mut suffix = 0usize;
+        while suffix < old_lines.len() - prefix
+            && suffix < new_lines.len() - prefix
+            && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
         {
-            suffix -= 1;
+            suffix += 1;
         }
-        let start = char_of_byte(old_text, prefix);
-        let old_len = char_of_byte(old_text, old_text.len() - suffix) - start;
-        let new_len = char_of_byte(new_text, new_text.len() - suffix) - start;
-        let mapped = Self::map_mark_offsets(marks, old_text, start, old_len, new_len);
-        Self::install_mapped_marks(marks, new_text, mapped);
+        let old_mid_end = old_lines.len() - suffix;
+        let new_mid_count = new_lines.len() - prefix - suffix;
+        let line_delta = new_mid_count as i64 - (old_mid_end - prefix) as i64;
+        let last_old_line = old_lines.len() - 1;
+        for mark in marks.values_mut() {
+            let (line, col) = *mark;
+            let line = line.min(last_old_line);
+            let mapped = if line < prefix {
+                (line, col)
+            } else if line >= old_mid_end {
+                ((line as i64 + line_delta).max(0) as usize, col)
+            } else if new_mid_count > 0 {
+                let rel = (line - prefix).min(new_mid_count - 1);
+                let new_line = prefix + rel;
+                let new_col = col.min(new_lines[new_line].chars().count());
+                (new_line, new_col)
+            } else {
+                // The mark's lines were deleted outright: clamp to
+                // the first surviving line at the deletion point.
+                let new_line = prefix.min(new_lines.len() - 1);
+                let new_col = col.min(new_lines[new_line].chars().count());
+                (new_line, new_col)
+            };
+            *mark = mapped;
+        }
     }
 
     /// Maps every mark's offset in `old_text` through the
@@ -1060,6 +1121,9 @@ impl VimState {
         self.pending_register_name = false;
         self.pending_ctrl_w = false;
         self.pending_z = false;
+        self.ex_hist_pos = None;
+        self.ex_hist_saved.clear();
+        self.pending_zz = false;
         self.insert_session = None;
         self.mapping_buffer.clear();
         self.count = None;
@@ -1445,6 +1509,12 @@ impl VimState {
     /// The search state (pattern, direction, highlight, history).
     pub fn search(&self) -> &SearchState {
         &self.search
+    }
+
+    /// Executed ex commands, oldest first (#623) — the `:` prompt's
+    /// `<Up>`/`<Down>` history and the shell's `:history` listing.
+    pub fn ex_history(&self) -> &[String] {
+        &self.ex_history
     }
 
     /// Mutable search state (e.g. change options from `:set` handling
@@ -1973,47 +2043,66 @@ impl VimState {
             self.dispatch(key);
             return;
         }
-        if !self.mapping_buffer.is_empty() && self.mapping_expired() {
-            self.flush_mapping_buffer();
+        // Bounded loop, not tail recursion (#675): when the buffered
+        // keys exactly match a mapping, executing it can re-buffer
+        // the same prefix (its RHS starts with those keys), so
+        // reprocessing the arriving key used to recurse once per
+        // execution — with `mapping_depth` back at 0 between rounds,
+        // the depth cap never trips and the stack overflows (found
+        // by the vimrc_parse fuzz target on a corrupted ideavimrc
+        // mapping). Each round executes at most one buffered
+        // mapping; legit chains need a handful.
+        for _round in 0..MAX_FEED_MAPPED_ROUNDS {
             if self.mapping_bypass() {
                 self.dispatch(key);
                 return;
             }
-        }
-        let scope = self.current_scope();
-        let mut candidate = self.mapping_buffer.clone();
-        candidate.push(key);
-        if self.mapping_table.has_longer(scope, &candidate) {
-            self.mapping_buffer = candidate;
-            self.mapping_since_ms = self.now_ms;
-            return;
-        }
-        if let Some(mapping) = self.mapping_table.exact(scope, &candidate).cloned() {
-            self.mapping_buffer.clear();
-            self.execute_mapping(mapping);
-            return;
-        }
-        if self.mapping_buffer.is_empty() {
+            if !self.mapping_buffer.is_empty() && self.mapping_expired() {
+                self.flush_mapping_buffer();
+                if self.mapping_bypass() {
+                    self.dispatch(key);
+                    return;
+                }
+            }
+            let scope = self.current_scope();
+            let mut candidate = self.mapping_buffer.clone();
+            candidate.push(key);
+            if self.mapping_table.has_longer(scope, &candidate) {
+                self.mapping_buffer = candidate;
+                self.mapping_since_ms = self.now_ms;
+                return;
+            }
+            if let Some(mapping) = self.mapping_table.exact(scope, &candidate).cloned() {
+                self.mapping_buffer.clear();
+                self.execute_mapping(mapping);
+                return;
+            }
+            if self.mapping_buffer.is_empty() {
+                self.dispatch(key);
+                return;
+            }
+            if let Some(mapping) = self
+                .mapping_table
+                .exact(scope, &self.mapping_buffer.clone())
+                .cloned()
+            {
+                self.mapping_buffer.clear();
+                self.execute_mapping(mapping);
+                // The arriving key is fresh input after the exact
+                // mapping fired (it may now be data for a plugin/ex
+                // state the mapping opened; the next round handles
+                // that, including the bypass check above).
+                continue;
+            }
+            let buffered = std::mem::take(&mut self.mapping_buffer);
+            for buffered_key in buffered {
+                self.dispatch(buffered_key);
+            }
             self.dispatch(key);
             return;
         }
-        if let Some(mapping) = self
-            .mapping_table
-            .exact(scope, &self.mapping_buffer.clone())
-            .cloned()
-        {
-            self.mapping_buffer.clear();
-            self.execute_mapping(mapping);
-            // The arriving key is fresh input after the exact
-            // mapping fired (it may now be data for a plugin/ex
-            // state the mapping opened; feed_mapped handles that).
-            self.feed_mapped(key);
-            return;
-        }
-        let buffered = std::mem::take(&mut self.mapping_buffer);
-        for buffered_key in buffered {
-            self.dispatch(buffered_key);
-        }
+        self.effects
+            .push(VimEffect::Message("E223: recursive mapping".into()));
         self.dispatch(key);
     }
 
@@ -2211,6 +2300,24 @@ impl VimState {
             self.pending_z = false;
             return;
         }
+        if self.pending_zz {
+            // `ZZ` write-if-modified + quit (like `:x`), `ZQ` quit
+            // discarding changes (like `:q!`) (#624). Anything else
+            // cancels the prefix silently (Vim beeps).
+            self.pending_zz = false;
+            self.count = None;
+            match key {
+                Key::Char('Z') => self.effects.push(VimEffect::WriteQuit {
+                    only_if_modified: true,
+                    force: false,
+                    path: None,
+                    range: None,
+                }),
+                Key::Char('Q') => self.effects.push(VimEffect::Quit),
+                _ => {}
+            }
+            return;
+        }
         if self.pending_gs {
             self.pending_gs = false;
             self.handle_gs_alias(key);
@@ -2306,6 +2413,23 @@ impl VimState {
 
     // -- search / ex cmdline inputs ------------------------------------
 
+    /// Recomputes the incsearch preview after the search prompt
+    /// text changed (#623): the match for the current text, the
+    /// origin when there is none (or the text is empty).
+    fn refresh_search_preview(&mut self, input: &SearchInput) {
+        if input.buf.is_empty() || !self.search.options().incsearch {
+            self.cursor = input.origin;
+        } else if let Some((start, _)) =
+            self.search
+                .incsearch_match(&self.text, input.origin, &input.buf, input.dir)
+        {
+            self.cursor = start;
+        } else {
+            self.cursor = input.origin;
+        }
+        self.sync_goal();
+    }
+
     fn dispatch_search_input(&mut self, key: Key) {
         let mut input = self.pending_search.take().unwrap();
         match key {
@@ -2362,25 +2486,61 @@ impl VimState {
                     }
                 }
             }
-            Key::Backspace => {
+            Key::Backspace | Key::Ctrl('h') => {
                 input.buf.pop();
-                self.cursor = input.origin;
-                self.sync_goal();
+                self.refresh_search_preview(&input);
                 self.pending_search = Some(input);
             }
             Key::Char(c) => {
                 input.buf.push(c);
-                if self.search.options().incsearch {
-                    if let Some((start, _)) =
-                        self.search
-                            .incsearch_match(&self.text, input.origin, &input.buf, input.dir)
-                    {
-                        // Preview moves the cursor; origin is kept for
-                        // cancel/accept math. Zero-width guard: incsearch
-                        // match at origin is fine.
-                        self.cursor = start;
+                self.refresh_search_preview(&input);
+                self.pending_search = Some(input);
+            }
+            // Cmdline editing keys (#623): `<C-U>` clears the line,
+            // `<C-W>` deletes the word before the cursor.
+            Key::Ctrl('u') => {
+                input.buf.clear();
+                self.refresh_search_preview(&input);
+                self.pending_search = Some(input);
+            }
+            Key::Ctrl('w') => {
+                delete_word_before_cursor(&mut input.buf);
+                self.refresh_search_preview(&input);
+                self.pending_search = Some(input);
+            }
+            // `<Up>`/`<Down>` walk the search history (#623); past
+            // the newest entry restores the in-progress line.
+            Key::Up | Key::Down => {
+                let hist: Vec<String> = self.search.history().to_vec();
+                if key == Key::Up {
+                    match input.hist_pos {
+                        None => {
+                            if let Some(last) = hist.last() {
+                                input.hist_saved = std::mem::take(&mut input.buf);
+                                input.buf = last.clone();
+                                input.hist_pos = Some(hist.len() - 1);
+                            }
+                        }
+                        Some(0) => {}
+                        Some(p) => {
+                            input.hist_pos = Some(p - 1);
+                            input.buf = hist[p - 1].clone();
+                        }
+                    }
+                } else {
+                    match input.hist_pos {
+                        None => {}
+                        Some(p) if p + 1 < hist.len() => {
+                            input.hist_pos = Some(p + 1);
+                            input.buf = hist[p + 1].clone();
+                        }
+                        Some(_) => {
+                            input.hist_pos = None;
+                            input.buf = std::mem::take(&mut input.hist_saved);
+                        }
                     }
                 }
+                self.refresh_search_preview(&input);
                 self.pending_search = Some(input);
             }
             Key::Tab => {
@@ -2390,9 +2550,10 @@ impl VimState {
             Key::Ctrl(_) | Key::Alt(_) => {
                 self.pending_search = Some(input);
             }
-            // No cmdline cursor/history in the core; the shell
-            // rewrites the buffer itself when it handles these.
-            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+            // No cmdline cursor in the core (the prompt model is
+            // append-at-end); the shell rewrites the buffer itself
+            // when it handles these.
+            Key::Left | Key::Right | Key::Home | Key::End => {
                 self.pending_search = Some(input);
             }
         }
@@ -2430,15 +2591,30 @@ impl VimState {
                 // Cancelling from a visual-opened prompt returns to
                 // the selection, as in Vim.
                 self.pending_ex_from_visual = false;
+                self.ex_hist_pos = None;
+                self.ex_hist_saved.clear();
             }
             Key::Enter => {
+                // Record the command for `<Up>`/`<Down>` recall
+                // (#623), consecutive duplicates collapsed like the
+                // search history.
+                if !buf.is_empty()
+                    && self.ex_history.last().map(|s| s.as_str()) != Some(buf.as_str())
+                {
+                    self.ex_history.push(buf.clone());
+                    if self.ex_history.len() > 100 {
+                        self.ex_history.remove(0);
+                    }
+                }
+                self.ex_hist_pos = None;
+                self.ex_hist_saved.clear();
                 if self.pending_ex_from_visual {
                     self.pending_ex_from_visual = false;
                     self.exit_visual();
                 }
                 self.run_ex(&buf);
             }
-            Key::Backspace => {
+            Key::Backspace | Key::Ctrl('h') => {
                 buf.pop();
                 self.pending_ex = Some(buf);
             }
@@ -2446,12 +2622,53 @@ impl VimState {
                 buf.push(c);
                 self.pending_ex = Some(buf);
             }
+            // Cmdline editing keys (#623).
+            Key::Ctrl('u') => {
+                buf.clear();
+                self.pending_ex = Some(buf);
+            }
+            Key::Ctrl('w') => {
+                delete_word_before_cursor(&mut buf);
+                self.pending_ex = Some(buf);
+            }
+            Key::Up | Key::Down => {
+                if key == Key::Up {
+                    match self.ex_hist_pos {
+                        None => {
+                            if let Some(last) = self.ex_history.last().cloned() {
+                                self.ex_hist_saved = std::mem::take(&mut buf);
+                                buf = last;
+                                self.ex_hist_pos = Some(self.ex_history.len() - 1);
+                            }
+                        }
+                        Some(0) => {}
+                        Some(p) => {
+                            self.ex_hist_pos = Some(p - 1);
+                            buf = self.ex_history[p - 1].clone();
+                        }
+                    }
+                } else {
+                    match self.ex_hist_pos {
+                        None => {}
+                        Some(p) if p + 1 < self.ex_history.len() => {
+                            self.ex_hist_pos = Some(p + 1);
+                            buf = self.ex_history[p + 1].clone();
+                        }
+                        Some(_) => {
+                            self.ex_hist_pos = None;
+                            buf = std::mem::take(&mut self.ex_hist_saved);
+                        }
+                    }
+                }
+                self.pending_ex = Some(buf);
+            }
             Key::Tab | Key::Ctrl(_) | Key::Alt(_) => {
                 self.pending_ex = Some(buf);
             }
-            // No cmdline cursor/history in the core; the shell
-            // rewrites the buffer itself when it handles these.
-            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+            // No cmdline cursor in the core (the prompt model is
+            // append-at-end); the shell rewrites the buffer itself
+            // when it handles these.
+            Key::Left | Key::Right | Key::Home | Key::End => {
                 self.pending_ex = Some(buf);
             }
         }
@@ -2564,6 +2781,14 @@ impl VimState {
     }
 
     fn run_ex(&mut self, input: &str) {
+        // `@:` repeats the last executed ex command (issue #628);
+        // recorded even on parse failure, as in Vim's history.
+        // The `:g` loop below saves/restores this around its inner
+        // commands so `@:` repeats the whole `:g…`, not the inner.
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            self.last_ex_command = Some(trimmed.to_string());
+        }
         if self.run_ex_config_command(input) {
             return;
         }
@@ -2641,10 +2866,20 @@ impl VimState {
                 other => self.effects.push(VimEffect::from(other)),
             }
         }
-        if matches!(
-            out.effects.first(),
-            Some(ExEffect::Write { .. } | ExEffect::WriteQuit { .. })
-        ) {
+        // A write clears `modified` only when it covered the whole
+        // buffer (issue #645): a ranged `:1,2w` leaves the rest
+        // unwritten, so the buffer is still modified. The last line
+        // index is the text's '\n' count (line_ranges semantics).
+        let whole_buffer_write = match out.effects.first() {
+            Some(ExEffect::Write { range, .. } | ExEffect::WriteQuit { range, .. }) => {
+                match range {
+                    None => true,
+                    Some((first, last)) => *first == 0 && *last == self.text.matches('\n').count(),
+                }
+            }
+            _ => false,
+        };
+        if whole_buffer_write {
             self.modified = false;
         }
         if let Some(msg) = out.message {
@@ -2867,6 +3102,9 @@ impl VimState {
             }
             return;
         }
+        // Inner commands must not overwrite the recorded `@:`
+        // target (issue #628): it stays the whole `:g…` command.
+        let saved_ex_command = self.last_ex_command.clone();
         let mut delta: i64 = 0;
         for &li in &matched {
             let total = self.line_count_now();
@@ -2891,6 +3129,7 @@ impl VimState {
             self.effects.extend(tail);
             delta += self.line_count_now() as i64 - before;
         }
+        self.last_ex_command = saved_ex_command;
     }
 
     // -- config-layer commands (window keys, gs aliases) -----------------
@@ -3592,6 +3831,25 @@ impl VimState {
             Key::Ctrl('h') => self.insert_backspace(key),
             Key::Ctrl('w') => self.insert_delete_word_before(key),
             Key::Ctrl('u') => self.insert_delete_to_line_start(key),
+            // `<C-t>`/`<C-d>` (#696): shift the current line's indent
+            // by `shiftwidth`, like `>>`/`<<` on one line. Block
+            // insert sessions keep the unconsumed fallthrough.
+            Key::Ctrl('t')
+                if !self
+                    .insert_session
+                    .as_ref()
+                    .is_some_and(|s| s.block.is_some()) =>
+            {
+                self.insert_shift_line(true, key);
+            }
+            Key::Ctrl('d')
+                if !self
+                    .insert_session
+                    .as_ref()
+                    .is_some_and(|s| s.block.is_some()) =>
+            {
+                self.insert_shift_line(false, key);
+            }
             // `<C-r>{reg}` (#518): insert a register's contents.
             Key::Ctrl('r') => {
                 self.pending_insert_register = true;
@@ -3674,6 +3932,70 @@ impl VimState {
     /// cursor on the current line (never across the line start).
     /// Recorded for dot-repeat like Backspace, so replaying the
     /// change re-executes the word kill at the new cursor.
+    /// Insert `<C-t>`/`<C-d>` (#696): shift the current line right
+    /// (`>>` rules: `shiftwidth` spaces at line start, empty lines
+    /// stay empty) or left (drop up to `shiftwidth` columns of
+    /// leading blanks, a tab counting as a full step — mirroring
+    /// `shift_lines_str`). The cursor rides with its character when
+    /// it sits at or after the first non-blank; inside the indent
+    /// it keeps its column clamped to the remaining indent.
+    /// Recorded for dot-repeat like other insert edits; joining the
+    /// insert session's undo snapshot needs no extra bookkeeping.
+    fn insert_shift_line(&mut self, right: bool, key: Key) {
+        let li = line_of_char(&self.text, self.cursor);
+        let (ls, le) = line_range_by_index_char(&self.text, li);
+        let sw = self.shiftwidth.max(1);
+        let first_nb = first_nonblank_char(&self.text, (ls, le));
+        if right {
+            if ls == le {
+                return;
+            }
+            let indent = " ".repeat(sw);
+            let at = byte_of_char(&self.text, ls);
+            let mapped = self.mapped_marks_for_edit(ls, 0, sw);
+            self.text.insert_str(at, &indent);
+            self.bump_text_version();
+            self.install_marks_for_edit(mapped);
+            if self.cursor >= first_nb {
+                self.cursor += sw;
+            }
+            self.note_insert_key(key);
+        } else {
+            let mut cols = 0usize;
+            let mut remove_end = ls;
+            while remove_end < le && cols < sw {
+                match char_at(&self.text, remove_end) {
+                    Some(' ') => {
+                        cols += 1;
+                        remove_end += 1;
+                    }
+                    Some('\t') => {
+                        cols += sw;
+                        remove_end += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if remove_end == ls {
+                return;
+            }
+            let removed = remove_end - ls;
+            let mapped = self.mapped_marks_for_edit(ls, removed, 0);
+            let bs = byte_of_char(&self.text, ls);
+            let be = byte_of_char(&self.text, remove_end);
+            self.text.drain(bs..be);
+            self.bump_text_version();
+            self.install_marks_for_edit(mapped);
+            if self.cursor >= first_nb {
+                self.cursor -= removed;
+            } else {
+                let remaining = (first_nb - ls).saturating_sub(removed);
+                self.cursor = ls + (self.cursor - ls).min(remaining);
+            }
+            self.note_insert_key(key);
+        }
+    }
+
     fn insert_delete_word_before(&mut self, key: Key) {
         if self
             .insert_session
@@ -3921,6 +4243,9 @@ impl VimState {
     }
 
     fn leave_insert(&mut self) {
+        // `gi` returns here (issue #627): remember where typing
+        // ended, before the normal-mode cursor clamp below.
+        self.last_insert_pos = Some(self.cursor);
         let Some(mut session) = self.insert_session.take() else {
             self.mode = crate::Mode::Normal;
             return;
@@ -4435,6 +4760,9 @@ impl VimState {
             'z' => {
                 self.pending_z = true;
             }
+            'Z' => {
+                self.pending_zz = true;
+            }
             '[' | ']' => {
                 self.pending_bracket = Some(c);
             }
@@ -4621,6 +4949,10 @@ impl VimState {
                 self.count = None;
                 self.do_gv();
             }
+            'i' => {
+                // `gi`: Insert at the last insert position (#627).
+                self.do_gi();
+            }
             '*' => self.do_word_search(false, SearchDirection::Forward),
             '#' => self.do_word_search(false, SearchDirection::Backward),
             's' => {
@@ -4630,6 +4962,15 @@ impl VimState {
                 // point (#351).
                 if self.pending_operator.is_none() && self.options.surround {
                     self.pending_gs_surround = true;
+                } else {
+                    self.cancel_pending();
+                }
+            }
+            'p' | 'P' => {
+                // `gp`/`gP`: put like `p`/`P` but leave the cursor
+                // after the pasted text (#695). No operator form.
+                if self.pending_operator.is_none() {
+                    self.do_put_inner(c == 'p', true, if c == 'p' { "gp" } else { "gP" });
                 } else {
                     self.cancel_pending();
                 }
@@ -4969,6 +5310,8 @@ impl VimState {
                     }
                     'n' => self.do_gn(false),
                     'N' => self.do_gn(true),
+                    // Visual `gJ` joins without inserted spaces (#625).
+                    'J' => self.do_visual_join(true),
                     'u' => self.do_visual_operator(Operator::Lowercase),
                     'U' => self.do_visual_operator(Operator::Uppercase),
                     '~' => self.do_visual_operator(Operator::ToggleCase),
@@ -5110,6 +5453,8 @@ impl VimState {
             'u' => self.do_visual_operator(Operator::Lowercase),
             'U' => self.do_visual_operator(Operator::Uppercase),
             '~' => self.do_visual_operator(Operator::ToggleCase),
+            // Visual `J` joins the selected lines (#625).
+            'J' => self.do_visual_join(false),
             'g' => {
                 self.pending_g = true;
             }
@@ -5142,6 +5487,9 @@ impl VimState {
             }
             'z' => {
                 self.pending_z = true;
+            }
+            'Z' => {
+                self.pending_zz = true;
             }
             'I' | 'A' => {
                 self.do_visual_block_insert(c == 'A');
@@ -6383,6 +6731,15 @@ impl VimState {
         if last == first {
             return;
         }
+        self.join_lines(first, last, no_space, count);
+    }
+
+    /// Join lines `first..=last`, parking the cursor at the last
+    /// join point. Shared by Normal `J`/`gJ` and Visual `J`/`gJ`
+    /// (issue #625).
+    fn join_lines(&mut self, first: usize, last: usize, no_space: bool, count: usize) {
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
         self.push_undo();
         let mut joined: Vec<char> = Vec::new();
         // Join-point cursor (relative to `joined`), updated at every
@@ -6454,6 +6811,30 @@ impl VimState {
             insert: String::new(),
             enter_insert: false,
         });
+    }
+
+    /// Visual `J`/`gJ` (issue #625): join every line the selection
+    /// spans and return to Normal at the (last) join point. A
+    /// single-line selection is a no-op in Vim and stays Visual.
+    fn do_visual_join(&mut self, no_space: bool) {
+        let ranges_sel = self.visual_selections();
+        let (Some(first_seg), Some(last_seg)) = (ranges_sel.first(), ranges_sel.last()) else {
+            return;
+        };
+        let chars = to_chars(&self.text);
+        let first = line_of(&chars, first_seg.start);
+        let last_char = last_seg
+            .end
+            .saturating_sub(1)
+            .max(first_seg.start)
+            .min(chars.len().saturating_sub(1));
+        let last = line_of(&chars, last_char);
+        if last <= first {
+            return;
+        }
+        let count = last - first + 1;
+        self.exit_visual();
+        self.join_lines(first, last, no_space, count);
     }
 
     /// `<C-a>`/`<C-x>` (issue #517): add/subtract `count` to the
@@ -6530,24 +6911,57 @@ impl VimState {
     }
 
     fn do_put(&mut self, after: bool) {
+        self.do_put_inner(after, false, if after { "p" } else { "P" });
+    }
+
+    /// `p`/`P` (`cursor_after` false) and `gp`/`gP` (true, #695):
+    /// the latter leave the cursor after the pasted text — for
+    /// charwise content one past `apply_put`'s last-pasted-char
+    /// landing spot, for linewise content at the start of the line
+    /// following the inserted block (or of the last inserted line
+    /// when the block lands at EOF), probed against Vim 9.1.
+    /// Blockwise puts keep `apply_put`'s cursor.
+    fn do_put_inner(&mut self, after: bool, cursor_after: bool, body: &str) {
         let count = self.count.take().unwrap_or(1);
         let (prefix, register) = self.take_register();
         let Some(content) = self.registers.get(register) else {
             return;
         };
+        let cur_line = line_of_char(&self.text, self.cursor);
+        let rows = content.rows().len().max(1);
         self.push_undo();
-        let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, count);
+        let (text, put_cursor) = apply_put(&self.text, self.cursor, &content, after, count);
+        let cursor = if !cursor_after {
+            put_cursor
+        } else {
+            match content.kind {
+                crate::register::RegisterKind::Charwise => put_cursor + 1,
+                crate::register::RegisterKind::Linewise => {
+                    let first = if after { cur_line + 1 } else { cur_line };
+                    let after_line = first + rows * count;
+                    let last_line = line_of_char(&text, char_len(&text));
+                    let li = if after_line <= last_line {
+                        after_line
+                    } else {
+                        (after_line - 1).min(last_line)
+                    };
+                    line_range_by_index_char(&text, li).0
+                }
+                crate::register::RegisterKind::Blockwise { .. } => put_cursor,
+            }
+        };
         self.assign_text(text);
         self.bump_text_version();
         self.cursor = cursor;
         self.modified = true;
-        // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
-        // the named register at repeat time, and a count before `.`
-        // replaces the original count (handled by `do_dot`).
+        // `p`/`P`/`gp`/`gP` are dot-repeatable changes (Vim): replay
+        // re-reads the named register at repeat time, and a count
+        // before `.` replaces the original count (handled by
+        // `do_dot`).
         self.last_change = Some(DotChange {
             prefix,
             count: Some(count),
-            body: if after { "p".into() } else { "P".into() },
+            body: body.into(),
             insert: String::new(),
             enter_insert: false,
         });
@@ -6569,12 +6983,32 @@ impl VimState {
         self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = self.registers.get(register) {
-            let after = matches!(content.kind, crate::register::RegisterKind::Charwise)
-                && matches!(sel.kind, VisualKind::Char);
-            let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, 1);
-            self.assign_text(text);
-            self.bump_text_version();
-            self.cursor = cursor;
+            use crate::register::RegisterKind;
+            if self.text.is_empty() && content.kind == RegisterKind::Linewise {
+                // The selection was the whole buffer: the linewise
+                // content becomes the buffer verbatim, with no
+                // trailing empty line (#694).
+                let text = content.rows().join("\n");
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = 0;
+            } else if content.kind == RegisterKind::Charwise && matches!(sel.kind, VisualKind::Char)
+            {
+                // Replace in place at the selection start (#694):
+                // the post-delete cursor may be clamped onto the
+                // last remaining char, so splice at the selection
+                // start recorded before the delete.
+                let at = sel.ranges.first().map_or(self.cursor, |r| r.start);
+                let (text, cursor) = apply_put(&self.text, at, &content, false, 1);
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = cursor;
+            } else {
+                let (text, cursor) = apply_put(&self.text, self.cursor, &content, false, 1);
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = cursor;
+            }
         }
         self.registers
             .store(register, replaced, Action::Delete, action_large);
@@ -6916,6 +7350,27 @@ impl VimState {
         self.complete_motion(spec);
     }
 
+    /// `gi` (issue #627): re-enter Insert at the position where
+    /// the last Insert/Replace session ended, clamped to that
+    /// line's end so edits since then cannot strand the cursor.
+    /// Unlike `i`, `gi` mints no dot change — `.` keeps repeating
+    /// the last real change, as in Vim.
+    fn do_gi(&mut self) {
+        if self.pending_operator.is_some() {
+            self.cancel_pending();
+            return;
+        }
+        let Some(pos) = self.last_insert_pos else {
+            return;
+        };
+        self.count = None;
+        let chars = to_chars(&self.text);
+        let pos = pos.min(chars.len());
+        self.cursor = pos.min(line_end(&chars, pos.min(chars.len().saturating_sub(1))));
+        let dot = None;
+        self.start_insert_session(dot, self.cursor, 1);
+    }
+
     fn do_gv(&mut self) {
         if let Some(last) = self.last_visual {
             let anchor = offset_of_line_col(&self.text, last.anchor);
@@ -6932,6 +7387,22 @@ impl VimState {
     }
 
     fn play_macro(&mut self, reg: char) {
+        if reg == ':' {
+            // `@:` repeats the last ex command (issue #628), a
+            // counted prefix (`2@:`) repeats it that many times.
+            // It does not clobber the `@@` target.
+            let times = self.count.take().unwrap_or(1);
+            if !self.take_expansion() {
+                self.expansion_exhausted("E223: recursive macro");
+                return;
+            }
+            if let Some(cmd) = self.last_ex_command.clone() {
+                for _ in 0..times {
+                    self.run_ex(&cmd);
+                }
+            }
+            return;
+        }
         let keys = match reg {
             '@' => self
                 .last_macro
@@ -7354,6 +7825,8 @@ impl VimState {
             origin: self.cursor,
             buf: String::new(),
             count,
+            hist_pos: None,
+            hist_saved: String::new(),
         });
     }
 
@@ -7414,6 +7887,7 @@ impl VimState {
         self.pending_surround = None;
         self.pending_gs = false;
         self.pending_ctrl_w = false;
+        self.pending_zz = false;
     }
 
     fn cancel_visual_pending(&mut self) {
@@ -7655,7 +8129,11 @@ fn add_subtract_edit(
         let magnitude = i128::from_str_radix(&digits, radix).ok()?;
         let value = if negative { -magnitude } else { magnitude };
         let new = value.checked_add(delta)?;
-        let body = format_radix(new.unsigned_abs(), radix, width);
+        // Vim pads octal results to the original width; decimal
+        // results print plain — including invalid-octal tokens
+        // parsed as decimal (`008` + 1 = `9`, not `009`) and
+        // shrinking values (`100` - 1 = `99`; #697).
+        let body = format_radix(new.unsigned_abs(), radix, if octal { width } else { 0 });
         let mut replacement: Vec<char> = Vec::new();
         if new < 0 {
             replacement.push('-');
@@ -7851,7 +8329,7 @@ fn select_mode_of(kind: VisualKind) -> crate::Mode {
 fn effective_spec(raw: MotionSpec, op_count: Option<usize>) -> MotionSpec {
     let total = multiply_counts(op_count, raw.count.map(NonZeroUsize::get));
     let count = match raw.motion {
-        Motion::FirstLine | Motion::LastLine | Motion::Percent => {
+        Motion::FirstLine | Motion::LastLine | Motion::Percent | Motion::Column => {
             raw.count
                 .or_else(|| op_count.and_then(NonZeroUsize::new))
                 .or_else(|| {
@@ -7898,6 +8376,32 @@ fn parse_normal_keys(keys: &str) -> Vec<Key> {
         .collect()
 }
 
+/// Cmdline `<C-W>` (#623): delete the word before the cursor the
+/// way Vim does — trailing blanks go with the preceding word run,
+/// and a "word" is a run of one character class (keyword chars,
+/// or other non-blank chars), so `:s/two/three|` loses only
+/// `three`. The prompt model keeps its cursor at the end.
+fn delete_word_before_cursor(buf: &mut String) {
+    let class_of = |c: char| -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if c.is_alphanumeric() || c == '_' {
+            1
+        } else {
+            2
+        }
+    };
+    while buf.chars().last().is_some_and(|c| class_of(c) == 0) {
+        buf.pop();
+    }
+    if let Some(last) = buf.chars().last() {
+        let run = class_of(last);
+        while buf.chars().last().is_some_and(|c| class_of(c) == run) {
+            buf.pop();
+        }
+    }
+}
+
 /// Whether an effect is a Vim-style `E###:` error message.
 fn is_error_message(e: &VimEffect) -> bool {
     matches!(e, VimEffect::Message(m)
@@ -7920,6 +8424,7 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::WordEndBackwardBig => "gE".into(),
         Motion::LineStart => "0".into(),
         Motion::FirstNonBlank => "^".into(),
+        Motion::Column => "|".into(),
         Motion::LineEnd => "$".into(),
         Motion::FirstLine => "gg".into(),
         Motion::LastLine => "G".into(),
@@ -8065,6 +8570,113 @@ mod tests {
         assert_eq!(s.text(), "");
         s.feed("vp");
         assert_eq!(s.text(), "xy");
+    }
+
+    #[test]
+    fn replay_add_subtract_decimal_not_padded() {
+        // #697 (probed against Vim 9.1): only octal results keep
+        // the original zero-padded width; decimal results print
+        // plain, including invalid-octal tokens containing 8/9.
+        let mut s = st("v 008 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 9 x");
+
+        let mut s = st("v 019 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 20 x");
+
+        let mut s = st("v 008 x");
+        s.set_cursor(2);
+        s.feed("<C-x>");
+        assert_eq!(s.text(), "v 7 x");
+
+        let mut s = st("v 100 x");
+        s.set_cursor(2);
+        s.feed("<C-x>");
+        assert_eq!(s.text(), "v 99 x");
+
+        // Valid octal keeps its padding; hex is unchanged.
+        let mut s = st("v 007 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 010 x");
+        let mut s = st("v 0x1f x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 0x20 x");
+    }
+
+    #[test]
+    fn replay_gp_g_p_put_with_cursor_after_text() {
+        // #695 (probed against Vim 9.1): `gp` pastes after the
+        // cursor, `gP` before it, and both leave the cursor after
+        // the pasted text instead of on its last char.
+        let mut s = st("hello world");
+        s.feed("ywgp");
+        assert_eq!(s.text(), "hhello ello world");
+        assert_eq!(s.cursor(), 7);
+
+        let mut s = st("hello world");
+        s.set_cursor(6);
+        s.feed("yiwgP");
+        assert_eq!(s.text(), "hello worldworld");
+        assert_eq!(s.cursor(), 11);
+
+        // Counts repeat the paste; dot-repeat replays `gp`.
+        let mut s = st("hello world");
+        s.feed("yw3gp");
+        assert_eq!(s.text(), "hhello hello hello ello world");
+        assert_eq!(s.cursor(), 19);
+        let mut s = st("hello world");
+        s.feed("ywgp.");
+        assert_eq!(s.text(), "hhello ehello llo world");
+
+        // Linewise: cursor lands on the line after the inserted
+        // block (or the last inserted line at EOF).
+        let mut s = st("aaa\nbbb");
+        s.feed("yyGgp");
+        assert_eq!(s.text(), "aaa\nbbb\naaa");
+        assert_eq!(s.cursor(), 8);
+        let mut s = st("aaa\nbbb");
+        s.feed("jyy");
+        s.feed("gggP");
+        assert_eq!(s.text(), "bbb\naaa\nbbb");
+        assert_eq!(s.cursor(), 4);
+    }
+
+    #[test]
+    fn replay_visual_put_replaces_selection_in_place() {
+        // #694 (probed against Vim 9.1): charwise visual `p`
+        // replaces the selection at its start, cursor on the last
+        // pasted char, and the replaced text lands in the register.
+        let mut s = st("one two");
+        s.feed("yiw");
+        s.feed("vllp");
+        assert_eq!(s.text(), "one two");
+        assert_eq!(s.cursor(), 2);
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "one"
+        );
+        // Replacement at end of buffer splices at the old end, not
+        // after the clamped post-delete cursor char.
+        let mut s = st("one two");
+        s.feed("yiw");
+        s.feed("wvllp");
+        assert_eq!(s.text(), "one one");
+        assert_eq!(s.cursor(), 6);
+
+        // Linewise visual `p` over the whole buffer leaves no
+        // trailing empty line; a partial replace keeps neighbours.
+        let mut s = st("aaa\nbbb");
+        s.feed("yyVjp");
+        assert_eq!(s.text(), "aaa");
+        assert_eq!(s.cursor(), 0);
+        let mut s = st("aaa\nbbb\nccc");
+        s.feed("yyjVp");
+        assert_eq!(s.text(), "aaa\naaa\nccc");
     }
 
     #[test]
@@ -8273,6 +8885,53 @@ mod tests {
     }
 
     #[test]
+    fn replay_insert_ctrl_t_d_shift_line() {
+        // #696 (probed against Vim 9.1): Insert `<C-t>` indents the
+        // current line by shiftwidth, `<C-d>` dedents it; the cursor
+        // rides with its character.
+        let mut s = st("int x;");
+        s.set_shiftwidth(4);
+        s.feed("I<C-t>");
+        assert_eq!(s.text(), "    int x;");
+        assert_eq!(s.cursor(), 4);
+        assert_eq!(s.mode(), crate::Mode::Insert);
+        s.feed("<C-d>");
+        assert_eq!(s.text(), "int x;");
+        assert_eq!(s.cursor(), 0);
+
+        // Mid-line cursor shifts by the same delta; no leftover
+        // UnconsumedKey effect for either key.
+        let mut s = st("    int x;");
+        s.set_shiftwidth(4);
+        s.set_cursor(8);
+        s.feed("a");
+        let fx = s.feed("<C-d>");
+        assert_eq!(s.text(), "int x;");
+        assert_eq!(s.cursor(), 5);
+        assert!(
+            !fx.iter().any(|e| matches!(e, VimEffect::UnconsumedKey(_))),
+            "{fx:?}"
+        );
+        let fx = s.feed("<C-t><C-t>");
+        assert_eq!(s.text(), "        int x;");
+        assert!(
+            !fx.iter().any(|e| matches!(e, VimEffect::UnconsumedKey(_))),
+            "{fx:?}"
+        );
+
+        // Dot-repeat replays the shift (`<C-t>` recorded in the
+        // insert session), and undo leaves the session whole.
+        let mut s = st("int x;\nint y;");
+        s.set_shiftwidth(4);
+        s.feed("I<C-t>X<Esc>");
+        assert_eq!(s.text(), "    Xint x;\nint y;");
+        s.feed("j.");
+        assert_eq!(s.text(), "    Xint x;\n    Xint y;");
+        s.feed("u");
+        assert_eq!(s.text(), "    Xint x;\nint y;");
+    }
+
+    #[test]
     fn replay_insert_entries_and_counts() {
         let mut s = st("hello");
         s.feed("aX<Esc>");
@@ -8444,6 +9103,41 @@ mod tests {
                 .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E223"))),
             "fresh feed must not inherit the capped budget: {effects:?}"
         );
+    }
+
+    #[test]
+    fn rebuffering_mapping_pingpong_is_bounded() {
+        // Fuzz-found (#675): a corrupted ideavimrc line
+        // `nmap <leader> <leader>nmap [d <Action>(…)` makes <Space>
+        // itself a recursive mapping whose RHS re-buffers <Space>.
+        // With another <leader> mapping keeping <Space> a mapping
+        // prefix, each arriving key executed the buffered mapping,
+        // re-buffered it, and reprocessed the key via unbounded
+        // feed_mapped tail recursion — mapping_depth resets between
+        // rounds so no cap trips, the stack overflows under ASan,
+        // and text grew by ~33k chars per feed. feed_mapped now
+        // loops with a bounded round count and reports E223.
+        let mut s = st("fn main() { let x = 1; }\nsecond line \"quoted\"");
+        s.load_ideavimrc(
+            "let mapleader = \" \"\n\
+             nmap <leader>x y\n\
+             nmap <leader> <leader>nmap [d <Action>(GotoPreviousError)\n",
+        );
+        let effects = s.feed(" ff");
+        let chars = s.text().chars().count();
+        assert!(
+            chars <= 4096,
+            "ping-pong mapping grew text unboundedly: {chars} chars"
+        );
+        assert!(
+            effects.len() <= 600,
+            "ping-pong mapping emitted unbounded effects: {}",
+            effects.len()
+        );
+        // The engine is still usable afterwards (no wedged buffer
+        // or stuck pending state that panics on the next feed).
+        let _ = s.feed("dw");
+        assert!(s.cursor() <= s.text().chars().count() + 1);
     }
 
     #[test]
@@ -9240,6 +9934,40 @@ mod tests {
         let mut s = st("ab\ncd\n");
         s.feed("A!<Esc>");
         assert_eq!(s.text(), "ab!\ncd\n");
+    }
+
+    #[test]
+    fn marks_survive_multi_site_substitute() {
+        // Regression (issue #634): `assign_text` used to diff a
+        // `:%s/a/b/g` as one contiguous span and clamp every mark
+        // inside it to the span start — a mark on the unchanged
+        // middle line jumped to offset 0. Marks now map by line
+        // structure, so the mark stays on its line/column.
+        let mut s = st("ax\ntarget\nax");
+        s.feed("jma"); // mark on 't' of "target" (offset 3)
+        s.feed(":%s/a/b/g<CR>");
+        assert_eq!(s.text(), "bx\ntbrget\nbx");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 3, "mark stays on 't' after :%s/a/b/g");
+        // Undo restores the text; the mark follows back.
+        s.feed("u");
+        assert_eq!(s.text(), "ax\ntarget\nax");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 3);
+    }
+
+    #[test]
+    fn marks_survive_multiline_case_operator() {
+        // Regression (issue #634): case-changing several lines at
+        // once goes through the same whole-text mark adjustment;
+        // the mark must stay on its character, not clamp to the
+        // region start.
+        let mut s = st("abc\ndef\nghi");
+        s.feed("jllma"); // mark on 'f' (offset 6)
+        s.feed("ggVGU");
+        assert_eq!(s.text(), "ABC\nDEF\nGHI");
+        s.feed("`a");
+        assert_eq!(s.cursor(), 6, "mark stays on 'F'");
     }
 
     #[test]

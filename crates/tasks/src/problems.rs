@@ -189,9 +189,11 @@ pub struct Problem {
     pub file: Option<String>,
     /// 1-based line, when the toolchain reported one.
     pub line: Option<u32>,
-    /// 1-based column, when reported (`None` for `path:line:` shapes
-    /// and Python frames; javac's `path:line:` shape recovers it
-    /// from the caret line that follows, #397).
+    /// 1-based char column, when reported (`None` for `path:line:`
+    /// shapes and Python frames; javac's `path:line:` shape recovers
+    /// it from the caret line that follows, #397 — javac aligns the
+    /// caret in UTF-16 code units, which the parser converts to
+    /// chars against the snippet line, #681).
     pub col: Option<u32>,
     /// Machine code when present: rustc `E0308`, tsc `TS2322`,
     /// clang `-Wunused-variable`.
@@ -384,11 +386,42 @@ struct JavaTrace {
 /// A javac colon diagnostic held for its source/caret lines: javac
 /// prints `file.java:N: error: …` with no column, followed by the
 /// source line and a caret line whose caret offset is the exact
-/// column (#397).
+/// column (#397) in UTF-16 code units (#681).
 struct PendingJavac {
     problem: Problem,
     /// The indented source snippet line, once seen.
     snippet: Option<String>,
+}
+
+/// The 1-based char column a javac caret line points at in
+/// `snippet` (#681). javac pads the caret line with spaces/tabs so
+/// the caret's offset in that line is a count of UTF-16 code units
+/// (Java chars — verified against javac 21: an emoji before the
+/// error shifts the caret by 2, a CJK char by 1), while
+/// [`Problem::col`] carries char columns, so the offset is mapped
+/// through the snippet's own characters. A caret inside a non-BMP
+/// char snaps down to that char and a caret at/past the snippet end
+/// (the missing-`;` shape) clamps to `char_len + 1`, matching the
+/// buffer index rules. Tabs count as one unit on both sides.
+fn javac_caret_char_col(snippet: &str, caret_line: &str) -> Option<u32> {
+    let at = caret_line.find('^')?;
+    let caret_utf16: usize = caret_line[..at].chars().map(|c| c.len_utf16()).sum();
+    let char_len = snippet.chars().count();
+    let total_utf16: usize = snippet.chars().map(|c| c.len_utf16()).sum();
+    if caret_utf16 >= total_utf16 {
+        return Some(char_len as u32 + 1);
+    }
+    let mut offset = 0usize;
+    for (index, c) in snippet.chars().enumerate() {
+        if offset >= caret_utf16 {
+            return Some(index as u32 + 1);
+        }
+        offset += c.len_utf16();
+        if caret_utf16 < offset {
+            return Some(index as u32 + 1);
+        }
+    }
+    Some(char_len as u32 + 1)
 }
 
 /// An in-flight Gradle `* What went wrong:` block.
@@ -585,8 +618,10 @@ impl ProblemParser {
             if let Some((file, line, col)) = self.gradle_where.take() {
                 if problem.file.is_none() {
                     problem.file = Some(file);
-                    problem.line = Some(line);
-                    problem.col = col;
+                    // Mirror `Problem::located`: 0 is the "unknown"
+                    // sentinel, never a position (#673).
+                    problem.line = Some(line).filter(|&n| n > 0);
+                    problem.col = col.filter(|&c| c > 0).filter(|_| problem.line.is_some());
                 }
             }
         }
@@ -703,7 +738,10 @@ impl ProblemParser {
             after.to_string()
         };
         let mut prob = Problem::new(Severity::Error, message, MatcherKind::Java);
-        prob.line = n;
+        // `Line 0:` is the toolchain's "unknown" sentinel, not a
+        // 1-based line — drop it like `Problem::located` does
+        // (#673, fuzz-found: a `Some(0)` line reached the UI).
+        prob.line = n.filter(|&n| n > 0);
         self.emit(prob, done);
     }
 
@@ -971,15 +1009,13 @@ impl ProblemParser {
             if have_snippet && trimmed.starts_with('^') {
                 let held = self.pending_javac.take().unwrap();
                 let mut prob = held.problem;
-                // The caret's char position in its line is the
-                // 1-based column javac points at (javac alignment
-                // is char-based for the space-indented sources AoC
-                // uses; a tab before the caret counts as one char,
-                // matching the editor's char columns).
-                prob.col = line
-                    .find('^')
-                    .map(|at| line[..at].chars().count() as u32 + 1);
-                prob.context = vec![held.snippet.unwrap(), line.trim_end().to_string()];
+                // javac aligns the caret by UTF-16 code units, not
+                // chars (#681): convert against the snippet line so
+                // `prob.col` stays in the char units every consumer
+                // (jump-to-error, above all) expects.
+                let snippet = held.snippet.unwrap();
+                prob.col = javac_caret_char_col(&snippet, line);
+                prob.context = vec![snippet, line.trim_end().to_string()];
                 self.emit(prob, done);
                 return;
             }
@@ -2556,8 +2592,12 @@ BUILD SUCCESSFUL in 2s
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert_eq!(problems[0].severity, Severity::Error);
         // The fixture's caret line (20 spaces + `^`) supplies the
-        // column javac omitted from the diagnostic line (#397).
-        assert_eq!((problems[0].line, problems[0].col), (Some(14), Some(21)));
+        // column javac omitted from the diagnostic line (#397). The
+        // caret sits one past the 19-char snippet's end (the
+        // missing-`;` position), so the char column clamps to
+        // snippet_len + 1 = 20 (#681; the pre-#681 expectation of
+        // 21 was the caret line's own char count + 1).
+        assert_eq!((problems[0].line, problems[0].col), (Some(14), Some(20)));
         assert_eq!(problems[1].severity, Severity::Warning);
 
         let trace = parse_problems(JAVA_TRACE);
@@ -2937,6 +2977,70 @@ BUILD FAILED in 1s
     }
 
     #[test]
+    fn javac_caret_column_is_char_units_not_javac_utf16() {
+        // Recorded javac 21 shapes (#681): the caret line pads by
+        // UTF-16 code units, `Problem.col` must be the char column.
+        // Emoji before the error: char col 28, javac caret col 30
+        // (29 spaces) — the old char-count-of-caret-line code
+        // emitted 30 and jump-to-error landed inside `totl`.
+        let snippet = "        Object o = \"\u{1f600}\u{1f600}x\" + totl;";
+        let text = format!(
+            "/aoc/src/main/java/Day15.java:3: error: cannot find symbol\n{snippet}\n{}^\n1 error\n",
+            " ".repeat(29)
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(28), "{problems:?}");
+        assert_eq!(problems[0].context[0], snippet);
+
+        // CJK discriminator: char col 28 and UTF-16 col 28 agree, but
+        // byte col (32) and display col (32) do not — javac pads 27
+        // spaces, so only a UTF-16-based conversion stays at 28.
+        let snippet = "        Object o = \"\u{4e2d}\u{6587}x\" + totl;";
+        let text = format!(
+            "/aoc/src/main/java/Day15.java:3: error: cannot find symbol\n{snippet}\n{}^\n1 error\n",
+            " ".repeat(27)
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(28), "{problems:?}");
+
+        // Tab-indented line: the caret line carries the tab through,
+        // and a tab is one char (and one UTF-16 unit) on both sides.
+        // `totl` is char 17; the caret line is tab + 15 spaces + `^`.
+        let snippet = "\treturn tota1 + totl;";
+        let text = format!(
+            "/aoc/src/main/java/Day15.java:5: error: cannot find symbol\n{snippet}\n\t{}^\n1 error\n",
+            " ".repeat(15)
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(17), "{problems:?}");
+
+        // Missing-`;` shape: the caret sits past the snippet end
+        // (javac pads 22 spaces for a 22-char snippet), clamping to
+        // char_len + 1.
+        let snippet = "        long total = 0";
+        assert_eq!(snippet.chars().count(), 22);
+        let text = format!(
+            "/aoc/src/main/java/Day15.java:3: error: ';' expected\n{snippet}\n{}^\n1 error\n",
+            " ".repeat(22)
+        );
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].col, Some(23), "{problems:?}");
+
+        // The conversion itself: a caret inside a non-BMP char snaps
+        // down to that char; no caret yields no column.
+        assert_eq!(
+            javac_caret_char_col("a\u{1f600}b", " ^"),
+            Some(2),
+            "caret at UTF-16 offset 1 is inside the emoji (char 2)"
+        );
+        assert_eq!(javac_caret_char_col("abc", "   "), None);
+    }
+
+    #[test]
     fn javac_diagnostic_without_caret_line_keeps_no_column() {
         // Back-to-back diagnostics: the first had no snippet/caret
         // printed (annotation-processing style), so it flushes
@@ -3019,6 +3123,50 @@ BUILD FAILED in 1s
             "{}",
             problems[1].message
         );
+    }
+
+    #[test]
+    fn zero_positions_are_dropped_not_emitted() {
+        // Fuzz-found (#673): `Line 0:` produced `line: Some(0)` on
+        // the script-caret problem (0 is the toolchains' "unknown"
+        // sentinel, never a 1-based position). The problem itself
+        // is kept, location-less — mirroring `Problem::located`.
+        let text = KOTLIN_SCRIPT.replace("Line 12:", "Line 0:");
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].line, None);
+        assert_eq!(problems[0].message, "Unresolved reference: repositories");
+
+        // Same sentinel in a `* Where:` header column: the header
+        // still locates the block summary by file/line, but a
+        // column of 0 must not survive.
+        let text = "\
+FAILURE: Build failed with an exception.
+
+* Where:
+Build file '/home/dev/aoc/build.gradle' line: 11, column: 0
+
+* What went wrong:
+Could not compile build file '/home/dev/aoc/build.gradle'.
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+
+BUILD FAILED in 3s
+";
+        let problems = parse_problems(text);
+        assert!(
+            problems
+                .iter()
+                .all(|p| p.line.is_none_or(|n| n > 0) && p.col.is_none_or(|c| c > 0)),
+            "zero position survived: {problems:?}"
+        );
+        let located = problems
+            .iter()
+            .find(|p| p.file.as_deref() == Some("/home/dev/aoc/build.gradle"))
+            .expect("block summary located by the * Where: header");
+        assert_eq!(located.line, Some(11));
+        assert_eq!(located.col, None);
     }
 
     #[test]

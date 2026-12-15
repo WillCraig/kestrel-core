@@ -346,6 +346,19 @@ pub fn range_for_motion(
                     });
                 }
             }
+            // `l` on the last char of a line cannot move, so
+            // `apply_motion` returns None — but Vim still operates
+            // on that char (`yl` yanks it, `dl` deletes it; #693).
+            if spec.motion == Motion::Right {
+                let le = line_end_char(text, cursor);
+                if cursor < le {
+                    return Some(OpRange {
+                        start: cursor,
+                        end: le,
+                        kind: RangeKind::Charwise,
+                    });
+                }
+            }
             return None;
         }
     };
@@ -382,6 +395,18 @@ pub fn range_for_motion(
                     && target == char_len(text) - 1
                 {
                     end = target + 1;
+                }
+                // `l` clamped at the last char of the line includes
+                // that char (`y2l` on a 2-char line yanks both chars;
+                // #693). An exact landing on the last char keeps the
+                // exclusive end, so distinguish via the requested
+                // count overshooting the line end.
+                if spec.motion == Motion::Right {
+                    let le = line_end_char(text, cursor);
+                    let last = le.saturating_sub(1);
+                    if cursor < le && target == last && cursor + spec.repeat_count() > last {
+                        end = target + 1;
+                    }
                 }
                 OpRange {
                     start: cursor,
@@ -1748,6 +1773,79 @@ mod tests {
         assert_eq!(out.text, "hello \nnext");
         // Cursor rests on the last char of the line, not on the break.
         assert_eq!(out.cursor, 5);
+    }
+
+    #[test]
+    fn right_motion_clamped_at_line_end_includes_last_char() {
+        // #693 (probed against Vim 9.1): `l` cannot move past the
+        // last char, but operators still cover it.
+        let yank_last = apply_operator_motion(
+            "ab",
+            1,
+            Operator::Yank,
+            parse_motion("l").unwrap(),
+            &mut ctx(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(yank_last.content.unwrap().text, "b");
+
+        let del_last = apply_operator_motion(
+            "ab",
+            1,
+            Operator::Delete,
+            parse_motion("l").unwrap(),
+            &mut ctx(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(del_last.text, "a");
+        assert_eq!(del_last.content.unwrap().text, "b");
+
+        // A counted `l` that clamps at the last char includes it.
+        let yank2 = apply_operator_motion(
+            "ab",
+            0,
+            Operator::Yank,
+            parse_motion("2l").unwrap(),
+            &mut ctx(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(yank2.content.unwrap().text, "ab");
+
+        // An exact landing on the last char stays exclusive.
+        let del2 = apply_operator_motion(
+            "abx",
+            0,
+            Operator::Delete,
+            parse_motion("2l").unwrap(),
+            &mut ctx(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(del2.text, "x");
+
+        // Mid-line `l` is unchanged, and an empty line still fails.
+        let yank_mid = apply_operator_motion(
+            "ab",
+            0,
+            Operator::Yank,
+            parse_motion("l").unwrap(),
+            &mut ctx(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(yank_mid.content.unwrap().text, "a");
+        assert!(apply_operator_motion(
+            "a\n\nb",
+            2,
+            Operator::Delete,
+            parse_motion("l").unwrap(),
+            &mut ctx(),
+            4,
+        )
+        .is_none());
     }
 
     #[test]
