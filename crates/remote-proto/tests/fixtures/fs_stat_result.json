@@ -1,0 +1,11 @@
+{
+  "type": "fs_stat_result",
+  "id": 34,
+  "stat": {
+    "path": "/work/app/Cargo.toml",
+    "kind": "file",
+    "size": 512,
+    "modified_unix_secs": 1700000100,
+    "readonly": false
+  }
+}

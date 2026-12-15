@@ -1,6 +1,11 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use kestrel_bench::{mixed_width_lines, sample_text};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
+use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
+use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_render::encode::{
+    decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
+};
 use kestrel_search::fuzzy_score;
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
@@ -305,6 +310,221 @@ fn layout_benches(c: &mut Criterion) {
     });
 }
 
+fn editor_benches(c: &mut Criterion) {
+    let text = sample_text(100_000);
+    // One cursor every 100 lines (1,000 cursors), just after the indent.
+    let mut selections = SelectionSet::default();
+    let mut line_start = 0usize;
+    for (line, piece) in text.split_inclusive('\n').enumerate() {
+        if line % 100 == 0 {
+            selections.add(Selection::cursor(line_start + 4));
+        }
+        line_start += piece.chars().count();
+    }
+    assert_eq!(selections.len(), 1_000);
+
+    c.bench_function("editor/type_char_1000_cursors_100k_lines", |b| {
+        b.iter_batched(
+            || Buffer::from_text(&text),
+            |mut buffer| {
+                black_box(insert_text(&mut buffer, &selections, black_box("x")).unwrap());
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+#[derive(Clone, Debug)]
+enum BenchEdit {
+    Insert { pos: usize },
+    Delete { pos: usize },
+}
+
+impl Edit for BenchEdit {
+    fn invert(&self) -> Self {
+        match *self {
+            BenchEdit::Insert { pos } => BenchEdit::Delete { pos },
+            BenchEdit::Delete { pos } => BenchEdit::Insert { pos },
+        }
+    }
+}
+
+fn undo_tree_with_typing_burst(edits: usize) -> UndoTree<BenchEdit, usize> {
+    let mut tree = UndoTree::new(0usize);
+    for i in 0..edits {
+        tree.record(
+            BenchEdit::Insert { pos: i },
+            i,
+            i + 1,
+            (i as u64) * 10,
+            RecordOptions::typing(),
+        )
+        .unwrap();
+    }
+    tree.flush_pending();
+    tree
+}
+
+fn undo_tree_chain(nodes: usize, config: UndoConfig) -> UndoTree<BenchEdit, usize> {
+    let mut tree = UndoTree::with_config(0usize, config);
+    for i in 0..nodes {
+        tree.record(
+            BenchEdit::Insert { pos: i },
+            i,
+            i + 1,
+            (i as u64) * 1000,
+            RecordOptions::standalone(),
+        )
+        .unwrap();
+    }
+    tree
+}
+
+fn undo_benches(c: &mut Criterion) {
+    c.bench_function("editor/undo_record_typing_100", |b| {
+        b.iter_batched(
+            || UndoTree::<BenchEdit, usize>::new(0),
+            |mut tree| {
+                for i in 0..100usize {
+                    tree.record(
+                        BenchEdit::Insert { pos: i },
+                        i,
+                        i + 1,
+                        (i as u64) * 10,
+                        RecordOptions::typing(),
+                    )
+                    .unwrap();
+                }
+                tree.flush_pending();
+                black_box(tree.current_node())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("editor/undo_record_standalone_100", |b| {
+        b.iter_batched(
+            || UndoTree::<BenchEdit, usize>::new(0),
+            |mut tree| {
+                for i in 0..100usize {
+                    tree.record(
+                        BenchEdit::Insert { pos: i },
+                        i,
+                        i + 1,
+                        (i as u64) * 1000,
+                        RecordOptions::standalone(),
+                    )
+                    .unwrap();
+                }
+                black_box(tree.current_node())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("editor/undo_undo_redo_burst_100", |b| {
+        b.iter_batched(
+            || undo_tree_with_typing_burst(100),
+            |mut tree| {
+                let undo = tree.undo().unwrap();
+                black_box(undo.edits.len());
+                let redo = tree.redo().unwrap();
+                black_box(redo.edits.len())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("editor/undo_jump_to_root_100_nodes", |b| {
+        b.iter_batched(
+            || undo_tree_chain(100, UndoConfig::default()),
+            |mut tree| {
+                let step = tree.jump_to(0).unwrap();
+                black_box(step.edits.len())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("editor/undo_record_with_pruning_200", |b| {
+        b.iter_batched(
+            || UndoTree::<BenchEdit, usize>::with_config(0, UndoConfig::new(64, 1024, 300)),
+            |mut tree| {
+                for i in 0..200usize {
+                    tree.record(
+                        BenchEdit::Insert { pos: i },
+                        i,
+                        i + 1,
+                        (i as u64) * 1000,
+                        RecordOptions::standalone(),
+                    )
+                    .unwrap();
+                }
+                black_box(tree.transaction_count())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
+fn viewport_frame() -> EncodedFrame {
+    let mut frame = EncodedFrame {
+        damage: vec![DamageRect {
+            x: 0.0,
+            y: 320.0,
+            w: 834.0,
+            h: 18.0,
+        }],
+        primitives: Vec::with_capacity(121),
+    };
+    for line in 0..60 {
+        let y = line as f32 * 18.0;
+        frame.primitives.push(EncodedPrimitive::Rect {
+            x: 0.0,
+            y,
+            w: 834.0,
+            h: 18.0,
+            rgba: if line % 2 == 0 {
+                0x282a36ff
+            } else {
+                0x2d2f3fff
+            },
+        });
+        let text = format!("    let value_{line} = compute(input, 42);");
+        let glyphs: Vec<EncodedGlyph> = text
+            .chars()
+            .take(48)
+            .enumerate()
+            .map(|(i, ch)| EncodedGlyph {
+                // Synthetic ids: the bench measures encoding, not shaping.
+                glyph_id: ch as u32,
+                dx: i as f32 * 7.5,
+                dy: 0.0,
+            })
+            .collect();
+        frame.primitives.push(EncodedPrimitive::GlyphRun {
+            x: 8.0,
+            y: y + 14.0,
+            rgba: 0xf8f8f2ff,
+            glyphs,
+        });
+    }
+    frame.primitives.push(EncodedPrimitive::Caret {
+        x: 120.0,
+        y: 0.0,
+        h: 15.0,
+        rgba: 0xf8f8f2ff,
+    });
+    frame
+}
+
+fn render_benches(c: &mut Criterion) {
+    let frame = viewport_frame();
+    let blob = encode(&frame).expect("viewport frame encodes");
+    c.bench_function("render/encode_60_line_viewport", |b| {
+        b.iter(|| encode(black_box(&frame)))
+    });
+    c.bench_function("render/decode_60_line_viewport", |b| {
+        b.iter(|| decode(black_box(&blob)))
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -313,6 +533,9 @@ criterion_group!(
     search_benches,
     anchor_benches,
     text_benches,
-    layout_benches
+    layout_benches,
+    editor_benches,
+    undo_benches,
+    render_benches
 );
 criterion_main!(benches);
