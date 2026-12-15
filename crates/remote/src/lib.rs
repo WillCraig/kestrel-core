@@ -6,8 +6,10 @@
 //! the daemon. The daemon binary itself is in `main.rs`.
 
 pub mod client;
+pub mod fs;
 pub mod pty;
 
+pub use fs::{in_process_link, DaemonFs, LinkError, PipeLink, RemoteFs, RemoteLink};
 pub use pty::{OutputBatcher, PtyConfig, PtyError, PtyManager};
 
 use kestrel_remote_proto::{
@@ -22,7 +24,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// acked (no in-flight table exists yet to abort from). PTY requests are
 /// the exception: the binary intercepts them for [`pty::PtyManager`]
 /// (stateful streaming) before this stateless fallback, so they never
-/// reach the `NotImplemented` arm below in the running daemon.
+/// reach the `NotImplemented` arm below in the running daemon. The
+/// `Fs*`/`Search` requests are intercepted the same way for
+/// [`fs::DaemonFs`] (issue #49), so they never reach it either when the
+/// binary serves them.
 pub fn handle(req: &Request) -> Vec<Response> {
     match req {
         Request::Hello {

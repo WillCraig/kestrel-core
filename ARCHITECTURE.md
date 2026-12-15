@@ -377,6 +377,39 @@ a host running **`kestrel-remote`** (macOS or Linux).
 - **Reconnect:** exponential backoff with jitter (`client::connect_with_backoff`); all remote
   features multiplex over the one framed `DaemonChannel`.
 
+### Remote filesystem, watch and search (`kestrel-remote::fs`, issue #49)
+
+- **Daemon (`DaemonFs`):** answers `FsRead`/`FsWrite`/`FsList`/`FsStat`, watches and
+  `Search` over protocol v1. The binary takes repeatable `--root <path>` flags (default:
+  the current directory). Every client path is resolved against those canonical roots —
+  containment is decided on the canonical form of the longest existing ancestor, so
+  symlink escapes are refused (`Forbidden`) while alias prefixes (`/var` → `/private/var`)
+  still resolve; the lexical form is returned so paths round-trip through the client.
+  `Fs*`/`Search` requests whose capability the `Hello` handshake did not negotiate are
+  refused `Forbidden` before dispatch. `Cancel` ends a watch (terminal `Cancelled`) or
+  cancels a search; the `Ack` still goes out under Cancel's own id.
+- **Watching:** one `notify` watcher per subscription (inotify/FSEvents/…). Events are
+  translated to `Created`/`Modified`/`Removed`/`Renamed` (a rename crossing the watched
+  tree degrades to `Removed`/`Created`), access noise and the daemon's own atomic-save
+  temp files are dropped, and events stream over the same bounded channel as PTY output.
+  The watched path must exist at registration. Protocol v1 has no watch ack, so the
+  client's `watch()` confirms registration with one barrier `FsStat` round trip on the
+  same ordered channel before returning.
+- **Search:** delegated to the `kestrel-search` engine on the host (literal/regex, case,
+  one glob, result cap); hits stream as `SearchResult` frames from a worker thread and
+  the stream ends with exactly one `Exit` or `Error`.
+- **Client (`RemoteFs`):** implements `kestrel-project::fs::Fs` over a blocking
+  `RemoteLink`; `PipeLink` demultiplexes one inbound stream by request id (the trait's
+  futures are runtime-agnostic, so the transport must be blocking — the SSH client will
+  bridge its async channel accordingly). `in_process_link` wires a `DaemonFs` to a
+  `PipeLink` over in-memory pipes for embedding/tests; the binary test
+  (`daemon_stdio_fs.rs`) drives the same client over real stdio pipes.
+- **Protocol-v1 limits (gaps):** contents are text (non-UTF-8 fails with `InvalidData`);
+  there are no `create_dir_all`/`rename`/`remove` messages, so those `Fs` methods return
+  `Other` rather than pretending — they need a future protocol major (new variants are
+  not additive within a major). `FsStat` does not follow symlinks; `RemoteFs::metadata`
+  bridges that with one list probe to honour the trait's followed-symlinks contract.
+
 ## Language support matrix
 
 | Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |

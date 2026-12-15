@@ -1,5 +1,6 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use kestrel_project::fs::{block_on, FakeFs, Fs, LocalFs};
+use kestrel_remote::DaemonFs;
 use std::path::Path;
 
 fn fakefs_benches(c: &mut Criterion) {
@@ -51,5 +52,31 @@ fn localfs_benches(c: &mut Criterion) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-criterion_group!(benches, fakefs_benches, localfs_benches);
+fn remote_resolve_benches(c: &mut Criterion) {
+    // The daemon's per-request containment check (issue #49): every
+    // Fs*/Search path pays it, so it must stay a few microseconds.
+    let root = std::env::temp_dir().join(format!("kestrel-resolve-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    let fs = DaemonFs::new([&root]).unwrap();
+    let raw = root.join("src/main.rs").to_string_lossy().into_owned();
+
+    c.bench_function("remote/fs_resolve_1k", |b| {
+        b.iter(|| {
+            for _ in 0..1000 {
+                black_box(fs.resolve(black_box(&raw)).unwrap());
+            }
+        })
+    });
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+criterion_group!(
+    benches,
+    fakefs_benches,
+    localfs_benches,
+    remote_resolve_benches
+);
 criterion_main!(benches);

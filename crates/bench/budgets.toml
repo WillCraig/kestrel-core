@@ -504,6 +504,13 @@ max_ns_per_iter = 25000000
 name = "fs/localfs_read_64k"
 max_ns_per_iter = 5000000
 
+# Daemon path containment (issue #49): 1,000 resolves of an existing
+# in-root file; measured ~2.28ms locally (criterion, 2026-12-15), so
+# ~2.3us per Fs/Search request's root check. Budget leaves ~4x headroom.
+[[bench]]
+name = "remote/fs_resolve_1k"
+max_ns_per_iter = 10000000
+
 [[bench]]
 name = "text/column_mapping_mixed_line"
 max_ns_per_iter = 500000
