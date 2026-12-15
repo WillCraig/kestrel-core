@@ -61,6 +61,27 @@ pub fn comment_syntax_for_extension(ext: &str) -> CommentSyntax {
     }
 }
 
+/// Default indent width (columns) for the file at `path`, mirroring
+/// `kestrel-syntax`'s per-language indent units
+/// (`indent::default_indent_unit`: TypeScript/TSX 2 spaces, every
+/// other launch language — Swift, Blood, Rust, C, C++, Python,
+/// Java — 4 spaces) plus the Gradle DSL scripts, which share
+/// Java's 4. Returns `None` for files with no known width, meaning
+/// "keep whatever shiftwidth is already in force".
+pub fn indent_width_for_path(path: &str) -> Option<usize> {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .filter(|e| !e.is_empty() && e.len() <= 8 && !e.contains('/'))
+        .unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(2),
+        "swift" | "blood" | "rs" | "c" | "h" | "cpp" | "cxx" | "cc" | "c++" | "hpp" | "hh"
+        | "hxx" | "py" | "pyi" | "java" | "gradle" | "kts" | "kt" | "scala" => Some(4),
+        _ => None,
+    }
+}
+
 /// Comment syntax by language *name* (`"python"`, `"rust"`, …).
 pub fn comment_syntax_for_language(language: &str) -> CommentSyntax {
     match language.to_ascii_lowercase().as_str() {

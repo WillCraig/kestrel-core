@@ -432,6 +432,12 @@ pub struct VimState {
     registers: Registers,
     search: SearchState,
     shiftwidth: usize,
+    /// Whether `shiftwidth` was chosen explicitly — an ideavimrc /
+    /// `:set` line (mirrored from `VimOptions`) or a
+    /// `set_shiftwidth` call — as opposed to the default or the
+    /// per-language width derived from the file name. A derived
+    /// width only fills in while this is false.
+    shiftwidth_explicit: bool,
     page_lines: usize,
     visual: Option<VisualState>,
     last_visual: Option<LastVisual>,
@@ -530,6 +536,7 @@ impl VimState {
             registers: Registers::new(),
             search: SearchState::new(search_options),
             shiftwidth: 8,
+            shiftwidth_explicit: false,
             page_lines: 10,
             visual: None,
             last_visual: None,
@@ -693,6 +700,23 @@ impl VimState {
     pub fn set_filename(&mut self, name: impl Into<String>) {
         let name = name.into();
         self.registers.set_filename(name.clone());
+        // A language indent width fills in the shiftwidth only
+        // when the user never chose one explicitly (ideavimrc /
+        // `:set` / `set_shiftwidth`); mirrors the commentstring
+        // derivation below. `sync_options` mirrors an explicit
+        // options width into `shiftwidth_explicit`, and
+        // `set_shiftwidth` sets it directly, so this one flag
+        // covers every explicit path.
+        if !self.shiftwidth_explicit {
+            if let Some(w) = plugins::indent_width_for_path(&name) {
+                self.shiftwidth = w;
+                // Keep the options view in step so `:set
+                // shiftwidth?` reports the effective width; the
+                // derivation is not an explicit user choice, so
+                // `shiftwidth_explicit` stays false.
+                self.options.shiftwidth = w;
+            }
+        }
         self.filename = Some(name);
         if !self.commentstring_explicit {
             let syn = plugins::comment_syntax_for_path(self.filename.as_deref().unwrap_or(""));
@@ -705,11 +729,14 @@ impl VimState {
     }
 
     /// Sets the `>`/`<` shift width in columns (Vim default 8).
+    /// An explicit call counts as a user choice: the per-language
+    /// width derived in `set_filename` will not override it.
     pub fn set_shiftwidth(&mut self, n: usize) {
         // Clamp absurd values (shiftwidth is config-file input): an
         // uncapped width becomes a capacity-overflow panic at the
         // first indent operation.
         self.shiftwidth = n.clamp(1, 1024);
+        self.shiftwidth_explicit = true;
     }
 
     /// Sets the full-page line count for `<C-F>`/`<C-B>` (half-page
@@ -849,10 +876,18 @@ impl VimState {
 
     fn sync_options(&mut self) {
         let search_options = self.options.search_options();
-        let shiftwidth = self.options.shiftwidth;
         let unnamedplus = self.options.unnamedplus;
         self.search.set_options(search_options);
-        self.shiftwidth = shiftwidth.clamp(1, 1024);
+        // Only an explicit options width overwrites the state's
+        // shiftwidth. The options default (8) must not clobber a
+        // width the state already holds — a user `set_shiftwidth`
+        // call or the per-language width derived in `set_filename`
+        // — every time an unrelated `:set` (e.g. `:set number`)
+        // re-syncs the options.
+        if self.options.shiftwidth_explicit {
+            self.shiftwidth = self.options.shiftwidth.clamp(1, 1024);
+            self.shiftwidth_explicit = true;
+        }
         self.registers.set_unnamedplus(unnamedplus);
         // `set sneak` gates the two-char motion engine (#209).
         self.set_sneak(self.options.sneak);
@@ -5984,6 +6019,75 @@ mod tests {
         s.feed(">>");
         assert_eq!(s.text().len(), 1025);
         assert!(s.text().ends_with('x'));
+    }
+
+    #[test]
+    fn filename_derives_shiftwidth_from_language() {
+        // Java/Gradle indent 4 (the Advent of Code day-in-the-life:
+        // `>>` on a fresh DayNN.java must not insert Vim's 8).
+        let mut s = st("int x;");
+        s.set_filename("src/main/java/Day01.java");
+        assert_eq!(s.shiftwidth(), 4);
+        s.feed(">>");
+        assert_eq!(s.text(), "    int x;");
+        s.feed("<<");
+        assert_eq!(s.text(), "int x;");
+
+        let mut s = st("plugins {}");
+        s.set_filename("build.gradle");
+        assert_eq!(s.shiftwidth(), 4);
+
+        // TypeScript-family files indent 2.
+        let mut s = st("x");
+        s.set_filename("Component.tsx");
+        assert_eq!(s.shiftwidth(), 2);
+
+        // Unknown extensions keep the current width (default 8).
+        let mut s = st("x");
+        s.set_filename("notes.txt");
+        assert_eq!(s.shiftwidth(), 8);
+        s.feed(">>");
+        assert_eq!(s.text(), "        x");
+    }
+
+    #[test]
+    fn explicit_shiftwidth_wins_over_filename_derivation() {
+        // An API choice made before the file name lands survives.
+        let mut s = st("int x;");
+        s.set_shiftwidth(2);
+        s.set_filename("Day01.java");
+        assert_eq!(s.shiftwidth(), 2);
+
+        // An ideavimrc choice survives too (the shell loads the
+        // shipped rc, then sets the file name).
+        let mut s = st("int x;");
+        s.load_ideavimrc("set shiftwidth=3\n");
+        s.set_filename("Day01.java");
+        assert_eq!(s.shiftwidth(), 3);
+        s.feed(">>");
+        assert_eq!(s.text(), "   int x;");
+
+        // A runtime `:set` after derivation wins, and a later
+        // unrelated `:set` does not reset the width to the
+        // options default.
+        let mut s = st("int x;");
+        s.set_filename("Day01.java");
+        s.feed(":set shiftwidth=6<CR>");
+        assert_eq!(s.shiftwidth(), 6);
+        s.feed(":set number<CR>");
+        assert_eq!(s.shiftwidth(), 6);
+        s.feed(">>");
+        assert_eq!(s.text(), "      int x;");
+    }
+
+    #[test]
+    fn derived_shiftwidth_survives_unrelated_set() {
+        let mut s = st("int x;");
+        s.set_filename("Day01.java");
+        s.feed(":set number<CR>");
+        assert_eq!(s.shiftwidth(), 4);
+        s.feed(">>");
+        assert_eq!(s.text(), "    int x;");
     }
 
     #[test]
