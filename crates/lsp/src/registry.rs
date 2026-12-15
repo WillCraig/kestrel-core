@@ -37,7 +37,11 @@
 //! `.git` ancestor; failing that, the starting directory itself
 //! (single-file mode). The existence probe is injected so the same
 //! walk works against the local filesystem today and the remote
-//! host's filesystem later.
+//! host's filesystem later. Definitions may also carry a strong
+//! marker tier ([`ServerDefinition::strong_root_markers`], Java's
+//! Gradle `settings` files) that is searched over the whole chain
+//! first, so a far strong marker beats a nearer weak one
+//! (issue #256); see [`ServerDefinition::detect_root`].
 //!
 //! Server health is modelled by [`ServerHealthTracker`]: an
 //! intentional exit stops the server, a crash schedules a restart
@@ -115,6 +119,14 @@ pub struct ServerDefinition {
     /// File or directory names that mark a workspace root for this
     /// language (searched nearest-first, see [`find_root`]).
     pub root_markers: &'static [&'static str],
+    /// Preferred root markers: searched over the whole ancestor
+    /// chain before [`root_markers`](Self::root_markers), so a strong
+    /// marker far above beats a weak one nearer the file. Gradle is
+    /// the motivating case — a subproject's `build.gradle.kts` must
+    /// not shadow the root `settings.gradle.kts`, because the
+    /// settings file is what defines the build jdtls should import
+    /// (issue #256). Empty for every other language.
+    pub strong_root_markers: &'static [&'static str],
     /// JSON text for `initializationOptions`; empty means `null`.
     pub initialization_options_json: &'static str,
     /// Top-level key under which this server's
@@ -178,7 +190,19 @@ impl ServerDefinition {
 
     /// The workspace root for a file under `start_dir`, using this
     /// definition's markers (see [`find_root`]).
+    ///
+    /// The strong tier ([`strong_root_markers`](Self::strong_root_markers))
+    /// is searched over the whole ancestor chain first — the nearest
+    /// ancestor carrying a strong marker wins even when a weak marker
+    /// sits closer to the file — and only when no strong marker
+    /// exists anywhere above `start_dir` does the weak
+    /// [`root_markers`](Self::root_markers) walk (with its `.git` and
+    /// start-directory fallbacks) run. Languages with an empty strong
+    /// tier behave exactly as [`find_root`] alone.
     pub fn detect_root(&self, start_dir: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+        if let Some(root) = nearest_with_marker(start_dir, self.strong_root_markers, exists) {
+            return root;
+        }
         find_root(start_dir, self.root_markers, exists)
     }
 
@@ -427,6 +451,7 @@ impl ServerRegistry {
                     command_candidates: &["sourcekit-lsp"],
                     default_args: &[],
                     root_markers: &["Package.swift"],
+                    strong_root_markers: &[],
                     initialization_options_json: "",
                     configuration_section: "sourcekit-lsp",
                     default_configuration_json: "",
@@ -441,6 +466,7 @@ impl ServerRegistry {
                     command_candidates: &[],
                     default_args: &[],
                     root_markers: &[],
+                    strong_root_markers: &[],
                     initialization_options_json: "",
                     configuration_section: "blood",
                     default_configuration_json: "",
@@ -453,6 +479,7 @@ impl ServerRegistry {
                     command_candidates: &["rust-analyzer"],
                     default_args: &[],
                     root_markers: &["Cargo.toml", "rust-toolchain.toml", "rust-toolchain"],
+                    strong_root_markers: &[],
                     initialization_options_json: "",
                     configuration_section: "rust-analyzer",
                     default_configuration_json: "",
@@ -465,6 +492,7 @@ impl ServerRegistry {
                     command_candidates: &["clangd"],
                     default_args: &[],
                     root_markers: CLANGD_ROOT_MARKERS,
+                    strong_root_markers: &[],
                     initialization_options_json: r#"{"clangdFileStatus":true}"#,
                     configuration_section: "clangd",
                     default_configuration_json: "",
@@ -477,6 +505,7 @@ impl ServerRegistry {
                     command_candidates: &["clangd"],
                     default_args: &[],
                     root_markers: CLANGD_ROOT_MARKERS,
+                    strong_root_markers: &[],
                     initialization_options_json: r#"{"clangdFileStatus":true}"#,
                     configuration_section: "clangd",
                     default_configuration_json: "",
@@ -494,6 +523,7 @@ impl ServerRegistry {
                         "setup.py",
                         "Pipfile",
                     ],
+                    strong_root_markers: &[],
                     initialization_options_json: "",
                     configuration_section: "pyright",
                     default_configuration_json: "",
@@ -506,6 +536,7 @@ impl ServerRegistry {
                     command_candidates: &["typescript-language-server"],
                     default_args: &["--stdio"],
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
+                    strong_root_markers: &[],
                     initialization_options_json: "",
                     configuration_section: "typescript",
                     default_configuration_json: "",
@@ -521,6 +552,7 @@ impl ServerRegistry {
                     command_candidates: &["typescript-language-server"],
                     default_args: &["--stdio"],
                     root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
+                    strong_root_markers: &[],
                     initialization_options_json: "",
                     configuration_section: "typescript",
                     default_configuration_json: "",
@@ -530,8 +562,13 @@ impl ServerRegistry {
                 // `jdtls` launcher script is the conventional entry
                 // point; projects that manage the server differently
                 // override `lsp.command` in settings. Root markers are
-                // the Gradle build files plus `pom.xml` for Maven
-                // layouts (issues #103/#196). `initializationOptions`
+                // tiered (issue #256): the Gradle `settings` files are
+                // strong markers searched over the whole ancestor
+                // chain first, so a subproject `build.gradle.kts`
+                // never shadows the settings root that defines the
+                // build; the build files, `pom.xml` (Maven layouts,
+                // issues #103/#196) and `gradlew` are the weak tier.
+                // `initializationOptions`
                 // stays empty (jdtls needs none for a standard
                 // launcher); the defaults below ride
                 // `workspace/configuration` instead — notably
@@ -545,14 +582,8 @@ impl ServerRegistry {
                     language_ids: &["java"],
                     command_candidates: &["jdtls"],
                     default_args: &[],
-                    root_markers: &[
-                        "build.gradle",
-                        "build.gradle.kts",
-                        "settings.gradle",
-                        "settings.gradle.kts",
-                        "pom.xml",
-                        "gradlew",
-                    ],
+                    root_markers: &["build.gradle", "build.gradle.kts", "pom.xml", "gradlew"],
+                    strong_root_markers: &["settings.gradle", "settings.gradle.kts"],
                     initialization_options_json: "",
                     configuration_section: "java",
                     default_configuration_json: r#"{"format":{"enabled":true},"completion":{"enabled":true},"signatureHelp":{"enabled":true},"configuration":{"updateBuildConfiguration":"automatic"},"saveActions":{"organizeImports":false}}"#,
@@ -1211,7 +1242,13 @@ mod tests {
         assert!(java.root_markers.contains(&"pom.xml"));
         assert!(java.root_markers.contains(&"build.gradle"));
         assert!(java.root_markers.contains(&"build.gradle.kts"));
-        assert!(java.root_markers.contains(&"settings.gradle"));
+        // Settings files moved to the strong tier (issue #256): they
+        // must no longer be weak markers, or a nearer subproject
+        // build file could still shadow the settings root.
+        assert!(!java.root_markers.contains(&"settings.gradle"));
+        assert!(!java.root_markers.contains(&"settings.gradle.kts"));
+        assert!(java.strong_root_markers.contains(&"settings.gradle"));
+        assert!(java.strong_root_markers.contains(&"settings.gradle.kts"));
         assert!(java.initialization_options().is_null());
 
         // Maven layout: pom.xml at the repo root, source deep below.
@@ -1270,6 +1307,83 @@ mod tests {
         let config = java.configuration(&json!({ "java": { "format": null } }));
         assert!(config["java"].get("format").is_none(), "{config}");
         assert_eq!(config["java"]["completion"]["enabled"], true);
+    }
+
+    #[test]
+    fn gradle_settings_root_beats_nearer_subproject_build_file() {
+        // Issue #256: multi-module Gradle layout — the settings file
+        // at the repo root defines the build, so a subproject's
+        // nearer build file must not become the jdtls workspace root.
+        let registry = ServerRegistry::builtin();
+        let java = registry.for_language(Language::Java).unwrap();
+        let exists = exists_from(&["/ws/settings.gradle.kts", "/ws/sub/build.gradle.kts"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/sub/src/main/java/aoc/day01"), &exists),
+            PathBuf::from("/ws")
+        );
+        // The Groovy-DSL settings spelling is strong too.
+        let exists = exists_from(&["/ws/settings.gradle", "/ws/sub/build.gradle"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/sub/src/main/java/aoc/day01"), &exists),
+            PathBuf::from("/ws")
+        );
+        // End to end through launch_for_path: the plan roots at /ws.
+        let settings = kestrel_settings::Settings::default();
+        let exists = exists_from(&["/ws/settings.gradle.kts", "/ws/sub/build.gradle.kts"]);
+        let plan = registry
+            .launch_for_path(
+                Path::new("/ws/sub/src/main/java/aoc/day01/Day01.java"),
+                &settings,
+                &exists,
+            )
+            .unwrap();
+        assert_eq!(plan.root_path.as_deref(), Some(Path::new("/ws")));
+    }
+
+    #[test]
+    fn gradle_nearest_settings_wins_and_weak_tier_still_applies() {
+        let registry = ServerRegistry::builtin();
+        let java = registry.for_language(Language::Java).unwrap();
+        // Nested independent builds: the nearest settings file above
+        // the file is its root, not the outermost one.
+        let exists = exists_from(&[
+            "/ws/settings.gradle.kts",
+            "/ws/inner/settings.gradle.kts",
+            "/ws/inner/build.gradle.kts",
+        ]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/inner/src/main/java/aoc"), &exists),
+            PathBuf::from("/ws/inner")
+        );
+        // No settings file anywhere: the weak tier behaves as before
+        // (nearest build file wins for a single-module project).
+        let exists = exists_from(&["/ws/build.gradle.kts"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            PathBuf::from("/ws")
+        );
+        // gradlew alone still roots the project.
+        let exists = exists_from(&["/ws/gradlew"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/src/main/java/aoc"), &exists),
+            PathBuf::from("/ws")
+        );
+        // A strong marker beats even a nearer .git ancestor: the
+        // settings search runs before the .git fallback entirely.
+        let exists = exists_from(&["/ws/settings.gradle.kts", "/ws/sub/.git"]);
+        assert_eq!(
+            java.detect_root(Path::new("/ws/sub/src"), &exists),
+            PathBuf::from("/ws")
+        );
+        // Languages without a strong tier are unaffected: Rust still
+        // takes the nearest Cargo.toml.
+        let rust = registry.for_language(Language::Rust).unwrap();
+        assert!(rust.strong_root_markers.is_empty());
+        let exists = exists_from(&["/ws/Cargo.toml", "/ws/crate/Cargo.toml"]);
+        assert_eq!(
+            rust.detect_root(Path::new("/ws/crate/src"), &exists),
+            PathBuf::from("/ws/crate")
+        );
     }
 
     #[test]

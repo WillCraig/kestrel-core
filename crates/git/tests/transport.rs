@@ -73,6 +73,14 @@ fn make_fixture(tag: &str) -> (Fixture, String) {
     std::fs::create_dir_all(&seed).unwrap();
     git(&seed, &["init", "-b", "main"]);
     write_file(&seed.join("a.txt"), "one\n");
+    // Repo-local identity: gix needs a committer identity for reflog
+    // entries when updating refs during fetch/pull, and CI runners
+    // have no global git config.
+    git(
+        &seed,
+        &["config", "user.email", "transport-tests@kestrel.invalid"],
+    );
+    git(&seed, &["config", "user.name", "Kestrel Transport Tests"]);
     git(&seed, &["add", "."]);
     git(&seed, &["commit", "-m", "first"]);
     let first = git(&seed, &["rev-parse", "HEAD"]);
@@ -101,6 +109,14 @@ fn make_fixture(tag: &str) -> (Fixture, String) {
         .output()
         .expect("git clone");
     assert!(output.status.success(), "local clone failed");
+    git(
+        &local_path,
+        &["config", "user.email", "transport-tests@kestrel.invalid"],
+    );
+    git(
+        &local_path,
+        &["config", "user.name", "Kestrel Transport Tests"],
+    );
 
     (
         Fixture {
