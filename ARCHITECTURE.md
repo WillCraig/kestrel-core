@@ -348,10 +348,14 @@ step; consecutive typing may group further), and `Editor::frame(viewport)` /
 visible rows only: background, gutter line numbers, current-line and
 selection rects, glyph runs, carets. Glyph encoding clips at the
 viewport text width plus one column of margin (issue #409), so a
-60-row frame over 38 KiB lines is O(viewport) — shaping still lays
-out the full line through the cache so caret/selection x stays
-exact, and there is no horizontal scroll offset in the frame API
-yet. Shaping is bridged here
+60-row frame over 38 KiB lines is O(viewport). Shaping is likewise
+bounded (issue #509): unwrapped rows shape only a prefix of the
+line sized to the viewport (wrapped rows only to their segment
+end), so a multi-MB single line costs one viewport of shaping, not
+a glyph per char; caret/selection x stays exact inside the prefix
+and clamps past it (carets past the prefix are still emitted, the
+shell clips them). There is no horizontal scroll offset in the
+frame API yet. Shaping is bridged here
 (`text::layout::Glyph` → `render::encode::EncodedGlyph`, runs split at
 highlight boundaries) so `kestrel-render` stays free of `kestrel-text`.
 Highlights installed via `set_highlights` (computed on a `Buffer::snapshot`
