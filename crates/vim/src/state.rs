@@ -47,7 +47,7 @@ use crate::config::{Diagnostic, VimConfig};
 use crate::ex::{execute_ex, parse_ex, ExContext, ExEffect};
 use crate::keymap_vim::{
     action_to_command, Mapping, MappingTable, RhsToken, SCOPE_INSERT, SCOPE_NORMAL, SCOPE_OPERATOR,
-    SCOPE_VISUAL,
+    SCOPE_SELECT, SCOPE_VISUAL,
 };
 use crate::motion::{apply_motion, parse_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use crate::operator::{
@@ -775,13 +775,39 @@ impl VimState {
 
     /// The visual selection as per-segment ranges for the editor's
     /// multi-cursor model (see `visual` module docs). Empty when not
-    /// in a visual mode.
+    /// in a visual or select mode.
     pub fn visual_selections(&self) -> Vec<std::ops::Range<usize>> {
         match (&self.visual, self.mode) {
-            (Some(v), crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock) => {
-                v.selections(&self.text, self.cursor)
-            }
+            (
+                Some(v),
+                crate::Mode::Visual
+                | crate::Mode::VisualLine
+                | crate::Mode::VisualBlock
+                | crate::Mode::Select
+                | crate::Mode::SelectLine
+                | crate::Mode::SelectBlock,
+            ) => v.selections(&self.text, self.cursor),
             _ => Vec::new(),
+        }
+    }
+
+    /// The mapping scope for the current state, for map layers that
+    /// dispatch by mode (`nmap`/`xmap`/`omap`/`imap`/`smap`): `'n'`
+    /// Normal, `'o'` operator-pending, `'i'` Insert/Replace, `'x'`
+    /// Visual, `'s'` Select. This is the scope an `smap` binding
+    /// matches against (issue #208).
+    pub fn map_scope(&self) -> char {
+        match self.mode {
+            crate::Mode::Normal => {
+                if self.pending_operator.is_some() {
+                    'o'
+                } else {
+                    'n'
+                }
+            }
+            crate::Mode::Insert | crate::Mode::Replace => 'i',
+            crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => 'x',
+            crate::Mode::Select | crate::Mode::SelectLine | crate::Mode::SelectBlock => 's',
         }
     }
 
@@ -904,6 +930,9 @@ impl VimState {
             crate::Mode::Insert | crate::Mode::Replace => SCOPE_INSERT,
             crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => {
                 SCOPE_VISUAL
+            }
+            crate::Mode::Select | crate::Mode::SelectLine | crate::Mode::SelectBlock => {
+                SCOPE_SELECT
             }
             crate::Mode::Normal => {
                 if self.pending_operator.is_some() {
@@ -1142,6 +1171,9 @@ impl VimState {
             crate::Mode::Insert | crate::Mode::Replace => self.dispatch_insert(key),
             crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => {
                 self.dispatch_visual(key)
+            }
+            crate::Mode::Select | crate::Mode::SelectLine | crate::Mode::SelectBlock => {
+                self.dispatch_select(key)
             }
             crate::Mode::Normal => self.dispatch_normal(key),
         }
@@ -2507,6 +2539,22 @@ impl VimState {
                 };
                 self.complete_motion(spec);
             }
+            'h' => {
+                // `gh`: charwise Select mode (no operator form).
+                if self.pending_operator.is_none() {
+                    self.enter_select(VisualKind::Char);
+                } else {
+                    self.cancel_pending();
+                }
+            }
+            'H' => {
+                // `gH`: linewise Select mode.
+                if self.pending_operator.is_none() {
+                    self.enter_select(VisualKind::Line);
+                } else {
+                    self.cancel_pending();
+                }
+            }
             'v' => {
                 self.count = None;
                 self.do_gv();
@@ -2773,6 +2821,16 @@ impl VimState {
                         // Visual surround alias `gsa` (#98): await `a`.
                         self.pending_gs_visual = true;
                     }
+                    'h' | 'H' => {
+                        // `gh`/`gH` in Visual: restart as Select anchored
+                        // at the head (issue #208).
+                        let kind = if c == 'h' {
+                            VisualKind::Char
+                        } else {
+                            VisualKind::Line
+                        };
+                        self.enter_select(kind);
+                    }
                     _ => self.cancel_visual_pending(),
                 }
             }
@@ -2800,6 +2858,12 @@ impl VimState {
                     };
                     v.to_eol = false;
                     self.mode = visual_mode_of(v.kind);
+                }
+            }
+            Key::Ctrl('g') => {
+                // `<C-G>`: Visual -> Select, selection preserved (#208).
+                if let Some(v) = &self.visual {
+                    self.mode = select_mode_of(v.kind);
                 }
             }
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
@@ -2915,6 +2979,143 @@ impl VimState {
                 }
             }
         }
+    }
+
+    // -- select mode -----------------------------------------------------
+
+    fn enter_select(&mut self, kind: VisualKind) {
+        self.count = None;
+        self.visual = Some(VisualState::new(kind, self.cursor));
+        self.mode = select_mode_of(kind);
+    }
+
+    fn dispatch_select(&mut self, key: Key) {
+        match key {
+            Key::Esc | Key::Ctrl('c') => {
+                self.exit_visual();
+                self.cancel_pending_counts();
+            }
+            Key::Ctrl('g') => {
+                // `<C-G>`: Select -> Visual, selection preserved (#208).
+                if let Some(v) = &self.visual {
+                    self.mode = visual_mode_of(v.kind);
+                }
+            }
+            Key::Ctrl('v') => {
+                if let Some(v) = &mut self.visual {
+                    v.kind = match v.kind {
+                        VisualKind::Block => VisualKind::Char,
+                        _ => VisualKind::Block,
+                    };
+                    v.to_eol = false;
+                    self.mode = select_mode_of(v.kind);
+                }
+            }
+            // Vim-probed (#208): every printable key — motion letters
+            // and digits included — replaces the selection; there are
+            // no select-mode letter motions.
+            Key::Char(c) => self.select_type(Some(c), key),
+            Key::Enter => self.select_type(Some('\n'), key),
+            Key::Tab => self.select_type(Some('\t'), key),
+            Key::Backspace => self.select_type(None, key),
+            Key::Ctrl(_) | Key::Alt(_) => {}
+        }
+    }
+
+    /// Select-mode typing: delete the selection and enter Insert,
+    /// inserting `typed` when given (`<BS>` passes `None`). Blockwise
+    /// selections type at the block column on every segment line,
+    /// mirroring block insert. The delete and the typing are one
+    /// undo unit (the insert session snapshot is the pre-delete text).
+    fn select_type(&mut self, typed: Option<char>, key: Key) {
+        let Some(v) = self.visual else { return };
+        let sel = v.selection(&self.text, self.cursor);
+        let pre = (self.text.clone(), self.cursor);
+        if sel.ranges.iter().all(|r| r.is_empty()) && typed.is_none() {
+            // Nothing selected to delete and nothing typed (empty
+            // block segments + <BS>): still enter Insert, as Vim does.
+            self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+            self.last_change = None;
+            self.visual = None;
+            self.start_insert_session(None, self.cursor, 1);
+            return;
+        }
+        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        let block_ctx = if sel.kind == VisualKind::Block {
+            let chars = to_chars(&pre.0);
+            let lines: Vec<usize> = sel
+                .ranges
+                .iter()
+                .map(|r| line_of(&chars, r.start))
+                .collect();
+            Some(BlockInsert {
+                column: sel.block_left,
+                lines,
+                typed: typed
+                    .filter(|c| *c != '\n')
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
+            })
+        } else {
+            None
+        };
+        let dot_body = match sel.kind {
+            VisualKind::Char => Some("gh"),
+            VisualKind::Line => Some("gH"),
+            VisualKind::Block => None,
+        };
+        let (_, register) = self.take_register();
+        let out = apply_visual_operator(&self.text, &sel, Operator::Delete, self.shiftwidth);
+        self.text = out.text;
+        self.cursor = out.cursor;
+        if out.changed {
+            self.modified = true;
+        }
+        if let Some(content) = out.content.clone() {
+            let action = if matches!(sel.kind, VisualKind::Line) {
+                Action::Delete
+            } else {
+                Action::Change
+            };
+            let large = matches!(sel.kind, VisualKind::Line) || content.is_large();
+            self.registers.store(register, content, action, large);
+        }
+        self.visual = None;
+        if let Some(block) = block_ctx {
+            let chars = to_chars(&self.text);
+            let ranges = line_ranges(&chars);
+            if let Some(&first) = block.lines.first() {
+                if first < ranges.len() {
+                    let (ls, le) = ranges[first];
+                    self.cursor = (ls + block.column).min(le);
+                }
+            }
+            self.insert_session = Some(InsertSession {
+                dot: None,
+                undo_snapshot: pre,
+                insert_start: self.cursor,
+                repeat: 1,
+                block: Some(block),
+            });
+            self.mode = crate::Mode::Insert;
+            self.sync_goal();
+            return;
+        }
+        let dot = dot_body.map(|body| DotChange {
+            prefix: String::new(),
+            count: None,
+            body: body.to_string(),
+            insert: String::new(),
+            enter_insert: true,
+        });
+        self.start_insert_session(dot, self.cursor, 1);
+        if let Some(session) = &mut self.insert_session {
+            session.undo_snapshot = pre;
+        }
+        if let Some(c) = typed {
+            self.insert_char(c, key);
+        }
+        self.sync_goal();
     }
 
     // -- completion helpers ------------------------------------------------
@@ -3926,7 +4127,12 @@ impl VimState {
         }
         if matches!(
             self.mode,
-            crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock
+            crate::Mode::Visual
+                | crate::Mode::VisualLine
+                | crate::Mode::VisualBlock
+                | crate::Mode::Select
+                | crate::Mode::SelectLine
+                | crate::Mode::SelectBlock
         ) {
             self.mode = crate::Mode::Normal;
         }
@@ -4347,6 +4553,15 @@ fn visual_mode_of(kind: VisualKind) -> crate::Mode {
         VisualKind::Char => crate::Mode::Visual,
         VisualKind::Line => crate::Mode::VisualLine,
         VisualKind::Block => crate::Mode::VisualBlock,
+    }
+}
+
+/// The Select counterpart of a visual kind (`gh`/`gH`/`<C-G>`, #208).
+fn select_mode_of(kind: VisualKind) -> crate::Mode {
+    match kind {
+        VisualKind::Char => crate::Mode::Select,
+        VisualKind::Line => crate::Mode::SelectLine,
+        VisualKind::Block => crate::Mode::SelectBlock,
     }
 }
 

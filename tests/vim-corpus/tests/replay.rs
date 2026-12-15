@@ -526,6 +526,9 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::Visual => "visual",
         Mode::VisualLine => "visual_line",
         Mode::VisualBlock => "visual_block",
+        Mode::Select => "select",
+        Mode::SelectLine => "select_line",
+        Mode::SelectBlock => "select_block",
         Mode::Replace => "replace",
     }
 }

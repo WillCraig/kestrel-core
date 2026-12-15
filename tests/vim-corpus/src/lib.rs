@@ -190,6 +190,9 @@ pub fn mode_of(name: &str) -> Option<Mode> {
         "insert" => Some(Mode::Insert),
         "visual" => Some(Mode::Visual),
         "visual_line" => Some(Mode::VisualLine),
+        "select" => Some(Mode::Select),
+        "select_line" => Some(Mode::SelectLine),
+        "select_block" => Some(Mode::SelectBlock),
         "replace" => Some(Mode::Replace),
         _ => None,
     }
