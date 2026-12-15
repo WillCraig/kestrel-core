@@ -719,7 +719,17 @@ configured commands stay verbatim). `LaunchPlan::initialize_params` turns a plan
 registration, and routes `publishDiagnostics` into `DiagnosticsStore` against buffers supplied
 by the shell — the production handler wiring for a remote jdtls session. Launch plans take `kestrel-settings` per-language overrides: a
 configured command takes its configured args verbatim, extra configured args append to the
-defaults, and `enabled: false` suppresses the launch. Crash policy lives in `ServerHealthTracker`:
+defaults, and `enabled: false` suppresses the launch. Availability on the daemon host is probed
+before spawn (issue #300): `ServerDefinition::probe_exec` is a pure `sh -c` invocation (candidates
+as argv, never interpolated) that echoes `available:<candidate>` per `command -v` hit and always
+exits 0, so the shell runs it over the capability-gated `Exec` channel (#293), parses stdout with
+`available_from_probe_output`, and launches via `build_launch_with_availability` /
+`launch_for_path_with_availability` — the first probed-available candidate wins and a
+probed-but-absent server (no `jdtls` on the host PATH) yields no plan at all instead of an opaque
+spawn failure. A settings-configured command skips the probe and always wins. The C API mirrors
+the choreography: `kestrel_lsp_probe_request` returns candidates + probe invocation (or JSON null
+when nothing can launch), and `kestrel_lsp_launch_plan_with_probe` takes the collected probe stdout
+(null = legacy blind default, non-null = constrained). Crash policy lives in `ServerHealthTracker`:
 intentional exits stop, crashes restart with exponential backoff (1s–30s) up to 3 restarts per
 60s window and then give up, and a run stable for 60s resets the budget.
 
