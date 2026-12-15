@@ -15,6 +15,12 @@
 //!
 //! Matching is **smart-case**: a query containing an uppercase character is
 //! matched case-sensitively, otherwise it is matched case-insensitively.
+//! Case-insensitive matching uses per-character simple case folding, not
+//! full case folding: `ß` does not expand to `ss`, `İ` (whose lowercase is
+//! `i` plus a combining dot) is not matched by `i`, and the Greek final
+//! sigma `ς` stays distinct from `σ`. This is a deliberate trade: paths
+//! are overwhelmingly ASCII, and per-character folding keeps matched
+//! indices one-to-one with query characters.
 //!
 //! Indices are always *character* indices (not byte offsets) into the
 //! candidate, which is what the editor's highlighting needs. ASCII inputs
@@ -910,6 +916,30 @@ mod tests {
         assert!(fuzzy_match("Mé", "src/Mé.rs").is_some());
         // Multibyte characters before the match do not shift indices.
         assert_eq!(indices("rs", "sré/main.rs"), vec![9, 10]);
+    }
+
+    #[test]
+    fn unicode_case_folding_is_simple_and_smart_case() {
+        // Lowercase (insensitive) queries fold non-ASCII capitals in
+        // both directions; uppercase queries stay sensitive, exactly
+        // as for ASCII (see the module docs on simple vs full folding).
+        assert!(fuzzy_match("ä", "ÄPFEL.rs").is_some());
+        assert!(fuzzy_match("Ä", "äpfel.rs").is_none());
+        assert!(fuzzy_match("Ä", "Äpfel.rs").is_some());
+        assert!(fuzzy_match("σ", "ΣΣ.rs").is_some());
+        assert!(fuzzy_match("Σ", "σωσ").is_none());
+        // Full-folding expansions are out of scope and pinned here so
+        // the limitation is a decision, not an accident.
+        assert!(
+            fuzzy_match("ς", "ΣΣ.rs").is_none(),
+            "final sigma is distinct"
+        );
+        assert!(fuzzy_match("i", "İ.rs").is_none(), "İ folds to two chars");
+        assert!(
+            fuzzy_match("ss", "ß.rs").is_none(),
+            "ß does not expand to ss"
+        );
+        assert!(fuzzy_match("ß", "SS.rs").is_none());
     }
 
     #[test]
