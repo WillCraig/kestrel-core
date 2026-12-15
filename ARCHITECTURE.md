@@ -187,3 +187,14 @@ highlighting limited to the viewport ± margin, no soft wrap by default, LSP dis
 - Property tests (proptest) for rope, selections and undo invariants.
 - cargo-fuzz targets for the rope, LSP framing and remote framing.
 - Criterion benches for anything on the frame path; CI runs a bench smoke (`cargo test --benches`).
+
+## Diff gutter engine (`kestrel-git::diff`)
+
+The gutter diffs the base blob (HEAD/index) against the live buffer. Lines are tokens
+*including* their terminators, so a missing trailing newline is itself a change (git-like).
+The engine first runs a linear exact-match scan with a bounded resync search at mismatches
+(only verified-equal lines are ever treated as equal, so hunks always reconstruct the new
+text exactly); regions it cannot resync within the lookahead go to imara-diff's Histogram
+algorithm. This keeps the per-keystroke path free of whole-file hashing/interning: a
+100k-line file with 100 scattered edits diffs in well under the 5 ms budget, and
+`LineDiffer::rediff` reuses hunks outside the edited line window entirely.

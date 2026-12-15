@@ -8,7 +8,12 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+imara-diff = { workspace = true }
 
+[dev-dependencies]
+# Pinned below 1.6: newer proptest releases (and their deps) require a
+# newer rustc than this workspace's baseline toolchain.
+proptest = ">=1.5, <1.6"
 
 [lints]
 workspace = true

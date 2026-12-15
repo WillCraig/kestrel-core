@@ -1,0 +1,28 @@
+# cargo-fuzz crate. Deliberately excluded from the workspace (empty
+# [workspace] below, per cargo-fuzz convention): it needs a nightly
+# toolchain and libFuzzer, and must not slow down or break the normal
+# `cargo test --workspace` build. Run with:
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run diff_lines
+#
+[package]
+name = "kestrel-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kestrel-git = { path = "../crates/git" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "diff_lines"
+path = "fuzz_targets/diff_lines.rs"
+test = false
+doc = false
+
+[profile.release]
+debug = 1
+
+[workspace]

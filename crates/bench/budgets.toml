@@ -1,0 +1,21 @@
+# Absolute time budgets for benchmarks on GitHub-hosted runners.
+#
+# Format: one [[budgets]] entry per criterion benchmark, `name` matching
+# the criterion bench id and `max_ms` the maximum mean time in
+# milliseconds. The enforcement gate described in ARCHITECTURE.md
+# ("Benchmark gate in CI") is not wired up yet; until it lands, this
+# file is the record of targets and CI only runs the bench smoke.
+# Numbers were calibrated on a Linux CI-class VM (see PR for
+# kestrel-core#13); revisit when the gate lands.
+
+[[budgets]]
+name = "git/diff_texts_100k_lines_100_edits"
+max_ms = 5.0
+
+[[budgets]]
+name = "git/diff_lines_100k_lines_100_edits"
+max_ms = 5.0
+
+[[budgets]]
+name = "git/rediff_window_100k_lines_1_edit"
+max_ms = 1.0
