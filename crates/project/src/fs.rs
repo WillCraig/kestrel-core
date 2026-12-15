@@ -700,6 +700,46 @@ fn mode_of(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
+/// Best-effort fsync of a directory (issue #648): makes a namespace
+/// change (a created/removed/renamed entry) durable against power
+/// loss, matching `write_atomic`'s post-rename directory sync.
+/// Errors are ignored, exactly like `write_atomic`: some
+/// filesystems refuse directory fsync, and the namespace operation
+/// itself has already succeeded — durability must never turn a
+/// successful operation into a reported failure.
+#[cfg(unix)]
+fn sync_dir(path: &Path) {
+    if let Ok(dir) = std::fs::File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) {}
+
+/// Fsyncs the directory at `path` and every not-yet-existing
+/// ancestor of `path` that `create_dir_all` is about to create, in
+/// deepest-first order plus the pre-existing ancestor (issue #648).
+/// Returns the directories to sync after creation (empty when
+/// `path` already exists as a directory).
+fn created_dirs_to_sync(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        if cursor.is_dir() {
+            dirs.push(cursor);
+            return dirs;
+        }
+        match cursor.parent() {
+            Some(parent) => {
+                dirs.push(cursor.clone());
+                cursor = parent.to_path_buf();
+            }
+            None => return dirs,
+        }
+    }
+}
+
 fn metadata_of(metadata: &std::fs::Metadata) -> Metadata {
     Metadata {
         len: metadata.len(),
@@ -1528,10 +1568,7 @@ impl LocalFs {
         })();
         match write_result {
             Ok(()) => {
-                #[cfg(unix)]
-                if let Ok(dir) = std::fs::File::open(&parent) {
-                    let _ = dir.sync_all();
-                }
+                sync_dir(&parent);
                 Ok(())
             }
             Err(e) => {
@@ -1565,7 +1602,19 @@ impl LocalFs {
 
     fn create_dir_all_inner(&self, path: &Path) -> Result<(), FsError> {
         let resolved = self.resolve(path)?;
-        std::fs::create_dir_all(&resolved).map_err(|e| FsError::with_path(e, path))
+        // Issue #648: a bare create_dir_all leaves the new entries
+        // unsynced, so a power loss can lose the directory (and a
+        // recovery dir created this way) despite synced contents.
+        // Sync every directory created here plus the pre-existing
+        // ancestor that now names them.
+        let to_sync = created_dirs_to_sync(&resolved);
+        std::fs::create_dir_all(&resolved).map_err(|e| FsError::with_path(e, path))?;
+        if to_sync.len() > 1 || to_sync.first().is_some_and(|d| d != &resolved) {
+            for dir in &to_sync {
+                sync_dir(dir);
+            }
+        }
+        Ok(())
     }
 
     fn rename_inner(&self, from: &Path, to: &Path) -> Result<(), FsError> {
@@ -1588,7 +1637,19 @@ impl LocalFs {
                 .map(|_| ())
                 .map_err(|e| FsError::with_path(e, from));
         }
-        std::fs::rename(&from_resolved, &to_resolved).map_err(|e| FsError::with_path(e, from))
+        std::fs::rename(&from_resolved, &to_resolved).map_err(|e| FsError::with_path(e, from))?;
+        // Issue #648: sync both parents so the move (not merely the
+        // bytes) survives a crash; a discarded recovery entry must
+        // not resurrect. Same-parent renames sync once.
+        if let Some(parent) = from_resolved.parent() {
+            sync_dir(parent);
+        }
+        if let Some(parent) = to_resolved.parent() {
+            if Some(parent) != from_resolved.parent() {
+                sync_dir(parent);
+            }
+        }
+        Ok(())
     }
 
     fn remove_inner(&self, path: &Path) -> Result<(), FsError> {
@@ -1608,7 +1669,13 @@ impl LocalFs {
         } else {
             std::fs::remove_file(&resolved)
         }
-        .map_err(|e| FsError::with_path(e, path))
+        .map_err(|e| FsError::with_path(e, path))?;
+        // Issue #648: sync the parent so the removal itself is
+        // durable (a pruned/discarded entry must not resurrect).
+        if let Some(parent) = resolved.parent() {
+            sync_dir(parent);
+        }
+        Ok(())
     }
 
     fn watch_inner(&self, path: &Path) -> Result<WatchStream, FsError> {
@@ -2530,6 +2597,39 @@ mod tests {
             "no target file may be created"
         );
         assert_eq!(entry_names(&fs, Path::new(".")), ["link.txt"]);
+    }
+
+    /// Issue #648: namespace operations fsync their directories.
+    /// The fsync itself is not observable without power-loss or
+    /// strace fault injection; this pins that the sync hooks keep
+    /// the operations exact (nested create, cross-directory
+    /// rename, removal) and never turn a success into a failure.
+    #[test]
+    fn localfs_namespace_ops_exact_after_dir_sync() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let p = |s: &'static str| Path::new(s);
+
+        // Multi-level create_dir_all, then idempotent re-create.
+        block_on(fs.create_dir_all(p("a/b/c"))).unwrap();
+        block_on(fs.create_dir_all(p("a/b/c"))).unwrap();
+        assert!(temp.path().join("a/b/c").is_dir());
+
+        // Cross-directory rename lands exactly once.
+        block_on(fs.write_atomic(p("a/b/f.txt"), b"data")).unwrap();
+        block_on(fs.rename(p("a/b/f.txt"), p("a/moved.txt"))).unwrap();
+        assert!(!temp.path().join("a/b/f.txt").exists());
+        assert_eq!(
+            std::fs::read(temp.path().join("a/moved.txt")).unwrap(),
+            b"data"
+        );
+
+        // Removal of a file and of an (empty) directory.
+        block_on(fs.remove(p("a/moved.txt"))).unwrap();
+        assert!(!temp.path().join("a/moved.txt").exists());
+        block_on(fs.remove(p("a/b/c"))).unwrap();
+        assert!(!temp.path().join("a/b/c").exists());
+        assert!(temp.path().join("a/b").is_dir());
     }
 
     /// Regression (issue #567): `remove`/`rename` resolve that follows

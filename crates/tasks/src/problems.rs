@@ -618,8 +618,10 @@ impl ProblemParser {
             if let Some((file, line, col)) = self.gradle_where.take() {
                 if problem.file.is_none() {
                     problem.file = Some(file);
-                    problem.line = Some(line);
-                    problem.col = col;
+                    // Mirror `Problem::located`: 0 is the "unknown"
+                    // sentinel, never a position (#673).
+                    problem.line = Some(line).filter(|&n| n > 0);
+                    problem.col = col.filter(|&c| c > 0).filter(|_| problem.line.is_some());
                 }
             }
         }
@@ -736,7 +738,10 @@ impl ProblemParser {
             after.to_string()
         };
         let mut prob = Problem::new(Severity::Error, message, MatcherKind::Java);
-        prob.line = n;
+        // `Line 0:` is the toolchain's "unknown" sentinel, not a
+        // 1-based line — drop it like `Problem::located` does
+        // (#673, fuzz-found: a `Some(0)` line reached the UI).
+        prob.line = n.filter(|&n| n > 0);
         self.emit(prob, done);
     }
 
@@ -3118,6 +3123,50 @@ BUILD FAILED in 1s
             "{}",
             problems[1].message
         );
+    }
+
+    #[test]
+    fn zero_positions_are_dropped_not_emitted() {
+        // Fuzz-found (#673): `Line 0:` produced `line: Some(0)` on
+        // the script-caret problem (0 is the toolchains' "unknown"
+        // sentinel, never a 1-based position). The problem itself
+        // is kept, location-less — mirroring `Problem::located`.
+        let text = KOTLIN_SCRIPT.replace("Line 12:", "Line 0:");
+        let problems = parse_problems(&text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].line, None);
+        assert_eq!(problems[0].message, "Unresolved reference: repositories");
+
+        // Same sentinel in a `* Where:` header column: the header
+        // still locates the block summary by file/line, but a
+        // column of 0 must not survive.
+        let text = "\
+FAILURE: Build failed with an exception.
+
+* Where:
+Build file '/home/dev/aoc/build.gradle' line: 11, column: 0
+
+* What went wrong:
+Could not compile build file '/home/dev/aoc/build.gradle'.
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+
+BUILD FAILED in 3s
+";
+        let problems = parse_problems(text);
+        assert!(
+            problems
+                .iter()
+                .all(|p| p.line.is_none_or(|n| n > 0) && p.col.is_none_or(|c| c > 0)),
+            "zero position survived: {problems:?}"
+        );
+        let located = problems
+            .iter()
+            .find(|p| p.file.as_deref() == Some("/home/dev/aoc/build.gradle"))
+            .expect("block summary located by the * Where: header");
+        assert_eq!(located.line, Some(11));
+        assert_eq!(located.col, None);
     }
 
     #[test]

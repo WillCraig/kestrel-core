@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="aoc.day01.Day01Test" tests="2" failures="1" time="0.3">
+  <testcase name="para:57)
+</failure>
+  </testcase>
+</test time="0.1"/>
+  <testcase name="="aoc.day01.¼–y01Test" ýime="0.2">
+    <failure message="expilure message="expected: &lt;42&gt; but was: &lt;41&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;42&gt; but was: &lt;41&gt;
+	at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)
+	at aoc.day01.Day01Test.part2(Day01Test.java:57)
+</failure>
+  </testcase>
+</testsuite>
