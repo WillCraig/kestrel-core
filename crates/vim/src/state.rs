@@ -2288,9 +2288,15 @@ impl VimState {
                     }
                 }
                 if self.cursor > 0 {
-                    let mut chars = to_chars(&self.text);
-                    chars.remove(self.cursor - 1);
-                    self.text = chars.iter().collect();
+                    // Delete the char before the cursor in place
+                    // (#326): byte span via the prev char boundary,
+                    // no whole-document Vec<char> rebuild.
+                    let end = byte_of_char(&self.text, self.cursor);
+                    let start = self.text[..end]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(byte, _)| byte);
+                    self.text.drain(start..end);
                     self.cursor -= 1;
                 }
                 self.note_insert_key(key);
@@ -2364,22 +2370,27 @@ impl VimState {
             return;
         }
         if self.mode == crate::Mode::Replace {
-            let mut chars = to_chars(&self.text);
-            if self.cursor < chars.len() {
-                chars[self.cursor] = c;
+            // Overwrite the char at the cursor in place (#326).
+            let byte = byte_of_char(&self.text, self.cursor);
+            if byte < self.text.len() {
+                let old_len = self.text[byte..]
+                    .chars()
+                    .next()
+                    .map_or(0, |old| old.len_utf8());
+                self.text.drain(byte..byte + old_len);
+                self.text.insert(byte, c);
             } else {
-                chars.push(c);
+                self.text.push(c);
             }
-            self.text = chars.iter().collect();
             self.cursor += 1;
             self.note_insert_key(key);
             return;
         }
-        let mut chars = to_chars(&self.text);
-        let at = self.cursor.min(chars.len());
-        chars.insert(at, c);
-        self.text = chars.iter().collect();
-        self.cursor = at + 1;
+        // Insert in place (#326): byte offset of the char cursor,
+        // String::insert memmoves the tail — no Vec<char> rebuild.
+        let at = byte_of_char(&self.text, self.cursor);
+        self.text.insert(at, c);
+        self.cursor += 1;
         self.note_insert_key(key);
     }
 

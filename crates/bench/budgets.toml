@@ -701,10 +701,11 @@ frame_path = true
 
 # End-to-end keystroke-to-frame through the C API on a 10k-line Java
 # file (issue #317; criterion --quick, cloud VM, 2026-12-15). The
-# thread bar is < 4ms keystroke-to-frame. The plain-typing and
-# highlight legs already sit far under it; the two Vim legs carry
-# pre-fix ceilings (~4-5x measured) that tighten to 4ms when the
-# VimBridge whole-document-copy fix lands (see that issue).
+# thread bar is < 4ms keystroke-to-frame. The Vim insert leg was
+# tightened to 4ms by #326 (measured ~116us after the bridge
+# version fast-path + byte diff and in-place insert edits; was
+# ~1.59ms). The dw leg keeps its pre-fix ceiling until the
+# operator-path rebuild issue (#339) lands.
 
 [[bench]]
 name = "e2e/capi_type_to_frame_java10k"
@@ -713,12 +714,12 @@ frame_path = true
 
 [[bench]]
 name = "e2e/capi_vim_insert_to_frame_java10k"
-max_ns_per_iter = 8_000_000 # measured ~1.59ms pre-fix; tightens to 4ms with the bridge fix
+max_ns_per_iter = 4_000_000 # measured ~116µs after #326 (was ~1.59ms)
 frame_path = true
 
 [[bench]]
 name = "e2e/capi_vim_dw_to_frame_java10k"
-max_ns_per_iter = 12_000_000 # measured ~2.16ms pre-fix; tightens to 4ms with the bridge fix
+max_ns_per_iter = 12_000_000 # measured ~1.32ms after #326; tightens to 4ms with #339
 frame_path = true
 
 [[bench]]

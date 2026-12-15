@@ -65,6 +65,12 @@ use crate::Mode;
 /// [`feed`](Self::feed) with the same editor handle.
 pub struct VimBridge {
     vim: VimState,
+    /// `Buffer::version` of the editor at the last successful sync
+    /// (editor text == Vim text at that point). The version bumps on
+    /// every buffer mutation, so equality on the next feed proves
+    /// the editor text is unchanged and the whole-document compare
+    /// in `sync_from_editor` can be skipped (#326).
+    synced_version: u64,
 }
 
 impl VimBridge {
@@ -74,7 +80,10 @@ impl VimBridge {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
         let mut vim = VimState::new(&editor.buffer().text());
         vim.set_cursor(head);
-        Self { vim }
+        Self {
+            vim,
+            synced_version: editor.buffer().version(),
+        }
     }
 
     /// Wraps an existing [`VimState`] (e.g. one the shell has already
@@ -82,7 +91,13 @@ impl VimBridge {
     /// [`sync_to_editor`](Self::sync_to_editor) applies its text to
     /// the editor being driven.
     pub fn from_vim(vim: VimState) -> Self {
-        Self { vim }
+        // No editor yet, so no version can match: the first sync
+        // takes the slow (compare/reseed) path and records the
+        // editor's version.
+        Self {
+            vim,
+            synced_version: u64::MAX,
+        }
     }
 
     /// The wrapped Vim engine (mode/cursor/registers for the shell's
@@ -105,6 +120,9 @@ impl VimBridge {
 
     /// Reconciles external editor changes into the Vim state.
     ///
+    /// When the buffer version is unchanged since the last sync
+    /// the editor text provably matches, so only the cursor is
+    /// adopted and no text is materialized (#326 fast path).
     /// Same text: only the primary cursor is adopted (touch taps,
     /// IME caret moves). Different text: the Vim state is reseeded
     /// from the editor text + primary cursor — the previous
@@ -117,23 +135,22 @@ impl VimBridge {
     /// editor to Vim defaults.
     pub fn sync_from_editor(&mut self, editor: &Editor) {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
-        if editor.buffer().text() == self.vim.text() {
-            // Adopt only an *external* move: when some editor
-            // selection carries the Vim cursor (the bridge-installed
-            // containing segment, including one segment of a block
-            // selection), leave the Vim state untouched so
-            // goal-column/motion state survives key-by-key feeds.
-            let in_sync = editor
-                .selections()
-                .as_slice()
-                .iter()
-                .any(|s| s.head == self.vim.cursor());
-            if !in_sync {
-                self.vim.set_cursor(head);
-            }
+        if editor.buffer().version() == self.synced_version {
+            // Fast path (#326): the buffer version bumps on every
+            // mutation, so the editor text is exactly what it was
+            // at the last sync — only a cursor move can be new.
+            // A Vim-side divergence built through
+            // [`vim_mut`](Self::vim_mut) is preserved for
+            // `sync_to_editor`, not reseeded away.
+            self.adopt_external_cursor(editor, head);
+            return;
+        }
+        let text = editor.buffer().text();
+        if text == self.vim.text() {
+            self.adopt_external_cursor(editor, head);
         } else {
             let old = &self.vim;
-            let mut vim = VimState::new(&editor.buffer().text());
+            let mut vim = VimState::new(&text);
             if let Some(config) = old.applied_config() {
                 vim.apply_config(config.clone());
             }
@@ -150,6 +167,25 @@ impl VimBridge {
             vim.set_cursor(head);
             self.vim = vim;
         }
+        // Both slow-path branches leave editor text == Vim text.
+        self.synced_version = editor.buffer().version();
+    }
+
+    /// Adopts an external cursor move (touch tap, IME caret move)
+    /// unless some editor selection already carries the Vim cursor
+    /// (the bridge-installed containing segment, including one
+    /// segment of a block selection) — then the Vim state stays
+    /// untouched so goal-column/motion state survives key-by-key
+    /// feeds.
+    fn adopt_external_cursor(&mut self, editor: &Editor, head: usize) {
+        let in_sync = editor
+            .selections()
+            .as_slice()
+            .iter()
+            .any(|s| s.head == self.vim.cursor());
+        if !in_sync {
+            self.vim.set_cursor(head);
+        }
     }
 
     /// Applies the Vim state's current text + selections to `editor`
@@ -163,7 +199,9 @@ impl VimBridge {
     /// except that consecutive single-char insert-mode feeds group
     /// with each other exactly like typed editor input.
     pub fn sync_to_editor(&mut self, editor: &mut Editor) -> bool {
-        apply_vim_to_editor(editor, &self.vim)
+        let changed = apply_vim_to_editor(editor, &self.vim);
+        self.synced_version = editor.buffer().version();
+        changed
     }
 
     /// Feeds one notation sequence (e.g. `"dw"`, `"ciwbye<Esc>"`,
@@ -174,6 +212,7 @@ impl VimBridge {
         self.sync_from_editor(editor);
         let effects = self.vim.feed(notation);
         apply_vim_to_editor(editor, &self.vim);
+        self.synced_version = editor.buffer().version();
         effects
     }
 
@@ -185,6 +224,7 @@ impl VimBridge {
         self.sync_from_editor(editor);
         let effects = self.vim.feed_at(notation, at_ms);
         apply_vim_to_editor(editor, &self.vim);
+        self.synced_version = editor.buffer().version();
         effects
     }
 
@@ -197,6 +237,7 @@ impl VimBridge {
         self.sync_from_editor(editor);
         let effects = self.vim.poll_at(at_ms);
         apply_vim_to_editor(editor, &self.vim);
+        self.synced_version = editor.buffer().version();
         effects
     }
 }
@@ -212,23 +253,43 @@ pub fn apply_vim_to_editor(editor: &mut Editor, vim: &VimState) -> bool {
     // a reseed); callers with divergence should use
     // `VimBridge::sync_from_editor` first.
     let old_text = editor.buffer().text();
-    if old_text == vim.text() {
+    let new_text = vim.text();
+    if old_text == new_text {
         let _ = editor.handle(EditorCommand::SetSelections(selections_for(vim)));
         return false;
     }
-    let old_chars: Vec<char> = old_text.chars().collect();
-    let new_chars: Vec<char> = vim.text().chars().collect();
-    let prefix = common_prefix_len(&old_chars, &new_chars);
-    let suffix = common_suffix_len(&old_chars[prefix..], &new_chars[prefix..]);
-    let old_range = prefix..old_chars.len() - suffix;
-    let new_mid: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
+    // Byte-wise common prefix/suffix (#326): no Vec<char> copies of
+    // either text. A shared byte run can end mid-char when the two
+    // texts diverge inside a multi-byte character (é/è share their
+    // lead byte), so both ends round down to char boundaries that
+    // are valid in both strings before slicing.
+    let old_bytes = old_text.as_bytes();
+    let new_bytes = new_text.as_bytes();
+    let mut prefix = common_prefix_len(old_bytes, new_bytes);
+    while prefix > 0 && !(old_text.is_char_boundary(prefix) && new_text.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let max_suffix = (old_bytes.len() - prefix).min(new_bytes.len() - prefix);
+    let mut suffix = common_suffix_len(
+        &old_bytes[old_bytes.len() - max_suffix..],
+        &new_bytes[new_bytes.len() - max_suffix..],
+    );
+    while suffix > 0
+        && !(old_text.is_char_boundary(old_bytes.len() - suffix)
+            && new_text.is_char_boundary(new_bytes.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    let old_range = editor.buffer().byte_to_char(prefix)
+        ..editor.buffer().byte_to_char(old_bytes.len() - suffix);
+    let new_mid = &new_text[prefix..new_bytes.len() - suffix];
     // One feed is one undo step: the diff is replaced via
     // `apply_replace_range` (standalone), except single-char pure
     // insertions, which group like typed input so an insert-mode
     // burst fed key by key is still one Vim undo step. Selections
     // after come from the Vim state (visual segments or cursor).
     let groupable_typing = old_range.is_empty() && new_mid.chars().count() == 1;
-    match editor.apply_replace_range(old_range, &new_mid, selections_for(vim), groupable_typing) {
+    match editor.apply_replace_range(old_range, new_mid, selections_for(vim), groupable_typing) {
         Ok(outcome) => outcome.buffer_changed,
         // Unreachable: the range came from diffing this buffer.
         Err(_) => false,
@@ -272,16 +333,54 @@ fn selections_for(vim: &VimState) -> SelectionSet {
     set
 }
 
-fn common_prefix_len(a: &[char], b: &[char]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+/// Common-prefix length in bytes, comparing 8 bytes at a time so
+/// the scan runs at memory bandwidth instead of per-byte iterator
+/// speed (#326 follow-up measurement: the scalar zip scan over a
+/// mid-document edit cost ~200µs on a 10k-line file).
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x = u64::from_le_bytes(a[i..i + 8].try_into().expect("8-byte window"));
+        let y = u64::from_le_bytes(b[i..i + 8].try_into().expect("8-byte window"));
+        if x != y {
+            // First differing byte: lowest nonzero byte of the XOR.
+            return i + ((x ^ y).trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }
 
-fn common_suffix_len(a: &[char], b: &[char]) -> usize {
-    a.iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count()
+/// Common-suffix length in bytes (from the ends), 8 bytes at a time.
+fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut k = 0usize;
+    while k + 8 <= n {
+        let x = u64::from_le_bytes(
+            a[a.len() - 8 - k..a.len() - k]
+                .try_into()
+                .expect("8-byte window"),
+        );
+        let y = u64::from_le_bytes(
+            b[b.len() - 8 - k..b.len() - k]
+                .try_into()
+                .expect("8-byte window"),
+        );
+        if x != y {
+            // Matching bytes from the top of the window are the
+            // common suffix tail; the rest of the window differs.
+            return k + ((x ^ y).leading_zeros() / 8) as usize;
+        }
+        k += 8;
+    }
+    while k < n && a[a.len() - 1 - k] == b[b.len() - 1 - k] {
+        k += 1;
+    }
+    k
 }
 
 #[cfg(test)]
@@ -289,6 +388,7 @@ mod tests {
     use super::*;
     use crate::Mode;
     use kestrel_editor::EditorCommand;
+    use proptest::prelude::*;
 
     fn heads(editor: &Editor) -> Vec<usize> {
         editor
@@ -531,6 +631,76 @@ mod tests {
         assert_eq!(editor.buffer().text(), "world");
         // Idempotent once in sync.
         assert!(!apply_vim_to_editor(&mut editor, &vim));
+    }
+
+    #[test]
+    fn multibyte_replace_char_applies_exactly() {
+        // é/è share their lead byte (0xC3): the byte-diff prefix
+        // must round down to the char boundary (#326).
+        let mut editor = Editor::from_text("café");
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(3));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "rè");
+        assert_eq!(editor.buffer().text(), "cafè");
+        assert_eq!(editor.buffer().text(), bridge.vim().text());
+    }
+
+    #[test]
+    fn multibyte_feeds_keep_texts_equal() {
+        let mut editor = Editor::from_text("héllo wörld café");
+        let mut bridge = VimBridge::new(&editor);
+        for keys in ["dw", "dw", "i", "é", "<Esc>", "A", "€", "<Esc>", "u", "u"] {
+            bridge.feed(&mut editor, keys);
+            assert_eq!(
+                editor.buffer().text(),
+                bridge.vim().text(),
+                "after {keys:?}"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Arbitrary multibyte docs + notation sequences: after
+        /// every feed the editor text equals the Vim text (the
+        /// byte-diff in apply_vim_to_editor is exact, #326).
+        #[test]
+        fn feeds_keep_editor_and_vim_texts_equal(
+            doc in prop::collection::vec(any::<u8>(), 0..24).prop_map(|bs| {
+                bs.iter()
+                    .map(|b| ['a', 'b', 'é', '€', ' '][(*b % 5) as usize])
+                    .collect::<String>()
+            }),
+            keys in prop::collection::vec(
+                prop::sample::select(vec!["dw", "x", "w", "b", "i", "<Esc>", "A", "é", "u", "$", "0"]),
+                1..12,
+            ),
+        ) {
+            let mut editor = Editor::from_text(&doc);
+            let mut bridge = VimBridge::new(&editor);
+            for k in &keys {
+                bridge.feed(&mut editor, k);
+                prop_assert_eq!(editor.buffer().text(), bridge.vim().text());
+            }
+        }
+    }
+
+    #[test]
+    fn common_prefix_suffix_len_edges() {
+        assert_eq!(common_prefix_len(b"", b""), 0);
+        assert_eq!(common_prefix_len(b"abc", b"abd"), 2);
+        assert_eq!(common_prefix_len(b"abcdefgh", b"abcdefgx"), 7);
+        assert_eq!(common_prefix_len(b"abcdefghi", b"abcdefghi"), 9);
+        assert_eq!(common_prefix_len(b"abcdefghij", b"abc"), 3);
+        assert_eq!(common_suffix_len(b"", b"x"), 0);
+        assert_eq!(common_suffix_len(b"abc", b"xbc"), 2);
+        assert_eq!(common_suffix_len(b"abcdefgh", b"xbcdefgh"), 7);
+        assert_eq!(common_suffix_len(b"abcdefgh", b"abcdefgh"), 8);
+        assert_eq!(common_suffix_len(b"abcdefghij", b"hij"), 3);
+        assert_eq!(common_suffix_len(b"hij", b"abcdefghij"), 3);
     }
 
     #[test]
