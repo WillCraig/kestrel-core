@@ -2000,6 +2000,111 @@ fn screen_motions_and_z_scroll() {
 }
 
 #[test]
+fn ctrl_e_ctrl_y_scroll_and_scrolloff_context() {
+    // Issue #632: `<C-e>`/`<C-y>` were no-ops and the shipped
+    // `scrolloff=4` was never honoured. Probes: page height 10,
+    // 30 lines of "xx" (line i starts at char 3*i).
+    let text = vec!["xx"; 30].join("\n");
+
+    // `<C-e>` scrolls the top by count (default 1); the cursor is
+    // dragged only when the scroll would push it out of the window.
+    let mut s = shipped(&text);
+    s.set_page_lines(10);
+    s.set_cursor(15); // line 5
+    s.feed("<C-e>");
+    assert_eq!((s.viewport_top(), s.cursor()), (1, 15));
+    s.feed("3<C-e>");
+    assert_eq!((s.viewport_top(), s.cursor()), (4, 15));
+    s.feed("<C-e>");
+    assert_eq!(
+        (s.viewport_top(), s.cursor()),
+        (5, 15),
+        "at the new top edge"
+    );
+    s.feed("<C-e>");
+    assert_eq!(
+        (s.viewport_top(), s.cursor()),
+        (6, 18),
+        "pushed onto the new top line, same column"
+    );
+
+    // `<C-y>` mirrors it upward, clamping at the top of the buffer.
+    let mut s = shipped(&text);
+    s.set_page_lines(10);
+    s.set_viewport_top(10);
+    s.set_cursor(45); // line 15, the window's bottom line
+    s.feed("<C-y>");
+    assert_eq!((s.viewport_top(), s.cursor()), (9, 45));
+    s.feed("5<C-y>");
+    assert_eq!(
+        (s.viewport_top(), s.cursor()),
+        (4, 39),
+        "pushed onto the new bottom line 13"
+    );
+    s.feed("99<C-y>");
+    assert_eq!((s.viewport_top(), s.cursor()), (0, 27), "clamped at line 0");
+
+    // `<C-e>` clamps at the buffer's last line, dragging the cursor.
+    let mut s = shipped(&text);
+    s.set_page_lines(10);
+    s.feed("99<C-e>");
+    assert_eq!((s.viewport_top(), s.cursor()), (29, 87));
+
+    // Visual mode scrolls the same way, extending the selection head.
+    let mut s = shipped(&text);
+    s.set_page_lines(10);
+    s.set_cursor(15); // line 5
+    s.feed("v6<C-e>");
+    assert_eq!((s.viewport_top(), s.cursor()), (6, 18));
+    assert_eq!(s.mode(), Mode::Visual);
+
+    // Cursor motions keep the shipped `scrolloff=4` context: the
+    // viewport scrolls just enough, in both directions.
+    let mut s = shipped(&text);
+    s.set_page_lines(10);
+    assert_eq!(s.options().scrolloff, 4);
+    s.feed("15j");
+    assert_eq!(
+        (s.viewport_top(), s.cursor()),
+        (10, 45),
+        "line 15 with 4 lines below (bottom 19)"
+    );
+    s.feed("5k");
+    assert_eq!(
+        (s.viewport_top(), s.cursor()),
+        (6, 30),
+        "line 10 with 4 lines above"
+    );
+    s.feed("j");
+    assert_eq!(
+        (s.viewport_top(), s.cursor()),
+        (6, 33),
+        "within context: no scroll"
+    );
+    s.feed("2j");
+    assert_eq!(
+        (s.viewport_top(), s.cursor()),
+        (8, 39),
+        "line 13 needs 4 below (bottom 17)"
+    );
+
+    // `G` clamps to the last full page; `gg` returns to the top.
+    let mut s = shipped(&text);
+    s.set_page_lines(10);
+    s.feed("G");
+    assert_eq!((s.viewport_top(), s.cursor()), (20, 87));
+    s.feed("gg");
+    assert_eq!((s.viewport_top(), s.cursor()), (0, 0));
+
+    // Even with `scrolloff=0` (plain state) a motion that leaves
+    // the window scrolls it back into view.
+    let mut s = VimState::new(&text);
+    s.set_page_lines(10);
+    s.feed("G");
+    assert_eq!((s.viewport_top(), s.cursor()), (20, 87));
+}
+
+#[test]
 fn tag_text_objects_through_state() {
     // Issue #524: `it`/`at` did not exist — `dit` was a no-op and
     // `vit` selected only the cursor character.

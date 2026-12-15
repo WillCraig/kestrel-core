@@ -1602,7 +1602,7 @@ enum KestrelStatus kestrel_editor_vim_effects(struct KestrelEditor *ed, struct K
  * input, visual selections, pending mapping, show-mode/cmd,
  * sneak/wrap/clock fields, which-key delay, and the additive
  * `options` object with number/relativenumber/wrap/scrolloff/
- * sidescrolloff/timeout/timeout_effective/timeoutlen/which_key;
+ * sidescrolloff/viewport_top/timeout/timeout_effective/timeoutlen/which_key;
  * `timeout_effective` is the InsertEnter-derived value, #461).
  * Reports
  * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled

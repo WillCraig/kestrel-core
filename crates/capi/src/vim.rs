@@ -76,7 +76,7 @@
 //! "which_key_delay_ms": number, "last_unconsumed_key":
 //! string|null, "options": {"number": bool,
 //! "relativenumber": bool, "wrap": bool, "scrolloff": number,
-//! "sidescrolloff": number, "timeout": bool,
+//! "sidescrolloff": number, "viewport_top": number, "timeout": bool,
 //! "timeout_effective": bool, "timeoutlen": number,
 //! "which_key": bool}}` (the options object is additive, #349;
 //! `timeout_effective` is the InsertEnter/InsertLeave-derived
@@ -372,6 +372,13 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
     serde_json::json!({
         "mode": mode_name(state.mode()),
         "cursor": state.cursor(),
+        // Engine viewport top (#632, additive): where `<C-e>` /
+        // `<C-y>` and scrolloff adjustment scrolled the window.
+        // Mirrors `options.viewport_top`; shells following
+        // engine-driven scrolls adopt it as the next frame's
+        // `first_row` (the shell's frame value stays authoritative
+        // until it does).
+        "viewport_top": state.viewport_top(),
         "modified": state.modified(),
         "pending_operator": state.pending_operator().map(operator_name),
         "typed_count": state.typed_count(),
@@ -414,6 +421,9 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
             "wrap": state.options().wrap,
             "scrolloff": state.options().scrolloff,
             "sidescrolloff": state.options().sidescrolloff,
+            // Viewport top (#632): engine state echoed beside the
+            // scroll options so the shell can follow scrolls.
+            "viewport_top": state.viewport_top(),
             "timeout": state.options().timeout,
             // InsertEnter/InsertLeave-effective value (#461): with
             // the shipped config the base is `notimeout` while
@@ -1426,6 +1436,29 @@ mod tests {
                     "raw": "inputs/day15.txt",
                 }])
             );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn status_json_carries_viewport_top() {
+        // #632: `viewport_top` is reported (top level and beside
+        // `scrolloff`/`sidescrolloff` in `options`) so the shell
+        // can follow engine-driven scrolls (`<C-e>`, scrolloff).
+        let text = vec!["xx"; 30].join("\n");
+        let text_c = CString::new(text).unwrap();
+        let vim = unsafe { kestrel_vim_new(text_c.as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            assert_eq!(kestrel_vim_set_page_lines(vim, 10), KestrelStatus::Ok);
+            let status = status_json(vim);
+            assert_eq!(status["viewport_top"], 0);
+            assert_eq!(status["options"]["viewport_top"], 0);
+            // `G` scrolls the engine viewport to the last full page.
+            let _ = feed_json(vim, "G");
+            let status = status_json(vim);
+            assert_eq!(status["viewport_top"], 20);
+            assert_eq!(status["options"]["viewport_top"], 20);
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }

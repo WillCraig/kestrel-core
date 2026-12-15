@@ -1496,6 +1496,15 @@ impl VimState {
     /// `H`/`M`/`L` measure from (#528). The editor shell syncs
     /// this (and the page height) from its frame viewport; the
     /// standalone path takes it from `kestrel_vim_set_viewport_top`.
+    ///
+    /// Ownership contract (#632): on the editor path the shell's
+    /// per-frame `first_row` is authoritative — each frame syncs
+    /// it here, overwriting any engine-driven scroll. Engine
+    /// scrolls (`<C-e>`/`<C-y>`, `scrolloff` adjustment after
+    /// cursor motions) update this value and report it as
+    /// `viewport_top` in the status JSON; a shell that wants to
+    /// follow them adopts that value as the next frame's
+    /// `first_row` (or calls `kestrel_editor_vim_set_viewport_top`).
     pub fn set_viewport_top(&mut self, line: usize) {
         self.viewport_top = line;
         self.motion_ctx.viewport_top = line;
@@ -2467,6 +2476,7 @@ impl VimState {
                         self.record_jump(input.origin);
                         self.set_context_mark_at(input.origin);
                         self.cursor = m.0;
+                        self.adjust_viewport_for_cursor();
                     }
                 } else {
                     match self.search.set_pattern(&pat, dir) {
@@ -2487,6 +2497,7 @@ impl VimState {
                                     self.set_context_mark_at(input.origin);
                                     self.cursor = start;
                                     self.sync_goal();
+                                    self.adjust_viewport_for_cursor();
                                 }
                                 None => {
                                     self.effects.push(VimEffect::Message(format!(
@@ -4558,6 +4569,8 @@ impl VimState {
             Key::Ctrl('u') => self.do_page(false),
             Key::Ctrl('f') => self.do_page_full(true),
             Key::Ctrl('b') => self.do_page_full(false),
+            Key::Ctrl('e') => self.do_scroll_viewport(true),
+            Key::Ctrl('y') => self.do_scroll_viewport(false),
             Key::Char(c) => self.dispatch_normal_char(c),
             Key::Alt(c) => self.do_move_line_key(c),
             _ => {}
@@ -4753,6 +4766,71 @@ impl VimState {
             _ => (cursor_line + count).saturating_sub(height),
         };
         self.set_viewport_top(top);
+    }
+
+    /// Keeps the cursor `scrolloff` lines from the viewport edges
+    /// (#632): after a cursor motion, scrolls just enough so the
+    /// configured context (`options.scrolloff`, shipped 4) stays
+    /// visible above and below the cursor, clamped to the last
+    /// full page so end-of-buffer motions (`G`) land with the last
+    /// page filling the window. The effective context is capped
+    /// at half the page height, where both edges' demands would
+    /// otherwise conflict. `page_lines` always carries a value in
+    /// this engine (default 10; the shell syncs it per frame), and
+    /// with `scrolloff=0` this still keeps the cursor visible.
+    /// `sidescrolloff` has no horizontal counterpart: the engine
+    /// has no column-scroll state, so it stays reported-only.
+    /// Explicit scroll commands (`zt`/`zz`/`zb`, `<C-e>`/`<C-y>`)
+    /// do not run this; the shell frame sync may still overwrite
+    /// `viewport_top` afterwards (see [`Self::set_viewport_top`]).
+    fn adjust_viewport_for_cursor(&mut self) {
+        let page = self.page_lines.max(1);
+        let eff = self.options.scrolloff.min(page.saturating_sub(1) / 2);
+        let cursor_line = line_of_char(&self.text, self.cursor);
+        let max_top = self.line_count_now().saturating_sub(page);
+        let mut top = self.viewport_top;
+        if cursor_line < top.saturating_add(eff) {
+            top = cursor_line.saturating_sub(eff);
+        } else if cursor_line > top.saturating_add(page - 1).saturating_sub(eff) {
+            top = cursor_line.saturating_add(eff).saturating_sub(page - 1);
+        }
+        let top = top.min(max_top);
+        if top != self.viewport_top {
+            self.set_viewport_top(top);
+        }
+    }
+
+    /// `<C-e>`/`<C-y>` (#632): scroll the viewport by `count` lines
+    /// (1 by default), dragging the cursor — same column, goal
+    /// preserved — only when the scroll would push it out of the
+    /// window. The top clamps to the buffer's last line (down) or
+    /// 0 (up). Unlike cursor motions this does not re-impose
+    /// `scrolloff`: it is an explicit user scroll, like `zt`.
+    fn do_scroll_viewport(&mut self, down: bool) {
+        let count = self.count.take().unwrap_or(1);
+        let page = self.page_lines.max(1);
+        let last_line = self.line_count_now().saturating_sub(1);
+        let new_top = if down {
+            self.viewport_top.saturating_add(count).min(last_line)
+        } else {
+            self.viewport_top.saturating_sub(count)
+        };
+        let cursor_line = line_of_char(&self.text, self.cursor);
+        let bottom = new_top.saturating_add(page - 1).min(last_line);
+        if cursor_line < new_top || cursor_line > bottom {
+            let target_line = if down { new_top } else { bottom };
+            let (ls, _) = line_range_by_index_char(&self.text, target_line);
+            let ce = line_end_char_content(&self.text, ls);
+            let col = col_of_char(&self.text, self.cursor);
+            let goal = self.motion_ctx.goal_column;
+            self.cursor = if ce > ls {
+                ls + col.min(ce - ls - 1)
+            } else {
+                ls
+            };
+            self.motion_ctx.goal_column = goal;
+        }
+        self.set_viewport_top(new_top);
     }
 
     /// Completes a two-character bracket motion (`[[`, `[]`,
@@ -5379,6 +5457,8 @@ impl VimState {
             Key::Ctrl('x') => self.do_add_subtract(-1),
             Key::Ctrl('o') => self.do_jump_list(-1),
             Key::Ctrl('i') | Key::Tab => self.do_jump_list(1),
+            Key::Ctrl('e') => self.do_scroll_viewport(true),
+            Key::Ctrl('y') => self.do_scroll_viewport(false),
             Key::Alt(c) => self.do_move_line_key(c),
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
@@ -5967,6 +6047,7 @@ impl VimState {
         // Plain motion (Normal or visual head extension).
         let goal_before = self.motion_ctx.goal_column;
         let target = apply_motion(&self.text, self.cursor, raw_spec, &mut self.motion_ctx);
+        let moved = target.is_some();
         if let Some(mut target) = target {
             // Blockwise vertical line jumps (`gg`/`G`/`H`/`M`/`L`,
             // #626): in Vim these keep the block column (and a `$`
@@ -6053,6 +6134,9 @@ impl VimState {
             }
         }
         self.clamp_cursor();
+        if moved {
+            self.adjust_viewport_for_cursor();
+        }
     }
 
     /// Resolves a text object under the `mini-ai`/`argtextobj`
@@ -7454,6 +7538,7 @@ impl VimState {
                     let _ = self.search.set_pattern(&pat, last_dir);
                 }
                 self.sync_goal();
+                self.adjust_viewport_for_cursor();
             }
             None => {
                 if !pat.is_empty() {
@@ -7653,6 +7738,7 @@ impl VimState {
             self.set_context_mark();
             self.cursor = start;
             self.sync_goal();
+            self.adjust_viewport_for_cursor();
         }
     }
 
@@ -7884,6 +7970,7 @@ impl VimState {
         }
         self.clamp_cursor();
         self.sync_goal();
+        self.adjust_viewport_for_cursor();
     }
 
     /// `g;` (backward) / `g,` (forward) through the change list.
@@ -7905,6 +7992,7 @@ impl VimState {
         }
         self.clamp_cursor();
         self.sync_goal();
+        self.adjust_viewport_for_cursor();
     }
 
     fn exit_visual(&mut self) {
