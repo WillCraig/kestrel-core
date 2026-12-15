@@ -1,0 +1,2 @@
+src/main.ts(3,5): error TS2322: Type string is not assignable
+[31msrc/main.c:3:5: error: boom[0m
