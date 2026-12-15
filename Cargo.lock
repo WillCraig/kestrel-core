@@ -2710,6 +2710,7 @@ dependencies = [
  "kestrel-editor",
  "kestrel-git",
  "kestrel-lsp",
+ "kestrel-project",
  "kestrel-remote",
  "kestrel-remote-proto",
  "kestrel-render",

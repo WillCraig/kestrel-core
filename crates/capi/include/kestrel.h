@@ -268,6 +268,13 @@ typedef enum KestrelStatus {
    * key itself. Appended here; discriminants 0–9 are unchanged.
    */
   Unconsumed = 10,
+  /**
+   * The filesystem rejected the operation (issue #452): the atomically-saved
+   * file could not be created, written, fsynced, or renamed (permissions,
+   * full disk, read-only volume). Appended here; discriminants 0–10 are
+   * unchanged. Missing targets keep using [`KestrelStatus::NotFound`].
+   */
+  IoError = 11,
 } KestrelStatus;
 
 /**
@@ -894,6 +901,52 @@ enum KestrelStatus kestrel_editor_save_bytes(const struct KestrelEditor *ed,
 enum KestrelStatus kestrel_editor_replace_bytes(struct KestrelEditor *ed,
                                                 const uint8_t *data,
                                                 size_t len);
+
+/**
+ * Atomically saves the editor to the file at `path` (issue #452):
+ * the encoded bytes (see [`kestrel_editor_save_bytes`]) are written
+ * through the rooted local filesystem — sibling temp file, fsync,
+ * rename, directory fsync, existing permissions preserved — so a
+ * crash mid-save leaves either the complete old file or the
+ * complete new file. On success the editor is marked saved
+ * ([`kestrel_editor_is_dirty`] reads clean); on any failure the
+ * dirty state is unchanged. The parent directory must already
+ * exist. A symlink at `path` pointing outside the parent directory
+ * is refused (`IoError`) rather than written through.
+ *
+ * Returns [`KestrelStatus::NullHandle`] for a null editor,
+ * [`KestrelStatus::NullString`] for a null `path`,
+ * [`KestrelStatus::InvalidArgument`] for a path with no file-name
+ * component, [`KestrelStatus::NotFound`] when the parent directory
+ * does not exist, and [`KestrelStatus::IoError`] for other
+ * filesystem failures.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `path` a
+ * valid NUL-terminated UTF-8 string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_save_to_path(struct KestrelEditor *ed, const char *path);
+
+/**
+ * Writes the buffer's load metadata as a JSON string to `out`
+ * (issue #452): `encoding` (`utf8`, `utf16le`, `utf16be`),
+ * `had_bom`, `encoding_low_confidence`, `replacement_count`,
+ * `line_ending` (`lf`, `crlf`, `cr`, `mixed`, `none`),
+ * `source_bytes`, and `is_large_file`. The shell uses this to warn
+ * before a save would bake in load-time replacements (invalid
+ * bytes became U+FFFD) or commit to a low-confidence encoding
+ * guess. On entry `*out` is zeroed; on success the caller owns the
+ * JSON bytes and frees them once with [`kestrel_string_free`].
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] for a null `out` and
+ * [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_load_info(const struct KestrelEditor *ed,
+                                            struct KestrelString *out);
 
 /**
  * Writes whether the editor holds unsaved edits (issue #450) to

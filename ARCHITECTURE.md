@@ -498,6 +498,14 @@ advertised.
   current on-disk bytes against that baseline (`KestrelExternalChange`: unchanged /
   external-only / local-only / conflict / deleted) so the shell watches, reloads, or
   prompts without core ever silently discarding either side.
+  `kestrel_editor_save_to_path` (issue #452) makes the save itself atomic — the
+  `LocalFs::write_atomic` temp+fsync+rename path rooted at the target's parent, then
+  `mark_saved` — so the guarantee does not depend on how the shell writes bytes;
+  `kestrel_editor_load_info` exports the load metadata as JSON (encoding, BOM,
+  low-confidence guess, replacement count, line ending, large-file flag) so the shell
+  can warn before a lossy save bakes replacements in. Filesystem failures from
+  save-to-path surface as `KestrelStatus::IoError` (appended at 11; missing parents
+  stay `NotFound`).
   Syntax highlighting crosses the same boundary (issue #329):
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
   display name for any builtin-registry grammar (Java first; JSON/Markdown/

@@ -94,12 +94,17 @@ pub enum KestrelStatus {
     /// `BufferChanged` event queued); the shell may now handle that
     /// key itself. Appended here; discriminants 0–9 are unchanged.
     Unconsumed = 10,
+    /// The filesystem rejected the operation (issue #452): the atomically-saved
+    /// file could not be created, written, fsynced, or renamed (permissions,
+    /// full disk, read-only volume). Appended here; discriminants 0–10 are
+    /// unchanged. Missing targets keep using [`KestrelStatus::NotFound`].
+    IoError = 11,
 }
 
 impl KestrelStatus {
     /// All variants, in discriminant order. Useful for exhaustive mapping in
     /// the shell and for tests of ABI stability.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Ok,
         Self::NullHandle,
         Self::NullString,
@@ -111,6 +116,7 @@ impl KestrelStatus {
         Self::NotFound,
         Self::InvalidPath,
         Self::Unconsumed,
+        Self::IoError,
     ];
 
     /// Whether the call succeeded.
@@ -165,6 +171,7 @@ impl KestrelStatus {
             8 => Some(Self::NotFound),
             9 => Some(Self::InvalidPath),
             10 => Some(Self::Unconsumed),
+            11 => Some(Self::IoError),
             _ => None,
         }
     }
@@ -919,6 +926,7 @@ mod tests {
             (KestrelStatus::NotFound, 8),
             (KestrelStatus::InvalidPath, 9),
             (KestrelStatus::Unconsumed, 10),
+            (KestrelStatus::IoError, 11),
         ];
         assert_eq!(KestrelStatus::ALL.len(), expected.len());
         for (status, code) in expected {
@@ -927,7 +935,7 @@ mod tests {
             assert_eq!(status.is_ok(), code == 0);
         }
         assert_eq!(KestrelStatus::from_i32(-1), None);
-        assert_eq!(KestrelStatus::from_i32(11), None);
+        assert_eq!(KestrelStatus::from_i32(12), None);
         assert_eq!(KestrelStatus::from_i32(i32::MAX), None);
     }
 

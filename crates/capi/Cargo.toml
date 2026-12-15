@@ -12,6 +12,10 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
+# Atomic save-to-path + recovery surfaces (issues #452/#451): LocalFs
+# write_atomic (temp + fsync + rename) and the RecoveryStore. Additive
+# only; kestrel-project depends on nothing in this crate.
+kestrel-project = { path = "../project" }
 # Editor surface (issue #57): Editor, commands, Viewport and the frame
 # encoder, pulled in transitively by kestrel-editor.
 kestrel-editor = { path = "../editor" }

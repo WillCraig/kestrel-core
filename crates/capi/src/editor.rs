@@ -94,6 +94,12 @@
 //! on-disk bytes against the saved baseline so the shell can reload,
 //! prompt on conflict, or proceed — never reseed blindly over local
 //! edits. The shell owns watching and prompting; core classifies.
+//! [`kestrel_editor_save_to_path`] makes the save itself atomic
+//! (temp file, fsync, rename; permissions preserved) and marks the
+//! editor saved on success, and [`kestrel_editor_load_info`]
+//! exposes the load metadata (encoding, BOM, replacement count,
+//! low-confidence flag, line ending) so the shell can warn before a
+//! lossy save (issue #452).
 //!
 //! # Syntax highlighting (issue #329)
 //!
@@ -149,12 +155,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kestrel_buffer::{Buffer, Point};
+use kestrel_buffer::{Buffer, Encoding, LineEnding, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{
     Editor, EditorCommand, ExternalChange, HighlightSpan as EditorHighlightSpan, Selection,
     SelectionSet, Viewport,
 };
+use kestrel_project::fs::{block_on, Fs as _, FsErrorKind, LocalFs};
 use kestrel_remote_proto::{Response, Stream};
 use kestrel_syntax::indent::IndentOptions;
 use kestrel_syntax::{
@@ -1816,6 +1823,100 @@ fn save_bytes_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> Kestrel
     KestrelStatus::Ok
 }
 
+/// Maps a filesystem failure to a status: a missing parent directory
+/// is `NotFound` (the shell can offer to create it), everything else
+/// (permissions, full disk, escapes rejected by the rooted backend)
+/// is `IoError`.
+fn fs_status(kind: FsErrorKind) -> KestrelStatus {
+    match kind {
+        FsErrorKind::NotFound => KestrelStatus::NotFound,
+        FsErrorKind::PermissionDenied
+        | FsErrorKind::AlreadyExists
+        | FsErrorKind::InvalidPath
+        | FsErrorKind::OutsideRoot
+        | FsErrorKind::IsDirectory
+        | FsErrorKind::NotADirectory
+        | FsErrorKind::DirectoryNotEmpty
+        | FsErrorKind::InvalidData
+        | FsErrorKind::Other => KestrelStatus::IoError,
+    }
+}
+
+fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `path` is a valid NUL-terminated string.
+    let Ok(bytes) = (unsafe { c_str_bytes(path) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let path = PathBuf::from(valid);
+    let Some(file_name) = path.file_name().map(|n| n.to_os_string()) else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // A bare file name has no parent component; "." (the process
+    // working directory) is its directory.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fs = match LocalFs::new(parent) {
+        Ok(fs) => fs,
+        Err(e) => return fs_status(e.kind()),
+    };
+    let bytes = state.editor.buffer().to_bytes();
+    match block_on(fs.write_atomic(Path::new(&file_name), &bytes)) {
+        Ok(()) => {
+            // The bytes are durable (temp fsynced, renamed, directory
+            // fsynced by LocalFs): re-baseline so is_dirty reads clean
+            // and check_external measures against what was written.
+            state.editor.mark_saved();
+            KestrelStatus::Ok
+        }
+        Err(e) => fs_status(e.kind()),
+    }
+}
+
+fn load_info_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one KestrelString.
+    unsafe { *out = KestrelString::EMPTY };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let meta = state.editor.buffer().load_metadata();
+    let encoding = match meta.encoding {
+        Encoding::Utf8 => "utf8",
+        Encoding::Utf16Le => "utf16le",
+        Encoding::Utf16Be => "utf16be",
+    };
+    let line_ending = match meta.line_ending() {
+        LineEnding::Lf => "lf",
+        LineEnding::Crlf => "crlf",
+        LineEnding::Cr => "cr",
+        LineEnding::Mixed => "mixed",
+        LineEnding::None => "none",
+    };
+    let value = serde_json::json!({
+        "encoding": encoding,
+        "had_bom": meta.had_bom,
+        "encoding_low_confidence": meta.encoding_low_confidence,
+        "replacement_count": meta.replacement_count,
+        "line_ending": line_ending,
+        "source_bytes": meta.source_bytes,
+        "is_large_file": meta.is_large_file,
+    });
+    // SAFETY: `out` checked non-null above and writable per contract.
+    unsafe { json_out(out, &value) }
+}
+
 fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -2718,6 +2819,59 @@ pub unsafe extern "C" fn kestrel_editor_replace_bytes(
     len: usize,
 ) -> KestrelStatus {
     guard_status(|| replace_bytes_impl(ed, data, len))
+}
+
+/// Atomically saves the editor to the file at `path` (issue #452):
+/// the encoded bytes (see [`kestrel_editor_save_bytes`]) are written
+/// through the rooted local filesystem — sibling temp file, fsync,
+/// rename, directory fsync, existing permissions preserved — so a
+/// crash mid-save leaves either the complete old file or the
+/// complete new file. On success the editor is marked saved
+/// ([`kestrel_editor_is_dirty`] reads clean); on any failure the
+/// dirty state is unchanged. The parent directory must already
+/// exist. A symlink at `path` pointing outside the parent directory
+/// is refused (`IoError`) rather than written through.
+///
+/// Returns [`KestrelStatus::NullHandle`] for a null editor,
+/// [`KestrelStatus::NullString`] for a null `path`,
+/// [`KestrelStatus::InvalidArgument`] for a path with no file-name
+/// component, [`KestrelStatus::NotFound`] when the parent directory
+/// does not exist, and [`KestrelStatus::IoError`] for other
+/// filesystem failures.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `path` a
+/// valid NUL-terminated UTF-8 string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_save_to_path(
+    ed: *mut KestrelEditor,
+    path: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| save_to_path_impl(ed, path))
+}
+
+/// Writes the buffer's load metadata as a JSON string to `out`
+/// (issue #452): `encoding` (`utf8`, `utf16le`, `utf16be`),
+/// `had_bom`, `encoding_low_confidence`, `replacement_count`,
+/// `line_ending` (`lf`, `crlf`, `cr`, `mixed`, `none`),
+/// `source_bytes`, and `is_large_file`. The shell uses this to warn
+/// before a save would bake in load-time replacements (invalid
+/// bytes became U+FFFD) or commit to a low-confidence encoding
+/// guess. On entry `*out` is zeroed; on success the caller owns the
+/// JSON bytes and frees them once with [`kestrel_string_free`].
+///
+/// Returns [`KestrelStatus::InvalidArgument`] for a null `out` and
+/// [`KestrelStatus::NullHandle`] for a null editor.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `KestrelString` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_load_info(
+    ed: *const KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| load_info_impl(ed, out))
 }
 
 /// Writes whether the editor holds unsaved edits (issue #450) to
@@ -3801,6 +3955,197 @@ mod tests {
             );
             assert_eq!(
                 kestrel_editor_check_external(ed, b"a\n".as_ptr(), 2, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    /// Minimal unique tempdir for save-to-path tests (removed on drop).
+    struct FfiTempDir(PathBuf);
+
+    impl FfiTempDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let candidate = std::env::temp_dir().join(format!(
+                    "kestrel-capi-save-test-{}-{}",
+                    std::process::id(),
+                    COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Self(candidate),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create tempdir: {e}"),
+                }
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn c_path(&self, name: &str) -> std::ffi::CString {
+            std::ffi::CString::new(self.0.join(name).to_string_lossy().into_owned()).unwrap()
+        }
+    }
+
+    impl Drop for FfiTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_to_path_is_atomic_marks_saved_and_preserves_mode() {
+        // Issue #452: save_bytes alone left the write (and its
+        // atomicity) to the shell; a torn shell write corrupts the
+        // file. Core now owns temp+fsync+rename and re-baselines.
+        let dir = FfiTempDir::new();
+        let target = dir.path().join("Day01.java");
+        let original = utf16_fixture("class Day01 {}\r\n", false);
+        std::fs::write(&target, &original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let ed = unsafe { kestrel_editor_open_bytes(original.as_ptr(), original.len()) };
+        assert!(!ed.is_null());
+        let c_path = dir.c_path("Day01.java");
+        unsafe {
+            assert_eq!(ffi_is_dirty(ed), 0);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"// wip\n".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_is_dirty(ed), 1);
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, c_path.as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_is_dirty(ed), 0, "durable save re-baselines");
+            // Byte-exact: UTF-16LE BOM + CRLF preserved, edit included.
+            let expected = ffi_save_bytes(ed);
+            assert_eq!(std::fs::read(&target).unwrap(), expected);
+            assert!(expected.starts_with(&[0xFF, 0xFE]));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o750, "save preserves permissions");
+            }
+            // No temp litter next to the target.
+            let names: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e2| e2.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["Day01.java"]);
+
+            // Missing parent: NotFound, still dirty after a new edit.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"x".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let missing = std::ffi::CString::new(
+                dir.path()
+                    .join("nope/f.java")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .unwrap();
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, missing.as_ptr()),
+                KestrelStatus::NotFound
+            );
+            assert_eq!(ffi_is_dirty(ed), 1, "failed save keeps dirty state");
+
+            // Errors: nulls and a path with no file-name component.
+            assert_eq!(
+                kestrel_editor_save_to_path(std::ptr::null_mut(), c_path.as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            assert_eq!(
+                kestrel_editor_save_to_path(ed, c"/".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    /// Reads load-info JSON through the FFI out-string.
+    ///
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn ffi_load_info(ed: *mut KestrelEditor) -> serde_json::Value {
+        let mut out = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_editor_load_info(ed, &mut out) },
+            KestrelStatus::Ok
+        );
+        let bytes = if out.len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }.to_vec()
+        };
+        assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn load_info_exposes_encoding_bom_and_lossy_flags() {
+        // Issue #452: replacement_count / low-confidence were
+        // invisible to the shell, so lossy loads saved silently.
+        unsafe {
+            // UTF-16LE + BOM + CRLF.
+            let bytes = utf16_fixture("hi\r\n", false);
+            let ed = kestrel_editor_open_bytes(bytes.as_ptr(), bytes.len());
+            assert!(!ed.is_null());
+            let info = ffi_load_info(ed);
+            assert_eq!(info["encoding"], "utf16le");
+            assert_eq!(info["had_bom"], true);
+            assert_eq!(info["encoding_low_confidence"], false);
+            assert_eq!(info["replacement_count"], 0);
+            assert_eq!(info["line_ending"], "crlf");
+            assert_eq!(info["source_bytes"], bytes.len() as u64);
+            assert_eq!(info["is_large_file"], false);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Invalid UTF-8 bytes: replacements counted, line ending lf.
+            let bad: &[u8] = b"a\xff b\n";
+            let ed = kestrel_editor_open_bytes(bad.as_ptr(), bad.len());
+            let info = ffi_load_info(ed);
+            assert_eq!(info["encoding"], "utf8");
+            assert_eq!(info["had_bom"], false);
+            assert_eq!(info["replacement_count"], 1);
+            assert_eq!(info["line_ending"], "lf");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Ambiguous BOM-less UTF-16 heuristic hit: low confidence.
+            let ambiguous: &[u8] = b"a\0b\0c\0d\0";
+            let ed = kestrel_editor_open_bytes(ambiguous.as_ptr(), ambiguous.len());
+            let info = ffi_load_info(ed);
+            assert_eq!(info["encoding"], "utf16le");
+            assert_eq!(info["encoding_low_confidence"], true);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+
+            // Errors zero the out-param.
+            let mut out = KestrelString {
+                ptr: b"stale!".as_ptr().cast(),
+                len: 99,
+            };
+            assert_eq!(
+                kestrel_editor_load_info(std::ptr::null(), &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+            let ed = kestrel_editor_open_bytes(b"x".as_ptr(), 1);
+            assert_eq!(
+                kestrel_editor_load_info(ed, std::ptr::null_mut()),
                 KestrelStatus::InvalidArgument
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
