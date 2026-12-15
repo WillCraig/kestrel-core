@@ -813,7 +813,8 @@ there is no systemd/launchd unit and no listening port to manage.
   the current directory). Every client path is resolved against those canonical roots —
   containment is decided on the canonical form of the longest existing ancestor, so
   symlink escapes are refused (`Forbidden`) while alias prefixes (`/var` → `/private/var`)
-  still resolve; the lexical form is returned so paths round-trip through the client.
+  still resolve, and traversal through a dangling symlink or a symlinked file refuses
+  `NotFound` (#670/#704); the lexical form is returned so paths round-trip through the client.
   `Fs*`/`Search` requests whose capability the `Hello` handshake did not negotiate are
   refused `Forbidden` before dispatch. `Cancel` ends a watch (terminal `Cancelled`) or
   cancels a search; the `Ack` still goes out under Cancel's own id.
