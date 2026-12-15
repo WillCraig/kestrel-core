@@ -309,3 +309,10 @@ path = "fuzz_targets/frame_pipeline.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "capi_remote"
+path = "fuzz_targets/capi_remote.rs"
+test = false
+doc = false
+bench = false
