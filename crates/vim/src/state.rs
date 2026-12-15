@@ -224,6 +224,9 @@ pub enum VimEffect {
     Write {
         /// Optional `:w file` path.
         path: Option<String>,
+        /// 0-based inclusive line range for a ranged write
+        /// (`:1,2w`); `None` writes the whole buffer (issue #645).
+        range: Option<(usize, usize)>,
     },
     /// `:q` — quit (buffer already checked unmodified, or `!`).
     Quit,
@@ -235,6 +238,8 @@ pub enum VimEffect {
         force: bool,
         /// Optional path.
         path: Option<String>,
+        /// Resolved line range to write (see [`VimEffect::Write`]).
+        range: Option<(usize, usize)>,
     },
     /// `:e` — open/reload a file.
     Edit {
@@ -306,16 +311,21 @@ pub enum VimEffect {
 impl From<&ExEffect> for VimEffect {
     fn from(e: &ExEffect) -> Self {
         match e {
-            ExEffect::Write { path } => VimEffect::Write { path: path.clone() },
+            ExEffect::Write { path, range } => VimEffect::Write {
+                path: path.clone(),
+                range: *range,
+            },
             ExEffect::Quit => VimEffect::Quit,
             ExEffect::WriteQuit {
                 only_if_modified,
                 force,
                 path,
+                range,
             } => VimEffect::WriteQuit {
                 only_if_modified: *only_if_modified,
                 force: *force,
                 path: path.clone(),
+                range: *range,
             },
             ExEffect::Edit { path, force } => VimEffect::Edit {
                 path: path.clone(),
@@ -2276,6 +2286,7 @@ impl VimState {
                     only_if_modified: true,
                     force: false,
                     path: None,
+                    range: None,
                 }),
                 Key::Char('Q') => self.effects.push(VimEffect::Quit),
                 _ => {}
@@ -2830,10 +2841,20 @@ impl VimState {
                 other => self.effects.push(VimEffect::from(other)),
             }
         }
-        if matches!(
-            out.effects.first(),
-            Some(ExEffect::Write { .. } | ExEffect::WriteQuit { .. })
-        ) {
+        // A write clears `modified` only when it covered the whole
+        // buffer (issue #645): a ranged `:1,2w` leaves the rest
+        // unwritten, so the buffer is still modified. The last line
+        // index is the text's '\n' count (line_ranges semantics).
+        let whole_buffer_write = match out.effects.first() {
+            Some(ExEffect::Write { range, .. } | ExEffect::WriteQuit { range, .. }) => {
+                match range {
+                    None => true,
+                    Some((first, last)) => *first == 0 && *last == self.text.matches('\n').count(),
+                }
+            }
+            _ => false,
+        };
+        if whole_buffer_write {
             self.modified = false;
         }
         if let Some(msg) = out.message {

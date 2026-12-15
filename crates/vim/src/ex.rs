@@ -430,10 +430,13 @@ pub struct SubFlags {
 /// A parsed ex command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
-    /// `:w [file]`, `:write`.
+    /// `:w [file]`, `:write`. An explicit range (`:1,2w`) writes
+    /// only those lines (issue #645); `None` is the whole buffer.
     Write {
         /// Optional path argument.
         path: Option<String>,
+        /// Explicit address range as typed (resolved at execution).
+        range: Option<AddressRange>,
     },
     /// `:q[!]`, `:quit[!]`.
     Quit {
@@ -449,6 +452,9 @@ pub enum ExCommand {
         only_if_modified: bool,
         /// Optional path argument (`:wq file`).
         path: Option<String>,
+        /// Explicit address range as typed (resolved at execution);
+        /// `None` writes the whole buffer (issue #645).
+        range: Option<AddressRange>,
     },
     /// `:e[!] [file]`, `:edit[!]`.
     Edit {
@@ -586,22 +592,37 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
     Ok(match name {
         "w" | "write" => ExCommand::Write {
             path: nonempty(args),
+            range,
         },
-        "q" | "quit" => ExCommand::Quit { force },
+        "q" | "quit" => {
+            // Vim E481 (issue #645): :quit takes no range.
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::Quit { force }
+        }
         "wq" => ExCommand::WriteQuit {
             force,
             only_if_modified: false,
             path: nonempty(args),
+            range,
         },
         "x" => ExCommand::WriteQuit {
             force,
             only_if_modified: true,
             path: nonempty(args),
+            range,
         },
-        "e" | "edit" => ExCommand::Edit {
-            path: nonempty(args),
-            force,
-        },
+        "e" | "edit" => {
+            // Vim E481 (issue #645): :edit takes no range.
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::Edit {
+                path: nonempty(args),
+                force,
+            }
+        }
         // Vim `bd[elete]` truncations (#532, Vim-9.1-probed: `bde`,
         // `bdel`, … all work; bare `b` is `:buffer`, handled
         // elsewhere/unknown here). The leading address range was
@@ -613,7 +634,14 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
             name: nonempty(args),
             force,
         },
-        "noh" | "nohl" | "nohls" | "nohlse" | "nohlsearch" => ExCommand::NoHighlight,
+        "noh" | "nohl" | "nohls" | "nohlse" | "nohlsearch" => {
+            // Vim E481 (issue #645): :noh takes no range — `:2noh`
+            // must error instead of silently clearing highlight.
+            if range.is_some() {
+                return Err("E481: No range allowed".into());
+            }
+            ExCommand::NoHighlight
+        }
         "s" | "substitute" => parse_substitute(range, args)?,
         "d" | "del" | "delete" => parse_delete(range, args)?,
         "m" | "move" => parse_move_copy(range, args, name, true)?,
@@ -1050,9 +1078,14 @@ fn parse_global(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExEffect {
     /// Write the buffer (`:w`); `path` overrides the file name.
+    /// `range` is the resolved 0-based inclusive line range for a
+    /// ranged write (`:1,2w` writes those lines only, issue #645);
+    /// `None` writes the whole buffer.
     Write {
         /// Target path, if `:w file` named one.
         path: Option<String>,
+        /// Resolved line range to write, if one was typed.
+        range: Option<(usize, usize)>,
     },
     /// Quit the buffer/window (`:q`).
     Quit,
@@ -1064,6 +1097,8 @@ pub enum ExEffect {
         force: bool,
         /// Optional `:wq file` path.
         path: Option<String>,
+        /// Resolved line range to write (see [`ExEffect::Write`]).
+        range: Option<(usize, usize)>,
     },
     /// Open/reload a file (`:e`).
     Edit {
@@ -1145,6 +1180,22 @@ impl ExOutcome {
     }
 }
 
+/// Resolves an optional typed range for :w/:wq (issue #645) to the
+/// 0-based inclusive line pair the effect carries; `None` (no range
+/// typed) stays `None` (whole buffer).
+fn resolve_optional_range(
+    range: &Option<AddressRange>,
+    text: &str,
+    cursor: usize,
+    ctx: &ExContext<'_>,
+    search: &mut SearchState,
+) -> Result<Option<(usize, usize)>, String> {
+    match range {
+        Some(r) => resolve_range_lines(r, text, cursor, ctx.marks, search).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Executes a parsed command. `confirm` is consulted per match when
 /// the `c` flag is set: `(match_number, matched_text, replacement) ->
 /// accept`.
@@ -1159,10 +1210,21 @@ pub fn execute_ex(
     let chars_all: Vec<char> = text.chars().collect();
     let cursor = clamp_normal_cursor(&chars_all, cursor);
     match cmd {
-        ExCommand::Write { path } => ExOutcome {
-            effects: vec![ExEffect::Write { path: path.clone() }],
-            ..ExOutcome::unchanged(text, cursor)
-        },
+        ExCommand::Write { path, range } => {
+            match resolve_optional_range(range, text, cursor, ctx, search) {
+                Ok(range) => ExOutcome {
+                    effects: vec![ExEffect::Write {
+                        path: path.clone(),
+                        range,
+                    }],
+                    ..ExOutcome::unchanged(text, cursor)
+                },
+                Err(message) => ExOutcome {
+                    message: Some(message),
+                    ..ExOutcome::unchanged(text, cursor)
+                },
+            }
+        }
         ExCommand::Quit { force } => {
             if ctx.modified && !force {
                 ExOutcome {
@@ -1180,13 +1242,21 @@ pub fn execute_ex(
             force,
             only_if_modified,
             path,
-        } => ExOutcome {
-            effects: vec![ExEffect::WriteQuit {
-                only_if_modified: *only_if_modified,
-                force: *force,
-                path: path.clone(),
-            }],
-            ..ExOutcome::unchanged(text, cursor)
+            range,
+        } => match resolve_optional_range(range, text, cursor, ctx, search) {
+            Ok(range) => ExOutcome {
+                effects: vec![ExEffect::WriteQuit {
+                    only_if_modified: *only_if_modified,
+                    force: *force,
+                    path: path.clone(),
+                    range,
+                }],
+                ..ExOutcome::unchanged(text, cursor)
+            },
+            Err(message) => ExOutcome {
+                message: Some(message),
+                ..ExOutcome::unchanged(text, cursor)
+            },
         },
         ExCommand::BufferDelete { range, name, force } => ExOutcome {
             // The target (buffer number/range/name) is surfaced
@@ -1975,7 +2045,13 @@ mod tests {
 
     #[test]
     fn parse_common_commands() {
-        assert_eq!(parse_ex("w").unwrap(), ExCommand::Write { path: None });
+        assert_eq!(
+            parse_ex("w").unwrap(),
+            ExCommand::Write {
+                path: None,
+                range: None,
+            }
+        );
         assert!(matches!(
             parse_ex("wq").unwrap(),
             ExCommand::WriteQuit {
@@ -1999,6 +2075,76 @@ mod tests {
         assert!(matches!(parse_ex("no").unwrap(), ExCommand::Unknown { .. }));
         assert!(matches!(parse_ex("2").unwrap(), ExCommand::GotoLine(_)));
         assert!(matches!(parse_ex("$").unwrap(), ExCommand::GotoLine(_)));
+    }
+
+    #[test]
+    fn write_carries_explicit_range() {
+        // Regression (issue #645): `:1,2w file` writes lines 1-2 only
+        // in Vim; the range must survive parsing instead of being
+        // silently dropped (whole-buffer write).
+        match parse_ex("1,2w /tmp/x").unwrap() {
+            ExCommand::Write { path, range } => {
+                assert_eq!(path.as_deref(), Some("/tmp/x"));
+                let range = range.expect("explicit range carried");
+                assert_eq!(range.start.base, LineBase::Absolute(1));
+                assert_eq!(range.end.base, LineBase::Absolute(2));
+            }
+            other => panic!("expected Write, got {other:?}"),
+        }
+        match parse_ex("w").unwrap() {
+            ExCommand::Write { range, .. } => assert_eq!(range, None),
+            other => panic!("expected Write, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ranged_write_effect_carries_resolved_lines() {
+        // The effect handed to the shell carries the resolved
+        // 0-based inclusive line range (None = whole buffer).
+        let out = run("a\nb\nc", ":2,3w /tmp/x");
+        assert_eq!(
+            out.effects,
+            vec![ExEffect::Write {
+                path: Some("/tmp/x".to_string()),
+                range: Some((1, 2)),
+            }]
+        );
+        let out = run("a\nb", ":w");
+        assert_eq!(
+            out.effects,
+            vec![ExEffect::Write {
+                path: None,
+                range: None,
+            }]
+        );
+        // :wq takes the same ranged write (plus quit).
+        let out = run("a\nb\nc", ":1wq");
+        assert_eq!(
+            out.effects,
+            vec![ExEffect::WriteQuit {
+                only_if_modified: false,
+                force: false,
+                path: None,
+                range: Some((0, 0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn no_range_allowed_commands_reject_explicit_range() {
+        // Regression (issue #645): Vim E481 — `:2noh` must not
+        // silently clear highlighting, and :q/:e take no range
+        // either. Bare forms stay valid (covered elsewhere).
+        for cmd in ["2noh", "1,2q", "2e foo.rs", "%noh"] {
+            assert_eq!(
+                parse_ex(cmd).err().as_deref(),
+                Some("E481: No range allowed"),
+                "{cmd}"
+            );
+        }
+        assert!(parse_ex("noh").is_ok());
+        assert!(parse_ex("q").is_ok());
+        assert!(parse_ex("e foo.rs").is_ok());
     }
 
     #[test]
