@@ -13,8 +13,15 @@ pub(crate) fn to_chars(text: &str) -> Vec<char> {
 }
 
 /// Collects a char range back into a `String`.
+///
+/// The range is clamped to the slice: callers derive ranges from
+/// cursor/visual state that can outlive the text it was computed on
+/// (e.g. a one-char visual range on an empty document), and slicing
+/// must degrade to a truncated/empty string instead of panicking.
 pub(crate) fn slice_to_string(chars: &[char], range: core::ops::Range<usize>) -> String {
-    chars[range].iter().collect()
+    let start = range.start.min(chars.len());
+    let end = range.end.min(chars.len()).max(start);
+    chars[start..end].iter().collect()
 }
 
 /// Start offset of the line containing `pos` (`pos` may be one past the
@@ -112,6 +119,18 @@ pub(crate) fn is_word_char(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice_to_string_clamps_out_of_range() {
+        // Regression (vim_visual fuzz): a 0..1 visual range on an
+        // empty document panicked slicing.
+        assert_eq!(slice_to_string(&[], 0..1), "");
+        assert_eq!(slice_to_string(&to_chars("ab"), 0..99), "ab");
+        assert_eq!(slice_to_string(&to_chars("ab"), 5..9), "");
+        let reversed = core::ops::Range { start: 2, end: 1 };
+        assert_eq!(slice_to_string(&to_chars("ab"), reversed), "");
+        assert_eq!(slice_to_string(&to_chars("ab"), 1..2), "b");
+    }
 
     #[test]
     fn line_helpers() {

@@ -825,7 +825,14 @@ one key-sequence replay engine on top:
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
   addresses and ranges, `:noh`. File effects are returned for the
   shell (`ExEffect`); `:set`/options belong to #96's config layer.
-- `state`: `VimState` replays notation strings (`"ciwbye<Esc>"`,
+- `sneak` (#209): two-character jump (`s{aa}`/`S{aa}`, `;`/`,`
+  repeat) gated by `VimState::set_sneak` — the future `set sneak`
+  option (#96) calls it; off by default so `s`/`S` keep their
+  substitute meanings. Forward jumps are operator-inclusive,
+  backward exclusive; a find motion supersedes sneak repeat.
+- `state`: Select mode (`gh`/`gH`, `<C-G>` Visual↔Select toggle,
+  typing replaces the selection; `map_scope()` = `'s'` for `smap`
+  dispatch, #208). `VimState` replays notation strings (`"ciwbye<Esc>"`,
   `"<C-V>jld"`, `":%s/a/b/g<CR>"`) through all of the above with
   dot-repeat, macros (`q`/`@`/`@@`, budget-bounded), snapshot
   undo/redo, and block-insert replication. The editor integration
@@ -887,6 +894,6 @@ one key-sequence replay engine on top:
   reseeds). Conformance: `tests/vim-corpus/tests/bridge_replay.rs`
   replays the whole corpus bridged vs `VimState` alone (one pinned
   reference-engine panic, #229). Capi exposes
-  `kestrel_editor_set_vim_enabled` / `kestrel_vim_feed` /
-  `kestrel_vim_mode` / `kestrel_vim_enabled`; engine effects (`:w`,
+  `kestrel_editor_set_vim_enabled` / `kestrel_editor_vim_feed` /
+  `kestrel_editor_vim_mode` / `kestrel_editor_vim_enabled`; engine effects (`:w`,
   messages) are not yet surfaced through the event queue.

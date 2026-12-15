@@ -58,6 +58,7 @@ use crate::options::VimOptions;
 use crate::plugins::{self, SurroundTarget};
 use crate::register::{apply_put, Action, RegisterName, Registers};
 use crate::search::{word_at, word_search_pattern, SearchDirection, SearchOptions, SearchState};
+use crate::sneak::sneak_target;
 use crate::surround::{
     add_surround, change_surround, delete_surround, surround_lines, surround_pair,
 };
@@ -323,6 +324,23 @@ struct PendingFind {
     motion_count: Option<usize>,
 }
 
+/// Pending sneak target: collecting the two target characters after
+/// `s`/`S` (issue #209).
+#[derive(Debug, Clone)]
+struct PendingSneak {
+    backward: bool,
+    buf: String,
+    op: Option<OpCtx>,
+    motion_count: Option<usize>,
+}
+
+/// The last completed sneak jump, for `;`/`,` repeat (#209).
+#[derive(Debug, Clone)]
+struct LastSneak {
+    backward: bool,
+    target: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum FindOf {
     ToNext,
@@ -402,6 +420,9 @@ pub struct VimState {
     pending_gs_surround: bool,
     pending_visual_surround: bool,
     pending_gs_visual: bool,
+    sneak_enabled: bool,
+    pending_sneak: Option<PendingSneak>,
+    last_sneak: Option<LastSneak>,
     pending_search: Option<SearchInput>,
     pending_ex: Option<String>,
     pending_register_name: bool,
@@ -492,6 +513,9 @@ impl VimState {
             pending_gs_surround: false,
             pending_visual_surround: false,
             pending_gs_visual: false,
+            sneak_enabled: false,
+            pending_sneak: None,
+            last_sneak: None,
             pending_search: None,
             pending_ex: None,
             pending_register_name: false,
@@ -603,6 +627,23 @@ impl VimState {
         self.commentstring_explicit = true;
     }
 
+    /// Enables (`set sneak`) or disables the two-character sneak
+    /// motion on `s`/`S` (issue #209). Default off: `s`/`S` keep
+    /// their substitute/line-change meanings. `sync_options`
+    /// calls this from the `sneak` option, so `set sneak` in an
+    /// ideavimrc (via `apply_config`/`load_ideavimrc`) gates it.
+    pub fn set_sneak(&mut self, on: bool) {
+        self.sneak_enabled = on;
+        if !on {
+            self.pending_sneak = None;
+            self.last_sneak = None;
+        }
+    }
+
+    /// Whether the sneak motion currently owns `s`/`S`.
+    pub fn sneak_enabled(&self) -> bool {
+        self.sneak_enabled
+    }
     /// The current commentstring value.
     pub fn commentstring(&self) -> &str {
         &self.commentstring
@@ -685,6 +726,8 @@ impl VimState {
         self.search.set_options(search_options);
         self.shiftwidth = shiftwidth.max(1);
         self.registers.set_unnamedplus(unnamedplus);
+        // `set sneak` gates the two-char motion engine (#209).
+        self.set_sneak(self.options.sneak);
     }
 
     /// Sets the soft-wrap width (columns) used by `gj`/`gk`; 0 (the
@@ -1167,6 +1210,10 @@ impl VimState {
                 return;
             }
         }
+        if self.pending_sneak.is_some() {
+            self.dispatch_sneak_input(key);
+            return;
+        }
         match self.mode {
             crate::Mode::Insert | crate::Mode::Replace => self.dispatch_insert(key),
             crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock => {
@@ -1579,11 +1626,20 @@ impl VimState {
                     self.push_count_digit(c);
                 }
                 Key::Char(c) => {
-                    let total = multiply_counts(count, self.count.take());
-                    let digits = total.map(|n| n.to_string()).unwrap_or_default();
+                    // Only the post-entry count goes into the
+                    // parsed spec; `complete_motion` multiplies it
+                    // by the recovered pre-entry `count` itself
+                    // (folding both here double-counted: `2gsaw`
+                    // wrapped four words).
+                    let _ = count;
+                    let digits = self.count.take().map(|n| n.to_string()).unwrap_or_default();
                     match parse_motion(&format!("{digits}{c}")) {
                         Some(parsed) => {
-                            self.pending_surround = None;
+                            // Keep `pending_surround` set: the
+                            // surround branch in `complete_motion`
+                            // recovers its count from it (#211).
+                            // Clearing it here made `gsa{motion}`
+                            // a silent no-op.
                             self.complete_motion(parsed);
                         }
                         None => {
@@ -1898,12 +1954,24 @@ impl VimState {
             return;
         }
         if matches!(self.pending_surround, Some(SurroundPending::Motion { .. })) {
-            self.pending_surround = None;
+            // Recover the count typed before the Plug entry for
+            // the dot body (#211): replays as `gsa{total}gj{target}`
+            // (the `gsa` prefix re-enters this same Plug path).
+            let pre_count = match self.pending_surround.take() {
+                Some(SurroundPending::Motion { count }) => count,
+                _ => None,
+            };
+            let total = multiply_counts(pre_count, Some(count)).unwrap_or(1);
+            let digits = if total > 1 {
+                total.to_string()
+            } else {
+                String::new()
+            };
             let range = self.range_between_display(target);
             self.pending_surround = Some(SurroundPending::Char(SurroundJob::WrapRange {
                 start: range.start,
                 end: range.end,
-                dot: None,
+                dot: Some(format!("gsa{}{}", digits, if down { "gj" } else { "gk" })),
             }));
             return;
         }
@@ -2032,7 +2100,8 @@ impl VimState {
             }
             Key::Char(c) => self.insert_char(c, key),
             Key::Tab => self.insert_char('\t', key),
-            Key::Ctrl(_) | Key::Alt(_) => {
+            Key::Alt(c) => self.do_move_line_key(c),
+            Key::Ctrl(_) => {
                 // Shell keys (completion etc.) are not core-inserted.
             }
         }
@@ -2334,6 +2403,7 @@ impl VimState {
             Key::Ctrl('f') => self.do_page_full(true),
             Key::Ctrl('b') => self.do_page_full(false),
             Key::Char(c) => self.dispatch_normal_char(c),
+            Key::Alt(c) => self.do_move_line_key(c),
             _ => {}
         }
     }
@@ -2352,6 +2422,20 @@ impl VimState {
             // Terminating q (we did not record it).
             self.recording = None;
             self.cancel_pending_counts();
+            return;
+        }
+        if self.sneak_enabled && (c == 's' || c == 'S') {
+            self.pending_sneak = Some(PendingSneak {
+                backward: c == 'S',
+                buf: String::new(),
+                op: None,
+                motion_count: self.count.take(),
+            });
+            return;
+        }
+        if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() {
+            let motion_count = self.count.take();
+            self.do_sneak_repeat(c == ',', None, motion_count);
             return;
         }
         match c {
@@ -2636,10 +2720,9 @@ impl VimState {
             // surround already in flight (`yss`, `ysS`) the guard
             // falls through to the motion arm's linewise handling.
             Key::Char('s')
-                if self
-                    .pending_operator
-                    .as_ref()
-                    .is_some_and(|o| o.surround.is_none()) =>
+                if self.pending_operator.as_ref().is_some_and(|o| {
+                    o.surround.is_none() && (o.op == Operator::Yank || !self.sneak_enabled)
+                }) =>
             {
                 let surround = match self.pending_operator.as_ref().unwrap().op {
                     Operator::Yank => Some(SurroundState::Add),
@@ -2661,6 +2744,22 @@ impl VimState {
             Key::Char(c @ ('n' | 'N')) if !self.search.pattern().is_empty() => {
                 let reverse = c == 'N';
                 self.do_operator_search(reverse);
+            }
+            Key::Char(c) if self.sneak_enabled && (c == 's' || c == 'S') => {
+                let op = self.pending_operator.take();
+                self.pending_sneak = Some(PendingSneak {
+                    backward: c == 'S',
+                    buf: String::new(),
+                    op,
+                    motion_count: self.count.take(),
+                });
+            }
+            Key::Char(c)
+                if self.sneak_enabled && (c == ';' || c == ',') && self.last_sneak.is_some() =>
+            {
+                let op = self.pending_operator.take();
+                let motion_count = self.count.take();
+                self.do_sneak_repeat(c == ',', op, motion_count);
             }
             Key::Char(c) => {
                 // `yss`/`ysS`: surround whole line(s) (vim-surround).
@@ -2866,6 +2965,7 @@ impl VimState {
                     self.mode = select_mode_of(v.kind);
                 }
             }
+            Key::Alt(c) => self.do_move_line_key(c),
             Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
                 self.push_count_digit(c);
             }
@@ -2922,6 +3022,18 @@ impl VimState {
                 // Visual surround (`S{char}`, #98): await the target.
                 self.count = None;
                 self.pending_visual_surround = true;
+            }
+            's' if self.sneak_enabled => {
+                self.pending_sneak = Some(PendingSneak {
+                    backward: c == 'S',
+                    buf: String::new(),
+                    op: None,
+                    motion_count: self.count.take(),
+                });
+            }
+            ';' | ',' if self.sneak_enabled && self.last_sneak.is_some() => {
+                let motion_count = self.count.take();
+                self.do_sneak_repeat(c == ',', None, motion_count);
             }
             '>' => self.do_visual_operator(Operator::IndentRight),
             '<' => self.do_visual_operator(Operator::IndentLeft),
@@ -3018,7 +3130,8 @@ impl VimState {
             Key::Enter => self.select_type(Some('\n'), key),
             Key::Tab => self.select_type(Some('\t'), key),
             Key::Backspace => self.select_type(None, key),
-            Key::Ctrl(_) | Key::Alt(_) => {}
+            Key::Alt(c) => self.do_move_line_key(c),
+            Key::Ctrl(_) => {}
         }
     }
 
@@ -3120,6 +3233,109 @@ impl VimState {
 
     // -- completion helpers ------------------------------------------------
 
+    /// Collects the two sneak target characters (`s`/`S` + 2 keys).
+    fn dispatch_sneak_input(&mut self, key: Key) {
+        let mut pending = self.pending_sneak.take().unwrap();
+        match key {
+            Key::Char(c) => {
+                pending.buf.push(c);
+                if pending.buf.chars().count() < 2 {
+                    self.pending_sneak = Some(pending);
+                    return;
+                }
+                let target = std::mem::take(&mut pending.buf);
+                self.complete_sneak(
+                    target,
+                    pending.backward,
+                    pending.op,
+                    pending.motion_count,
+                    true,
+                );
+            }
+            Key::Backspace => {
+                // Correct the target being typed; with an empty buf
+                // there is nothing to pop and we keep waiting.
+                pending.buf.pop();
+                self.pending_sneak = Some(pending);
+            }
+            _ => self.cancel_pending(),
+        }
+    }
+
+    /// `;` (same direction) / `,` (reverse) sneak repeat (#209).
+    /// Repeats never overwrite the remembered jump, exactly like
+    /// `f`-repeat keeps `last_find` (#22).
+    fn do_sneak_repeat(&mut self, reverse: bool, op: Option<OpCtx>, motion_count: Option<usize>) {
+        let Some(last) = self.last_sneak.clone() else {
+            self.cancel_pending_counts();
+            return;
+        };
+        let backward = last.backward ^ reverse;
+        self.complete_sneak(last.target, backward, op, motion_count, false);
+    }
+
+    /// Lands (or operates to) the sneak target. Forward jumps are
+    /// inclusive for operators (both target chars), backward jumps
+    /// exclusive of the cursor char (#209 docs).
+    fn complete_sneak(
+        &mut self,
+        target: String,
+        backward: bool,
+        op: Option<OpCtx>,
+        motion_count: Option<usize>,
+        record: bool,
+    ) {
+        let op_count = op.as_ref().and_then(|o| o.op_count);
+        let total = multiply_counts(op_count, motion_count).unwrap_or(1);
+        let Some(start) = sneak_target(&self.text, self.cursor, &target, backward, total) else {
+            self.cancel_pending_counts();
+            return;
+        };
+        if record {
+            self.last_sneak = Some(LastSneak {
+                backward,
+                target: target.clone(),
+            });
+        }
+        if let Some(op_ctx) = op {
+            let chars_len = self.text.chars().count();
+            let range = if backward {
+                OpRange {
+                    start,
+                    end: self.cursor,
+                    kind: RangeKind::Charwise,
+                }
+            } else {
+                OpRange {
+                    start: self.cursor,
+                    end: (start + target.chars().count()).min(chars_len),
+                    kind: RangeKind::Charwise,
+                }
+            };
+            let motion_digits = motion_count.map(|n| n.to_string()).unwrap_or_default();
+            let body_after = format!(
+                "{}{}{}{}",
+                op_ctx.op.keys(),
+                motion_digits,
+                if backward { "S" } else { "s" },
+                target
+            );
+            self.execute_operator(
+                op_ctx.op,
+                range,
+                op_ctx.register,
+                DotParts {
+                    prefix: op_ctx.prefix_keys.clone(),
+                    count: op_ctx.op_count,
+                    body_after,
+                },
+            );
+            return;
+        }
+        self.cursor = start;
+        self.sync_goal();
+    }
+
     fn complete_motion(&mut self, raw_spec: MotionSpec) {
         // Commentary `gc{motion}`.
         if let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() {
@@ -3148,16 +3364,52 @@ impl VimState {
             };
             let spec = effective_spec(raw_spec, count);
             match range_for_motion(&self.text, self.cursor, spec, &mut self.motion_ctx) {
-                Some(range) => {
+                Some(mut range) => {
+                    // Mirror the operator path: motion ranges drop
+                    // trailing blanks (`ys2w` wraps "hello there").
+                    if range.kind == RangeKind::Charwise {
+                        let chars = to_chars(&self.text);
+                        while range.end > range.start
+                            && matches!(chars.get(range.end - 1), Some(' ' | '\t'))
+                        {
+                            range.end -= 1;
+                        }
+                    }
+                    // Dot-repeat for motion-surround (#211): the
+                    // operator path records `ys{motion}{target}`;
+                    // the Plug/`gsa` delegation path used to drop
+                    // it (`dot: None`). The `gsa` prefix replays
+                    // through this same Plug path.
+                    let total =
+                        multiply_counts(count, raw_spec.count.map(NonZeroUsize::get)).unwrap_or(1);
+                    let digits = if total > 1 {
+                        total.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let dot = format!("gsa{}{}", digits, motion_body_keys(raw_spec.motion));
                     self.pending_surround = Some(SurroundPending::Char(SurroundJob::WrapRange {
                         start: range.start,
                         end: range.end,
-                        dot: None,
+                        dot: Some(dot),
                     }));
                 }
                 None => self.cancel_pending_counts(),
             }
             return;
+        }
+        // A find motion supersedes sneak repeat for `;`/`,` (#209):
+        // after `f{char}`, `;` repeats the find again.
+        if matches!(
+            raw_spec.motion,
+            Motion::FindChar(_)
+                | Motion::FindCharBackward(_)
+                | Motion::TillChar(_)
+                | Motion::TillCharBackward(_)
+                | Motion::RepeatFind
+                | Motion::RepeatFindReverse
+        ) {
+            self.last_sneak = None;
         }
         // Operator-pending?
         if let Some(op_ctx) = self.pending_operator.take() {
@@ -3286,10 +3538,19 @@ impl VimState {
             let total = multiply_counts(count, self.take_op_motion_count).unwrap_or(1);
             match range_for_text_object(&self.text, self.cursor, spec, total) {
                 Some(range) => {
+                    // Dot-repeat for text-object surround (#211),
+                    // mirroring the motion site above. No trailing
+                    // blank trim: `ysaw` keeps its blank (corpus).
+                    let digits = if total > 1 {
+                        total.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let dot = format!("gsa{}{}", digits, text_object_keys(spec));
                     self.pending_surround = Some(SurroundPending::Char(SurroundJob::WrapRange {
                         start: range.start,
                         end: range.end,
-                        dot: None,
+                        dot: Some(dot),
                     }));
                 }
                 None => self.cancel_pending_counts(),
@@ -3770,6 +4031,138 @@ impl VimState {
             insert: String::new(),
             enter_insert: false,
         });
+    }
+
+    /// `<A-j>`/`<A-k>` move-line (#210): Normal moves the current
+    /// line, Visual/Select the selected lines, Insert the current
+    /// line while staying in Insert. A count moves that many lines
+    /// (clamped at the buffer edges, where the move is a no-op with
+    /// no undo entry). Only the plain Normal form dot-repeats.
+    fn do_move_line_key(&mut self, c: char) {
+        let down = match c {
+            'j' => true,
+            'k' => false,
+            _ => return,
+        };
+        let count = self.count.take().unwrap_or(1);
+        let plain_normal = self.mode == crate::Mode::Normal && self.visual.is_none();
+        let prefix = self.take_register_prefix();
+        if self.move_lines(down, count) && plain_normal {
+            self.last_change = Some(DotChange {
+                prefix,
+                count: Some(count),
+                body: if down { "<A-j>".into() } else { "<A-k>".into() },
+                insert: String::new(),
+                enter_insert: false,
+            });
+        }
+    }
+
+    fn move_lines(&mut self, down: bool, count: usize) -> bool {
+        let chars = to_chars(&self.text);
+        let ranges = line_ranges(&chars);
+        if ranges.len() <= 1 {
+            return false;
+        }
+        let (first, last) = match (self.visual, self.mode) {
+            (
+                Some(v),
+                crate::Mode::Visual
+                | crate::Mode::VisualLine
+                | crate::Mode::VisualBlock
+                | crate::Mode::Select
+                | crate::Mode::SelectLine
+                | crate::Mode::SelectBlock,
+            ) => {
+                let sel = v.selection(&self.text, self.cursor);
+                let first = sel
+                    .ranges
+                    .iter()
+                    .map(|r| line_of(&chars, r.start))
+                    .min()
+                    .unwrap_or(0);
+                let last = if v.kind == VisualKind::Line && !sel.ranges.is_empty() {
+                    line_of(&chars, sel.ranges[0].end.saturating_sub(1))
+                } else {
+                    sel.ranges
+                        .iter()
+                        .map(|r| line_of(&chars, r.start))
+                        .max()
+                        .unwrap_or(first)
+                };
+                (first, last.max(first))
+            }
+            _ => {
+                let li = line_of(&chars, self.cursor).min(ranges.len() - 1);
+                (li, li)
+            }
+        };
+        let shift = if down {
+            count.min(ranges.len() - 1 - last)
+        } else {
+            count.min(first)
+        };
+        if shift == 0 {
+            return false;
+        }
+        let anchor_lc = self
+            .visual
+            .as_ref()
+            .map(|v| line_col_of(&self.text, v.anchor));
+        // Insert cursors may sit one past the last char; keep that
+        // column instead of normal-clamping it away.
+        let cursor_lc = if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
+            (
+                line_of(&chars, self.cursor),
+                self.cursor - line_start(&chars, self.cursor),
+            )
+        } else {
+            line_col_of(&self.text, self.cursor)
+        };
+        let in_block = |li: usize| (first..=last).contains(&li);
+        let map_line = |li: usize| {
+            if !in_block(li) {
+                li
+            } else if down {
+                li + shift
+            } else {
+                li - shift
+            }
+        };
+        // Line contents joined by '\n' on rebuild: reordering them
+        // reproduces the buffer byte-for-byte (a trailing newline is
+        // the final empty range, which joins back into place). The
+        // terminator must not travel with a moved line.
+        let mut lines: Vec<String> = ranges
+            .iter()
+            .map(|&(s, e)| chars[s..e].iter().collect())
+            .collect();
+        let block: Vec<String> = lines.drain(first..=last).collect();
+        let insert_at = if down { first + shift } else { first - shift };
+        for (i, line) in block.into_iter().enumerate() {
+            lines.insert(insert_at + i, line);
+        }
+        self.push_undo();
+        self.text = lines.join("\n");
+        let new_cursor_line = map_line(cursor_lc.0);
+        if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
+            // Insert cursors may sit one past the last char.
+            let new_chars = to_chars(&self.text);
+            let new_ranges = line_ranges(&new_chars);
+            if new_cursor_line < new_ranges.len() {
+                let (ls, le) = new_ranges[new_cursor_line];
+                self.cursor = (ls + cursor_lc.1).min(le);
+            }
+        } else {
+            self.cursor = offset_of_line_col(&self.text, (new_cursor_line, cursor_lc.1));
+        }
+        if let (Some(v), Some((al, ac))) = (&mut self.visual, anchor_lc) {
+            v.anchor = offset_of_line_col(&self.text, (map_line(al), ac));
+        }
+        self.modified = true;
+        self.sync_goal();
+        self.clamp_cursor();
+        true
     }
 
     fn do_join(&mut self, no_space: bool) {
@@ -4411,6 +4804,7 @@ impl VimState {
         self.pending_g = false;
         self.pending_textobj = None;
         self.pending_gs_surround = false;
+        self.pending_sneak = None;
         self.pending_replace = false;
         self.register_prefix = None;
         self.pending_plugin_op = None;
@@ -4420,6 +4814,7 @@ impl VimState {
     }
 
     fn cancel_visual_pending(&mut self) {
+        self.pending_sneak = None;
         self.pending_find = None;
         self.pending_textobj = None;
         self.pending_g = false;

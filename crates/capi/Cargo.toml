@@ -15,10 +15,14 @@ kestrel-buffer = { path = "../buffer" }
 # Editor surface (issue #57): Editor, commands, Viewport and the frame
 # encoder, pulled in transitively by kestrel-editor.
 kestrel-editor = { path = "../editor" }
-# Vim bridge (issue #205): VimState feeds applied onto the editor as
-# single undo transactions behind `kestrel_vim_feed`. Workspace-internal
-# (MIT, this repo); no new external dependencies.
+# Git panel surface: status/diff/stage/commit/branch/log over gitoxide.
+# kestrel-git's own tree (MIT/Apache-2.0 via gix); see LICENSING.md.
+kestrel-git = { path = "../git" }
+# Vim mode UI surface: VimState feed/status/config/which-key (#199).
 kestrel-vim = { path = "../vim" }
+# JSON payloads for panel-shaped results (status, branches, log, diff):
+# serde_json is MIT/Apache-2.0 and already in the workspace lockfile.
+serde_json = { workspace = true }
 
 [dev-dependencies]
 # Property tests for the FFI error/round-trip invariants (MIT/Apache-2.0).
