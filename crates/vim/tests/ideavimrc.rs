@@ -1205,6 +1205,35 @@ fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
 }
 
 #[test]
+fn gcc_is_noop_in_json_files() {
+    // Issue #533: JSON has no comments, so gcc must not insert
+    // `//`. The derivation is by file name; an explicit
+    // commentstring still wins.
+    let mut s = shipped("{\"a\": 1}");
+    s.set_filename("data.json");
+    assert_eq!(s.commentstring(), "");
+    s.feed("gcc");
+    assert_eq!(s.text(), "{\"a\": 1}");
+    assert_eq!(s.cursor(), 0);
+
+    // Java (Will's AoC files) still toggles `//`.
+    let mut s = shipped("int x = 1;");
+    s.set_filename("Day01.java");
+    s.feed("gcc");
+    assert_eq!(s.text(), "// int x = 1;");
+    s.feed("gcc");
+    assert_eq!(s.text(), "int x = 1;");
+
+    // An explicit empty commentstring is inactive too, and an
+    // explicit non-empty one overrides the JSON derivation.
+    let mut s = shipped("{\"a\": 1}");
+    s.set_filename("data.json");
+    s.set_commentstring("// %s");
+    s.feed("gcc");
+    assert_eq!(s.text(), "// {\"a\": 1}");
+}
+
+#[test]
 fn jump_list_ctrl_o_ctrl_i_and_search_landings() {
     // Issue #520: <C-o>/<C-i> moved nothing (no list was recorded).
     let text: Vec<String> = (0..30).map(|i| format!("line{i} xx")).collect();
