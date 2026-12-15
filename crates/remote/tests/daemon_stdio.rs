@@ -253,6 +253,86 @@ fn hello_with_unsupported_protocol_is_rejected() {
 }
 
 #[test]
+fn exec_before_hello_is_forbidden() {
+    let mut daemon = Daemon::start_raw();
+    daemon.exec(1, "echo", &["hello"], None, &[]);
+    match daemon.recv() {
+        Response::Error {
+            id: 1,
+            code: ErrorCode::Forbidden,
+            message,
+        } => assert!(message.contains("Exec"), "message: {message}"),
+        other => panic!("expected Forbidden before Hello, got {other:?}"),
+    }
+    assert!(daemon.finish().success());
+}
+
+#[test]
+fn unnegotiated_capabilities_are_forbidden() {
+    let mut daemon = Daemon::start_raw();
+    daemon.send(&Request::Hello {
+        id: 0,
+        protocol: PROTOCOL_VERSION,
+        version: "daemon-stdio-test".to_string(),
+        capabilities: Capabilities {
+            fs_read: true,
+            ..Default::default()
+        },
+    });
+    match daemon.recv() {
+        Response::Pong {
+            id: 0,
+            capabilities,
+            ..
+        } => assert!(capabilities.fs_read && !capabilities.exec),
+        other => panic!("expected Pong, got {other:?}"),
+    }
+    // Exec, PTY and LSP all need capabilities this Hello did not grant.
+    daemon.exec(2, "echo", &["hello"], None, &[]);
+    match daemon.recv() {
+        Response::Error {
+            id: 2,
+            code: ErrorCode::Forbidden,
+            ..
+        } => {}
+        other => panic!("expected Forbidden for Exec, got {other:?}"),
+    }
+    daemon.send(&Request::PtyOpen {
+        id: 3,
+        command: Some("/bin/sh".to_string()),
+        args: vec![],
+        cwd: None,
+        env: vec![],
+        cols: 80,
+        rows: 24,
+    });
+    match daemon.recv() {
+        Response::Error {
+            id: 3,
+            code: ErrorCode::Forbidden,
+            ..
+        } => {}
+        other => panic!("expected Forbidden for PtyOpen, got {other:?}"),
+    }
+    daemon.send(&Request::LspSpawn {
+        id: 4,
+        program: "/bin/true".to_string(),
+        args: vec![],
+        cwd: None,
+        env: vec![],
+    });
+    match daemon.recv() {
+        Response::Error {
+            id: 4,
+            code: ErrorCode::Forbidden,
+            ..
+        } => {}
+        other => panic!("expected Forbidden for LspSpawn, got {other:?}"),
+    }
+    assert!(daemon.finish().success());
+}
+
+#[test]
 fn echo_streams_stdout_then_exit_zero() {
     let mut daemon = Daemon::start();
     daemon.exec(1, "echo", &["hello"], None, &[]);

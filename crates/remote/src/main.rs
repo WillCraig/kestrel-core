@@ -15,9 +15,10 @@
 //!
 //! Filesystem and search requests go to a [`DaemonFs`] rooted at the
 //! `--root` paths (repeatable; the current directory when none is
-//! given): every `Fs*`/`Search` path is confined to those roots, and a
-//! request whose capability the `Hello` handshake did not negotiate is
-//! refused with `Forbidden`. Watch events and search hits stream over
+//! given): every `Fs*`/`Search` path is confined to those roots. Every
+//! request — `Fs*`/`Search` and `Exec`/PTY/LSP alike — whose capability
+//! the `Hello` handshake did not negotiate is refused with `Forbidden`
+//! before dispatch. Watch events and search hits stream over
 //! the same bounded channel as PTY output.
 //!
 //! Root restriction (issue #102): with `--root`, the same roots also
@@ -41,7 +42,7 @@ use kestrel_remote::pty::PtyManager;
 use kestrel_remote::roots::RootSet;
 use kestrel_remote::{forbidden_response, handle_with_roots, DaemonFs, VERSION};
 use kestrel_remote_proto::{
-    decode, encode, try_encode, Capabilities, Capability, ErrorCode, Request, Response,
+    decode, encode, try_encode, Capabilities, ErrorCode, Request, Response,
 };
 
 /// Frames the PTY output channel holds before session threads block
@@ -161,7 +162,7 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
     // PTY frames.
     let lsp_manager = LspManager::new(pty_tx.clone());
     // Capabilities the Hello handshake negotiated for this session;
-    // empty until a Pong is sent, so pre-Hello Fs/Search is refused.
+    // empty until a Pong is sent, so pre-Hello requests are refused.
     let mut negotiated = Capabilities::empty();
 
     let mut stdin = io::stdin().lock();
@@ -184,6 +185,33 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                                 exec.kill(*target);
                                 lsp_manager.cancel(*target);
                             }
+                            // Capability gate for EVERY family: a
+                            // request whose capability the Hello
+                            // handshake did not negotiate is refused
+                            // before any manager sees it. `negotiated`
+                            // is empty until Pong, so pre-Hello
+                            // process/fs requests are refused too
+                            // (Hello/Cancel require no capability).
+                            if let Some(capability) = req.required_capability() {
+                                if !capability.enabled_in(&negotiated) {
+                                    let resp = Response::Error {
+                                        id: req.id(),
+                                        code: ErrorCode::Forbidden,
+                                        message: format!(
+                                            "{capability:?} capability was not negotiated in the Hello handshake"
+                                        ),
+                                    };
+                                    let mut out = stdout.lock().unwrap();
+                                    let failed = out.write_all(&frame_response(&resp)).is_err()
+                                        || out.flush().is_err();
+                                    drop(out);
+                                    if failed {
+                                        broken = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
                             if manager.handle(&req) || exec.handle(&req) {
                                 continue;
                             }
@@ -199,37 +227,16 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                             if root_forbidden.is_none() && lsp_manager.handle(&req) {
                                 continue;
                             }
-                            // Fs/Search requests need their capability
-                            // negotiated; DaemonFs otherwise owns them
-                            // (its Cancel handling cancels, then falls
-                            // through so the Ack below still goes out).
-                            let fs_capability = req.required_capability().filter(|capability| {
-                                matches!(
-                                    capability,
-                                    Capability::FsRead
-                                        | Capability::FsWrite
-                                        | Capability::FsWatch
-                                        | Capability::Search
-                                )
-                            });
-                            let permitted = fs_capability
-                                .is_none_or(|capability| capability.enabled_in(&negotiated));
-                            if root_forbidden.is_none() && permitted && fs.handle(&req, &pty_tx) {
+                            // DaemonFs owns Fs/Search (its Cancel
+                            // handling cancels, then falls through so
+                            // the Ack below still goes out).
+                            if root_forbidden.is_none() && fs.handle(&req, &pty_tx) {
                                 continue;
                             }
                             let replies = if let Some(resp) = root_forbidden {
                                 vec![resp]
                             } else {
-                                match fs_capability {
-                                    Some(capability) if !permitted => vec![Response::Error {
-                                        id: req.id(),
-                                        code: ErrorCode::Forbidden,
-                                        message: format!(
-                                            "{capability:?} capability was not negotiated in the Hello handshake"
-                                        ),
-                                    }],
-                                    _ => handle_with_roots(&req, roots.as_deref()),
-                                }
+                                handle_with_roots(&req, roots.as_deref())
                             };
                             for resp in &replies {
                                 if let Response::Pong { capabilities, .. } = resp {
