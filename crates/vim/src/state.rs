@@ -473,6 +473,7 @@ pub struct VimState {
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
     macro_depth: usize,
+    dot_depth: usize,
     key_budget: usize,
     confirmations: std::collections::VecDeque<bool>,
     take_op_motion_count: Option<usize>,
@@ -571,6 +572,7 @@ impl VimState {
             macros: HashMap::new(),
             last_macro: None,
             macro_depth: 0,
+            dot_depth: 0,
             key_budget: 0,
             confirmations: std::collections::VecDeque::new(),
             take_op_motion_count: None,
@@ -4694,6 +4696,20 @@ impl VimState {
         let dot_count = self.count.take();
         let _ = self.take_register();
         let count = dot_count.or(change.count);
+        // Bound nesting, not just total keys (#382): when the
+        // replayed change no-ops without re-entering insert mode
+        // (e.g. `s` at EOL), its insert text dispatches in Normal
+        // mode and a `.` there recurses into do_dot with the same
+        // last_change, nesting tens of thousands of frames inside
+        // the 100k key budget and overflowing the stack (an abort,
+        // not a catchable panic). Mirrors the caps in play_macro
+        // and execute_mapping.
+        if self.dot_depth > 50 {
+            self.effects
+                .push(VimEffect::Message("E223: recursive dot-repeat".into()));
+            return;
+        }
+        self.dot_depth += 1;
         let mut notation = String::new();
         if let Some(n) = count {
             notation.push_str(&n.to_string());
@@ -4710,6 +4726,7 @@ impl VimState {
             }
             self.feed_key_inner(key);
         }
+        self.dot_depth = self.dot_depth.saturating_sub(1);
     }
 
     fn do_search_repeat(&mut self, reverse: bool) {
@@ -5775,6 +5792,33 @@ mod tests {
         assert_eq!(s.text(), "def");
         s.feed("@a");
         assert_eq!(s.text(), "f");
+    }
+
+    #[test]
+    fn dot_repeat_recursion_terminates_at_depth_cap() {
+        // #382 (found by the capi_vim fuzz target, #314): on the
+        // empty line `s` no-ops, so the replayed substitute never
+        // re-enters insert mode and never overwrites last_change;
+        // the typed '.' insert text then dispatches as dot-repeat
+        // in Normal mode, recursing into do_dot. Before the depth
+        // cap this overflowed the stack and aborted the process.
+        let mut s = st("x\n\ny");
+        s.feed("s.<Esc>");
+        assert_eq!(s.text(), ".\n\ny");
+        let effects = s.feed("j.");
+        assert_eq!(s.text(), ".\n\ny");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, VimEffect::Message(m) if m.contains("recursive"))),
+            "depth cap should report recursion: {effects:?}"
+        );
+        // Normal dot-repeat is unchanged afterwards: on the `y`
+        // line the same recorded change substitutes again.
+        let effects = s.feed("j.");
+        assert_eq!(s.text(), ".\n\n.");
+        assert!(effects.is_empty(), "{effects:?}");
     }
 
     #[test]
