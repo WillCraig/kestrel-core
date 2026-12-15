@@ -97,6 +97,13 @@ impl VimBridge {
         let head = editor.selections().as_slice().first().map_or(0, |s| s.head);
         let mut vim = VimState::new(&editor.buffer().text());
         vim.set_cursor(head);
+        // Issue #729: the editor's saved fingerprint is the ground
+        // truth for dirtiness at seed time — a bridge seeded over a
+        // dirty editor (edits made before Vim was enabled) must not
+        // report clean, or `:q` quits over unsaved changes.
+        if editor.is_dirty() {
+            vim.mark_modified();
+        }
         let synced_text_version = vim.text_version();
         Self {
             vim,
@@ -240,6 +247,13 @@ impl VimBridge {
             // Select anchors cannot outlive the fresh state.
             if matches!(carried.9, Mode::Insert | Mode::Replace) {
                 vim.set_mode(carried.9);
+            }
+            // Issue #729: dirtiness follows the editor's saved
+            // fingerprint at reseed time (an external edit may have
+            // restored the exact saved bytes, so carrying the old
+            // flag verbatim would false-dirty).
+            if editor.is_dirty() {
+                vim.mark_modified();
             }
             set_vim_cursor(&mut vim, head);
             self.vim = vim;
@@ -788,6 +802,56 @@ mod tests {
         assert_eq!(bridge.vim().cursor(), 4);
         bridge.feed(&mut editor, "dw");
         assert_eq!(editor.buffer().text(), "one three");
+    }
+
+    #[test]
+    fn seeded_bridge_inherits_editor_dirty_flag() {
+        // Regression (#729): VimBridge::new seeded VimState with
+        // modified=false even over a dirty editor, so `:q` produced
+        // a clean Quit effect over unsaved changes.
+        let mut editor = Editor::from_text("hello");
+        editor
+            .handle(EditorCommand::InsertText("!".to_owned()))
+            .unwrap();
+        assert!(editor.is_dirty());
+        let mut bridge = VimBridge::new(&editor);
+        assert!(
+            bridge.vim().modified(),
+            "seeded bridge must inherit dirtiness"
+        );
+        let fx = bridge.feed(&mut editor, ":q<CR>");
+        assert!(
+            !fx.iter().any(|e| matches!(e, VimEffect::Quit)),
+            "dirty buffer must not quit clean: {fx:?}"
+        );
+        // A clean editor still seeds clean.
+        let clean = Editor::from_text("hello");
+        assert!(!VimBridge::new(&clean).vim().modified());
+    }
+
+    #[test]
+    fn external_edit_reseed_inherits_editor_dirty_flag() {
+        // Regression (#729): the reseed in sync_from_editor dropped
+        // the modified flag. It must track the editor's saved
+        // fingerprint (ground truth), not carry the old flag: an
+        // external edit that restores the saved bytes reads clean.
+        let mut editor = Editor::from_text("abc");
+        let mut bridge = VimBridge::new(&editor);
+        assert!(!bridge.vim().modified());
+        editor.handle(EditorCommand::Paste("x".to_owned())).unwrap();
+        assert!(editor.is_dirty());
+        bridge.feed(&mut editor, "w");
+        assert_eq!(bridge.vim().text(), "xabc");
+        assert!(bridge.vim().modified(), "reseed must inherit dirtiness");
+        // Undo back to the exact saved bytes: clean again.
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert!(!editor.is_dirty());
+        bridge.feed(&mut editor, "w");
+        assert_eq!(bridge.vim().text(), "abc");
+        assert!(
+            !bridge.vim().modified(),
+            "reseed to the saved content must read clean"
+        );
     }
 
     #[test]

@@ -2250,6 +2250,12 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     if state.editor.reseed(buffer) {
         state.push_buffer_changed();
     }
+    // Issue #729: a reseed captures the saved fingerprint (the
+    // editor reads clean), so the bridge's flag must clear too
+    // rather than linger until its next lazy reseed.
+    if let Some(bridge) = state.vim.as_mut() {
+        bridge.vim_mut().mark_saved();
+    }
     if state.syntax_language.is_some() {
         // #407: the cached tree/source describe the pre-reseed text;
         // drop them so the next frame re-parses the reseeded buffer
@@ -2293,6 +2299,12 @@ fn mark_saved_impl(ed: *mut KestrelEditor) -> KestrelStatus {
         state.pending_save = None;
     }
     state.editor.mark_saved();
+    // Issue #729: keep the Vim bridge's modified flag in step, or
+    // Cmd-S / a shell save followed by `:q` false-errors E37 until
+    // the next reseed.
+    if let Some(bridge) = state.vim.as_mut() {
+        bridge.vim_mut().mark_saved();
+    }
     KestrelStatus::Ok
 }
 
@@ -2418,6 +2430,10 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
     // The bytes just written are the live buffer's, synchronously:
     // any earlier save_bytes capture is superseded (issue #642).
     state.pending_save = None;
+    // Issue #729: same bridge-flag sync as `kestrel_editor_mark_saved`.
+    if let Some(bridge) = state.vim.as_mut() {
+        bridge.vim_mut().mark_saved();
+    }
     KestrelStatus::Ok
 }
 
@@ -5317,6 +5333,72 @@ mod tests {
             );
             assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
             assert_eq!(dirty(ed), 0, "undo back to the capture cleans");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn vim_modified_flag_tracks_editor_saved_state_through_c_abi() {
+        // Issue #729: a bridge seeded over a dirty editor inherits
+        // dirtiness (:q must not quit clean), and the C API save
+        // marks (mark_saved) clear the bridge flag in step with
+        // the editor fingerprint.
+        let ed = unsafe { kestrel_editor_open(c"abc".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            unsafe fn status_json(ed: *mut KestrelEditor) -> serde_json::Value {
+                let mut out = KestrelString::EMPTY;
+                assert_eq!(
+                    unsafe { kestrel_editor_vim_status(ed, &mut out) },
+                    KestrelStatus::Ok
+                );
+                serde_json::from_str(&unsafe { take_ffi_string(&out) }).unwrap()
+            }
+            // Dirty the editor before Vim is enabled.
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"!".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(
+                status_json(ed)["modified"],
+                serde_json::json!(true),
+                "bridge seeded over a dirty editor must report modified"
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c":q<CR>".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                !drained.contains("\"kind\":\"quit\""),
+                ":q over a dirty editor must not quit clean: {drained}"
+            );
+            // The shell saves, then marks saved: the bridge flag
+            // clears with the editor fingerprint.
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(
+                status_json(ed)["modified"],
+                serde_json::json!(false),
+                "mark_saved must clear the bridge modified flag"
+            );
+            // A reseed (replace_bytes) also reads clean on both.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"x".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(status_json(ed)["modified"], serde_json::json!(true));
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, b"xyz".as_ptr(), 3),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                status_json(ed)["modified"],
+                serde_json::json!(false),
+                "replace_bytes reseed must clear the bridge modified flag"
+            );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
