@@ -11,6 +11,14 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 unicode-segmentation = "1"
 kestrel-text = { path = "../crates/text" }
+kestrel-render = { path = "../crates/render" }
+kestrel-remote-proto = { path = "../crates/remote-proto" }
+kestrel-buffer = { path = "../crates/buffer" }
+kestrel-theme = { path = "../crates/theme" }
+arbitrary = { version = "1", features = ["derive"] }
+kestrel-settings = { path = "../crates/settings" }
+kestrel-remote = { path = "../crates/remote" }
+kestrel-search = { path = "../crates/search" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -27,3 +35,61 @@ name = "wrap_text"
 path = "fuzz_targets/wrap_text.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_request"
+path = "fuzz_targets/decode_request.rs"
+
+[[bin]]
+name = "decode_response"
+path = "fuzz_targets/decode_response.rs"
+
+[[bin]]
+name = "load"
+path = "fuzz_targets/load.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "theme_json"
+path = "fuzz_targets/theme_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_hex"
+path = "fuzz_targets/parse_hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsonc_parse"
+path = "fuzz_targets/jsonc_parse.rs"
+
+[[bin]]
+name = "settings_layers"
+path = "fuzz_targets/settings_layers.rs"
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+
+[[bin]]
+name = "host_info"
+path = "fuzz_targets/host_info.rs"
+
+[[bin]]
+name = "project_search"
+path = "fuzz_targets/project_search.rs"
+
+[[bin]]
+name = "replace_preview"
+path = "fuzz_targets/replace_preview.rs"

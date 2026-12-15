@@ -1,5 +1,7 @@
 //! Editor core: selections, multi-cursor editing, movement and the undo tree.
 
+pub mod movement;
+
 /// Branching undo tree with transaction grouping and selection restore.
 pub mod undo;
 

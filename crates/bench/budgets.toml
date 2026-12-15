@@ -41,6 +41,23 @@ max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
 name = "index/char_to_byte_1m"
 max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
 
+# Theme benches (issue #24): style resolution is on the highlight path —
+# 1,000 lookups must stay well under one 120 Hz frame (8.3ms); the budget
+# leaves ~20x headroom over the locally measured ~0.46ms. Load (theme
+# switch) and the full WCAG audit are startup/dev-time costs.
+
+[[bench]]
+name = "theme/style_for_1k_scopes"
+max_ns_per_iter = 10_000_000 # 10ms; measured ~0.46ms per 1,000 lookups
+
+[[bench]]
+name = "theme/load_kestrel_night_json"
+max_ns_per_iter = 5_000_000 # 5ms; measured ~5us
+
+[[bench]]
+name = "theme/contrast_audit_high_contrast"
+max_ns_per_iter = 2_000_000 # 2ms; measured ~10us
+
 [[bench]]
 name = "buffer/anchor_resolve_10k_after_1k_edits"
 max_ns_per_iter = 100000000
@@ -96,3 +113,171 @@ max_ns_per_iter = 1000000000
 [[bench]]
 name = "text/incremental_edit_100k_lines"
 max_ns_per_iter = 100000000
+
+[[bench]]
+name = "movement/next_grapheme_line_sweep"
+max_ns_per_iter = 20_000 # measured 2.51 µs for a full 51-grapheme line sweep (~49 ns/step)
+
+[[bench]]
+name = "movement/prev_grapheme_line_sweep"
+max_ns_per_iter = 20_000 # measured 2.56 µs
+
+[[bench]]
+name = "movement/next_word_start_subword_line"
+max_ns_per_iter = 30_000 # measured 3.75 µs for a full subword sweep of one line
+
+[[bench]]
+name = "movement/smart_line_start_line"
+max_ns_per_iter = 2_000 # measured 127 ns for one smart-home call
+
+[[bench]]
+name = "movement/move_down_10k_lines_mid"
+max_ns_per_iter = 1_500_000 # measured 157 µs; dominated by &str char<->byte conversion to the cursor
+
+[[bench]]
+name = "movement/prev_grapheme_100k_doc_end"
+max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see movement.rs module docs)
+
+[[bench]]
+name = "render/encode_60_line_viewport"
+# Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_exec"
+max_ns_per_iter = 5000
+
+[[bench]]
+name = "remote-proto/decode_exec"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_hello"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_stream_100_frames"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_error"
+max_ns_per_iter = 2000
+
+[[bench]]
+name = "buffer/load_streaming_10mb"
+max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
+
+[[bench]]
+name = "buffer/load_streaming_100mb"
+max_ns_per_iter = 1000000000 # measured ~224ms for a full streaming load
+
+[[bench]]
+name = "editor/type_char_1000_cursors_100k_lines"
+max_ns_per_iter = 4_000_000 # measured 763-886µs mean locally (issue #4 target: <1ms)
+
+[[bench]]
+name = "editor/undo_record_typing_100"
+max_ns_per_iter = 50000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_record_standalone_100"
+max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_undo_redo_burst_100"
+max_ns_per_iter = 50000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_jump_to_root_100_nodes"
+max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_record_with_pruning_200"
+max_ns_per_iter = 5000000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "project/scan_100k_files"
+max_ns_per_iter = 2_000_000_000
+
+# Incremental rescan of one 100-file directory inside the same tree:
+# the work a filesystem event should cost, orders of magnitude below
+# a full scan. Measured locally at ~1.4ms when added.
+
+[[bench]]
+name = "project/rescan_one_dir_100_files"
+max_ns_per_iter = 100_000_000
+
+[[bench]]
+name = "settings/parse_jsonc"
+max_ns_per_iter = 500_000
+
+[[bench]]
+name = "settings/resolve_layers"
+max_ns_per_iter = 1_000_000
+
+[[bench]]
+name = "settings/json_schema"
+max_ns_per_iter = 500_000
+
+[[bench]]
+name = "buffer/insert_middle_100k_lines"
+max_ns_per_iter = 10_000 # measured ~137 ns
+
+[[bench]]
+name = "buffer/load_100k_lines"
+max_ns_per_iter = 50_000_000 # measured ~4.41 ms
+
+[[bench]]
+name = "search/fuzzy_10k_paths"
+max_ns_per_iter = 10_000_000 # measured ~1.11 ms
+
+# Remote SSH client (issue #16), measured 2026-12-15, criterion
+# sample-size 30, linux x86_64 workstation.
+
+[[bench]]
+name = "remote/frame_decode_response"
+max_ns_per_iter = 10_000 # measured ~271 ns
+
+[[bench]]
+name = "remote/frame_decode_chunked"
+max_ns_per_iter = 10_000 # measured ~400 ns
+
+[[bench]]
+name = "remote/parse_uname_sm"
+max_ns_per_iter = 5_000 # measured ~28 ns
+
+[[bench]]
+name = "remote/shell_quote_path"
+max_ns_per_iter = 5_000 # measured ~62 ns
+
+[[bench]]
+name = "remote/backoff_delay"
+max_ns_per_iter = 5_000 # measured ~21 ns
+
+[[bench]]
+name = "remote/known_hosts_lookup_1k"
+max_ns_per_iter = 2_000_000 # measured ~73 µs (russh 0.66)
+
+[[bench]]
+name = "search/fuzzy_top_k_100k_k10"
+max_ns_per_iter = 16_000_000
+
+[[bench]]
+name = "search/fuzzy_top_k_100k_k100"
+max_ns_per_iter = 16_000_000
+
+[[bench]]
+name = "search/fuzzy_match_src/main.rs"
+max_ns_per_iter = 100_000
+
+[[bench]]
+name = "search/project_50k_files/literal/50000"
+max_ns_per_iter = 3_000_000_000
+
+[[bench]]
+name = "search/project_50k_files/regex/50000"
+max_ns_per_iter = 3_000_000_000
+
+[[bench]]
+name = "search/project_50k_files/streaming_parallel/50000"
+max_ns_per_iter = 3_000_000_000

@@ -1,0 +1,360 @@
+//! Framed duplex channel to the `kestrel-remote --stdio` daemon.
+//!
+//! The daemon speaks length-prefixed JSON frames (see
+//! `kestrel-remote-proto`) over the stdin/stdout of a process started with
+//! SSH `exec`. [`DaemonChannel`] turns an russh session channel into
+//! `send(&Request)` / `recv() -> Response` message passing used by every
+//! other remote feature (exec, LSP piping, terminals, search).
+//!
+//! [`FrameStream`] is the pure buffering half: it accepts arbitrary byte
+//! chunks (SSH packet boundaries do not align with frame boundaries) and
+//! yields whole frames. It is fuzzed directly.
+
+use std::io::Cursor;
+
+use kestrel_remote_proto::{decode, encode, Capabilities, Request, Response, PROTOCOL_VERSION};
+use russh::ChannelMsg;
+use serde::de::DeserializeOwned;
+
+use super::error::{Error, Result};
+
+/// Incremental frame decoder over an append-only byte buffer.
+#[derive(Debug, Clone, Default)]
+pub struct FrameStream {
+    buf: Vec<u8>,
+}
+
+impl FrameStream {
+    /// Creates an empty stream.
+    #[must_use]
+    pub fn new() -> Self {
+        FrameStream { buf: Vec::new() }
+    }
+
+    /// Appends bytes received from the channel.
+    pub fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// Number of bytes currently buffered (a partial frame, usually).
+    #[must_use]
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Drops all buffered bytes.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    /// Decodes the next complete message, if one is buffered.
+    ///
+    /// Returns `Ok(None)` when more bytes are needed. A malformed frame is
+    /// a hard error: the stream cannot resynchronise, so callers should
+    /// drop the connection.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] if the buffered bytes contain an invalid frame.
+    pub fn next_message<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        match decode::<T>(&self.buf)? {
+            Some((msg, used)) => {
+                self.buf.drain(..used);
+                Ok(Some(msg))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// Output captured from a one-shot remote command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// Exit status reported by the server, if any.
+    pub status: Option<u32>,
+    /// All stdout bytes.
+    pub stdout: Vec<u8>,
+    /// All stderr bytes (SSH extended data, code 1).
+    pub stderr: Vec<u8>,
+}
+
+impl CommandOutput {
+    /// True when the command reported exit status 0.
+    #[must_use]
+    pub fn success(&self) -> bool {
+        self.status == Some(0)
+    }
+
+    /// stdout as lossy UTF-8 (remote output is not guaranteed UTF-8).
+    #[must_use]
+    pub fn stdout_str(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// stderr as lossy UTF-8.
+    #[must_use]
+    pub fn stderr_str(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+/// A framed connection to the daemon process on the remote host.
+///
+/// One `DaemonChannel` owns one SSH session channel running
+/// `kestrel-remote --stdio`. Requests are multiplexed by the `id` inside
+/// each [`Request`]; use [`DaemonChannel::call`] for simple
+/// request/response, or `send`/`recv` directly for streamed features.
+pub struct DaemonChannel {
+    channel: russh::Channel<russh::client::Msg>,
+    frames: FrameStream,
+}
+
+impl DaemonChannel {
+    pub(crate) fn new(channel: russh::Channel<russh::client::Msg>) -> Self {
+        DaemonChannel {
+            channel,
+            frames: FrameStream::new(),
+        }
+    }
+
+    /// Sends one framed request to the daemon.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Russh`] if the SSH channel is closed.
+    pub async fn send(&self, req: &Request) -> Result<()> {
+        let bytes = encode(req);
+        self.channel
+            .data(Cursor::new(bytes))
+            .await
+            .map_err(Error::Russh)?;
+        Ok(())
+    }
+
+    /// Awaits the next framed response from the daemon.
+    ///
+    /// Returns `Ok(None)` when the daemon closes the channel.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] on a malformed frame.
+    pub async fn recv(&mut self) -> Result<Option<Response>> {
+        loop {
+            if let Some(resp) = self.frames.next_message::<Response>()? {
+                return Ok(Some(resp));
+            }
+            match self.channel.wait().await {
+                Some(ChannelMsg::Data { data }) => {
+                    self.frames.push(&data);
+                }
+                Some(ChannelMsg::Close) => return Ok(None),
+                Some(ChannelMsg::Eof) => {
+                    // EOF precedes Close in the SSH channel lifecycle;
+                    // keep reading until Close / channel end.
+                }
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Sends `req` and awaits the first response.
+    ///
+    /// Suitable for simple request/response exchanges. Streaming features
+    /// should use [`DaemonChannel::send`] / [`DaemonChannel::recv`] and
+    /// demultiplex by request id themselves.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] if the daemon closes the channel first,
+    /// [`Error::Protocol`] on a malformed frame.
+    pub async fn call(&mut self, req: &Request) -> Result<Response> {
+        self.send(req).await?;
+        match self.recv().await? {
+            Some(resp) => Ok(resp),
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// Performs the protocol handshake: sends `Hello { id }` with this
+    /// client's protocol major and `capabilities`, and returns
+    /// `(negotiated_protocol, daemon_version, negotiated_capabilities)`
+    /// from the daemon's `Pong`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RemoteError`] if the daemon answers with `Response::Error`
+    /// (e.g. an unsupported protocol major),
+    /// [`Error::RemoteCommand`] on any other unexpected response.
+    pub async fn hello(
+        &mut self,
+        id: u64,
+        capabilities: Capabilities,
+    ) -> Result<(u32, String, Capabilities)> {
+        let req = Request::Hello {
+            id,
+            protocol: PROTOCOL_VERSION,
+            version: crate::VERSION.to_string(),
+            capabilities,
+        };
+        match self.call(&req).await? {
+            Response::Pong {
+                protocol,
+                version,
+                capabilities,
+                ..
+            } => Ok((protocol, version, capabilities)),
+            Response::Error { message, .. } => Err(Error::RemoteError(message)),
+            other => Err(Error::RemoteCommand {
+                command: "kestrel-remote --stdio (hello)".to_string(),
+                status: None,
+                stderr: format!("unexpected response: {other:?}"),
+            }),
+        }
+    }
+
+    /// Sends EOF and closes the channel (best effort).
+    pub async fn close(&mut self) {
+        let _ = self.channel.eof().await;
+        let _ = self.channel.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_remote_proto::encode;
+
+    fn pong(id: u64) -> Response {
+        Response::Pong {
+            id,
+            protocol: 0,
+            version: "0.1.0".to_string(),
+            capabilities: Capabilities::default(),
+        }
+    }
+
+    #[test]
+    fn decodes_frame_in_one_push() {
+        let mut s = FrameStream::new();
+        s.push(&encode(&pong(3)));
+        assert_eq!(s.next_message::<Response>().unwrap(), Some(pong(3)));
+        assert_eq!(s.buffered(), 0);
+        assert_eq!(s.next_message::<Response>().unwrap(), None);
+    }
+
+    #[test]
+    fn decodes_multiple_frames_from_one_push() {
+        let mut bytes = encode(&pong(1));
+        bytes.extend_from_slice(&encode(&pong(2)));
+        let mut s = FrameStream::new();
+        s.push(&bytes);
+        assert_eq!(s.next_message::<Response>().unwrap(), Some(pong(1)));
+        assert_eq!(s.next_message::<Response>().unwrap(), Some(pong(2)));
+    }
+
+    #[test]
+    fn waits_for_partial_frame() {
+        let bytes = encode(&pong(9));
+        let mut s = FrameStream::new();
+        for chunk in bytes.chunks(3) {
+            s.push(chunk);
+        }
+        // Only complete after the final chunk above (chunks(3) fed all);
+        // now verify incremental behaviour on a fresh stream.
+        assert_eq!(s.next_message::<Response>().unwrap(), Some(pong(9)));
+
+        let mut s = FrameStream::new();
+        s.push(&bytes[..5]);
+        assert_eq!(s.next_message::<Response>().unwrap(), None);
+        assert_eq!(s.buffered(), 5);
+        s.push(&bytes[5..]);
+        assert_eq!(s.next_message::<Response>().unwrap(), Some(pong(9)));
+    }
+
+    #[test]
+    fn garbage_frame_is_protocol_error() {
+        let mut s = FrameStream::new();
+        // Length prefix claims 4 bytes; payload is not JSON.
+        s.push(&[0, 0, 0, 4, b'x', b'x', b'x', b'x']);
+        match s.next_message::<Response>() {
+            Err(Error::Protocol(_)) => {}
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_frame_prefix_is_rejected() {
+        let mut s = FrameStream::new();
+        s.push(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            s.next_message::<Response>(),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn clear_drops_partial_frame() {
+        let mut s = FrameStream::new();
+        s.push(&encode(&pong(1))[..4]);
+        s.clear();
+        assert_eq!(s.buffered(), 0);
+        assert_eq!(s.next_message::<Response>().unwrap(), None);
+    }
+
+    #[test]
+    fn command_output_helpers() {
+        let out = CommandOutput {
+            status: Some(0),
+            stdout: b"hi\xff\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert!(out.success());
+        assert!(out.stdout_str().starts_with("hi"));
+        let failed = CommandOutput {
+            status: Some(3),
+            stdout: Vec::new(),
+            stderr: b"boom".to_vec(),
+        };
+        assert!(!failed.success());
+        assert_eq!(failed.stderr_str(), "boom");
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn arbitrary_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+                let mut s = FrameStream::new();
+                let mut rest = data.as_slice();
+                // Feed in odd-sized chunks, draining as we go.
+                while !rest.is_empty() {
+                    let n = rest.len().min(7);
+                    s.push(&rest[..n]);
+                    rest = &rest[n..];
+                    let _ = s.next_message::<Response>();
+                }
+                let _ = s.next_message::<Response>();
+            }
+
+            #[test]
+            fn split_frames_decode_identically(
+                id in any::<u64>(),
+                split in 0usize..64,
+            ) {
+                let bytes = encode(&pong(id));
+                let split = split.min(bytes.len());
+                let mut s = FrameStream::new();
+                s.push(&bytes[..split]);
+                let early = s.next_message::<Response>().unwrap();
+                if split < bytes.len() {
+                    prop_assert!(early.is_none());
+                }
+                s.push(&bytes[split..]);
+                prop_assert_eq!(s.next_message::<Response>().unwrap(), Some(pong(id)));
+            }
+        }
+    }
+}

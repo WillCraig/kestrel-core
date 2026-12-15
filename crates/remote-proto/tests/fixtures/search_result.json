@@ -1,0 +1,10 @@
+{
+  "type": "search_result",
+  "id": 41,
+  "hit": {
+    "path": "/work/app/src/main.rs",
+    "line": 3,
+    "column": 1,
+    "text": "fn main() {}"
+  }
+}

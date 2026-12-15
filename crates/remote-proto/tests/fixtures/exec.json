@@ -1,0 +1,16 @@
+{
+  "type": "exec",
+  "id": 7,
+  "program": "cargo",
+  "args": [
+    "build",
+    "--release"
+  ],
+  "cwd": "/work/app",
+  "env": [
+    {
+      "key": "CARGO_TERM_COLOR",
+      "value": "never"
+    }
+  ]
+}
