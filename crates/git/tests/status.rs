@@ -560,6 +560,44 @@ fn spawn_status_matches_status() {
 }
 
 #[test]
+fn same_handle_status_reflects_own_stage_immediately() {
+    // Regression: status used to read gix's mtime-validated index
+    // snapshot, so a stage (index rewrite by this very handle)
+    // landing in the same mtime tick was invisible to the next
+    // status on the same handle. Status must read the index fresh.
+    let repo = TestRepo::new();
+    repo.write("tracked.txt", "one\n");
+    repo.commit_all("seed");
+
+    let handle = repo.open();
+    assert!(handle.status().expect("clean status").is_empty());
+
+    // Loop: a single pass can accidentally cross an mtime tick
+    // between snapshot and rewrite and pass even with the stale
+    // snapshot bug; repeated passes make that implausible while
+    // remaining deterministic once status reads the index fresh.
+    for i in 0..25 {
+        repo.write("tracked.txt", &format!("content {i}\n"));
+        let entries = handle.status().expect("modified status");
+        assert_eq!(entries.len(), 1, "iteration {i}");
+        // Index axis intentionally not asserted here: from iteration
+        // 1 on, the index holds the previous iteration's staged
+        // content, which legitimately differs from HEAD.
+        assert_eq!(entries[0].worktree_status, FileWorktreeStatus::Modified);
+
+        handle.stage_file("tracked.txt").expect("stage file");
+        let entries = handle.status().expect("staged status");
+        assert_eq!(
+            entries.len(),
+            1,
+            "iteration {i}: same-handle status after stage: {entries:?}"
+        );
+        assert_eq!(entries[0].index_status, FileIndexStatus::Modified);
+        assert_eq!(entries[0].worktree_status, FileWorktreeStatus::Unmodified);
+    }
+}
+
+#[test]
 fn spawn_status_can_be_cancelled() {
     // A repo with enough files that the worker cannot plausibly finish
     // before the immediately-following cancel lands.
