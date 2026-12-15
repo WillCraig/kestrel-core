@@ -517,6 +517,30 @@ impl Repository {
             prune_empty_parents(&work_dir, abs.parent());
         }
 
+        // Remove affected final paths whose type involves a symlink
+        // on either side (issue #787): gix's checkout silently
+        // leaves an existing path in place when the entry becomes,
+        // stops being, or changes target as a symlink — the old
+        // link/file survives while HEAD and the index move on.
+        // Affected paths are clean (conflict-checked above) and
+        // excluded from snapshot carry-over, so removing the old
+        // final path is safe: gix recreates it fresh from the new
+        // blob. Anything else squatting on the path (e.g. a
+        // directory) is left for gix to error on, as before.
+        for path in &affected {
+            let involves_symlink = matches!(old_entries.get(path), Some((_, 0o120000)))
+                || matches!(new_entries.get(path), Some((_, 0o120000)));
+            if !involves_symlink {
+                continue;
+            }
+            let abs = work_dir.join(path);
+            if let Ok(md) = std::fs::symlink_metadata(&abs) {
+                if md.is_file() || md.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&abs);
+                }
+            }
+        }
+
         // Start from the actual index (preserving staged entries and
         // stat data on unaffected paths), drop every affected entry,
         // then push the target entries for affected paths.

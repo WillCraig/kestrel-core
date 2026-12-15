@@ -404,6 +404,106 @@ fn checkout_commit_detaches_head() {
     assert_eq!(handle.branch_name().as_deref(), Some("feature"));
 }
 
+/// Issue #787: retargeting a tracked final-component symlink on
+/// branch switch must actually rewrite the link (pre-fix gix
+/// checkout left the old target in place while HEAD moved).
+#[cfg(unix)]
+#[test]
+fn checkout_retargets_tracked_final_symlink() {
+    let repo = TestRepo::new();
+    repo.write("target-a.txt", "a\n");
+    repo.write("target-b.txt", "b\n");
+    std::os::unix::fs::symlink("target-a.txt", repo.path().join("link")).unwrap();
+    repo.commit_all("seed on main");
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    fs::remove_file(repo.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("target-b.txt", repo.path().join("link")).unwrap();
+    repo.commit_all("feature retargets link");
+    repo.git_ok(&["checkout", "main"]);
+
+    let handle = repo.open();
+    handle
+        .checkout_branch("feature")
+        .expect("switch to feature");
+    assert_eq!(
+        fs::read_link(repo.path().join("link")).unwrap(),
+        PathBuf::from("target-b.txt"),
+        "link must be retargeted at the feature blob"
+    );
+    handle.checkout_branch("main").expect("switch back to main");
+    assert_eq!(
+        fs::read_link(repo.path().join("link")).unwrap(),
+        PathBuf::from("target-a.txt"),
+        "link must retarget back at the main blob"
+    );
+}
+
+/// Issue #787: a symlink→regular-file type change on branch switch
+/// replaces the link itself with the blob's file content — and
+/// must not write through the link into its old target.
+#[cfg(unix)]
+#[test]
+fn checkout_symlink_to_regular_replaces_link_not_target() {
+    let repo = TestRepo::new();
+    repo.write("target-a.txt", "a precious\n");
+    std::os::unix::fs::symlink("target-a.txt", repo.path().join("link")).unwrap();
+    repo.commit_all("seed on main");
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    fs::remove_file(repo.path().join("link")).unwrap();
+    repo.write("link", "now a regular file\n");
+    repo.commit_all("feature makes link a file");
+    repo.git_ok(&["checkout", "main"]);
+
+    let handle = repo.open();
+    handle
+        .checkout_branch("feature")
+        .expect("switch to feature");
+    let meta = fs::symlink_metadata(repo.path().join("link")).unwrap();
+    assert!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "path must now be a regular file, not the old symlink"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("link")).unwrap(),
+        "now a regular file\n"
+    );
+    assert_eq!(
+        repo.read("target-a.txt"),
+        "a precious\n",
+        "the old link target must be untouched"
+    );
+}
+
+/// Issue #787: a regular-file→symlink type change on branch switch
+/// replaces the file with a link to the blob's target.
+#[cfg(unix)]
+#[test]
+fn checkout_regular_to_symlink_replaces_file() {
+    let repo = TestRepo::new();
+    repo.write("target-a.txt", "a\n");
+    repo.write("link", "was a regular file\n");
+    repo.commit_all("seed on main");
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    fs::remove_file(repo.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("target-a.txt", repo.path().join("link")).unwrap();
+    repo.commit_all("feature makes link a symlink");
+    repo.git_ok(&["checkout", "main"]);
+
+    let handle = repo.open();
+    handle
+        .checkout_branch("feature")
+        .expect("switch to feature");
+    let meta = fs::symlink_metadata(repo.path().join("link")).unwrap();
+    assert!(
+        meta.file_type().is_symlink(),
+        "path must now be a symlink, not the old regular file"
+    );
+    assert_eq!(
+        fs::read_link(repo.path().join("link")).unwrap(),
+        PathBuf::from("target-a.txt")
+    );
+}
+
 #[test]
 fn checkout_missing_branch_errors() {
     let repo = two_branch_repo();
