@@ -1020,6 +1020,46 @@ fn insert_text_impl(ed: *mut KestrelEditor, text: *const c_char) -> KestrelStatu
     apply_command(state, EditorCommand::InsertText(valid.to_owned()))
 }
 
+/// Length-prefixed insert/paste (issue #347): like
+/// [`insert_text_impl`] but the bytes may contain interior NULs the
+/// C-string entry points would truncate at. `data` null with
+/// non-zero `len` is `InvalidArgument`; null with `len == 0` is the
+/// empty text (inserting it replaces selections with nothing, like
+/// `InsertText("")`).
+fn insert_bytes_impl(
+    ed: *mut KestrelEditor,
+    data: *const u8,
+    len: usize,
+    paste: bool,
+) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    if data.is_null() && len > 0 {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `len` readable bytes at `data` (or the
+    // null/zero-len empty case handled above).
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let owned = valid.to_owned();
+    apply_command(
+        state,
+        if paste {
+            EditorCommand::Paste(owned)
+        } else {
+            EditorCommand::InsertText(owned)
+        },
+    )
+}
+
 fn set_marked_impl(
     ed: *mut KestrelEditor,
     text: *const c_char,
@@ -1433,6 +1473,48 @@ pub unsafe extern "C" fn kestrel_editor_insert_text(
     text: *const c_char,
 ) -> KestrelStatus {
     guard_status(|| insert_text_impl(ed, text))
+}
+
+/// Replaces every selection with the `len` UTF-8 bytes at `data`
+/// (issue #347): the length-prefixed counterpart of
+/// [`kestrel_editor_insert_text`], for text that may contain
+/// interior NULs (a C string would truncate at the first one).
+/// Queueing and composition rules match `kestrel_editor_insert_text`.
+/// A null `data` with non-zero `len` reports
+/// [`KestrelStatus::InvalidArgument`]; null with `len == 0` inserts
+/// the empty text. Invalid UTF-8 reports
+/// [`KestrelStatus::InvalidUtf8`]; on any error the editor is
+/// untouched.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `data` must
+/// point at `len` readable bytes (or be null with `len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_insert_text_bytes(
+    ed: *mut KestrelEditor,
+    data: *const u8,
+    len: usize,
+) -> KestrelStatus {
+    guard_status(|| insert_bytes_impl(ed, data, len, false))
+}
+
+/// Pastes the `len` UTF-8 bytes at `data` (issue #347): the
+/// length-prefixed counterpart of the `Paste` command, for
+/// clipboard text that may contain interior NULs. Semantics match
+/// `Paste` through [`kestrel_editor_handle_command`] (line
+/// distribution across matching multi-cursors, own undo step);
+/// error rules match [`kestrel_editor_insert_text_bytes`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `data` must
+/// point at `len` readable bytes (or be null with `len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_paste_bytes(
+    ed: *mut KestrelEditor,
+    data: *const u8,
+    len: usize,
+) -> KestrelStatus {
+    guard_status(|| insert_bytes_impl(ed, data, len, true))
 }
 
 /// Sets or replaces IME marked (composing) text, mirroring
@@ -2004,6 +2086,74 @@ mod tests {
                 kestrel_editor_close(std::ptr::null_mut()),
                 KestrelStatus::Ok
             );
+        }
+    }
+
+    #[test]
+    fn insert_and_paste_bytes_carry_interior_nuls() {
+        // Regression (#347): the C-string entry points truncated at
+        // the first NUL (probed: inserting "X\0Y" yielded "X").
+        unsafe {
+            let ed = kestrel_editor_open(c"seed".as_ptr());
+            assert!(!ed.is_null());
+            let with_nul: [u8; 3] = [b'X', 0, b'Y'];
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, with_nul.as_ptr(), with_nul.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "X\u{0}Yseed");
+
+            // Paste bytes likewise, at the cursor (now after "X\0Y").
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 3, 3),
+                KestrelStatus::Ok
+            );
+            let pasted: [u8; 5] = [b'p', 0, b'q', b'\r', b'\n'];
+            assert_eq!(
+                kestrel_editor_paste_bytes(ed, pasted.as_ptr(), pasted.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "X\u{0}Yp\u{0}q\r\nseed");
+            while ffi_next_event(ed).is_some() {}
+
+            // Errors leave the editor untouched.
+            let invalid: [u8; 2] = [0xFF, b'a'];
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, invalid.as_ptr(), invalid.len()),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_editor_paste_bytes(ed, invalid.as_ptr(), invalid.len()),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, std::ptr::null(), 3),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(std::ptr::null_mut(), with_nul.as_ptr(), 3),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(ffi_editor_text(ed), "X\u{0}Yp\u{0}q\r\nseed");
+
+            // Null data with len 0 inserts the empty text: at a
+            // cursor it is a no-op; over a selection it deletes the
+            // selection (InsertText("") semantics).
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, std::ptr::null(), 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "X\u{0}Yp\u{0}q\r\nseed");
+            assert_eq!(
+                kestrel_editor_set_selection_utf16(ed, 0, 3),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_insert_text_bytes(ed, std::ptr::null(), 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "p\u{0}q\r\nseed");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
 

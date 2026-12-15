@@ -490,6 +490,31 @@ enum KestrelStatus kestrel_buffer_insert(struct KestrelBuffer *buf,
                                          const char *text);
 
 /**
+ * Inserts the `len` UTF-8 bytes at `data` at `char_idx` (issue
+ * #347): the length-prefixed counterpart of
+ * [`kestrel_buffer_insert`], for text that may contain interior
+ * NULs (a C string would truncate at the first one).
+ *
+ * Returns [`KestrelStatus::Ok`] on success;
+ * [`KestrelStatus::NullHandle`] for a null `buf`;
+ * [`KestrelStatus::InvalidArgument`] for a null `data` with
+ * non-zero `len` (null with `len == 0` inserts nothing);
+ * [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes;
+ * [`KestrelStatus::OutOfRange`] for `char_idx` past the end; and
+ * [`KestrelStatus::Panic`] if core code panicked. On any error the
+ * buffer is unchanged.
+ *
+ * # Safety
+ * `buf` must be a live handle from `kestrel_buffer_new` (or null,
+ * reported), and `data` must point at `len` readable bytes (or be
+ * null with `len == 0`).
+ */
+enum KestrelStatus kestrel_buffer_insert_bytes(struct KestrelBuffer *buf,
+                                               size_t char_idx,
+                                               const uint8_t *data,
+                                               size_t len);
+
+/**
  * Number of chars (Unicode scalar values) in the buffer, or 0 for a null
  * handle or on panic.
  *
@@ -601,6 +626,42 @@ enum KestrelStatus kestrel_editor_handle_command(struct KestrelEditor *ed,
  * NUL-terminated string (or null, likewise reported).
  */
 enum KestrelStatus kestrel_editor_insert_text(struct KestrelEditor *ed, const char *text);
+
+/**
+ * Replaces every selection with the `len` UTF-8 bytes at `data`
+ * (issue #347): the length-prefixed counterpart of
+ * [`kestrel_editor_insert_text`], for text that may contain
+ * interior NULs (a C string would truncate at the first one).
+ * Queueing and composition rules match `kestrel_editor_insert_text`.
+ * A null `data` with non-zero `len` reports
+ * [`KestrelStatus::InvalidArgument`]; null with `len == 0` inserts
+ * the empty text. Invalid UTF-8 reports
+ * [`KestrelStatus::InvalidUtf8`]; on any error the editor is
+ * untouched.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`).
+ */
+enum KestrelStatus kestrel_editor_insert_text_bytes(struct KestrelEditor *ed,
+                                                    const uint8_t *data,
+                                                    size_t len);
+
+/**
+ * Pastes the `len` UTF-8 bytes at `data` (issue #347): the
+ * length-prefixed counterpart of the `Paste` command, for
+ * clipboard text that may contain interior NULs. Semantics match
+ * `Paste` through [`kestrel_editor_handle_command`] (line
+ * distribution across matching multi-cursors, own undo step);
+ * error rules match [`kestrel_editor_insert_text_bytes`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `data` must
+ * point at `len` readable bytes (or be null with `len == 0`).
+ */
+enum KestrelStatus kestrel_editor_paste_bytes(struct KestrelEditor *ed,
+                                              const uint8_t *data,
+                                              size_t len);
 
 /**
  * Sets or replaces IME marked (composing) text, mirroring
