@@ -2531,6 +2531,9 @@ impl VimState {
         if let Some((reg, deleted_text)) = &out.deleted {
             self.store_deleted_lines(*reg, deleted_text);
         }
+        if let Some((reg, yanked_text)) = &out.yanked {
+            self.store_yanked_lines(*reg, yanked_text);
+        }
         if let Some(body) = &out.last_substitute {
             self.last_substitute = Some(body.clone());
         }
@@ -2578,6 +2581,24 @@ impl VimState {
                     .store(other, content.clone(), Action::Delete, true);
                 self.registers
                     .store(RegisterName::Unnamed, content, Action::Delete, true);
+            }
+        }
+    }
+
+    /// Stores `:y`-yanked lines with yank routing (the `0`
+    /// register fills; the numbered delete shift does not run).
+    fn store_yanked_lines(&mut self, reg: RegisterName, text: &str) {
+        let content = RegisterContent::linewise(text.to_string());
+        match reg {
+            RegisterName::BlackHole => {}
+            RegisterName::Unnamed => {
+                self.registers.store(reg, content, Action::Yank, false);
+            }
+            other => {
+                self.registers
+                    .store(other, content.clone(), Action::Yank, true);
+                self.registers
+                    .store(RegisterName::Unnamed, content, Action::Yank, true);
             }
         }
     }
@@ -4263,11 +4284,13 @@ impl VimState {
             self.cancel_pending();
             return;
         };
-        // Operator `g~`/`gu`/`gU` when no operator is pending.
-        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U') {
+        // Operator `g~`/`gu`/`gU`/`gq` when no operator is pending
+        // (`gq` formats via `lsp.format`, #529).
+        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U' | 'q') {
             let op = match c {
                 '~' => Operator::ToggleCase,
                 'u' => Operator::Lowercase,
+                'q' => Operator::Format,
                 _ => Operator::Uppercase,
             };
             self.begin_operator(op);
@@ -4374,7 +4397,7 @@ impl VimState {
                 }
             }
             'J' => self.do_join(true),
-            'U' | 'u' | '~' => {
+            'U' | 'u' | '~' | 'q' => {
                 // Reached only with an operator pending (handled
                 // above otherwise): `dgu`-style is not a Vim form;
                 // cancel.
@@ -4687,6 +4710,12 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
+                    'q' => {
+                        // Visual `gq`: format the selection (#529).
+                        self.exit_visual();
+                        self.count = None;
+                        self.effects.push(VimEffect::Command("lsp.format".into()));
+                    }
                     'c' if self.options.commentary => {
                         self.do_visual_commentary();
                     }
@@ -5659,6 +5688,11 @@ impl VimState {
             }
         }
         self.cursor = out.cursor;
+        if op == Operator::Format {
+            // `gq`: IDEA reformats the operated range (#529); the
+            // engine's text is untouched, the shell formats.
+            self.effects.push(VimEffect::Command("lsp.format".into()));
+        }
         if op.modifies_text() && changed {
             self.modified = true;
         }
@@ -7258,6 +7292,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Uppercase, 'U')
             | (Operator::Lowercase, 'u')
             | (Operator::ToggleCase, '~')
+            | (Operator::Format, 'q')
     )
 }
 
@@ -7403,6 +7438,7 @@ impl OpKeys for Operator {
             Operator::ToggleCase => "g~",
             Operator::Lowercase => "gu",
             Operator::Uppercase => "gU",
+            Operator::Format => "gq",
         }
     }
 

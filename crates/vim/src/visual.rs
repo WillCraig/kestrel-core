@@ -418,6 +418,18 @@ pub fn apply_visual_operator(
                 changed,
             }
         }
+        Operator::Format => {
+            // No engine-side change (#529): the state layer emits
+            // `lsp.format` instead of routing visual `gq` here,
+            // but keep the pure layer total.
+            VisualOutcome {
+                text: text.to_string(),
+                cursor: sel.ranges[0].start,
+                content: None,
+                enter_insert: false,
+                changed: false,
+            }
+        }
         Operator::Equal => {
             // Block `=` reindents the spanned lines (linewise).
             let last_pos = sel.ranges[sel.ranges.len() - 1].end.saturating_sub(1);
