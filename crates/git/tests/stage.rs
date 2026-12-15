@@ -560,6 +560,36 @@ fn discard_hunk_in_symlink_is_refused() {
     );
 }
 
+/// Issue #756: a confirmed discard must refuse a read-only (0o444)
+/// worktree file untouched — `write_atomic`'s rename needs only a
+/// writable directory, so without the refusal the do-not-touch bit
+/// is clobbered (bytes rewritten, 0o444 preserved on them).
+#[cfg(unix)]
+#[test]
+fn discard_hunk_in_readonly_file_is_refused_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = seeded_eight_line_repo();
+    repo.write("tracked.txt", EIGHT_LINES_EDITED);
+    let path = repo.path().join("tracked.txt");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let hunks = diff_texts(EIGHT_LINES, EIGHT_LINES_EDITED);
+
+    let result = repo.open().discard_hunk("tracked.txt", &hunks[1], true);
+    assert!(matches!(result, Err(GitError::Io(_))), "{result:?}");
+    assert_eq!(repo.read("tracked.txt"), EIGHT_LINES_EDITED);
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o444, "read-only mode must survive");
+    let litter: Vec<String> = fs::read_dir(repo.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".kestrel-git-tmp-"))
+        .collect();
+    assert!(
+        litter.is_empty(),
+        "temp litter after refused discard: {litter:?}"
+    );
+}
+
 #[test]
 fn sequential_operations_on_one_handle_see_each_others_writes() {
     // Regression: loading the index through gix's shared snapshot

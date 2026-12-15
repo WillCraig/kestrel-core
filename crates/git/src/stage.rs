@@ -344,7 +344,11 @@ impl Repository {
     /// in git — so `confirmed` must be `true`; pass the result of an
     /// explicit user confirmation. Without it, returns
     /// [`GitError::ConfirmationRequired`] and changes nothing.
-    /// Symlinks are refused rather than written through. The rewrite
+    /// Symlinks are refused rather than written through, and a
+    /// read-only worktree file is refused untouched (issue #756,
+    /// mirroring `LocalFs` issue #504: `chmod -w` is the user's
+    /// do-not-touch signal, and the rename inside `write_atomic`
+    /// would otherwise sail past it). The rewrite
     /// itself is atomic (sibling temp file + rename, see
     /// `crate::repo::write_atomic`): a crash mid-discard leaves either
     /// the old or the new file, never a torn one.
@@ -373,6 +377,7 @@ impl Repository {
                 path.as_ref().display()
             )));
         }
+        refuse_readonly_worktree_file(&abs, path.as_ref())?;
         let state = self.load_index_state()?;
         reject_conflicted(&state, &rel)?;
         let index_text = self.index_text(&state, &rel)?;
@@ -483,6 +488,35 @@ fn worktree_index_mode(abs: &Path) -> Option<gix::index::entry::Mode> {
     } else {
         None
     }
+}
+
+/// Refuses to rewrite an existing read-only regular file (issue
+/// #756): the discard rewrite's temp+rename needs only a writable
+/// directory, so without this check `chmod -w` would be silently
+/// clobbered (mode preserved on the new bytes). Missing paths and
+/// non-files pass — the symlink refusal above and `worktree_text`'s
+/// regular-file rule own those shapes.
+fn refuse_readonly_worktree_file(abs: &Path, display_path: &Path) -> Result<(), GitError> {
+    let Ok(md) = abs.symlink_metadata() else {
+        return Ok(());
+    };
+    if !md.file_type().is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let read_only = {
+        use std::os::unix::fs::PermissionsExt;
+        md.permissions().mode() & 0o222 == 0
+    };
+    #[cfg(not(unix))]
+    let read_only = md.permissions().readonly();
+    if read_only {
+        return Err(GitError::Io(format!(
+            "refusing to discard hunks in read-only file {} (make it writable and retry)",
+            display_path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Worktree content as text for hunk operations: a missing file is the
