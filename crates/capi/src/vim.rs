@@ -59,8 +59,11 @@
 //! "which_key_delay_ms": number, "last_unconsumed_key":
 //! string|null, "options": {"number": bool,
 //! "relativenumber": bool, "wrap": bool, "scrolloff": number,
-//! "sidescrolloff": number, "timeout": bool, "timeoutlen": number,
+//! "sidescrolloff": number, "timeout": bool,
+//! "timeout_effective": bool, "timeoutlen": number,
 //! "which_key": bool}}` (the options object is additive, #349;
+//! `timeout_effective` is the InsertEnter/InsertLeave-derived
+//! value for the current mode, #461;
 //! the editor path exposes the same JSON via
 //! `kestrel_editor_vim_status`). Modes are
 //! `normal|insert|visual|visual_line|visual_block|select|
@@ -222,6 +225,13 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
             VimEffect::UnconsumedKey(key) => {
                 serde_json::json!({"kind": "unconsumed_key", "key": key.notation()})
             }
+            VimEffect::YankHighlight { ranges } => serde_json::json!({
+                "kind": "yank_highlight",
+                "ranges": ranges
+                    .iter()
+                    .map(|(start, end)| serde_json::json!([start, end]))
+                    .collect::<Vec<_>>(),
+            }),
         })
         .collect::<Vec<_>>())
 }
@@ -288,6 +298,10 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
             "scrolloff": state.options().scrolloff,
             "sidescrolloff": state.options().sidescrolloff,
             "timeout": state.options().timeout,
+            // InsertEnter/InsertLeave-effective value (#461): with
+            // the shipped config the base is `notimeout` while
+            // Insert mappings (jj) do expire.
+            "timeout_effective": state.effective_timeout(),
             "timeoutlen": state.options().timeoutlen,
             "which_key": state.options().which_key,
         },
@@ -1211,6 +1225,38 @@ mod tests {
             let _ = take_string(&effects);
             assert_eq!(status_json(vim)["mode"], "normal");
             assert_eq!(text_of(vim), "hello", "jj must not insert text");
+
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn highlightedyank_effect_through_c_api() {
+        // Issue #459: `set highlightedyank` (no E518) + a yank
+        // surfaces a yank_highlight effect with char ranges.
+        let vim = unsafe { kestrel_vim_new(c"hello world".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            let rc = CString::new("set highlightedyank\n").unwrap();
+            assert_eq!(
+                kestrel_vim_load_ideavimrc(vim, rc.as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(json_of(&out), serde_json::json!([]), "no E518");
+
+            let effects = feed_json(vim, "yiw");
+            assert_eq!(
+                effects,
+                serde_json::json!([{"kind": "yank_highlight", "ranges": [[0, 5]]}])
+            );
+            assert_eq!(text_of(vim), "hello world", "yank changes nothing");
+
+            let effects = feed_json(vim, "viwy");
+            assert_eq!(
+                effects,
+                serde_json::json!([{"kind": "yank_highlight", "ranges": [[0, 5]]}])
+            );
 
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }

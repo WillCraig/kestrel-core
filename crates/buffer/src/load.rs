@@ -906,26 +906,36 @@ impl Buffer {
                 }
             }
             Encoding::Utf16Le | Encoding::Utf16Be => {
+                // Issue #454: encode into a reusable scratch buffer and
+                // flush at 8 KiB instead of one `write_all` per char
+                // (a syscall per char for streaming writers; ~50M tiny
+                // writes for a 100 MB UTF-16 file). The flush check runs
+                // between chars, so a surrogate pair is never split
+                // across writes, and the output bytes are unchanged.
+                const FLUSH_AT: usize = 8192;
                 let big_endian = self.meta.encoding == Encoding::Utf16Be;
-                let mut buf = [0u8; 4];
+                let mut scratch: Vec<u8> = Vec::with_capacity(FLUSH_AT + 4);
                 for chunk in self.rope.chunks() {
                     for c in chunk.chars() {
                         let mut pair = [0u16; 2];
                         let len = c.len_utf16();
                         c.encode_utf16(&mut pair);
-                        let mut n = 0;
                         for &unit in &pair[..len] {
                             let bytes = if big_endian {
                                 unit.to_be_bytes()
                             } else {
                                 unit.to_le_bytes()
                             };
-                            buf[n] = bytes[0];
-                            buf[n + 1] = bytes[1];
-                            n += 2;
+                            scratch.extend_from_slice(&bytes);
                         }
-                        writer.write_all(&buf[..n])?;
+                        if scratch.len() >= FLUSH_AT {
+                            writer.write_all(&scratch)?;
+                            scratch.clear();
+                        }
                     }
+                }
+                if !scratch.is_empty() {
+                    writer.write_all(&scratch)?;
                 }
             }
         }
@@ -1103,6 +1113,123 @@ mod tests {
             assert_eq!(b.line_ending(), LineEnding::Mixed);
             assert_eq!(b.to_bytes(), bytes);
         }
+    }
+
+    /// Writer that counts `write_all` calls (each call here is fully
+    /// consumed by one `write`), proving UTF-16 output is batched
+    /// rather than one syscall per char (issue #454).
+    struct CountingWriter {
+        buf: Vec<u8>,
+        writes: usize,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Writer that fails on the `fail_on`-th `write` call.
+    struct FailAfterWriter {
+        writes: usize,
+        fail_on: usize,
+    }
+
+    impl Write for FailAfterWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes >= self.fail_on {
+                return Err(io::Error::other("boom"));
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn utf16_write_to_mixed_scripts_byte_identical_le_and_be() {
+        // ASCII + BMP + astral (surrogate pairs) + CRLF, both endians.
+        let text = "plain ASCII\téÿĀā 中文日本語 😀𐍈𝄞 𠀀\r\nsecond line\n";
+        for big_endian in [false, true] {
+            let expected = utf16_bytes(text, big_endian, true);
+            let b = load_bytes(&expected);
+            assert_eq!(b.text(), text, "big_endian={big_endian}");
+            assert_eq!(b.to_bytes(), expected, "big_endian={big_endian}");
+            let mut written = Vec::new();
+            b.write_to(&mut written).unwrap();
+            assert_eq!(written, expected, "big_endian={big_endian}");
+        }
+    }
+
+    #[test]
+    fn utf16_write_to_batches_writes_at_8kib() {
+        // ~50k chars / ~110 KiB of UTF-16: the old per-char path made
+        // one write per char; the batched path flushes at 8 KiB.
+        let pattern = "aé中😀b";
+        let mut text = String::new();
+        while text.chars().count() < 50_000 {
+            text.push_str(pattern);
+        }
+        for big_endian in [false, true] {
+            let expected = utf16_bytes(&text, big_endian, true);
+            let b = load_bytes(&expected);
+            let mut writer = CountingWriter {
+                buf: Vec::new(),
+                writes: 0,
+            };
+            b.write_to(&mut writer).unwrap();
+            assert_eq!(writer.buf, expected, "big_endian={big_endian}");
+            // BOM + 8 KiB flushes + final partial flush, and nothing
+            // remotely near one write per char.
+            let max_writes = expected.len() / 8192 + 3;
+            assert!(
+                writer.writes <= max_writes,
+                "big_endian={big_endian}: {} writes for {} chars (max {max_writes})",
+                writer.writes,
+                text.chars().count()
+            );
+            assert!(writer.writes < text.chars().count() / 100);
+        }
+    }
+
+    #[test]
+    fn utf16_write_to_spans_flush_boundaries_with_astral_text() {
+        // Astral-heavy text sized to cross several 8 KiB flushes, so
+        // surrogate pairs land around flush boundaries in both
+        // endiannesses; output must stay byte-identical and reload to
+        // the same text.
+        let text = "😀é中a".repeat(3000);
+        for big_endian in [false, true] {
+            let expected = utf16_bytes(&text, big_endian, true);
+            assert!(expected.len() > 3 * 8192);
+            let b = load_bytes(&expected);
+            assert_eq!(b.text(), text, "big_endian={big_endian}");
+            assert_eq!(b.to_bytes(), expected, "big_endian={big_endian}");
+            let reloaded = load_bytes(&b.to_bytes());
+            assert_eq!(reloaded.text(), text, "big_endian={big_endian}");
+        }
+    }
+
+    #[test]
+    fn utf16_write_to_propagates_writer_errors() {
+        let text = "aé中😀b".repeat(5000);
+        let bytes = utf16_bytes(&text, false, true);
+        let b = load_bytes(&bytes);
+        // BOM write succeeds, a later batched flush fails.
+        let mut writer = FailAfterWriter {
+            writes: 0,
+            fail_on: 3,
+        };
+        assert!(b.write_to(&mut writer).is_err());
     }
 
     #[test]
