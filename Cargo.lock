@@ -2851,8 +2851,17 @@ dependencies = [
 name = "kestrel-tasks"
 version = "0.1.0"
 dependencies = [
+ "kestrel-buffer",
+ "kestrel-capi",
+ "kestrel-editor",
+ "kestrel-lsp",
+ "kestrel-project",
  "kestrel-remote-proto",
+ "kestrel-render",
+ "kestrel-search",
  "kestrel-terminal",
+ "kestrel-vim",
+ "lsp-types",
  "proptest",
  "serde",
  "serde_json",
