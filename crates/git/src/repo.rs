@@ -69,6 +69,22 @@ pub enum GitError {
     Object(String),
     /// The operation was cancelled through its [`CancelToken`].
     Cancelled,
+    /// The operation requires a working tree but the repository is bare.
+    BareRepository,
+    /// A caller-supplied path is not a valid repository-relative path.
+    InvalidPath(String),
+    /// A destructive operation was requested without confirmation.
+    ConfirmationRequired,
+    /// Hunk ranges are out of bounds, overlapping, or otherwise stale.
+    InvalidHunk(String),
+    /// A hunk operation hit non-UTF-8 (binary) content at this path.
+    BinaryFile(String),
+    /// The index has unmerged (conflict-stage) entries for this path.
+    UnmergedEntries(String),
+    /// Writing the index (lock acquisition or commit) failed.
+    IndexWrite(String),
+    /// Reading or writing a worktree file failed.
+    Io(String),
     /// A branch or reference name is not valid.
     InvalidRefName(String),
     /// The named branch or revision could not be found.
@@ -98,6 +114,18 @@ impl fmt::Display for GitError {
             GitError::Walk(m) => write!(f, "commit walk failed: {m}"),
             GitError::Object(m) => write!(f, "failed to read object: {m}"),
             GitError::Cancelled => write!(f, "operation cancelled"),
+            GitError::BareRepository => {
+                write!(f, "operation requires a working tree (bare repository)")
+            }
+            GitError::InvalidPath(m) => write!(f, "invalid path: {m}"),
+            GitError::ConfirmationRequired => {
+                write!(f, "operation requires explicit confirmation")
+            }
+            GitError::InvalidHunk(m) => write!(f, "invalid hunk: {m}"),
+            GitError::BinaryFile(m) => write!(f, "binary file: {m}"),
+            GitError::UnmergedEntries(m) => write!(f, "unmerged entries for: {m}"),
+            GitError::IndexWrite(m) => write!(f, "failed to write index: {m}"),
+            GitError::Io(m) => write!(f, "io error: {m}"),
             GitError::InvalidRefName(m) => write!(f, "invalid branch or reference name: {m}"),
             GitError::BranchNotFound(m) => write!(f, "branch or revision not found: {m}"),
             GitError::CheckoutConflict(paths) => write!(
@@ -126,7 +154,15 @@ impl std::error::Error for GitError {
             | GitError::Walk(_)
             | GitError::Object(_)
             | GitError::Cancelled
-            | GitError::InvalidRefName(_)
+            | GitError::BareRepository
+            | GitError::ConfirmationRequired
+            | GitError::InvalidPath(_)
+            | GitError::InvalidHunk(_)
+            | GitError::BinaryFile(_)
+            | GitError::UnmergedEntries(_)
+            | GitError::IndexWrite(_)
+            | GitError::Io(_) => None,
+            GitError::InvalidRefName(_)
             | GitError::BranchNotFound(_)
             | GitError::CheckoutConflict(_)
             | GitError::RefEdit(_) => None,

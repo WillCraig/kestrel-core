@@ -668,6 +668,21 @@ algorithm. This keeps the per-keystroke path free of whole-file hashing/internin
 100k-line file with 100 scattered edits diffs in well under the 5 ms budget, and
 `LineDiffer::rediff` reuses hunks outside the edited line window entirely.
 
+## Staging (`kestrel-git::stage`)
+
+`Repository::stage_file(s)` / `unstage_file(s)` move whole files between the worktree,
+index and HEAD, and `stage_hunk(s)` / `unstage_hunk(s)` / `discard_hunk(s)` splice
+individual `diff` hunks between the index, HEAD and worktree texts. Index writes go
+through `gix::index::File::write` — the `index.lock` lock file atomically renamed over
+`.git/index` — so a crash cannot leave a truncated index; callers serialize staging
+operations on the background executor (the lock is held only for the write, like git).
+Updated entries carry zeroed stat data (safe: readers re-hash on stat mismatch; wrong stat
+data alongside changed content could look racily clean). No `.gitattributes` filters or
+line-ending conversion are applied — blobs are the exact worktree bytes, which matches an
+editor that loads/saves files itself. Hunk splicing is line-range based and validated
+(bounds/order/overlap); discarding hunks rewrites the worktree file, never the index, and
+requires an explicit confirmation flag because the reverted edits exist nowhere in git.
+
 ### Vim engine contract (`kestrel-vim`, issues #22/#51/#52)
 
 The Vim mode is layered pure functions over `&str` + char offsets, with
