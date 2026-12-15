@@ -492,6 +492,29 @@ pub(crate) fn bytes_to_path(bytes: &[u8]) -> PathBuf {
 /// the process (the pid component covers cross-process collisions).
 static WRITE_ATOMIC_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Builds a unique sibling temp file name for [`write_atomic`]:
+/// `.kestrel-git-tmp-<pid>-<counter>-<name>`, truncated so the whole
+/// name stays within 200 bytes (issue #505). Appending a long
+/// filename verbatim pushed the temp name past the 255-byte
+/// `NAME_MAX`, making such worktree files unwritable; the name
+/// component is purely diagnostic (pid+counter carry uniqueness).
+fn atomic_temp_name(file_name: &OsString) -> String {
+    let mut name = format!(
+        ".kestrel-git-tmp-{}-{}-{}",
+        std::process::id(),
+        WRITE_ATOMIC_COUNTER.fetch_add(1, Ordering::Relaxed),
+        file_name.to_string_lossy()
+    );
+    if name.len() > 200 {
+        let mut end = 200;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
+}
+
 /// Atomically replaces the worktree file at `path` with `data`
 /// (issue #453): writes a uniquely named sibling temp file
 /// (`.kestrel-git-tmp-<pid>-<counter>-<name>`), fsyncs it, copies an
@@ -516,24 +539,21 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-    let temp_name = format!(
-        ".kestrel-git-tmp-{}-{}-{}",
-        std::process::id(),
-        WRITE_ATOMIC_COUNTER.fetch_add(1, Ordering::Relaxed),
-        file_name.to_string_lossy()
-    );
-    let temp = parent.join(temp_name);
+    let temp = parent.join(atomic_temp_name(&file_name));
     let write_result: std::io::Result<()> = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
+        // Apply preserved permissions before writing content
+        // (issue #506): chmodding after write+fsync briefly left the
+        // new contents at the default umask mode.
         #[cfg(unix)]
         if let Some(mode) = existing_mode {
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
+        file.write_all(data)?;
+        file.sync_all()?;
         drop(file);
         std::fs::rename(&temp, path)?;
         Ok(())
@@ -648,6 +668,21 @@ mod tests {
         write_atomic(&file, b"#!/bin/sh\nexit 0\n").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o750);
+    }
+
+    #[test]
+    fn write_atomic_long_filename_at_name_max() {
+        // Regression (issue #505): temp name overflow made 255-byte
+        // filenames unwritable; the temp name is truncated to fit.
+        let temp = TempDir::new();
+        let name = format!("{}.txt", "a".repeat(251));
+        assert_eq!(name.len(), 255);
+        let file = temp.path().join(&name);
+        write_atomic(&file, b"data").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+        write_atomic(&file, b"x").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        assert_eq!(temp.names(), [name]);
     }
 
     #[test]
