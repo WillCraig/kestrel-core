@@ -1689,6 +1689,20 @@ enum KestrelStatus kestrel_editor_vim_poll_at(struct KestrelEditor *ed, uint64_t
 enum KestrelStatus kestrel_editor_vim_set_filename(struct KestrelEditor *ed, const char *name);
 
 /**
+ * Sets the workspace root on the editor's Vim engine, used to
+ * resolve `gf` file names when the buffer filename has no
+ * directory component (#531). An empty string clears it.
+ * Reports [`KestrelStatus::InvalidArgument`] when Vim mode is
+ * disabled.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `root` must
+ * be a valid NUL-terminated string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_set_workspace_root(struct KestrelEditor *ed,
+                                                         const char *root);
+
+/**
  * Sets the full-page line count for `<C-f>`/`<C-b>` (half-page
  * `<C-d>`/`<C-u>` use half of it), from the shell's viewport
  * height. The engine clamps to at least 2. Reports
@@ -3327,6 +3341,17 @@ enum KestrelStatus kestrel_vim_set_text(struct KestrelVim *vim, const char *text
  * valid NUL-terminated string.
  */
 enum KestrelStatus kestrel_vim_set_filename(struct KestrelVim *vim, const char *name);
+
+/**
+ * Sets the workspace root used to resolve `gf` file names when
+ * the current file has no directory component (#531). An empty
+ * string clears it.
+ *
+ * # Safety
+ * `vim` must be a live handle (or null, reported); `root` must be
+ * a valid NUL-terminated string.
+ */
+enum KestrelStatus kestrel_vim_set_workspace_root(struct KestrelVim *vim, const char *root);
 
 /**
  * Sets the `>`/`<` shift width in columns (engine clamps to ≥ 1).
