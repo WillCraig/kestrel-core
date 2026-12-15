@@ -1301,11 +1301,28 @@ impl LocalFs {
         // `/private/var/...` on macOS/iPadOS, any symlinked
         // prefix) back under the canonical root, so containment
         // is a plain prefix check once the walk finishes.
-        // Nonexistent tail components stay lexical: the OS would
-        // ENOENT on a `..` through them, and the lexical sibling
-        // is the lenient, write-friendly reading.
+        // Nonexistent *plain* tail components stay lexical: the
+        // OS would ENOENT on a `..` through them, and the lexical
+        // sibling is the lenient, write-friendly reading. A
+        // *dangling symlink* component is different (issue #587):
+        // canonicalise fails precisely because its target is
+        // missing, so the walk would stay lexical and a following
+        // `..` would pop the link name itself — writing the
+        // lexical sibling instead of failing like the OS. Any
+        // further component through a dangling link therefore
+        // fails resolution with `NotFound`; a path that merely
+        // *ends* at the link is unaffected (the #507 save refusal
+        // and #567 remove/rename-on-the-link behaviours apply).
         let mut cur = PathBuf::new();
+        let mut through_dangling_symlink = false;
         for component in joined.components() {
+            if through_dangling_symlink {
+                return Err(FsError::new(
+                    FsErrorKind::NotFound,
+                    path,
+                    "path traverses a dangling symlink",
+                ));
+            }
             match component {
                 Component::RootDir => cur.push("/"),
                 Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
@@ -1317,6 +1334,11 @@ impl LocalFs {
                     cur.push(name);
                     if let Ok(canonical) = cur.canonicalize() {
                         cur = canonical;
+                    } else if std::fs::symlink_metadata(&cur)
+                        .map(|md| md.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        through_dangling_symlink = true;
                     }
                 }
             }
@@ -2256,6 +2278,102 @@ mod tests {
             ),
             FsErrorKind::OutsideRoot
         );
+    }
+
+    /// Regression (issue #587): `..` (or any further component)
+    /// after a *dangling* symlink must fail like the OS (ENOENT)
+    /// instead of lexically popping the link name and reading or
+    /// writing the sibling file. Paths that merely *end* at a
+    /// dangling symlink keep their existing behaviour (#507 save
+    /// refusal, #567 remove acting on the link itself).
+    #[cfg(unix)]
+    #[test]
+    fn localfs_dotdot_after_dangling_symlink_is_not_found() {
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("secret.txt"), b"ROOT-SECRET").unwrap();
+        symlink("missing-target", root.join("link")).unwrap();
+
+        // Reads through `link/..` refuse; the lexical sibling is
+        // never served.
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(Path::new("link/../secret.txt"))),
+                "read dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.metadata(Path::new("link/../secret.txt"))),
+                "metadata dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        // Writes through `link/..` refuse and create nothing at
+        // the lexical sibling.
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link/../evil.txt"), b"pwned")),
+                "write dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.join("evil.txt").exists());
+        assert_eq!(
+            err_kind(
+                block_on(fs.create_dir_all(Path::new("link/../newdir"))),
+                "create_dir_all dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.join("newdir").exists());
+        // Any further component resolved through the dangling
+        // link refuses the same way.
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link/written.txt"), b"pwned")),
+                "write through dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.join("written.txt").exists());
+        assert!(!root.join("missing-target").exists());
+        // Remove through `link/..` refuses too (its parent resolves
+        // through the dangling link).
+        assert_eq!(
+            err_kind(
+                block_on(fs.remove(Path::new("link/../secret.txt"))),
+                "remove dotdot after dangling symlink"
+            ),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            std::fs::read(root.join("secret.txt")).unwrap(),
+            b"ROOT-SECRET"
+        );
+
+        // Ending at the dangling symlink keeps today's behaviour:
+        // the save refuses (#507) and the link survives, and
+        // removing the path removes the link itself (#567).
+        assert_eq!(
+            err_kind(
+                block_on(fs.write_atomic(Path::new("link"), b"data")),
+                "save through dangling symlink at target"
+            ),
+            FsErrorKind::InvalidPath
+        );
+        assert!(
+            root.join("link")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "link must survive the refused save"
+        );
+        block_on(fs.remove(Path::new("link"))).unwrap();
+        assert!(root.join("link").symlink_metadata().is_err());
     }
 
     #[test]
