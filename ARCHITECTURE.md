@@ -531,6 +531,19 @@ advertised.
   byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
   chars in core; empty/reversed/stale spans dropped). Either install
   replaces the other; `kestrel_frame` glyph runs then carry the colours.
+  In-file find/replace crosses the same boundary (issue #468):
+  `kestrel_editor_find_next` / `..._find_prev` step the selection to
+  the next/previous match of the pattern (searched from the primary
+  selection's head/start, wrapping when asked) and report its
+  UTF-16 range, `kestrel_editor_find_count` counts matches without
+  moving anything, and `kestrel_editor_replace_next` /
+  `..._replace_all` replace through the editor's transaction
+  recording — one undo step for the whole replace, undo restoring
+  the pre-replace selections — queueing `BufferChanged` exactly
+  when the text changed. `KestrelFindOptions` carries the
+  case-sensitive / whole-word / regex flags; an empty pattern or an
+  uncompilable regex reports the appended `InvalidPattern` status
+  and mutates nothing.
 
 ## Remote protocol
 

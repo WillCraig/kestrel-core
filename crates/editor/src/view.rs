@@ -52,6 +52,7 @@ use kestrel_text::layout::{sanitize_font_size, LayoutCache, MonospaceShaper};
 use kestrel_text::wrap::{MonospaceWidth, WrapConfig, WrapMap};
 
 use crate::edit;
+use crate::find::{FindError, FindMatch, FindOptions};
 use crate::frame::HighlightSpan;
 use crate::movement::{apply_motion, Motion};
 use crate::undo::{RecordOptions, UndoConfig, UndoTree};
@@ -540,6 +541,213 @@ impl Editor {
             groupable_typing,
             span,
         )
+    }
+
+    /// The first selection, if the shell left any (the search origin
+    /// for the find methods below).
+    fn primary_selection(&self) -> Option<Selection> {
+        self.selections.as_slice().first().copied()
+    }
+
+    /// Counts the matches of `pattern` in the buffer under `options`
+    /// (issue #468), without moving any selection or touching the
+    /// buffer. The scan is the find engine's windowed one; the
+    /// matches themselves are not retained.
+    ///
+    /// # Errors
+    ///
+    /// [`FindError::EmptyQuery`] for an empty pattern and
+    /// [`FindError::InvalidRegex`] for a pattern that does not
+    /// compile with `options.regex` set.
+    pub fn find_match_count(
+        &self,
+        pattern: &str,
+        options: &FindOptions,
+    ) -> Result<usize, FindError> {
+        Ok(crate::find::find_iter(&self.buffer, pattern, options)?.count())
+    }
+
+    /// Finds the next match of `pattern` at or after the primary
+    /// selection's head and selects it (issue #468), returning it.
+    /// Searching from the head means a selection that already covers
+    /// a match advances to the following one, while a collapsed
+    /// cursor at a match's start selects that match. With `wrap`,
+    /// the search continues from the top of the buffer. Returns
+    /// `None` — selection untouched — when there is no match.
+    ///
+    /// # Errors
+    ///
+    /// As [`Editor::find_match_count`].
+    pub fn find_next_match(
+        &mut self,
+        pattern: &str,
+        options: &FindOptions,
+        wrap: bool,
+    ) -> Result<Option<FindMatch>, FindError> {
+        let from = self.primary_selection().map_or(0, |sel| sel.head);
+        let Some(found) = crate::find::find_next(&self.buffer, pattern, options, from, wrap)?
+        else {
+            return Ok(None);
+        };
+        self.select_found_match(&found)?;
+        Ok(Some(found))
+    }
+
+    /// Finds the last match of `pattern` starting before the primary
+    /// selection's start and selects it (issue #468), returning it —
+    /// the mirror of [`Editor::find_next_match`]: a selection that
+    /// already covers a match steps to the previous one, and a
+    /// collapsed cursor steps to the match containing or before it.
+    /// With `wrap`, the search continues from the end of the buffer.
+    /// Returns `None` — selection untouched — when there is no match.
+    ///
+    /// # Errors
+    ///
+    /// As [`Editor::find_match_count`].
+    pub fn find_prev_match(
+        &mut self,
+        pattern: &str,
+        options: &FindOptions,
+        wrap: bool,
+    ) -> Result<Option<FindMatch>, FindError> {
+        let from = self.primary_selection().map_or(0, |sel| sel.start());
+        let Some(found) = crate::find::find_prev(&self.buffer, pattern, options, from, wrap)?
+        else {
+            return Ok(None);
+        };
+        self.select_found_match(&found)?;
+        Ok(Some(found))
+    }
+
+    /// Selects exactly `found` (forward range), replacing every
+    /// current selection.
+    fn select_found_match(&mut self, found: &FindMatch) -> Result<(), FindError> {
+        let mut set = SelectionSet::default();
+        set.add(Selection {
+            anchor: found.start(),
+            head: found.end(),
+        });
+        self.handle(EditorCommand::SetSelections(set))?;
+        Ok(())
+    }
+
+    /// Replaces the next occurrence of `pattern` at or after the
+    /// primary selection's start (wrapping when `wrap` is set) with
+    /// `replacement`, as one undoable transaction recorded in the
+    /// editor's undo tree (issue #468), and returns how many matches
+    /// were replaced: 1 when one was found, 0 when none was (buffer
+    /// and selections then untouched). Searching from the start
+    /// means a selection left on a match by
+    /// [`Editor::find_next_match`] is itself replaced (the usual
+    /// find-then-replace flow); the cursor then lands just past the
+    /// inserted text, so repeating the call replaces successive
+    /// occurrences. For regex patterns `replacement` supports
+    /// capture expansion (`$1`, `${name}`, `$$`), as in
+    /// [`crate::find::replace_next`]. Undoing restores the text and
+    /// the selections from before the replace.
+    ///
+    /// A zero-length match replaced with empty text counts as a
+    /// replacement but changes no text and records no undo step;
+    /// because the cursor does not advance, a caller looping on it
+    /// must advance its own search (the find engine's semantics).
+    ///
+    /// # Errors
+    ///
+    /// As [`Editor::find_match_count`]; on error nothing changes.
+    pub fn replace_next_match(
+        &mut self,
+        pattern: &str,
+        options: &FindOptions,
+        replacement: &str,
+        wrap: bool,
+    ) -> Result<usize, FindError> {
+        let from = self.primary_selection().map_or(0, |sel| sel.start());
+        let Some(found) = crate::find::find_next(&self.buffer, pattern, options, from, wrap)?
+        else {
+            return Ok(0);
+        };
+        let span = (found.start(), found.end());
+        let pattern = pattern.to_owned();
+        let replacement = replacement.to_owned();
+        let options = *options;
+        self.apply_edit(
+            move |buf, sels| {
+                let before = sels.clone();
+                let mut outcome = crate::find::replace_matches(
+                    buf,
+                    std::slice::from_ref(&found),
+                    &pattern,
+                    &options,
+                    &replacement,
+                )
+                .map_err(|error| match error {
+                    FindError::Edit(edit_error) => edit_error,
+                    // Unreachable: the pattern compiled and matched
+                    // in the pre-scan above; keep a defined error
+                    // instead of panicking across the edit closure.
+                    FindError::EmptyQuery | FindError::InvalidRegex(_) => {
+                        EditError::SelectionOutOfBounds {
+                            offset: span.1,
+                            len_chars: buf.len_chars(),
+                        }
+                    }
+                })?;
+                edit::set_before_selections(&mut outcome.outcome, before);
+                Ok(outcome.outcome)
+            },
+            false,
+            span,
+        )?;
+        Ok(1)
+    }
+
+    /// Replaces every occurrence of `pattern` with `replacement` as
+    /// one undoable transaction (issue #468; the
+    /// [`Editor::replace_next_match`] semantics for expansion,
+    /// cursor placement — one collapsed cursor just past each
+    /// inserted text — and errors apply), returning how many matches
+    /// were replaced. With no matches nothing changes: no undo step
+    /// is recorded and the selections stay as they were. One undo
+    /// restores the whole pre-replace text and selections.
+    pub fn replace_all_matches(
+        &mut self,
+        pattern: &str,
+        options: &FindOptions,
+        replacement: &str,
+    ) -> Result<usize, FindError> {
+        let matches = crate::find::find_all(&self.buffer, pattern, options)?;
+        let Some((first, last)) = matches.first().zip(matches.last()) else {
+            return Ok(0);
+        };
+        let span = (first.start(), last.end());
+        let replacements = matches.len();
+        let pattern = pattern.to_owned();
+        let replacement = replacement.to_owned();
+        let options = *options;
+        self.apply_edit(
+            move |buf, sels| {
+                let before = sels.clone();
+                let mut outcome =
+                    crate::find::replace_matches(buf, &matches, &pattern, &options, &replacement)
+                        .map_err(|error| match error {
+                        FindError::Edit(edit_error) => edit_error,
+                        // Unreachable: the pattern compiled and matched
+                        // in the pre-scan above; keep a defined error
+                        // instead of panicking across the edit closure.
+                        FindError::EmptyQuery | FindError::InvalidRegex(_) => {
+                            EditError::SelectionOutOfBounds {
+                                offset: span.1,
+                                len_chars: buf.len_chars(),
+                            }
+                        }
+                    })?;
+                edit::set_before_selections(&mut outcome.outcome, before);
+                Ok(outcome.outcome)
+            },
+            false,
+            span,
+        )?;
+        Ok(replacements)
     }
 
     fn apply_edit<F>(
@@ -1364,5 +1572,200 @@ mod tests {
             .handle(EditorCommand::InsertText("y".to_owned()))
             .unwrap();
         assert_ne!(snap.text(), editor.buffer().text());
+    }
+
+    #[test]
+    fn find_next_and_prev_move_the_selection_and_wrap() {
+        let options = FindOptions::default();
+        let mut editor = Editor::from_text("one two one three one");
+        // Collapsed cursor at 0: the match at 0 is selected first.
+        let found = editor.find_next_match("one", &options, false).unwrap();
+        assert_eq!(found.unwrap().range, 0..3);
+        assert_eq!(
+            editor.selections().as_slice()[0],
+            Selection { anchor: 0, head: 3 }
+        );
+        // A covering selection advances to the following match.
+        let found = editor.find_next_match("one", &options, false).unwrap();
+        assert_eq!(found.unwrap().range, 8..11);
+        // Back to the previous match, then before the first: no wrap
+        // leaves the selection alone, wrap lands on the last match.
+        let found = editor.find_prev_match("one", &options, false).unwrap();
+        assert_eq!(found.unwrap().range, 0..3);
+        assert_eq!(
+            editor.find_prev_match("one", &options, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            editor.selections().as_slice()[0],
+            Selection { anchor: 0, head: 3 }
+        );
+        let found = editor.find_prev_match("one", &options, true).unwrap();
+        assert_eq!(found.unwrap().range, 18..21);
+        // Forward wrap from the last match returns to the first.
+        let found = editor.find_next_match("one", &options, true).unwrap();
+        assert_eq!(found.unwrap().range, 0..3);
+        // No match at all: None, selection untouched, either direction.
+        assert_eq!(
+            editor.find_next_match("four", &options, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            editor.selections().as_slice()[0],
+            Selection { anchor: 0, head: 3 }
+        );
+    }
+
+    #[test]
+    fn find_match_count_honours_case_whole_word_and_regex_flags() {
+        let editor = Editor::from_text("Cat cat scatter CAT");
+        let sensitive = FindOptions::default();
+        let insensitive = FindOptions::default().with_case_sensitive(false);
+        let whole = insensitive.with_whole_word(true);
+        let regex = insensitive.with_regex(true);
+        assert_eq!(editor.find_match_count("cat", &sensitive).unwrap(), 2);
+        assert_eq!(editor.find_match_count("cat", &insensitive).unwrap(), 4);
+        assert_eq!(editor.find_match_count("cat", &whole).unwrap(), 3);
+        assert_eq!(editor.find_match_count("c.t", &regex).unwrap(), 4);
+        assert_eq!(editor.find_match_count("dog", &insensitive).unwrap(), 0);
+        // Counting never moves the selection.
+        assert_eq!(cursors(&editor), vec![0]);
+    }
+
+    #[test]
+    fn find_errors_leave_buffer_and_selection_untouched() {
+        let mut editor = Editor::from_text("hello");
+        editor
+            .handle(EditorCommand::Move(Motion::GraphemeRight))
+            .unwrap();
+        let before = editor.selections().clone();
+        let regex = FindOptions::default().with_regex(true);
+        assert!(matches!(
+            editor.find_next_match("(", &regex, true),
+            Err(FindError::InvalidRegex(_))
+        ));
+        assert_eq!(
+            editor.find_match_count("", &FindOptions::default()),
+            Err(FindError::EmptyQuery)
+        );
+        assert!(matches!(
+            editor.replace_all_matches("(", &regex, "x"),
+            Err(FindError::InvalidRegex(_))
+        ));
+        assert_eq!(
+            editor.replace_next_match("", &FindOptions::default(), "x", true),
+            Err(FindError::EmptyQuery)
+        );
+        assert_eq!(editor.buffer().text(), "hello");
+        assert_eq!(editor.selections(), &before);
+        assert!(!editor.can_undo());
+    }
+
+    #[test]
+    fn replace_next_match_is_one_undo_step_restoring_selections() {
+        let options = FindOptions::default();
+        let mut editor = Editor::from_text("hello world hello");
+        // Pre-replace cursor at 6 (on "world").
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(6));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+
+        // First replace takes the occurrence at 0? No: from the head
+        // at 6 the next occurrence is the second "hello".
+        assert_eq!(
+            editor
+                .replace_next_match("hello", &options, "hi", false)
+                .unwrap(),
+            1
+        );
+        assert_eq!(editor.buffer().text(), "hello world hi");
+        assert_eq!(cursors(&editor), vec![14]);
+
+        // One undo restores text and the pre-replace cursor.
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "hello world hello");
+        assert_eq!(cursors(&editor), vec![6]);
+
+        // From the end of the buffer, a wrapping replace finds the
+        // first occurrence (wrap only kicks in past the last match).
+        let mut at_end = SelectionSet::default();
+        at_end.add(Selection::cursor(editor.buffer().len_chars()));
+        editor.handle(EditorCommand::SetSelections(at_end)).unwrap();
+        assert_eq!(
+            editor
+                .replace_next_match("hello", &options, "hi", true)
+                .unwrap(),
+            1
+        );
+        assert_eq!(editor.buffer().text(), "hi world hello");
+        assert_eq!(cursors(&editor), vec![2]);
+
+        // No (further) match without wrap: 0, text untouched.
+        let mut at_end = SelectionSet::default();
+        at_end.add(Selection::cursor(editor.buffer().len_chars()));
+        editor.handle(EditorCommand::SetSelections(at_end)).unwrap();
+        assert_eq!(
+            editor
+                .replace_next_match("hello", &options, "bye", false)
+                .unwrap(),
+            0
+        );
+        assert_eq!(editor.buffer().text(), "hi world hello");
+
+        // The find-then-replace flow: a selection covering a match
+        // (left there by find_next_match) is itself replaced, not
+        // skipped for the following occurrence.
+        let mut covering = SelectionSet::default();
+        covering.add(Selection {
+            anchor: 9,
+            head: 14,
+        });
+        editor
+            .handle(EditorCommand::SetSelections(covering))
+            .unwrap();
+        assert_eq!(
+            editor
+                .replace_next_match("hello", &options, "bye", false)
+                .unwrap(),
+            1
+        );
+        assert_eq!(editor.buffer().text(), "hi world bye");
+        assert_eq!(cursors(&editor), vec![12]);
+    }
+
+    #[test]
+    fn replace_all_matches_is_one_undo_step_with_regex_expansion() {
+        let options = FindOptions::default().with_regex(true);
+        let mut editor = Editor::from_text("k1 = v22; k3 = v4;");
+        assert_eq!(
+            editor
+                .replace_all_matches(r"([a-z])([0-9]+)", &options, "$2$1")
+                .unwrap(),
+            4
+        );
+        assert_eq!(editor.buffer().text(), "1k = 22v; 3k = 4v;");
+        // One cursor just past each replacement (engine semantics).
+        assert_eq!(cursors(&editor), vec![2, 8, 12, 17]);
+
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), "k1 = v22; k3 = v4;");
+        assert_eq!(cursors(&editor), vec![0]);
+
+        editor.handle(EditorCommand::Redo).unwrap();
+        assert_eq!(editor.buffer().text(), "1k = 22v; 3k = 4v;");
+    }
+
+    #[test]
+    fn replace_all_with_no_matches_records_no_undo_step() {
+        let mut editor = Editor::from_text("abc");
+        assert_eq!(
+            editor
+                .replace_all_matches("zzz", &FindOptions::default(), "x")
+                .unwrap(),
+            0
+        );
+        assert_eq!(editor.buffer().text(), "abc");
+        assert_eq!(cursors(&editor), vec![0]);
+        assert!(!editor.can_undo());
     }
 }

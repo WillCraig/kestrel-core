@@ -100,12 +100,17 @@ pub enum KestrelStatus {
     /// Appended in the crash-recovery FFI; discriminants 0–10 are
     /// unchanged.
     Corrupt = 11,
+    /// The find pattern was empty or (with regex enabled) did not
+    /// compile (in-file find/replace, issue #468). Appended in the
+    /// find FFI; discriminants 0–11 are unchanged. The editor is
+    /// left unmutated: no text change, no selection move.
+    InvalidPattern = 12,
 }
 
 impl KestrelStatus {
     /// All variants, in discriminant order. Useful for exhaustive mapping in
     /// the shell and for tests of ABI stability.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Ok,
         Self::NullHandle,
         Self::NullString,
@@ -118,6 +123,7 @@ impl KestrelStatus {
         Self::InvalidPath,
         Self::Unconsumed,
         Self::Corrupt,
+        Self::InvalidPattern,
     ];
 
     /// Whether the call succeeded.
@@ -173,6 +179,7 @@ impl KestrelStatus {
             9 => Some(Self::InvalidPath),
             10 => Some(Self::Unconsumed),
             11 => Some(Self::Corrupt),
+            12 => Some(Self::InvalidPattern),
             _ => None,
         }
     }
@@ -928,6 +935,7 @@ mod tests {
             (KestrelStatus::InvalidPath, 9),
             (KestrelStatus::Unconsumed, 10),
             (KestrelStatus::Corrupt, 11),
+            (KestrelStatus::InvalidPattern, 12),
         ];
         assert_eq!(KestrelStatus::ALL.len(), expected.len());
         for (status, code) in expected {
@@ -936,7 +944,7 @@ mod tests {
             assert_eq!(status.is_ok(), code == 0);
         }
         assert_eq!(KestrelStatus::from_i32(-1), None);
-        assert_eq!(KestrelStatus::from_i32(12), None);
+        assert_eq!(KestrelStatus::from_i32(13), None);
         assert_eq!(KestrelStatus::from_i32(i32::MAX), None);
     }
 

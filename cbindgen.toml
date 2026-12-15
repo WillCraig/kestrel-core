@@ -23,6 +23,7 @@ include = [
     "KestrelCommand",
     "KestrelEventKind",
     "KestrelHighlightSpan",
+    "KestrelFindOptions",
     "KestrelEditor",
     "KestrelGit",
     "KestrelGitTransport",
