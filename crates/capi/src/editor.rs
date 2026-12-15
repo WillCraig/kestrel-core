@@ -8758,6 +8758,40 @@ BUILD FAILED in 2s\n";
     }
 
     #[test]
+    fn vim_fold_effect_through_editor_c_abi() {
+        // #741 (core slice): the editor path drains `z…` fold
+        // commands through the same `effects_value` encoding as the
+        // pure Vim handle, as `fold` effects at the cursor line.
+        let ed = unsafe { kestrel_editor_open(c"fn a() {\n    x();\n}".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            // `j` onto line 1, then `zc` closes the fold there, `zv`
+            // views the cursor line.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"jzc".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"zv".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "fn a() {\n    x();\n}");
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
+            let drained = take_ffi_string(&out);
+            assert!(
+                drained.contains("\"kind\":\"fold\"")
+                    && drained.contains("\"action\":\"close\"")
+                    && drained.contains("\"action\":\"open_at_cursor\"")
+                    && drained.contains("\"line\":1"),
+                "{drained}"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
     fn vim_feed_effects_survive_later_feeds_until_drained() {
         // Issue #730: `kestrel_editor_vim_feed`/`..._feed_at` used
         // to *replace* the retained effects, so feeding `:w<CR>`

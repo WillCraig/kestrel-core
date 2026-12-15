@@ -57,7 +57,16 @@
 //! `{"kind":"unconsumed_key","key":string}` (a key the engine did
 //! not consume — an unmapped Insert-mode Ctrl key, #352 — which
 //! the shell may handle itself; `key` is its notation, e.g.
-//! `"<C-N>"`).
+//! `"<C-N>"`), and
+//! `{"kind":"fold","action":string,"line":number}` (a `z…` fold
+//! command, #741 core slice: `action` is one of `close` (`zc`),
+//! `open` (`zo`), `toggle` (`za`), `close_recursive` (`zC`),
+//! `open_recursive` (`zO`), `toggle_recursive` (`zA`),
+//! `open_at_cursor` (`zv`), `update` (`zx`), `reset` (`zX`),
+//! `fold_more` (`zm`), `fold_less` (`zr`), `close_all` (`zM`) or
+//! `open_all` (`zR`); `line` is the 0-based cursor line. The engine
+//! emits the request only — editor fold state/rendering is the
+//! shell follow-up half of #741).
 //!
 //! # Status JSON
 //!
@@ -339,6 +348,9 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
                     .iter()
                     .map(|(start, end)| serde_json::json!([start, end]))
                     .collect::<Vec<_>>(),
+            }),
+            VimEffect::Fold { action, line } => serde_json::json!({
+                "kind": "fold", "action": action.as_str(), "line": line,
             }),
         })
         .collect::<Vec<_>>())
@@ -1426,6 +1438,47 @@ mod tests {
                     "raw": "inputs/day15.txt",
                 }])
             );
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn fold_commands_emit_fold_effect_through_c_abi() {
+        // #741 (core slice): every `z…` fold command surfaces as a
+        // `fold` effect carrying the action spelling and the
+        // 0-based cursor line; the scroll commands emit nothing.
+        let vim = unsafe { kestrel_vim_new(c"fn a() {\n    x();\n}".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            // Cursor on line 1 (char offset 10, inside `    x();`).
+            assert_eq!(kestrel_vim_set_cursor(vim, 10), KestrelStatus::Ok);
+            for (keys, action) in [
+                ("zc", "close"),
+                ("zo", "open"),
+                ("za", "toggle"),
+                ("zC", "close_recursive"),
+                ("zO", "open_recursive"),
+                ("zA", "toggle_recursive"),
+                ("zx", "update"),
+                ("zX", "reset"),
+                ("zm", "fold_more"),
+                ("zr", "fold_less"),
+                ("zM", "close_all"),
+                ("zR", "open_all"),
+                ("zv", "open_at_cursor"),
+            ] {
+                assert_eq!(
+                    feed_json(vim, keys),
+                    serde_json::json!([{
+                        "kind": "fold", "action": action, "line": 1,
+                    }]),
+                    "{keys} must encode as a fold effect at the cursor line"
+                );
+            }
+            assert_eq!(feed_json(vim, "zt"), serde_json::json!([]));
+            assert_eq!(feed_json(vim, "zz"), serde_json::json!([]));
+            assert_eq!(feed_json(vim, "zb"), serde_json::json!([]));
+            assert_eq!(text_of(vim), "fn a() {\n    x();\n}");
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }
