@@ -4,7 +4,7 @@
 //! A [`Mapping`] binds a left-hand key sequence (after `<leader>`
 //! expansion) in one or more mode scopes to right-hand [`RhsToken`]s:
 //! plain keys, `<Action>(Id)` (looked up in [`action_to_command`]),
-//! `<Plug>Name` plugin entry points, and `<Nop>`. `<expr>` mappings
+//! `<Plug>Name` / `<Plug>(name)` plugin entry points, and `<Nop>`. `<expr>` mappings
 //! store a parsed [`ExprSpec`] (ternary over `v:count` /
 //! `v:searchforward`) instead of fixed tokens.
 //!
@@ -36,7 +36,9 @@ pub enum RhsToken {
     Key(Key),
     /// An IntelliJ action id from `<Action>(Id)`.
     Action(String),
-    /// A plugin entry point from `<Plug>Name`.
+    /// A plugin entry point from `<Plug>Name` or `<Plug>(name)`
+    /// (the parenthesised form keeps its parens, e.g.
+    /// `"(easymotion-s)"`, issue #460).
     Plug(String),
     /// `<Nop>` — do nothing.
     Nop,
@@ -343,6 +345,27 @@ pub fn tokenize_rhs(text: &str, leader: &str, localleader: &str) -> Result<Vec<R
             continue;
         }
         if lower == "plug" {
+            // Parenthesised form `<Plug>(name)` (easymotion-style,
+            // issue #460): the name keeps its parens so messages
+            // render `<Plug>(name)` faithfully. The bare form
+            // `<Plug>Name` reads `[A-Za-z0-9_-]` as before.
+            if next < chars.len() && chars[next] == '(' {
+                let mut j = next + 1;
+                let mut inner = String::new();
+                while j < chars.len() && chars[j] != ')' {
+                    inner.push(chars[j]);
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return Err(format!("unterminated <Plug>(…) in {text:?}"));
+                }
+                if inner.is_empty() {
+                    return Err(format!("expected a name after <Plug>( in {text:?}"));
+                }
+                out.push(RhsToken::Plug(format!("({inner})")));
+                i = j + 1;
+                continue;
+            }
             let mut j = next;
             let mut name = String::new();
             while j < chars.len()

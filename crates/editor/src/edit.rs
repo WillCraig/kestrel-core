@@ -413,6 +413,18 @@ pub fn replace_range(
     Ok(outcome)
 }
 
+/// Replaces the transaction's before-selections, leaving its
+/// after-selections (and the outcome's display selections) as built.
+///
+/// The find/replace engine builds its transaction with one
+/// before-selection per match (undo on a bare buffer restores the
+/// matched ranges); the editor view retargets it to the selections
+/// in effect before the replace, so undoing a replace restores the
+/// user's cursor instead of selecting every replaced match.
+pub(crate) fn set_before_selections(outcome: &mut EditOutcome, before: SelectionSet) {
+    outcome.transaction.before = before;
+}
+
 fn prepare(buffer: &Buffer, selections: &SelectionSet) -> Result<Vec<Selection>, EditError> {
     let normalized = normalize(selections);
     validate(buffer, &normalized)?;
