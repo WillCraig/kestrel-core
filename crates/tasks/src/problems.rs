@@ -1608,6 +1608,8 @@ fn gradle_task_code(line: &str) -> Option<String> {
 /// (`w:` warning, `i:` info). The location may be a plain path or a
 /// `file://` URL (percent-decoded); the anchor is the
 /// `:line[:col]:` segment whose path ends in a JVM source extension.
+/// Also accepts Gradle's colon-less daemon spellings
+/// (`file.kt:7:13 message` and `file.kt: (7, 13): message`).
 fn parse_kotlin_diag(line: &str) -> Option<Problem> {
     let (severity, rest) = [
         ("e: ", Severity::Error),
@@ -1616,6 +1618,17 @@ fn parse_kotlin_diag(line: &str) -> Option<Problem> {
     ]
     .into_iter()
     .find_map(|(prefix, sev)| line.strip_prefix(prefix).map(|r| (sev, r)))?;
+    // Gradle's Kotlin daemon also spells the location without the
+    // colon after the column (`file.kt:7:13 message`) and in
+    // parenthesised form (`file.kt: (7, 13): message`). Both are
+    // disjoint from the colon form below (space or `(` where the
+    // colon form has `:`), so try them first.
+    if let Some(p) = parse_kotlin_space_diag(rest, severity) {
+        return Some(p);
+    }
+    if let Some(p) = parse_kotlin_paren_diag(rest, severity) {
+        return Some(p);
+    }
     // Scan anchors from the right: the message itself contains
     // colons, and `:12:` must not win over the full `:12:5:` anchor.
     for (idx, _) in rest.match_indices(':').rev() {
@@ -1647,6 +1660,92 @@ fn parse_kotlin_diag(line: &str) -> Option<Problem> {
         ));
     }
     None
+}
+
+/// Normalises a Kotlin diagnostic's file part: strips a `file://`
+/// prefix, percent-decodes, and requires a JVM source extension.
+fn kotlin_jvm_file(raw: &str) -> Option<String> {
+    let file = raw.strip_prefix("file://").unwrap_or(raw);
+    let file = percent_decode(file);
+    let is_jvm_source = [".kts", ".kt", ".java", ".gradle", ".scala"]
+        .iter()
+        .any(|ext| file.ends_with(ext));
+    if is_jvm_source && !file.is_empty() {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+/// Parses the leading digit run of `s`, returning `(value, len)`.
+fn leading_digits(s: &str) -> Option<(u32, usize)> {
+    let len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if len == 0 {
+        return None;
+    }
+    Some((s[..len].parse().ok()?, len))
+}
+
+/// Parses `file:line:col message` (space, no colon, after the
+/// column) — the spelling Gradle's Kotlin daemon prints.
+fn parse_kotlin_space_diag(rest: &str, severity: Severity) -> Option<Problem> {
+    for (idx, _) in rest.match_indices(':').rev() {
+        let Some((ln, n1)) = leading_digits(&rest[idx + 1..]) else {
+            continue;
+        };
+        let after_line = &rest[idx + 1 + n1..];
+        let Some(after_colon) = after_line.strip_prefix(':') else {
+            continue;
+        };
+        let Some((col, n2)) = leading_digits(after_colon) else {
+            continue;
+        };
+        let tail = &after_colon[n2..];
+        // The colon form has `:` here; only claim the space form.
+        if !tail.starts_with(' ') && !tail.starts_with('\t') {
+            continue;
+        }
+        let message = tail.trim();
+        if message.is_empty() {
+            continue;
+        }
+        let Some(file) = kotlin_jvm_file(&rest[..idx]) else {
+            continue;
+        };
+        return Some(Problem::located(
+            severity,
+            message.to_string(),
+            MatcherKind::Java,
+            file,
+            Some(ln),
+            Some(col),
+        ));
+    }
+    None
+}
+
+/// Parses `file: (line, col): message` (the parenthesised spelling
+/// in Android/Gradle Kotlin logs).
+fn parse_kotlin_paren_diag(rest: &str, severity: Severity) -> Option<Problem> {
+    let at = rest.find(": (")?;
+    let file = kotlin_jvm_file(&rest[..at])?;
+    let after = &rest[at + 3..];
+    let (ln, n1) = leading_digits(after)?;
+    let after_line = after[n1..].strip_prefix(',')?.trim_start();
+    let (col, n2) = leading_digits(after_line)?;
+    let tail = after_line[n2..].strip_prefix(')')?.trim_start();
+    let message = tail.strip_prefix(':').unwrap_or(tail).trim();
+    if message.is_empty() {
+        return None;
+    }
+    Some(Problem::located(
+        severity,
+        message.to_string(),
+        MatcherKind::Java,
+        file,
+        Some(ln),
+        Some(col),
+    ))
 }
 
 /// Minimal `%XX` percent-decoding for `file://` URL paths (Kotlin
@@ -2171,6 +2270,68 @@ BUILD FAILED in 1s
         assert_eq!(err.message, "Unresolved reference: repositories");
         assert_eq!(problems[1].severity, Severity::Warning);
         assert_eq!((problems[1].line, problems[1].col), (Some(3), Some(9)));
+    }
+
+    #[test]
+    fn kotlin_colonless_daemon_forms_keep_the_column() {
+        // Space form (no colon after the column), as Gradle's
+        // Kotlin daemon prints it.
+        let space = parse_problems(
+            "e: file:///home/dev/aoc/src/main/kotlin/Main.kt:7:13 Unresolved reference: solve\n",
+        );
+        assert_eq!(space.len(), 1, "{space:?}");
+        assert_eq!(space[0].severity, Severity::Error);
+        assert_eq!(
+            space[0].file.as_deref(),
+            Some("/home/dev/aoc/src/main/kotlin/Main.kt")
+        );
+        assert_eq!((space[0].line, space[0].col), (Some(7), Some(13)));
+        assert_eq!(space[0].message, "Unresolved reference: solve");
+
+        // Parenthesised form from Android/Gradle Kotlin logs.
+        let paren = parse_problems(
+            "e: /home/dev/aoc/app/src/main/java/com/example/MainActivity.kt: (18, 30): Unresolved reference: foo\n\
+             w: /home/dev/aoc/Main.kt: (3, 9) unused variable\n",
+        );
+        assert_eq!(paren.len(), 2, "{paren:?}");
+        assert_eq!((paren[0].line, paren[0].col), (Some(18), Some(30)));
+        assert!(
+            paren[0].message.contains("Unresolved reference"),
+            "{}",
+            paren[0].message
+        );
+        assert_eq!(paren[1].severity, Severity::Warning);
+        assert_eq!((paren[1].line, paren[1].col), (Some(3), Some(9)));
+
+        // The colon form is unchanged (the space scan must not
+        // steal it: `:` follows the column there).
+        let colon = parse_problems("e: /home/dev/aoc/Main.kt:7:13: Unresolved reference: solve\n");
+        assert_eq!(colon.len(), 1, "{colon:?}");
+        assert_eq!((colon[0].line, colon[0].col), (Some(7), Some(13)));
+    }
+
+    #[test]
+    fn javac_cannot_find_symbol_multiline_detail() {
+        // The location line is the diagnostic; the indented
+        // symbol/location detail lines that follow are context
+        // furniture, not new problems.
+        let text = "\
+/home/dev/aoc/src/main/java/aoc/Day01.java:14: error: cannot find symbol
+        return total + missing;
+                       ^
+  symbol:   variable missing
+  location: class Day01
+1 error
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].line, Some(14));
+        assert!(
+            problems[0].message.contains("cannot find symbol"),
+            "{}",
+            problems[0].message
+        );
+        assert_eq!(problems[0].kind, MatcherKind::Java);
     }
 
     #[test]
