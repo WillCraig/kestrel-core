@@ -16,7 +16,7 @@ use russh::ChannelMsg;
 
 use super::channel::CommandOutput;
 use super::config::{ConnectionConfig, IdentityKind};
-use super::error::{Error, Result};
+use super::error::{deadline_from, with_deadline, Error, Result};
 use super::host::shell_quote;
 use super::known_hosts::{fingerprint_of, HostKeyVerifier};
 
@@ -47,6 +47,73 @@ impl russh::client::Handler for ClientHandler {
             Err(e) => Err(e),
         }
     }
+}
+
+/// Default per-stream output cap for [`SshConnection::exec`]: one-shot
+/// calls buffer their output in memory, so 1 MiB per stream is far
+/// above any bootstrap probe (`uname`, `--version`, `$HOME`) while
+/// keeping a chatty command from exhausting the iPad's memory.
+pub const DEFAULT_MAX_EXEC_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// How long a failed upload's stderr tail is retained for the error
+/// message (the most recent bytes win, mirroring the daemon
+/// channel's diagnostic bound).
+const MAX_UPLOAD_STDERR_BYTES: usize = 64 * 1024;
+
+/// Bounds for one-shot [`SshConnection::exec`] calls: per-stream
+/// output caps and an optional overall deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecLimits {
+    /// Maximum stdout bytes retained (also counted in streaming
+    /// mode). `0` means unbounded — only safe when the caller
+    /// streams chunks to a sink that discards or bounds them.
+    pub max_stdout_bytes: usize,
+    /// Maximum stderr bytes retained (also counted in streaming
+    /// mode). `0` means unbounded.
+    pub max_stderr_bytes: usize,
+    /// Deadline for the whole call (open + exec + drain).
+    /// `Duration::ZERO` disables it: a stalled host then waits
+    /// forever, exactly like the pre-limit `exec`.
+    pub timeout: Duration,
+}
+
+impl Default for ExecLimits {
+    /// [`DEFAULT_MAX_EXEC_OUTPUT_BYTES`] per stream, no deadline.
+    fn default() -> Self {
+        ExecLimits {
+            max_stdout_bytes: DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+            max_stderr_bytes: DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+            timeout: Duration::ZERO,
+        }
+    }
+}
+
+impl ExecLimits {
+    /// Builder-style deadline override.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Builder-style escape hatch removing both output caps
+    /// (deadline unchanged). Prefer streaming with a sink over
+    /// buffering unbounded output.
+    #[must_use]
+    pub fn unbounded_output(mut self) -> Self {
+        self.max_stdout_bytes = 0;
+        self.max_stderr_bytes = 0;
+        self
+    }
+}
+
+/// Which stream an [`SshConnection::exec_streaming`] chunk came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStream {
+    /// Remote stdout (`ChannelMsg::Data`).
+    Stdout,
+    /// Remote stderr (`ChannelMsg::ExtendedData`).
+    Stderr,
 }
 
 /// An authenticated SSH connection to one host.
@@ -141,6 +208,27 @@ impl SshConnection {
             .map_err(Error::Russh)
     }
 
+    /// Opens a new session channel under a caller-chosen deadline.
+    /// `Duration::ZERO` disables the deadline.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeadlineExceeded`] (`"SshConnection::open_session"`)
+    /// when the deadline expires; otherwise as
+    /// [`open_session`](SshConnection::open_session).
+    pub async fn open_session_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<russh::Channel<russh::client::Msg>> {
+        with_deadline(
+            "SshConnection::open_session",
+            timeout,
+            deadline_from(timeout),
+            self.open_session(),
+        )
+        .await
+    }
+
     /// Runs `command` in a remote shell and collects stdout/stderr/status.
     ///
     /// The command is passed to the host's shell via SSH `exec` (this is
@@ -148,25 +236,140 @@ impl SshConnection {
     /// Callers must quote interpolated values with
     /// [`shell_quote`](super::host::shell_quote).
     ///
+    /// Output is capped at [`DEFAULT_MAX_EXEC_OUTPUT_BYTES`] per
+    /// stream; there is no deadline. Use
+    /// [`exec_with_limits`](SshConnection::exec_with_limits) for a
+    /// caller-chosen cap/deadline or
+    /// [`exec_streaming`](SshConnection::exec_streaming) to avoid
+    /// buffering entirely.
+    ///
     /// # Errors
     ///
+    /// [`Error::OutputTooLarge`] past the default cap,
     /// [`Error::Russh`] if the channel fails. A non-zero exit status is
     /// *not* an error; inspect [`CommandOutput::status`].
     pub async fn exec(&self, command: &str) -> Result<CommandOutput> {
-        let mut channel = self.open_session().await?;
-        channel
-            .exec(false, command.as_bytes())
+        self.exec_with_limits(command, ExecLimits::default()).await
+    }
+
+    /// Runs `command` under explicit `limits` (per-stream output
+    /// caps and an optional deadline), collecting stdout/stderr.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutputTooLarge`] when output exceeds a cap,
+    /// [`Error::DeadlineExceeded`] (`"SshConnection::exec"`) when
+    /// the deadline expires, [`Error::Russh`] if the channel
+    /// fails. A non-zero exit status is *not* an error.
+    pub async fn exec_with_limits(
+        &self,
+        command: &str,
+        limits: ExecLimits,
+    ) -> Result<CommandOutput> {
+        self.exec_inner(command, limits, None::<fn(ExecStream, &[u8])>)
             .await
-            .map_err(Error::Russh)?;
+    }
+
+    /// Runs `command` under `limits`, delivering each chunk to
+    /// `sink` (in arrival order, tagged by stream) instead of
+    /// buffering it: the returned [`CommandOutput`] carries only
+    /// the exit status, with empty stdout/stderr vectors.
+    ///
+    /// Caps still count streamed bytes, so set them to `0` (see
+    /// [`ExecLimits::unbounded_output`]) when the sink discards or
+    /// otherwise bounds what it receives — and prefer a deadline,
+    /// since unbounded output under a zero cap is the caller's
+    /// responsibility to bound in the sink.
+    ///
+    /// # Errors
+    ///
+    /// As [`exec_with_limits`](SshConnection::exec_with_limits).
+    pub async fn exec_streaming<F>(
+        &self,
+        command: &str,
+        limits: ExecLimits,
+        sink: F,
+    ) -> Result<CommandOutput>
+    where
+        F: FnMut(ExecStream, &[u8]),
+    {
+        self.exec_inner(command, limits, Some(sink)).await
+    }
+
+    async fn exec_inner<F>(
+        &self,
+        command: &str,
+        limits: ExecLimits,
+        mut sink: Option<F>,
+    ) -> Result<CommandOutput>
+    where
+        F: FnMut(ExecStream, &[u8]),
+    {
+        let deadline = deadline_from(limits.timeout);
+        let mut channel = with_deadline(
+            "SshConnection::exec",
+            limits.timeout,
+            deadline,
+            self.open_session(),
+        )
+        .await?;
+        with_deadline("SshConnection::exec", limits.timeout, deadline, async {
+            channel
+                .exec(false, command.as_bytes())
+                .await
+                .map_err(Error::Russh)
+        })
+        .await?;
         let mut out = CommandOutput {
             status: None,
             stdout: Vec::new(),
             stderr: Vec::new(),
         };
-        while let Some(msg) = channel.wait().await {
+        let mut seen_stdout: usize = 0;
+        let mut seen_stderr: usize = 0;
+        loop {
+            let next = match deadline {
+                None => channel.wait().await,
+                Some(deadline) => match tokio::time::timeout_at(deadline, channel.wait()).await {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        return Err(Error::DeadlineExceeded {
+                            operation: "SshConnection::exec",
+                            timeout: limits.timeout,
+                        });
+                    }
+                },
+            };
+            let Some(msg) = next else { break };
             match msg {
-                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
+                ChannelMsg::Data { data } => {
+                    seen_stdout += data.len();
+                    if limits.max_stdout_bytes > 0 && seen_stdout > limits.max_stdout_bytes {
+                        return Err(Error::OutputTooLarge {
+                            command: command.to_string(),
+                            stream: "stdout",
+                            limit: limits.max_stdout_bytes,
+                        });
+                    }
+                    match &mut sink {
+                        Some(sink) => sink(ExecStream::Stdout, &data),
+                        None => out.stdout.extend_from_slice(&data),
+                    }
+                }
+                ChannelMsg::ExtendedData { data, .. } => {
+                    seen_stderr += data.len();
+                    if limits.max_stderr_bytes > 0 && seen_stderr > limits.max_stderr_bytes {
+                        return Err(Error::OutputTooLarge {
+                            command: command.to_string(),
+                            stream: "stderr",
+                            limit: limits.max_stderr_bytes,
+                        });
+                    }
+                    match &mut sink {
+                        Some(sink) => sink(ExecStream::Stderr, &data),
+                        None => out.stderr.extend_from_slice(&data),
+                    }
+                }
                 ChannelMsg::ExitStatus { exit_status } => {
                     out.status = Some(exit_status);
                 }
@@ -180,7 +383,19 @@ impl SshConnection {
     /// Runs `command` like [`SshConnection::exec`] but converts a non-zero
     /// (or missing) exit status into [`Error::RemoteCommand`].
     pub async fn exec_checked(&self, command: &str) -> Result<CommandOutput> {
-        let out = self.exec(command).await?;
+        self.exec_checked_with_limits(command, ExecLimits::default())
+            .await
+    }
+
+    /// Runs `command` like [`SshConnection::exec_with_limits`] but
+    /// converts a non-zero (or missing) exit status into
+    /// [`Error::RemoteCommand`].
+    pub async fn exec_checked_with_limits(
+        &self,
+        command: &str,
+        limits: ExecLimits,
+    ) -> Result<CommandOutput> {
+        let out = self.exec_with_limits(command, limits).await?;
         if out.status == Some(0) {
             Ok(out)
         } else {
@@ -205,6 +420,28 @@ impl SshConnection {
     ///
     /// [`Error::RemoteCommand`] if any remote step fails.
     pub async fn upload(&self, remote_path: &str, bytes: &[u8]) -> Result<()> {
+        self.upload_with_limits(remote_path, bytes, ExecLimits::default())
+            .await
+    }
+
+    /// Uploads like [`upload`](SshConnection::upload) under
+    /// explicit `limits`: `limits.timeout` bounds each phase
+    /// (write and install) separately, and the install step's
+    /// output obeys the per-stream caps. Regardless of limits,
+    /// write-phase stderr retained for the error is bounded to
+    /// its most recent [`MAX_UPLOAD_STDERR_BYTES`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeadlineExceeded`] (`"SshConnection::upload"`)
+    /// when a phase deadline expires; otherwise as
+    /// [`upload`](SshConnection::upload).
+    pub async fn upload_with_limits(
+        &self,
+        remote_path: &str,
+        bytes: &[u8],
+        limits: ExecLimits,
+    ) -> Result<()> {
         let tmp_path = format!("{remote_path}.tmp");
         let parent = super::host::remote_parent_dir(remote_path);
         let write_cmd = format!(
@@ -212,21 +449,47 @@ impl SshConnection {
             shell_quote(parent),
             shell_quote(&tmp_path)
         );
-        let mut channel = self.open_session().await?;
-        channel
-            .exec(false, write_cmd.as_bytes())
-            .await
-            .map_err(Error::Russh)?;
-        if !bytes.is_empty() {
+        let deadline = deadline_from(limits.timeout);
+        let mut channel = with_deadline(
+            "SshConnection::upload",
+            limits.timeout,
+            deadline,
+            self.open_session(),
+        )
+        .await?;
+        with_deadline("SshConnection::upload", limits.timeout, deadline, async {
             channel
-                .data(Cursor::new(bytes))
+                .exec(false, write_cmd.as_bytes())
                 .await
-                .map_err(Error::Russh)?;
+                .map_err(Error::Russh)
+        })
+        .await?;
+        if !bytes.is_empty() {
+            with_deadline("SshConnection::upload", limits.timeout, deadline, async {
+                channel.data(Cursor::new(bytes)).await.map_err(Error::Russh)
+            })
+            .await?;
         }
-        channel.eof().await.map_err(Error::Russh)?;
+        with_deadline("SshConnection::upload", limits.timeout, deadline, async {
+            channel.eof().await.map_err(Error::Russh)
+        })
+        .await?;
         let mut status: Option<u32> = None;
         let mut stderr: Vec<u8> = Vec::new();
-        while let Some(msg) = channel.wait().await {
+        loop {
+            let next = match deadline {
+                None => channel.wait().await,
+                Some(deadline) => match tokio::time::timeout_at(deadline, channel.wait()).await {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        return Err(Error::DeadlineExceeded {
+                            operation: "SshConnection::upload",
+                            timeout: limits.timeout,
+                        });
+                    }
+                },
+            };
+            let Some(msg) = next else { break };
             match msg {
                 ChannelMsg::ExitStatus { exit_status } => {
                     status = Some(exit_status);
@@ -234,13 +497,19 @@ impl SshConnection {
                 }
                 ChannelMsg::ExtendedData { data, .. } => {
                     stderr.extend_from_slice(&data);
+                    if stderr.len() > MAX_UPLOAD_STDERR_BYTES {
+                        let excess = stderr.len() - MAX_UPLOAD_STDERR_BYTES;
+                        stderr.drain(..excess);
+                    }
                 }
                 ChannelMsg::Data { .. } => {}
                 ChannelMsg::Close => break,
                 _ => {}
             }
         }
-        let _ = channel.close().await;
+        // Best-effort teardown, bounded so a wedged peer cannot
+        // hang the upload on its way out.
+        let _ = tokio::time::timeout(Duration::from_secs(5), channel.close()).await;
         if status != Some(0) {
             return Err(Error::RemoteCommand {
                 command: write_cmd,
@@ -254,7 +523,7 @@ impl SshConnection {
             shell_quote(&tmp_path),
             shell_quote(remote_path)
         );
-        self.exec_checked(&install_cmd).await?;
+        self.exec_checked_with_limits(&install_cmd, limits).await?;
         Ok(())
     }
 
@@ -280,15 +549,18 @@ impl SshConnection {
 /// # Errors
 ///
 /// The [`Error`] from the final failed attempt — or from the first
-/// attempt for a permanent failure (see above) — or [`Error::Timeout`]
-/// if `max_attempts == 0`.
+/// attempt for a permanent failure (see above) — or
+/// [`Error::InvalidArgument`] if `max_attempts == 0` (a caller bug,
+/// not a network timeout).
 pub async fn connect_with_backoff(
     config: &ConnectionConfig,
     policy: &super::backoff::BackoffPolicy,
     max_attempts: u32,
 ) -> Result<SshConnection> {
     if max_attempts == 0 {
-        return Err(Error::Timeout);
+        return Err(Error::InvalidArgument(
+            "connect_with_backoff: max_attempts must be at least 1".to_string(),
+        ));
     }
     // Seed from the wall clock so different app launches jitter differently;
     // secrecy is irrelevant here, only decorrelation.
@@ -323,8 +595,26 @@ fn is_permanent(error: &Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_permanent;
+    use super::{is_permanent, ExecLimits, DEFAULT_MAX_EXEC_OUTPUT_BYTES};
     use crate::client::error::Error;
+    use std::time::Duration;
+
+    #[test]
+    fn exec_limits_default_caps_output_without_deadline() {
+        let limits = ExecLimits::default();
+        assert_eq!(limits.max_stdout_bytes, DEFAULT_MAX_EXEC_OUTPUT_BYTES);
+        assert_eq!(limits.max_stderr_bytes, DEFAULT_MAX_EXEC_OUTPUT_BYTES);
+        assert!(limits.timeout.is_zero());
+
+        let timed = limits.with_timeout(Duration::from_secs(3));
+        assert_eq!(timed.timeout, Duration::from_secs(3));
+        assert_eq!(timed.max_stdout_bytes, DEFAULT_MAX_EXEC_OUTPUT_BYTES);
+
+        let uncapped = timed.unbounded_output();
+        assert_eq!(uncapped.max_stdout_bytes, 0);
+        assert_eq!(uncapped.max_stderr_bytes, 0);
+        assert_eq!(uncapped.timeout, Duration::from_secs(3));
+    }
 
     #[test]
     fn permanent_failures_fail_fast() {

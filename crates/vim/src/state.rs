@@ -2988,6 +2988,10 @@ impl VimState {
         };
         let was_replace = self.mode == crate::Mode::Replace;
         if let Some(block) = &session.block {
+            // The `.` register holds what was typed (probed in Vim:
+            // a block insert of `xx` leaves `xx` in `".`).
+            let typed = block.typed.clone();
+            self.registers.set_insert_text(typed);
             self.apply_block_insert(block);
             // Length differs ⇒ changed without a full compare; the
             // snapshot moves into the undo stack instead of cloning
@@ -3002,6 +3006,20 @@ impl VimState {
             self.cursor = clamp_normal_cursor_str(&self.text, self.cursor);
             self.sync_goal();
             return;
+        }
+        // The `.` register holds the typed segment once, captured
+        // before count-repetition expansion below (probed in Vim:
+        // `2ihello<Esc>` leaves `hello` in `".`, and an empty insert
+        // clears it). Replace mode stores the overwriting text the
+        // same way.
+        {
+            let seg_start = session.insert_start.min(self.cursor);
+            let segment = if self.cursor > seg_start {
+                slice_char_range(&self.text, seg_start..self.cursor)
+            } else {
+                String::new()
+            };
+            self.registers.set_insert_text(segment);
         }
         // Count repetition (`3i...<Esc>`): repeat the typed segment.
         if session.repeat > 1 && !was_replace {
@@ -6471,6 +6489,62 @@ mod tests {
         assert_eq!(
             s.registers().get(RegisterName::Numbered(1)).unwrap().text,
             "one"
+        );
+    }
+
+    #[test]
+    fn dot_register_holds_last_insert() {
+        // Plain insert: `".` = typed text, and `".p` pastes it (#419,
+        // probed in Vim). Cursor after Esc sits on the last typed
+        // char, so `p` inserts right after it.
+        let mut s = st("ab\ncd");
+        s.feed("ihello<Esc>");
+        assert_eq!(s.text(), "helloab\ncd");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "hello"
+        );
+        s.feed("\".p");
+        assert_eq!(s.text(), "hellohelloab\ncd");
+        // A delete does not clobber `".`.
+        s.feed("dw");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "hello"
+        );
+        // An empty insert clears it (probed).
+        s.feed("i<Esc>");
+        assert_eq!(s.registers().get(RegisterName::InsertText), None);
+    }
+
+    #[test]
+    fn dot_register_counted_insert_stores_segment_once() {
+        let mut s = st("ab");
+        s.feed("2ihello<Esc>");
+        assert_eq!(s.text(), "hellohelloab");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "hello"
+        );
+    }
+
+    #[test]
+    fn dot_register_replace_and_block_insert() {
+        // Replace mode stores the overwriting text (probed).
+        let mut s = st("abc");
+        s.feed("Rxy<Esc>");
+        assert_eq!(s.text(), "xyc");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "xy"
+        );
+        // Visual-block insert stores the typed text (probed).
+        let mut s = st("ab\ncd");
+        s.feed("<C-V>jIxx<Esc>");
+        assert_eq!(s.text(), "xxab\nxxcd");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "xx"
         );
     }
 

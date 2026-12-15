@@ -198,8 +198,9 @@ pub async fn ensure_daemon(
     // Advertise every capability: the daemon enables only what the
     // client asks for (the Pong carries the intersection), so an empty
     // set would leave Fs/Search permanently Forbidden on this channel.
-    let (protocol, daemon_version, capabilities) =
-        step(timeout, channel.hello(1, Capabilities::all())).await??;
+    let (protocol, daemon_version, capabilities) = channel
+        .hello_timeout(1, Capabilities::all(), timeout)
+        .await?;
     if protocol != PROTOCOL_VERSION {
         return Err(Error::ProtocolMismatch {
             expected: PROTOCOL_VERSION,

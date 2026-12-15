@@ -126,6 +126,9 @@ pub enum RegisterName {
     Search,
     /// `"%`: the current file name.
     CurrentFile,
+    /// `".`: text inserted in the last insert/replace session
+    /// (read-only; populated by the editor state, never by `store`).
+    InsertText,
 }
 
 impl RegisterName {
@@ -144,6 +147,7 @@ impl RegisterName {
             '_' => RegisterName::BlackHole,
             '/' => RegisterName::Search,
             '%' => RegisterName::CurrentFile,
+            '.' => RegisterName::InsertText,
             _ => return None,
         })
     }
@@ -207,6 +211,7 @@ pub struct Registers {
     numbered: Vec<Option<RegisterContent>>, // index 0 == register "1
     small: Option<RegisterContent>,
     unnamed: Option<RegisterContent>,
+    insert_text: Option<RegisterContent>,
     search: String,
     filename: String,
     unnamedplus: bool,
@@ -229,6 +234,7 @@ impl Registers {
             numbered: Vec::new(),
             small: None,
             unnamed: None,
+            insert_text: None,
             search: String::new(),
             filename: String::new(),
             unnamedplus: false,
@@ -281,6 +287,19 @@ impl Registers {
         self.search = pattern.into();
     }
 
+    /// Sets the `.` insert register: the text typed in the insert
+    /// session that just ended (Vim semantics, probed: a counted
+    /// insert stores the segment once, an empty insert clears it,
+    /// and Replace mode stores the overwriting text). Empty clears.
+    pub fn set_insert_text(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.insert_text = if text.is_empty() {
+            None
+        } else {
+            Some(RegisterContent::charwise(text))
+        };
+    }
+
     fn mirror_unnamed(&mut self, content: &RegisterContent) {
         self.unnamed = Some(content.clone());
         if self.unnamedplus {
@@ -314,7 +333,10 @@ impl Registers {
         large: bool,
     ) {
         match name {
-            RegisterName::BlackHole | RegisterName::Search | RegisterName::CurrentFile => {}
+            RegisterName::BlackHole
+            | RegisterName::Search
+            | RegisterName::CurrentFile
+            | RegisterName::InsertText => {}
             RegisterName::Plus | RegisterName::Star => {
                 self.clipboard.set_text(&content);
                 self.unnamed = Some(content.clone());
@@ -410,6 +432,7 @@ impl Registers {
             RegisterName::BlackHole => None,
             RegisterName::Search => Some(RegisterContent::charwise(self.search.clone())),
             RegisterName::CurrentFile => Some(RegisterContent::charwise(self.filename.clone())),
+            RegisterName::InsertText => self.insert_text.clone(),
         }
     }
 }
@@ -709,5 +732,27 @@ mod tests {
     fn put_count_repeats() {
         let (text, _) = apply_put("hi there", 1, &RegisterContent::charwise("hi "), true, 3);
         assert_eq!(text, "hihi hi hi  there");
+    }
+
+    #[test]
+    fn insert_text_register_roundtrip_and_clear() {
+        assert_eq!(RegisterName::from_char('.'), Some(RegisterName::InsertText));
+        let mut regs = Registers::new();
+        assert_eq!(regs.get(RegisterName::InsertText), None);
+        regs.set_insert_text("hello");
+        let got = regs.get(RegisterName::InsertText).unwrap();
+        assert_eq!(got.text, "hello");
+        assert_eq!(got.kind, RegisterKind::Charwise);
+        // `store` into `.` is a no-op (read-only register, like `/`).
+        regs.store(
+            RegisterName::InsertText,
+            RegisterContent::charwise("other"),
+            Action::Delete,
+            true,
+        );
+        assert_eq!(regs.get(RegisterName::InsertText).unwrap().text, "hello");
+        // An empty insert clears the register.
+        regs.set_insert_text("");
+        assert_eq!(regs.get(RegisterName::InsertText), None);
     }
 }
