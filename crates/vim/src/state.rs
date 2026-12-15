@@ -8461,7 +8461,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn replay_add_subtract_decimal_not_padded() {
         // #697 (probed against Vim 9.1): only octal results keep
         // the original zero-padded width; decimal results print
@@ -8495,7 +8494,9 @@ mod tests {
         s.set_cursor(2);
         s.feed("<C-a>");
         assert_eq!(s.text(), "v 0x20 x");
-=======
+    }
+
+    #[test]
     fn replay_gp_g_p_put_with_cursor_after_text() {
         // #695 (probed against Vim 9.1): `gp` pastes after the
         // cursor, `gP` before it, and both leave the cursor after
@@ -8531,7 +8532,6 @@ mod tests {
         s.feed("gggP");
         assert_eq!(s.text(), "bbb\naaa\nbbb");
         assert_eq!(s.cursor(), 4);
->>>>>>> origin/main
     }
 
     #[test]
