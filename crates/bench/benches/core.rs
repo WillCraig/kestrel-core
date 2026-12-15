@@ -1,19 +1,28 @@
-use criterion::{BatchSize, BenchmarkId, black_box, Criterion, criterion_group, criterion_main, Throughput};
-use kestrel_bench::{generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_rust, sample_text};
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
+};
+use kestrel_bench::{
+    generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_rust,
+    sample_text,
+};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
-use kestrel_editor::{insert_text, Selection, SelectionSet};
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
+use kestrel_editor::{insert_text, Selection, SelectionSet};
 use kestrel_lsp::{encode_message, FrameDecoder};
 use kestrel_project::{FileTree, ScanOptions};
-use kestrel_render::encode::{DamageRect, decode, encode, EncodedFrame, EncodedGlyph, EncodedPrimitive};
-use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
+use kestrel_render::encode::{
+    decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
+};
 use kestrel_search::finder::{FinderConfig, FinderIndex};
-use kestrel_search::project::{CancellationToken, CaseSensitivity, collect_matches, search_streaming, SearchOptions};
+use kestrel_search::project::{
+    collect_matches, search_streaming, CancellationToken, CaseSensitivity, SearchOptions,
+};
+use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
 use kestrel_settings::{jsonc, Settings, SettingsStack};
 use kestrel_syntax::{Language, LanguageRegistry, Parser};
-use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
-use kestrel_theme::{MIN_CONTRAST_AA, Theme};
+use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
+use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use std::io::Cursor;
 use std::num::NonZeroUsize;
@@ -921,5 +930,25 @@ fn commands_benches(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, buffer_benches, load_benches, index_benches, search_benches, anchor_benches, text_benches, layout_benches, editor_benches, undo_benches, render_benches, project_benches, theme_benches, settings_benches, project_search_benches, syntax_benches, lsp_benches, vim_benches, commands_benches);
+criterion_group!(
+    benches,
+    buffer_benches,
+    load_benches,
+    index_benches,
+    search_benches,
+    anchor_benches,
+    text_benches,
+    layout_benches,
+    editor_benches,
+    undo_benches,
+    render_benches,
+    project_benches,
+    theme_benches,
+    settings_benches,
+    project_search_benches,
+    syntax_benches,
+    lsp_benches,
+    vim_benches,
+    commands_benches
+);
 criterion_main!(benches);
