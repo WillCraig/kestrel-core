@@ -11,11 +11,8 @@ publish = false
 ropey = { workspace = true }
 
 [dev-dependencies]
-# Property tests for loader invariants (MIT / Apache-2.0). Dev-only: never
-# linked into shipped code. Pinned exactly so its transitive versions keep
-# building on older toolchains (the workspace must test on Rust 1.83 as
-# well as current stable).
-proptest = "=1.5.0"
+# Property tests for anchor resolution (MIT / Apache-2.0, tests only).
+proptest = { workspace = true }
 
 [lints]
 workspace = true

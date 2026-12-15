@@ -1,5 +1,7 @@
 # kestrel-core
 
+[![cargo-deny](https://github.com/WillCraig/kestrel-core/actions/workflows/deny.yml/badge.svg)](https://github.com/WillCraig/kestrel-core/actions/workflows/deny.yml)
+
 The engine for **Kestrel**, an MIT-licensed code editor for iPad built for speed:
 rope buffer, multi-cursor editing, tree-sitter syntax, LSP, git (gitoxide), fuzzy finder,
 project search, Vim mode, and remote build/run/terminal through the `kestrel-remote` daemon.

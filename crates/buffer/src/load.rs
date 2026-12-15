@@ -624,7 +624,11 @@ impl Buffer {
     /// callers can paint before the full load completes. The buffer passed
     /// to the callback is only valid for the duration of the call — clone
     /// it (a cheap rope clone) if it must outlive the callback. Its
-    /// [`Buffer::version`] stays 0 throughout loading.
+    /// [`Buffer::version`] stays 0 throughout loading, and loading only
+    /// ever appends, so the already-loaded prefix never changes under a
+    /// snapshot. Anchors should only be taken from the finished buffer:
+    /// later chunks append past an anchor taken mid-load at the
+    /// then-current end of the text.
     ///
     /// Peak memory is the rope plus one chunk: decoding never holds more
     /// than a couple of chunks of raw or decoded text at a time.

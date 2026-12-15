@@ -1,19 +1,36 @@
 [package]
 name = "kestrel-fuzz"
 version = "0.0.0"
-edition = "2021"
 publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
 
 [dependencies]
-kestrel-buffer = { path = "../crates/buffer" }
 libfuzzer-sys = "0.4"
+unicode-segmentation = "1"
+kestrel-buffer = { path = "../crates/buffer" }
+kestrel-text = { path = "../crates/text" }
+
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
+[workspace]
+
+[[bin]]
+name = "width"
+path = "fuzz_targets/width.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "load"
 path = "fuzz_targets/load.rs"
 test = false
 doc = false
-
-# Keep fuzz builds out of the workspace so `cargo test --workspace` and
-# clippy in CI never try to build libFuzzer.
-[workspace]
