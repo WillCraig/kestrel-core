@@ -490,7 +490,14 @@ advertised.
   `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
   `kestrel_editor_replace_bytes` reseeds an open editor after an external edit (selections
-  clamped, undo reset, `BufferChanged` iff the text changed).
+  clamped, undo reset, `BufferChanged` iff the text changed). Dirty/external tracking
+  (issue #450) rides the same boundary: `kestrel_editor_is_dirty` reports unsaved edits
+  against the saved baseline (undoing back to the saved text reads clean; the baseline is
+  a version fast-path plus a content fingerprint, updated by `kestrel_editor_mark_saved`
+  after durable saves and by reseeds), and `kestrel_editor_check_external` classifies the
+  current on-disk bytes against that baseline (`KestrelExternalChange`: unchanged /
+  external-only / local-only / conflict / deleted) so the shell watches, reloads, or
+  prompts without core ever silently discarding either side.
   Syntax highlighting crosses the same boundary (issue #329):
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
   display name for any builtin-registry grammar (Java first; JSON/Markdown/

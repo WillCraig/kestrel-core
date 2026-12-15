@@ -44,6 +44,8 @@
 //! assert!(!frame.primitives.is_empty());
 //! ```
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hasher;
 use std::time::Instant;
 
 use kestrel_syntax::indent::IndentOptions;
@@ -135,6 +137,45 @@ pub enum EditorCommand {
     SetSelections(SelectionSet),
 }
 
+/// How the file on disk relates to this editor's saved baseline and
+/// current text, as classified by [`Editor::check_external`]
+/// (issue #450). The shell watches the file (see
+/// `kestrel-project::fs`) and, on an event, asks the editor which
+/// case it is in *before* deciding: reload-in-place for
+/// [`ExternalOnly`](ExternalChange::ExternalOnly), prompt for
+/// [`Conflict`](ExternalChange::Conflict), proceed silently
+/// otherwise. Core classifies; the shell owns the prompt UX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExternalChange {
+    /// Disk bytes still match the saved baseline and the buffer is
+    /// unmodified since: nothing to do.
+    Unchanged,
+    /// Disk bytes diverged from the saved baseline but the buffer
+    /// has no unsaved edits: safe to reload in place (reseed).
+    ExternalOnly,
+    /// The buffer has unsaved edits; disk still matches the saved
+    /// baseline: safe to save over it.
+    LocalOnly,
+    /// Both sides diverged from the saved baseline: saving would
+    /// destroy the on-disk edit, reloading would destroy the local
+    /// one. The shell must ask (or merge) — never pick silently.
+    Conflict,
+    /// The file no longer exists on disk. Reported regardless of
+    /// local dirtiness; pair with [`Editor::is_dirty`] to decide
+    /// between "recreate on save" and "forget the tab".
+    Deleted,
+}
+
+/// Fingerprint of a byte string (see [`Editor::check_external`]):
+/// FNV-free SipHash via the std hasher, compared only against
+/// fingerprints computed the same way in this process. Never
+/// persisted.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
 /// What [`Editor::handle`] did, for the shell's bookkeeping (e.g.
 /// clearing a dirty flag only when the buffer actually changed).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +231,16 @@ pub struct Editor {
     /// repeats — no edits between moves — reuse it; the first move
     /// after an edit re-materializes once.
     text_cache: Option<(u64, String)>,
+    /// Saved-baseline identity for dirty/external tracking
+    /// (issue #450): the buffer version and content fingerprint at
+    /// the last [`mark_saved`](Editor::mark_saved) (construction
+    /// counts as saved), plus the fingerprint of the encoded bytes
+    /// (`Buffer::to_bytes`) saved baseline, which
+    /// [`check_external`](Editor::check_external) compares disk
+    /// bytes against. In-memory only; never persisted.
+    saved_version: u64,
+    saved_hash: u64,
+    saved_bytes_hash: u64,
     goal_column: Option<usize>,
     moved_since_edit: bool,
     started: Instant,
@@ -209,6 +260,13 @@ impl Editor {
         selections.add(Selection::cursor(0));
         let shaper = MonospaceShaper::new().with_tab_width(config.tab_width);
         let cache = LayoutCache::with_capacity(config.layout_cache_capacity);
+        // Opening state is the saved baseline: construction starts
+        // clean (issue #450). The bytes fingerprint costs one
+        // `to_bytes` materialization at open — the same O(n) the
+        // load already paid.
+        let saved_version = buffer.version();
+        let saved_hash = buffer.content_hash();
+        let saved_bytes_hash = hash_bytes(&buffer.to_bytes());
         Self {
             undo: UndoTree::with_config(selections.clone(), config.undo),
             buffer,
@@ -223,6 +281,9 @@ impl Editor {
             text_cache: None,
             goal_column: None,
             moved_since_edit: false,
+            saved_version,
+            saved_hash,
+            saved_bytes_hash,
             started: Instant::now(),
         }
     }
@@ -304,6 +365,64 @@ impl Editor {
         self.buffer.snapshot()
     }
 
+    /// Whether the buffer text differs from the saved baseline
+    /// (issue #450): false on a freshly opened or just-saved editor,
+    /// true after any edit away from the saved text — including
+    /// edits made through the Vim bridge. Undoing (or manually
+    /// editing) back to the exact saved text reads clean again.
+    ///
+    /// Fast path: an unchanged buffer version short-circuits to
+    /// clean; past that, a content fingerprint compare decides, so
+    /// the version bump undo itself causes cannot strand the editor
+    /// dirty. The fingerprint pass is O(text) — call on save-state
+    /// transitions (tab bar, close prompt), not per frame.
+    pub fn is_dirty(&self) -> bool {
+        if self.buffer.version() == self.saved_version {
+            return false;
+        }
+        self.buffer.content_hash() != self.saved_hash
+    }
+
+    /// Records the current buffer state as the saved baseline
+    /// (issue #450). Call only after the encoded bytes are durable
+    /// (an atomic save completed); from then on [`is_dirty`] and
+    /// [`check_external`](Editor::check_external) measure against
+    /// this state. Costs one `to_bytes` materialization + hash —
+    /// save paths only, never the frame path.
+    pub fn mark_saved(&mut self) {
+        self.saved_version = self.buffer.version();
+        self.saved_hash = self.buffer.content_hash();
+        self.saved_bytes_hash = hash_bytes(&self.buffer.to_bytes());
+    }
+
+    /// Fingerprint of the encoded bytes at the saved baseline
+    /// (compare against [`hash_bytes`]-equivalent disk fingerprints
+    /// computed in-process; see [`check_external`](Editor::check_external)
+    /// for the ready-made classification).
+    pub fn saved_bytes_hash(&self) -> u64 {
+        self.saved_bytes_hash
+    }
+
+    /// Classifies the on-disk file against this editor (issue #450):
+    /// pass the file's current bytes (`None` when it no longer
+    /// exists) and get back an [`ExternalChange`]. Comparison is on
+    /// the encoded-byte fingerprint of the saved baseline, so it is
+    /// encoding/BOM aware without the editor needing to know the
+    /// shell's watcher setup. Reading the whole file per watch event
+    /// is the shell's cost; events are infrequent.
+    pub fn check_external(&self, disk_bytes: Option<&[u8]>) -> ExternalChange {
+        let Some(disk_bytes) = disk_bytes else {
+            return ExternalChange::Deleted;
+        };
+        let disk_changed = hash_bytes(disk_bytes) != self.saved_bytes_hash;
+        match (disk_changed, self.is_dirty()) {
+            (false, false) => ExternalChange::Unchanged,
+            (true, false) => ExternalChange::ExternalOnly,
+            (false, true) => ExternalChange::LocalOnly,
+            (true, true) => ExternalChange::Conflict,
+        }
+    }
+
     /// Replaces the whole buffer with `buffer` — the external-edit
     /// path (issue #342): the file changed on disk while open, so the
     /// shell reseeds the editor instead of closing and reopening it.
@@ -321,6 +440,12 @@ impl Editor {
     ///
     /// Returns whether the text changed (encoding-only reseeds with
     /// identical text return `false` but still swap the metadata).
+    ///
+    /// The adopted state becomes the new saved baseline
+    /// ([`is_dirty`](Editor::is_dirty) reads clean, and
+    /// [`check_external`](Editor::check_external) measures future
+    /// disk edits against it): reseed means "the shell decided this
+    /// disk state wins", never a silent merge.
     ///
     /// ```
     /// use kestrel_buffer::Buffer;
@@ -344,6 +469,7 @@ impl Editor {
         self.wrap_map = None;
         self.goal_column = None;
         self.moved_since_edit = true;
+        self.mark_saved();
         changed
     }
 
@@ -1236,6 +1362,133 @@ mod tests {
 
         // Identical text: reports no change (metadata still swaps).
         assert!(!editor.reseed(Buffer::from_text("hi\r\n")));
+    }
+
+    #[test]
+    fn dirty_lifecycle_save_undo_and_edit_back() {
+        // Issue #450: no dirty tracking existed — the shell could
+        // not prompt on close or tell undo-to-saved from divergent.
+        let mut editor = Editor::from_text("hello\n");
+        assert!(!editor.is_dirty(), "freshly opened is clean");
+
+        editor
+            .handle(EditorCommand::InsertText("x".to_owned()))
+            .unwrap();
+        assert!(editor.is_dirty(), "edit diverges from saved baseline");
+
+        editor.mark_saved();
+        assert!(!editor.is_dirty(), "mark_saved re-baselines");
+
+        // Undo past the save, then redo back onto it: clean again
+        // only at the exact saved text (hash path — undo bumped the
+        // buffer version past saved_version).
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert!(editor.is_dirty(), "undone-away text differs from saved");
+        editor.handle(EditorCommand::Redo).unwrap();
+        assert!(!editor.is_dirty(), "redo onto saved text is clean");
+
+        // Manual edit-back without undo also reads clean.
+        editor
+            .handle(EditorCommand::InsertText("y".to_owned()))
+            .unwrap();
+        assert!(editor.is_dirty());
+        editor.handle(EditorCommand::Backspace).unwrap();
+        assert!(!editor.is_dirty(), "edited back to saved text");
+    }
+
+    #[test]
+    fn check_external_classifies_all_five_cases() {
+        let mut editor = Editor::from_text("a\n");
+        let saved_disk: &[u8] = b"a\n";
+        assert_eq!(
+            editor.check_external(Some(saved_disk)),
+            ExternalChange::Unchanged
+        );
+        assert_eq!(
+            editor.check_external(Some(b"b\n")),
+            ExternalChange::ExternalOnly
+        );
+        assert_eq!(editor.check_external(None), ExternalChange::Deleted);
+
+        editor
+            .handle(EditorCommand::InsertText("x".to_owned()))
+            .unwrap();
+        assert_eq!(
+            editor.check_external(Some(saved_disk)),
+            ExternalChange::LocalOnly
+        );
+        assert_eq!(
+            editor.check_external(Some(b"b\n")),
+            ExternalChange::Conflict,
+            "both sides diverged: shell must prompt, never auto-pick"
+        );
+        assert_eq!(
+            editor.check_external(None),
+            ExternalChange::Deleted,
+            "deletion reports Deleted even when dirty (pair with is_dirty)"
+        );
+
+        // Saving the local text re-baselines: same disk is Unchanged,
+        // the old disk bytes now read as an external edit.
+        let saved_now = editor.buffer().to_bytes();
+        editor.mark_saved();
+        assert_eq!(
+            editor.check_external(Some(&saved_now)),
+            ExternalChange::Unchanged
+        );
+        assert_eq!(
+            editor.check_external(Some(saved_disk)),
+            ExternalChange::ExternalOnly
+        );
+    }
+
+    #[test]
+    fn reseed_rebaselines_saved_state() {
+        let mut editor = Editor::from_text("hello\n");
+        editor
+            .handle(EditorCommand::InsertText("x".to_owned()))
+            .unwrap();
+        assert!(editor.is_dirty());
+
+        // Adopting the external state is clean by definition, and
+        // future disk edits measure against the new baseline.
+        assert!(editor.reseed(Buffer::from_text("hello external\n")));
+        assert!(!editor.is_dirty());
+        assert_eq!(
+            editor.check_external(Some(b"hello external\n")),
+            ExternalChange::Unchanged
+        );
+        assert_eq!(
+            editor.check_external(Some(b"hello\n")),
+            ExternalChange::ExternalOnly
+        );
+    }
+
+    #[test]
+    fn check_external_is_encoding_aware_for_utf16_saved_baseline() {
+        use std::io::Cursor;
+        // UTF-16LE with BOM: the saved fingerprint covers the encoded
+        // bytes, so the original file bytes read Unchanged and any
+        // re-encoded divergence reads ExternalOnly.
+        let mut disk = vec![0xFF, 0xFE];
+        for unit in "hi\n".encode_utf16() {
+            disk.extend_from_slice(&unit.to_le_bytes());
+        }
+        let buffer = Buffer::load(Cursor::new(&disk)).unwrap();
+        assert_eq!(buffer.encoding(), kestrel_buffer::Encoding::Utf16Le);
+        let editor = Editor::new(buffer);
+        assert!(!editor.is_dirty());
+        assert_eq!(
+            editor.check_external(Some(&disk)),
+            ExternalChange::Unchanged
+        );
+        // Same text as UTF-8 on disk: bytes differ from the saved
+        // baseline, so it is an external change (re-encode), not a
+        // silent no-op.
+        assert_eq!(
+            editor.check_external(Some(b"hi\n")),
+            ExternalChange::ExternalOnly
+        );
     }
 
     #[test]

@@ -128,6 +128,42 @@ typedef enum KestrelEventKind {
 } KestrelEventKind;
 
 /**
+ * Classification of the on-disk file against an editor's saved
+ * baseline, returned through [`kestrel_editor_check_external`]
+ * (issue #450). Discriminants are stable ABI (append-only); the
+ * shell converts them with [`KestrelExternalChange::from_i32`]
+ * (unknown codes mean a newer core — treat as conflict, never as
+ * safe to overwrite).
+ */
+typedef enum KestrelExternalChange {
+  /**
+   * Disk bytes match the saved baseline and the buffer is
+   * unmodified since: nothing to do.
+   */
+  Unchanged = 0,
+  /**
+   * Disk bytes diverged from the saved baseline but the buffer
+   * has no unsaved edits: safe to reload in place.
+   */
+  ExternalOnly = 1,
+  /**
+   * The buffer has unsaved edits; disk still matches the saved
+   * baseline: safe to save over it.
+   */
+  LocalOnly = 2,
+  /**
+   * Both sides diverged from the saved baseline: prompt (or
+   * merge) — never pick silently.
+   */
+  Conflict = 3,
+  /**
+   * The file no longer exists on disk (reported regardless of
+   * local dirtiness; pair with `kestrel_editor_is_dirty`).
+   */
+  Deleted = 4,
+} KestrelExternalChange;
+
+/**
  * Transport a remote URL needs, as returned by
  * [`kestrel_git_transport_for_url`]. Discriminants are stable ABI.
  */
@@ -840,7 +876,11 @@ enum KestrelStatus kestrel_editor_save_bytes(const struct KestrelEditor *ed,
  * changed (an encoding-only change with identical text still swaps
  * the load metadata, so a later save uses the new encoding, but
  * queues nothing). The indent language and Vim enablement survive;
- * an enabled Vim bridge reseeds its snapshot on its next feed.
+ * an enabled Vim bridge reseeds its snapshot on its next feed. The
+ * reseeded state becomes the new saved baseline (see
+ * [`kestrel_editor_is_dirty`] and [`kestrel_editor_check_external`]):
+ * callers adopt an external edit deliberately, never as a side
+ * effect of saving.
  *
  * Reports [`KestrelStatus::InvalidArgument`] for a null `data` with
  * non-zero `len` (editor unchanged), [`KestrelStatus::NullHandle`]
@@ -854,6 +894,63 @@ enum KestrelStatus kestrel_editor_save_bytes(const struct KestrelEditor *ed,
 enum KestrelStatus kestrel_editor_replace_bytes(struct KestrelEditor *ed,
                                                 const uint8_t *data,
                                                 size_t len);
+
+/**
+ * Writes whether the editor holds unsaved edits (issue #450) to
+ * `out` (1 = dirty, 0 = clean): false on a freshly opened editor,
+ * true after any edit away from the saved text (Vim feeds count),
+ * and false again after undoing or editing back to the exact saved
+ * text. On entry `*out` is zeroed, so every error leaves 0.
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] for a null `out` and
+ * [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `i32` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_is_dirty(const struct KestrelEditor *ed, int32_t *out);
+
+/**
+ * Records the editor's current contents as the saved baseline
+ * (issue #450). Call only after a save is durable (for example
+ * after an atomic write of [`kestrel_editor_save_bytes`] output
+ * succeeds): afterwards [`kestrel_editor_is_dirty`] reads clean
+ * and [`kestrel_editor_check_external`] measures disk edits
+ * against this state. Opening or reseeding an editor baselines
+ * automatically.
+ *
+ * Returns [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_mark_saved(struct KestrelEditor *ed);
+
+/**
+ * Classifies the current on-disk file bytes against the editor
+ * (issue #450) and writes the [`KestrelExternalChange`] code to
+ * `out`. Call after a watch event (or before saving) with the
+ * file's current bytes: a null `disk` means the file no longer
+ * exists ([`KestrelExternalChange::Deleted`]); a present-but-empty
+ * file is a non-null `disk` with `len == 0`. On entry `*out` is
+ * zeroed, so every error leaves 0
+ * ([`KestrelExternalChange::Unchanged`]) — check the status code
+ * before trusting `out`.
+ *
+ * Returns [`KestrelStatus::InvalidArgument`] for a null `out` or a
+ * null `disk` with non-zero `len`, and
+ * [`KestrelStatus::NullHandle`] for a null editor.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), `disk` must point
+ * at `len` readable bytes (or be null as documented), and `out`
+ * writable for one `i32` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_check_external(const struct KestrelEditor *ed,
+                                                 const uint8_t *disk,
+                                                 size_t len,
+                                                 int32_t *out);
 
 /**
  * Total UTF-16 code units in the document (`UITextInput` document

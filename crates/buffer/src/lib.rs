@@ -26,6 +26,8 @@ pub mod anchor;
 
 use anchor::{Edit, EditLog};
 use ropey::Rope;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 pub use anchor::{Anchor, Bias};
@@ -464,6 +466,26 @@ impl Buffer {
     pub fn text(&self) -> String {
         self.rope.to_string()
     }
+
+    /// A fingerprint of the current text (issue #450): equal texts
+    /// hash equally regardless of edit history, so the editor can
+    /// tell "edited back to the saved text" (clean) from "still
+    /// divergent" (dirty) without keeping a copy of the saved text.
+    ///
+    /// Deterministic within and across processes
+    /// (`DefaultHasher::new()` guarantees the same state for every
+    /// instance), O(n) over the rope chunks without materializing
+    /// the text. This is a change-detection hash for editor
+    /// bookkeeping, not a security MAC. Callers must not persist it
+    /// as a durable identity across core versions.
+    pub fn content_hash(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.rope.len_chars().hash(&mut hasher);
+        for chunk in self.rope.chunks() {
+            chunk.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
 }
 
 #[cfg(test)]
@@ -637,6 +659,35 @@ mod tests {
         assert_eq!(b.line_start_char(0), 0);
         assert_eq!(b.line_start_char(1), 7);
         assert_eq!(b.line_start_char(2), b.len_chars());
+    }
+
+    #[test]
+    fn content_hash_tracks_text_not_history() {
+        // Same text via different histories hashes equally (the
+        // editor's undo-back-to-saved cleanliness check, #450).
+        let a = Buffer::from_text("hello\nworld");
+        let mut b = Buffer::from_text("hello");
+        b.insert(5, "\nworld");
+        assert_eq!(a.content_hash(), b.content_hash());
+
+        // Editing away and back restores the hash.
+        let mut c = Buffer::from_text("hello\nworld");
+        let before = c.content_hash();
+        c.insert(0, "say: ");
+        assert_ne!(c.content_hash(), before);
+        c.delete(0..5);
+        assert_eq!(c.content_hash(), before);
+
+        // Length is part of the fingerprint: trailing-space twins differ.
+        assert_ne!(
+            Buffer::from_text("ab").content_hash(),
+            Buffer::from_text("ab ").content_hash()
+        );
+        // Empty buffers hash stably.
+        assert_eq!(
+            Buffer::new().content_hash(),
+            Buffer::from_text("").content_hash()
+        );
     }
 
     #[test]

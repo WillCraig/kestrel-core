@@ -34,7 +34,9 @@ pub use find::{
     FindOptions, ReplaceOutcome,
 };
 pub use kestrel_buffer::Buffer;
-pub use view::{Editor, EditorCommand, EditorConfig, EditorUndoTree, HandleOutcome};
+pub use view::{
+    Editor, EditorCommand, EditorConfig, EditorUndoTree, ExternalChange, HandleOutcome,
+};
 
 /// A selection in char offsets. "head" is where the cursor is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
