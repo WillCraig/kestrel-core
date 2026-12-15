@@ -165,11 +165,11 @@ max_ns_per_iter = 2000
 
 [[bench]]
 name = "buffer/load_streaming_10mb"
-max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
+max_ns_per_iter = 60000000 # measured ~13.9ms after zero-copy decode + byte line counting (was ~20.7ms); ~4x headroom
 
 [[bench]]
 name = "buffer/load_streaming_100mb"
-max_ns_per_iter = 1000000000 # measured ~224ms for a full streaming load
+max_ns_per_iter = 600000000 # measured ~146ms after zero-copy decode + byte line counting (was ~214ms); ~4x headroom
 
 [[bench]]
 name = "editor/type_char_1000_cursors_100k_lines"
