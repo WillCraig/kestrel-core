@@ -1738,9 +1738,28 @@ fn write_blob_path(abs: &Path, data: &[u8], mode_bits: u32) -> Result<(), GitErr
         // itself rather than writing through it.
         write_atomic(abs, data).map_err(|e| GitError::Object(format!("{e}")))?;
         #[cfg(unix)]
-        if mode_bits == 0o100755 {
+        {
+            // Normalize the exec bit to the blob mode (issue #502):
+            // write_atomic copies an existing file's mode onto the
+            // temp file, so checking out 100644 over a 0755 file
+            // would otherwise leave it executable (a phantom
+            // mode-change in status). Adjust only the 0o111 bits,
+            // preserving the read/write bits write_atomic produced.
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(abs, std::fs::Permissions::from_mode(0o755));
+            if let Ok(metadata) = std::fs::metadata(abs) {
+                let mode = metadata.permissions().mode();
+                let want_exec = mode_bits == 0o100755;
+                let has_exec = mode & 0o111 != 0;
+                if want_exec != has_exec {
+                    let adjusted = if want_exec {
+                        mode | 0o111
+                    } else {
+                        mode & !0o111
+                    };
+                    let _ =
+                        std::fs::set_permissions(abs, std::fs::Permissions::from_mode(adjusted));
+                }
+            }
         }
     }
     Ok(())
@@ -1845,6 +1864,51 @@ mod tests {
                 password: "secret-token".to_string(),
             })
         }
+    }
+
+    /// Issue #502: checking out a 100644 blob over an existing 0755
+    /// worktree file must clear the exec bit (`write_atomic` copies
+    /// the existing mode onto the temp file, and the old code only
+    /// ever *set* exec for 100755). The reverse direction sets it.
+    #[cfg(unix)]
+    #[test]
+    fn write_blob_path_normalizes_exec_bit_both_ways() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-git-exec-bit-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("script.sh");
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // Start 0755 on disk; blob mode 100644 must clear exec bits
+        // while leaving content exact.
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_blob_path(&file, b"new", 0o100644).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(
+            mode_of(&file) & 0o111,
+            0,
+            "100644 checkout must clear exec bits, mode is {:o}",
+            mode_of(&file)
+        );
+
+        // And 100755 over the now-0644 file sets them again.
+        write_blob_path(&file, b"newer", 0o100755).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"newer");
+        assert_ne!(
+            mode_of(&file) & 0o111,
+            0,
+            "100755 checkout must set exec bits, mode is {:o}",
+            mode_of(&file)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

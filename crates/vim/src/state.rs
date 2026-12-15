@@ -32,7 +32,11 @@
 //! * Macros `q`/`@`/`@@` are recorded as normalized notation and
 //!   replayed with a hard budget (100k keys per top-level feed) plus
 //!   a nesting-depth cap, so a self-referential macro cannot hang
-//!   the editor or overflow the stack.
+//!   the editor or overflow the stack. A shared per-feed expansion
+//!   budget across macro playback, dot-repeat and recursive
+//!   mappings additionally bounds total work when playback
+//!   *branches* (a recorded macro containing `@a` twice), which
+//!   depth caps alone cannot (#494).
 //! * Block insert (`<C-V>…I`/`A`) replicates typed text on every
 //!   selected line on `<Esc>`, as Vim does. Plain block change (`c`)
 //!   types only at the top segment, also as Vim does.
@@ -483,6 +487,16 @@ struct SearchInput {
     count: Option<usize>,
 }
 
+/// Total *nested* macro-playback / dot-repeat / recursive-mapping
+/// expansions allowed per top-level feed (#494). Depth caps (50)
+/// bound nesting but not branching: a macro containing `@a` twice
+/// expands exponentially many times inside the 100k key budget,
+/// each entry doing O(text) insert bookkeeping — a hang on one
+/// keystroke feed. Counting only nested entries (depth > 0 at
+/// entry) leaves repeated top-level playback (`@a` pressed many
+/// times in one feed) to the key budget, where it belongs.
+const MAX_EXPANSIONS_PER_FEED: usize = 512;
+
 /// The full Vim replay state over one buffer.
 pub struct VimState {
     text: String,
@@ -567,6 +581,14 @@ pub struct VimState {
     last_macro: Option<char>,
     macro_depth: usize,
     dot_depth: usize,
+    /// Remaining macro/dot/mapping expansions for the current
+    /// top-level feed (#494): depth caps bound nesting, this bounds
+    /// branching playback (`@a@a` inside `a`) whose total work is
+    /// exponential in depth.
+    expansion_budget: usize,
+    /// Whether the expansion budget already reported `E223` in
+    /// this feed (reported once, not per blocked expansion).
+    expansion_capped: bool,
     key_budget: usize,
     confirmations: std::collections::VecDeque<bool>,
     take_op_motion_count: Option<usize>,
@@ -728,6 +750,8 @@ impl VimState {
             last_macro: None,
             macro_depth: 0,
             dot_depth: 0,
+            expansion_budget: MAX_EXPANSIONS_PER_FEED,
+            expansion_capped: false,
             key_budget: 0,
             confirmations: std::collections::VecDeque::new(),
             take_op_motion_count: None,
@@ -1460,6 +1484,7 @@ impl VimState {
     /// Insert `j` lands as text after `timeoutlen`). Returns effects.
     pub fn poll_at(&mut self, at_ms: u64) -> Vec<VimEffect> {
         self.now_ms = at_ms;
+        self.reset_expansions();
         if !self.mapping_buffer.is_empty() && self.mapping_expired() {
             self.flush_mapping_buffer();
         }
@@ -1471,9 +1496,42 @@ impl VimState {
         self.now_ms
     }
 
+    /// Fresh per-feed expansion budget (#494): branching playback
+    /// (`@a@a` inside `a`, dot-repeat inside a macro, ...) is bounded
+    /// in total, not just in nesting depth.
+    fn reset_expansions(&mut self) {
+        self.expansion_budget = MAX_EXPANSIONS_PER_FEED;
+        self.expansion_capped = false;
+    }
+
+    /// Spends one *nested* expansion, if any remain. Entries at
+    /// depth 0 are top-level user keys (bounded by the key budget)
+    /// and are not counted; branching playback explodes through
+    /// nested entries, which this bounds in total (#494). Callers
+    /// report via [`Self::expansion_exhausted`] and skip expanding.
+    fn take_expansion(&mut self) -> bool {
+        if self.macro_depth == 0 && self.dot_depth == 0 && self.mapping_depth == 0 {
+            return true;
+        }
+        if self.expansion_budget == 0 {
+            return false;
+        }
+        self.expansion_budget -= 1;
+        true
+    }
+
+    /// Reports an exhausted expansion budget once per feed.
+    fn expansion_exhausted(&mut self, message: &str) {
+        if !self.expansion_capped {
+            self.expansion_capped = true;
+            self.effects.push(VimEffect::Message(message.to_string()));
+        }
+    }
+
     /// Feeds parsed keys. Returns effects produced.
     pub fn feed_keys(&mut self, keys: Vec<Key>) -> Vec<VimEffect> {
         self.key_budget = 100_000;
+        self.reset_expansions();
         for key in keys {
             self.feed_key_inner(key);
             if self.key_budget == 0 {
@@ -1486,6 +1544,7 @@ impl VimState {
     /// Feeds one key. Returns effects produced by this key.
     pub fn feed_key(&mut self, key: Key) -> Vec<VimEffect> {
         self.key_budget = 100_000;
+        self.reset_expansions();
         self.feed_key_inner(key);
         std::mem::take(&mut self.effects)
     }
@@ -1720,6 +1779,10 @@ impl VimState {
         if self.mapping_depth > 50 {
             self.effects
                 .push(VimEffect::Message("E223: recursive mapping".into()));
+            return;
+        }
+        if !self.take_expansion() {
+            self.expansion_exhausted("E223: recursive mapping");
             return;
         }
         self.mapping_depth += 1;
@@ -6028,6 +6091,10 @@ impl VimState {
                 .push(VimEffect::Message("E223: recursive dot-repeat".into()));
             return;
         }
+        if !self.take_expansion() {
+            self.expansion_exhausted("E223: recursive dot-repeat");
+            return;
+        }
         self.dot_depth += 1;
         for key in parse_keys(&notation) {
             if self.key_budget == 0 {
@@ -6211,6 +6278,10 @@ impl VimState {
         if self.macro_depth > 50 {
             self.effects
                 .push(VimEffect::Message("E223: recursive macro".into()));
+            return;
+        }
+        if !self.take_expansion() {
+            self.expansion_exhausted("E223: recursive macro");
             return;
         }
         self.macro_depth += 1;
@@ -7383,6 +7454,54 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, VimEffect::Message(m) if m.contains("recursive"))),
             "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn branching_self_playing_macro_is_bounded_per_feed() {
+        // Fuzz-found (#494): `qa.<Esc>@a.a@a<Esc>@a` records a macro
+        // whose playback branches (`@a` twice per level, dot-repeat
+        // replaying insert entries). Depth caps bound nesting but
+        // total expansions were exponential inside the 100k key
+        // budget: ~4.7k E223 messages, text grown 1 -> 28k chars by
+        // replayed insert entries, and the O(text) insert-entry
+        // collect per replay made one feed exceed a 10s timeout
+        // under ASan. The shared per-feed expansion budget bounds
+        // total work across macro/dot/mapping expansions.
+        let mut s = st("x");
+        let effects = s.feed("qa.<Esc>@a.a@a<Esc>@a");
+        assert!(
+            s.text().chars().count() <= 4096,
+            "branching playback grew text unboundedly: {} chars",
+            s.text().chars().count()
+        );
+        assert!(
+            effects.len() <= 600,
+            "branching playback emitted unbounded effects: {}",
+            effects.len()
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E223"))),
+            "expected a recursion report: {effects:?}"
+        );
+
+        // The pure branching form (no dot/insert interplay) is
+        // bounded the same way, and a fresh feed gets a fresh
+        // budget (legitimate playback still works afterwards).
+        let mut s = st("x");
+        let effects = s.feed("qa.<Esc>@a@a");
+        assert!(effects.len() <= 600, "effects: {}", effects.len());
+
+        let mut s = st("xy");
+        let effects = s.feed("qa.xq@a");
+        assert_eq!(s.text(), "");
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E223"))),
+            "fresh feed must not inherit the capped budget: {effects:?}"
         );
     }
 
