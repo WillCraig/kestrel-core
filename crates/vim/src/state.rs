@@ -4124,11 +4124,13 @@ impl VimState {
             self.cancel_pending();
             return;
         };
-        // Operator `g~`/`gu`/`gU` when no operator is pending.
-        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U') {
+        // Operator `g~`/`gu`/`gU`/`gq` when no operator is pending
+        // (`gq` formats via `lsp.format`, #529).
+        if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U' | 'q') {
             let op = match c {
                 '~' => Operator::ToggleCase,
                 'u' => Operator::Lowercase,
+                'q' => Operator::Format,
                 _ => Operator::Uppercase,
             };
             self.begin_operator(op);
@@ -4235,7 +4237,7 @@ impl VimState {
                 }
             }
             'J' => self.do_join(true),
-            'U' | 'u' | '~' => {
+            'U' | 'u' | '~' | 'q' => {
                 // Reached only with an operator pending (handled
                 // above otherwise): `dgu`-style is not a Vim form;
                 // cancel.
@@ -4548,6 +4550,12 @@ impl VimState {
                     }
                     'j' => self.do_display_motion(true),
                     'k' => self.do_display_motion(false),
+                    'q' => {
+                        // Visual `gq`: format the selection (#529).
+                        self.exit_visual();
+                        self.count = None;
+                        self.effects.push(VimEffect::Command("lsp.format".into()));
+                    }
                     'c' if self.options.commentary => {
                         self.do_visual_commentary();
                     }
@@ -5514,6 +5522,11 @@ impl VimState {
             self.bump_text_version();
         }
         self.cursor = out.cursor;
+        if op == Operator::Format {
+            // `gq`: IDEA reformats the operated range (#529); the
+            // engine's text is untouched, the shell formats.
+            self.effects.push(VimEffect::Command("lsp.format".into()));
+        }
         if op.modifies_text() && changed {
             self.modified = true;
         }
@@ -7101,6 +7114,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Uppercase, 'U')
             | (Operator::Lowercase, 'u')
             | (Operator::ToggleCase, '~')
+            | (Operator::Format, 'q')
     )
 }
 
@@ -7246,6 +7260,7 @@ impl OpKeys for Operator {
             Operator::ToggleCase => "g~",
             Operator::Lowercase => "gu",
             Operator::Uppercase => "gU",
+            Operator::Format => "gq",
         }
     }
 
