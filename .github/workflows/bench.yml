@@ -1,0 +1,158 @@
+name: Bench gate
+
+# Enforces the perf budgets in crates/bench/budgets.toml (ARCHITECTURE.md,
+# "Benchmark gate in CI"; issue #29):
+#   1. benches `main` (the PR base) and the PR head in the SAME job, so the
+#      comparison is runner-for-runner, and
+#   2. runs the bench-gate binary over both criterion outputs, failing on
+#      an absolute-budget breach (any bench) or a >5% noise-adjusted
+#      regression (frame-path benches), and
+#   3. writes the Markdown report to the job summary.
+#
+# One ubuntu-latest job on purpose: base and head must be measured on the
+# same class of runner, and macOS numbers must never be compared against
+# Linux ones. Reduced criterion sample sizes keep the job to a few
+# minutes; the noise adjustment (non-overlapping 95% CIs) is what stops
+# those smaller samples from flaking the gate.
+#
+# Override: add the `bench-gate-override` label AND a
+# `bench-gate justification: <reason>` line to the PR body (maintainer
+# approval still required). Adding the label re-triggers this workflow.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/bench-gate"
+      - ".github/workflows/bench.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: bench-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  bench-gate:
+    # A `labeled` event for any other label should not burn a bench run.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'bench-gate-override'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out PR head
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-gate
+
+      # Prove the gate itself trips on a deliberately slowed bench before
+      # spending minutes measuring anything (fabricated fixtures, <1s).
+      - name: Bench-gate self-test
+        run: cargo run -q -p kestrel-bench --bin bench-gate -- --self-test
+
+      - name: Bench PR head
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/head-target
+        run: |
+          cargo bench -p kestrel-bench --bench core -- \
+            --sample-size 20 --measurement-time 3 --warm-up-time 1 \
+            --save-baseline gate-head
+          rm -rf head-criterion
+          cp -r "$CARGO_TARGET_DIR/criterion" head-criterion
+
+      - name: Check out PR base (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: base-src
+
+      - name: Bench PR base in the same job
+        working-directory: base-src
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/base-target
+        run: |
+          cargo bench -p kestrel-bench --bench core -- \
+            --sample-size 20 --measurement-time 3 --warm-up-time 1 \
+            --save-baseline gate-base
+          rm -rf "$GITHUB_WORKSPACE/base-criterion"
+          cp -r "$CARGO_TARGET_DIR/criterion" "$GITHUB_WORKSPACE/base-criterion"
+
+      # Override = label + justification line in the PR body. Both are
+      # required; with only the label the gate still fails a regression
+      # and the error below says why. Maintainer approval is enforced by
+      # branch protection, not here.
+      - name: Read bench-gate override (label + justification)
+        id: override
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          labels=$(gh pr view "$PR_NUMBER" --json labels --jq '[.labels[].name] | join(",")')
+          body=$(gh pr view "$PR_NUMBER" --json body --jq '.body // ""')
+          justification=$(printf '%s\n' "$body" \
+            | sed -n 's/^bench-gate justification:[[:space:]]*//p' \
+            | head -n 1 \
+            | sed 's/[[:space:]]*$//')
+          case ",$labels," in
+            *,bench-gate-override,*)
+              if [ -n "$justification" ]; then
+                echo "justification=$justification" >> "$GITHUB_OUTPUT"
+                echo "Bench-gate override: label present, justification supplied."
+              else
+                echo "::error::Label bench-gate-override is present but the PR body has no 'bench-gate justification: <reason>' line; the gate will not be overridden."
+              fi
+              ;;
+            *)
+              echo "No bench-gate override label."
+              ;;
+          esac
+
+      - name: Bench gate (budgets + regression vs base)
+        id: gate
+        env:
+          OVERRIDE_REASON: ${{ steps.override.outputs.justification }}
+        run: |
+          set +e
+          args=(--base base-criterion --head head-criterion
+                --budgets crates/bench/budgets.toml
+                --markdown bench-report.md)
+          if [ -n "$OVERRIDE_REASON" ]; then
+            args+=(--allow-regression "$OVERRIDE_REASON")
+          fi
+          cargo run -q -p kestrel-bench --bin bench-gate -- "${args[@]}"
+          code=$?
+          if [ -f bench-report.md ]; then
+            cat bench-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"
+
+      - name: Upload bench report + raw criterion results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-gate-${{ github.run_id }}
+          path: |
+            bench-report.md
+            head-criterion/**/estimates.json
+            head-criterion/**/benchmark.json
+            base-criterion/**/estimates.json
+            base-criterion/**/benchmark.json
+          if-no-files-found: warn

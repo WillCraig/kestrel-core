@@ -84,9 +84,19 @@ Budgets are enforced, not aspirational:
    search). Results go to the job summary.
 3. **On-device numbers:** keystroke-to-pixel, scroll frame time and startup are measured on a real
    iPad with os_signpost and Instruments and recorded per release; CI cannot measure these.
-4. Overriding the gate needs a written justification in the PR and Will's approval.
+4. Overriding the gate needs the `bench-gate-override` label, a `bench-gate justification: <reason>`
+   line in the PR body, and Will's approval. The workflow enforces label + justification; branch
+   protection enforces the approval. An override is bannered in the job summary, never silent.
 
-Until the gate lands (tracked in the backlog), CI runs a bench smoke proving every bench compiles and runs once.
+The gate itself is the `bench-gate` binary in `kestrel-bench` (`crates/bench/src/gate.rs`, wrapped by
+`scripts/bench-gate`), driven by `.github/workflows/bench.yml` on a single `ubuntu-latest` job so
+base and head are measured on the same class of runner. "Noise-adjusted" means a >5% mean move only
+fails when the 95% confidence intervals no longer overlap; overlapping moves are reported as noise.
+New, removed, and not-yet-run benches are warnings, so budget entries can land ahead of their bench
+(parallel PRs union `budgets.toml`; unknown fields and duplicate names are tolerated, strictest
+budget wins). The gate runs a self-test with a deliberately slowed bench on every run
+(`bench-gate --self-test`) to prove it trips. CI also still runs a bench smoke proving every bench
+compiles and runs once.
 
 ## Crate map
 

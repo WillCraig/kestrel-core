@@ -8,11 +8,19 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-kestrel-buffer = { path = "../buffer" }
+# Bench gate (issue #29): parse budgets.toml + criterion estimates.json.
+# All MIT/Apache-2.0; serde/serde_json are already workspace dependencies.
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.8"
 
 [dev-dependencies]
+# Used by benches/ and the lib unit test, not by the gate binary.
+kestrel-buffer = { path = "../buffer" }
 criterion = { workspace = true }
 kestrel-search = { path = "../search" }
+# Property tests for the gate comparators/parsers (MIT/Apache-2.0, tests only).
+proptest = "1"
 
 [[bench]]
 name = "core"
