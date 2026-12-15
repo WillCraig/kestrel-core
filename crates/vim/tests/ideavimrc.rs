@@ -405,6 +405,31 @@ fn surround_ys_cs_ds_visual_and_aliases() {
 }
 
 #[test]
+fn surround_bbra_alias_replay() {
+    // Issue #458: b/B/r/a alias ), }, ], > (documented
+    // vim-surround targets/replacements) through the shipped
+    // config's ys/ds/cs/S gestures.
+    let mut s = shipped("hello world");
+    s.feed("ysiwb");
+    assert_eq!(s.text(), "(hello) world");
+    let mut s = shipped("hello world");
+    s.feed("yssB");
+    assert_eq!(s.text(), "{hello world}");
+    let mut s = shipped("hello world");
+    s.feed("viwSr");
+    assert_eq!(s.text(), "[hello] world");
+    let mut s = shipped("(hi) ok");
+    s.feed("dsb");
+    assert_eq!(s.text(), "hi ok");
+    let mut s = shipped("{hi} ok");
+    s.feed("dsB");
+    assert_eq!(s.text(), "hi ok");
+    let mut s = shipped("\"hi\" ok");
+    s.feed("cs\"a");
+    assert_eq!(s.text(), "<hi> ok");
+}
+
+#[test]
 fn surround_plugin_without_mappings_fallback() {
     // `set surround` alone (no ys/cs/ds mappings): the built-in
     // operator+S handling still provides the gestures.
