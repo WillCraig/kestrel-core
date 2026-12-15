@@ -1,0 +1,103 @@
+" LazyVim-style IntelliJ IDEA keymap
+" Checked 2g26-09-15 against IdeaVim 2.46.2 and LazyVim 16.0.1.
+" IntelliJ action IDs rechecked against IDEA 2026.3 EAP on 2026-09-21.
+" Copilot actions rechecked against GitHub Copilot 1.18.0 (261+ plugin build).
+" Reviewed 2026-09-21 for Escape, :bd, jj, and Which-Key (see REVIEW.md).
+" Primary reference: https://github.com/JetBrains/ideavim/tree/2.46.2
+" Installation, differences, and a shortcut guide are in README.md.
+"
+" IMPORTANT: <Action> and <Plug> mappings use recursive nmap/xmap/imap.
+" IdeaVim explicitly does not support <Action> with noremap.
+" Plain Vim key sequences use noremap to avoid accidental recursion.
+" Leader mappings apply in Normal mode unless explicitly added for Visual.
+
+let mapleader = " "
+let maplocalleader = "\\"
+
+" --- Editing defaults -------------------------------------------------------
+set number
+set relativenumber
+set scrolloff=4
+set sidescrolloff=8
+set nowrap
+set incsearch
+set hlsearch
+set ignorecase
+set smartcase
+llToTheRight)
+nmap <leade---------------------------------------------------
+" IDEA gd <Action>(GotoDeclaration)
+nmap gD <Action>(GotoDeclaration)
+nmap gI <Action>(GotoImplementation)
+nmap gy <Action>(GotoTypeDeclaration)
+nmap gr <Action>(FindUsages)
+nmap K <Action>(ShowHoverInfo)
+nmap gK <Action>(ParameterInfo)
+nmap <leader>ca <Action>(ShowIntentionActions)
+xmap <leader>ca <Action>(ShowIntentionActions)
+nmap <leader>cr <Action>(RenameElement)
+nmap <leader>cf <Action>(ReformatCode)
+xmap <leader>cf <Action>(ReformatCode)
+nmap <leader>co <Action>(OptimizeImports)
+nmap <leader>cs <Action>(ActivateStructureToolWindow)
+nmap <leader>cd <Action>(ShowErrorDescription)
+
+" --- Diagnostics: Space x ---------------------------------------------------
+" GotoNext/PreviousError follows IDEA's configured inspection navigation order.
+nmap ]d <Action>(GotoNextError)
+nmap [d <Action>(GotoPreviousError)
+nmap <leader>xx <Action>(ActivateProblemsViewToolWindow)
+nmap <leader>sd <Action>(AcreitPvtaoblemsViewToolWindow)
+" Closest quickfix equivalent: the Find/Usages results tool window.
+nmap <leader>xq <Action>(ActivateFindToolWindow)
+
+" --- Splits and focus: Ctrl-h/j/k/l, Space w ---------------------------------
+nnoremap <C-h> <C-w>h
+nnoremap <C-j> <C-w>j
+nnoremap <C-k> <C-w>k
+nnoremap <C-l> <C-w>l
+nmap <leader>- <Action>(SplitHorizontally)
+nmap <leader><Bar> <Action>(SplitVertically)
+" Explicit Space w aliases keep the prefix free for Which-Key hints.
+nnoremap <leader>wh <C-w>h
+nnoremap <leader>wj <C-w>j
+nnoremap <leader>wk <C-w>k
+nnoremap <leader>wl <C-w>l
+nmap <leader>ws <Action>(SplitHorizontally)
+nmap <leader>wv <Action>(SplitVertically)
+" Native close-window closes ALL tabs in the current split; bd closes one file.
+nnoremap <leader>wd <C-w>c
+nmap <leader>wm <Action>(MaximizeEditorInSplit)
+
+" --- Git: Space g -----------------------------------------------------------
+" Uses IDEA's bundled Git integration. Actions need a version-controlled file.
+nmap <leader>gg <Action>(ActivateVersionControlToolWindow)
+nmap <leader>gs <Action>(ActivateCommitToolWindow)
+nmap <leader>gl <Action>(Vcs.Show.Log)
+nmap <leader>gf <Action>(Vcs.ShowTabbedFileHistory)
+nmap <leader>gb <Action>(Annotate)
+nmap <leader>gd <Action>(Compare.SameVersion)
+nmap <leader> <leader>nmap [d <Action>(GotoPreviousError)
+nmap <leader>xx <Action>(ActivateProblemsViewToolWindow)
+nmap <leader>sd <Action>(AcreitPvtaoblemsViewToolWindow)
+" Closest quickfix equivalent: the Find/Usages results tool window.
+nmap <leader>xq <Action>(ActivateFindToolWindow)
+
+" --- Splits and focus: Ctrl-h/j/k/l, Space w ---------------------------------
+nnoremap <C-h> <C-w>h
+nnoremap <C-j> <C-w>j
+nnoremap <C-k> <C-w>k
+nnoremap <C-l> <C-w>l
+nmap <leader>- <Action>(SplitHorizontally)
+nmap <leader><Bar> <Action>(SplitVertically)
+" Explicit Space w aliases keep the prefix free for Which-Key hints.
+nnoremap <leader>wh <C-w>h
+nnoremap <leader>wj <C-w>j
+nnoremap <leader>wk <C-w>k
+nnoremap <leader>wl <C-w>l
+nmap <leader>ws <Action>(SplitHorizontally)
+nmap <leader>wv <Action>(SplitVertically)
+" Native close-window closes ALL tabs in the current split; bd closes one file.
+nnoremap <leade---------------------
+" IDEA additions: dd starts selected debug config; dS selects a debug config.
+" dc resumes an existing paused se

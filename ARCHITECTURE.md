@@ -145,7 +145,12 @@ sibling file (issue #587); paths that merely end at a dangling symlink keep
 the #507/#567 behaviour.
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
-API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
+API). Namespace operations (`create_dir_all`, `remove`, `rename`, and the
+daemon's `FsCopy`/`FsRename`/`FsCreateDir`/`FsRemove`) fsync the affected
+parent directories after succeeding, so the directory entries themselves are
+crash-durable — a removed entry cannot resurrect after power loss (issue #648;
+sync errors are ignored, matching `write_atomic`, since the operation has
+already succeeded). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
 watch events) so every behaviour is testable without touching disk. The trait
 uses boxed futures and needs no async runtime; `block_on` drives it from
 synchronous callers.
@@ -559,7 +564,7 @@ advertised.
   the append-only `KestrelStatus::IoError` (12, after recovery's `Corrupt` 11) and leave
   the dirty state unchanged.
   `kestrel_editor_load_info(ed, out_json)` exports `LoadMetadata` as JSON (`encoding`
-  utf8/utf16le/utf16be, `had_bom`, `replacement_count`, `encoding_low_confidence`,
+  utf8/utf16le/utf16be/utf32le/utf32be, `had_bom`, `replacement_count`, `encoding_low_confidence`,
   live-text `line_ending`, `source_bytes`, `is_large_file`) so the shell can warn when a
   save would bake in lossy decoding.
   Syntax highlighting crosses the same boundary (issue #329):
@@ -927,7 +932,8 @@ highlighting limited to the viewport ± margin, no soft wrap by default, LSP dis
 
 Loading is implemented by `Buffer::load` / `Buffer::load_with_progress` in `kestrel-buffer`
 (`crates/buffer/src/load.rs`): the reader is consumed in 64 KiB chunks and decoded incrementally
-(UTF-8 with/without BOM, UTF-16 LE/BE by BOM or heuristic; invalid bytes become U+FFFD and are
+(UTF-8 with/without BOM, UTF-16 LE/BE by BOM or heuristic, UTF-32 LE/BE by BOM — checked
+before UTF-16 so `FF FE 00 00` is not misread, issue #679; invalid bytes become U+FFFD and are
 flagged in `LoadMetadata`, never a panic). The progress callback fires after the first sample
 chunk (2 KiB) and after every chunk with the partially-loaded buffer, so the first viewport can
 paint before the full load completes; peak memory during load is the rope plus one chunk.
