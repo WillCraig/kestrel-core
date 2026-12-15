@@ -428,7 +428,7 @@ fn selections_for(vim: &VimState) -> SelectionSet {
 /// the scan runs at memory bandwidth instead of per-byte iterator
 /// speed (#326 follow-up measurement: the scalar zip scan over a
 /// mid-document edit cost ~200µs on a 10k-line file).
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0usize;
     while i + 8 <= n {
@@ -447,7 +447,7 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// Common-suffix length in bytes (from the ends), 8 bytes at a time.
-fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut k = 0usize;
     while k + 8 <= n {

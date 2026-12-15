@@ -253,9 +253,10 @@ pub struct MotionContext {
     pub last_find: Option<LastFind>,
     /// Named marks by name (`a`–`z`, `A`–`Z`, `0`–`9`, `<`, `>`,
     /// and `'`/`` ` `` for the context mark), as `(line, col)` char
-    /// positions — snapshots, like VimState's `LastVisual`, not
-    /// adjusted as the text edits; motions clamp them into the
-    /// buffer. Two entries share the context mark: `'` and `` ` ``.
+    /// positions. `VimState` adjusts them on every text mutation
+    /// so they track the text they were set on (#575); motions
+    /// clamp them into the buffer. Two entries share the context
+    /// mark: `'` and `` ` ``.
     pub marks: std::collections::BTreeMap<char, (usize, usize)>,
 }
 
