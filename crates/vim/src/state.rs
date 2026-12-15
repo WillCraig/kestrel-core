@@ -1550,11 +1550,27 @@ impl VimState {
         };
         let args = after.trim();
         match name {
-            "set" => {
+            "set" | "setlocal" | "setglobal" => {
                 if args.is_empty() {
-                    return false;
+                    // Bare `:set` lists the current option values
+                    // (#353) instead of falling through to E492.
+                    self.effects
+                        .push(VimEffect::Message(self.options.describe_all()));
+                    return true;
                 }
                 for token in args.split_whitespace() {
+                    if token.ends_with('?') {
+                        // `:set opt?` query (#353): report the value,
+                        // change nothing.
+                        match self.options.query_token(token) {
+                            Ok(line) => self.effects.push(VimEffect::Message(line)),
+                            Err(e) => {
+                                self.effects.push(VimEffect::Message(e));
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
                     let toggling = token.ends_with('!');
                     if let Err(e) = self.options.apply_token(token) {
                         self.effects.push(VimEffect::Message(e));

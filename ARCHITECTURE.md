@@ -882,7 +882,9 @@ one key-sequence replay engine on top:
 - `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
   addresses and ranges, `:noh`. File effects are returned for the
-  shell (`ExEffect`); `:set`/options belong to #96's config layer.
+  shell (`ExEffect`); `:set`/options belong to #96's config layer
+  (bare `:set` lists current values and `:set opt?` queries one
+  option, #353).
 - `sneak` (#209): two-character jump (`s{aa}`/`S{aa}`, `;`/`,`
   repeat) gated by `VimState::set_sneak` — the future `set sneak`
   option (#96) calls it; off by default so `s`/`S` keep their
