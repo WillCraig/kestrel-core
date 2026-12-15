@@ -97,5 +97,9 @@ name = "vim"
 harness = false
 
 [[bench]]
+name = "problems"
+harness = false
+
+[[bench]]
 name = "frame"
 harness = false

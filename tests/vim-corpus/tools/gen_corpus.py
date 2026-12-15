@@ -1123,31 +1123,42 @@ add("surround", "98", TM2, TM2.index("doThing") + 2, ["d", "s", "{"],
 # =========================================================================
 CB = "int x = 1;\nint y = 2;\nint z = 3;"
 _l1 = CB.index("int y")
-add("commentary", "98", CB, 0, ["g", "c", "c"], "// int x = 1;\nint y = 2;\nint z = 3;", 0,
+add("commentary", None, CB, 0, ["g", "c", "c"], "// int x = 1;\nint y = 2;\nint z = 3;", 0,
     live_mode=None, id_prefix="comment-gcc")
-add("commentary", "98", CB, _l1 + 4, ["g", "c", "c"],
+add("commentary", None, CB, _l1 + 4, ["g", "c", "c"],
     "int x = 1;\n// int y = 2;\nint z = 3;", _l1 + 7, live_mode=None,
     notes="cursor keeps its column relative to the code", id_prefix="comment-gcc-mid")
 CC1 = "// int x = 1;\nint y = 2;"
-add("commentary", "98", CC1, 5, ["g", "c", "c"], "int x = 1;\nint y = 2;", 2,
+add("commentary", None, CC1, 5, ["g", "c", "c"], "int x = 1;\nint y = 2;", 2,
     live_mode=None, notes="gcc toggles: commented line is uncommented", id_prefix="comment-uncomment")
-add("commentary", "98", CB, 0, ["2", "g", "c", "c"], "// int x = 1;\n// int y = 2;\nint z = 3;", 0,
+add("commentary", None, CB, 0, ["2", "g", "c", "c"], "// int x = 1;\n// int y = 2;\nint z = 3;", 0,
     live_mode=None, id_prefix="comment-2gcc")
-add("commentary", "98", CB, _l1, ["3", "g", "c", "c"],
-    "// int x = 1;\n// int y = 2;\n// int z = 3;", 3, live_mode=None, id_prefix="comment-3gcc")
-add("commentary", "98", CB, 0, ["g", "c", "j"], "// int x = 1;\n// int y = 2;\nint z = 3;", 0,
+add("commentary", None, CB, _l1, ["3", "g", "c", "c"],
+    "int x = 1;\n// int y = 2;\n// int z = 3;", _l1, live_mode=None,
+    notes="counted gcc comments count lines starting at the cursor line (like 3dd, probed on Vim 9.1): lines 2-3; cursor at the insertion point stays",
+    id_prefix="comment-3gcc")
+add("commentary", None, CB, 0, ["g", "c", "j"], "// int x = 1;\n// int y = 2;\nint z = 3;", 0,
     live_mode=None, id_prefix="comment-gcj")
-add("commentary", "98", CB, _l1 + 2, ["g", "c", "k"], "// int x = 1;\n// int y = 2;\nint z = 3;", _l1 + 5,
-    live_mode=None, id_prefix="comment-gck")
-add("commentary", "98", CB, 4, ["g", "c", "w"], "// int x = 1;\nint y = 2;\nint z = 3;", 7,
+add("commentary", None, CB, _l1 + 2, ["g", "c", "k"], "// int x = 1;\n// int y = 2;\nint z = 3;", _l1 + 8,
+    live_mode=None,
+    notes="cursor keeps its column relative to the code (the 't' at line-2 col 2 lands at new line-2 start + col 5)",
+    id_prefix="comment-gck")
+add("commentary", None, CB, 4, ["g", "c", "w"], "// int x = 1;\nint y = 2;\nint z = 3;", 7,
     live_mode=None, notes="gcw toggles the line(s) the motion touches", id_prefix="comment-gcw")
-add("commentary", "98", CB, 0, ["V", "j", "g", "c"], "// int x = 1;\n// int y = 2;\nint z = 3;", 0,
+add("commentary", None, CB, 0, ["V", "j", "g", "c"], "// int x = 1;\n// int y = 2;\nint z = 3;", 0,
     exp_mode="normal", live_mode=None, sel_anchor=0, id_prefix="comment-vis")
 CE = "int x;\n\nint y;"
-add("commentary", "98", CE, 7, ["g", "c", "c"], CE, 7, live_mode=None,
+add("commentary", None, CE, 7, ["g", "c", "c"], CE, 7, live_mode=None,
     notes="verify: gcc on an empty line is a no-op", id_prefix="comment-empty")
-add("commentary", "98", "//int x;", 4, ["g", "c", "c"], "int x;", 2, live_mode=None,
+add("commentary", None, "//int x;", 4, ["g", "c", "c"], "int x;", 2, live_mode=None,
     notes="uncomment removes only the commentstring marker", id_prefix="comment-nospace")
+add("commentary", None, CB, 0, ["g", "c", "c", "j", "."], "// int x = 1;\n// int y = 2;\nint z = 3;", 14,
+    live_mode=None,
+    notes="dot-repeat replays gcc on the next line; cursor at the insertion point stays",
+    id_prefix="comment-dot")
+add("commentary", None, CB, _l1 + 4, ["g", "c", "i", "w"], "int x = 1;\n// int y = 2;\nint z = 3;", _l1 + 7,
+    live_mode=None, notes="gc with a text object toggles the line(s) it spans",
+    id_prefix="comment-gciw")
 
 # =========================================================================
 # mini-ai: iq/aq any-quote, ib/ab any-bracket (needs #98).

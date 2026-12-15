@@ -42,6 +42,7 @@
 //! assert_eq!(s.cursor(), 4);
 //! ```
 
+use crate::commentary::{toggle_comment, CommentString};
 use crate::ex::{execute_ex, parse_ex, ExContext, ExEffect};
 use crate::motion::{apply_motion, parse_motion, GoalColumn, Motion, MotionContext, MotionSpec};
 use crate::operator::{
@@ -270,6 +271,16 @@ struct PendingFind {
     kind: FindOf,
     op: Option<OpCtx>,
     motion_count: Option<usize>,
+    /// Set for `gcf{char}` commentary finds (no operator).
+    commentary: Option<CommentCtx>,
+}
+
+/// Pending commentary (`gc`) context: the operator side of the
+/// gesture, awaiting its motion or text object (#98).
+#[derive(Debug, Clone)]
+struct CommentCtx {
+    op_count: Option<usize>,
+    prefix: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -308,6 +319,9 @@ pub struct VimState {
     pending_find: Option<PendingFind>,
     pending_g: bool,
     pending_textobj: Option<(bool, Option<OpCtx>, Option<usize>)>,
+    pending_commentary: Option<CommentCtx>,
+    pending_commentary_textobj: Option<(bool, CommentCtx, Option<usize>)>,
+    commentstring: String,
     pending_search: Option<SearchInput>,
     pending_ex: Option<String>,
     pending_register_name: bool,
@@ -363,6 +377,9 @@ impl VimState {
             pending_find: None,
             pending_g: false,
             pending_textobj: None,
+            pending_commentary: None,
+            pending_commentary_textobj: None,
+            commentstring: "// %s".to_string(),
             pending_search: None,
             pending_ex: None,
             pending_register_name: false,
@@ -442,6 +459,18 @@ impl VimState {
     /// `<C-D>`/`<C-U>` use half of it). Default 10.
     pub fn set_page_lines(&mut self, n: usize) {
         self.page_lines = n.max(2);
+    }
+
+    /// Sets the `commentstring` used by `gcc`/`gc{motion}`/visual
+    /// `gc` (#98), e.g. `"// %s"` (the default) or `"/* %s */"`. The
+    /// shell passes the buffer language's comment token here.
+    pub fn set_commentstring(&mut self, s: impl Into<String>) {
+        self.commentstring = s.into();
+    }
+
+    /// The current `commentstring` value.
+    pub fn commentstring(&self) -> &str {
+        &self.commentstring
     }
 
     /// The registers (clipboard=unnamedplus lives here).
@@ -979,8 +1008,13 @@ impl VimState {
                         motion,
                         count: find.motion_count.and_then(NonZeroUsize::new),
                     };
-                    self.pending_operator = find.op;
-                    self.complete_motion(spec);
+                    match find.commentary {
+                        Some(ctx) => self.complete_commentary_motion(spec, ctx),
+                        None => {
+                            self.pending_operator = find.op;
+                            self.complete_motion(spec);
+                        }
+                    }
                 }
                 Key::Esc | Key::Ctrl('c') => {
                     self.cancel_pending();
@@ -1010,9 +1044,81 @@ impl VimState {
             }
             return;
         }
+        // Pending commentary text-object second char (`gci…`).
+        if let Some((outer, ctx, motion_count)) = self.pending_commentary_textobj.take() {
+            match key {
+                Key::Char(c) => {
+                    let mut buf = String::new();
+                    buf.push(if outer { 'a' } else { 'i' });
+                    buf.push(c);
+                    match TextObjectSpec::parse(&buf) {
+                        Some((spec, _)) => {
+                            self.complete_commentary_text_object(spec, ctx, motion_count)
+                        }
+                        None => self.cancel_pending(),
+                    }
+                }
+                _ => self.cancel_pending(),
+            }
+            return;
+        }
         // Pending `g` prefix.
         if self.pending_g {
             self.dispatch_g_normal(key);
+            return;
+        }
+        // Pending commentary operator (`gc…`): doubled `gcc`, a
+        // motion, a text object, or a find motion.
+        if let Some(ctx) = self.pending_commentary.take() {
+            match key {
+                Key::Esc | Key::Ctrl('c') => {
+                    self.cancel_pending();
+                }
+                Key::Char(c) if c.is_ascii_digit() && (self.count.is_some() || c != '0') => {
+                    self.pending_commentary = Some(ctx);
+                    self.push_count_digit(c);
+                }
+                Key::Char('c') => {
+                    let total = multiply_counts(ctx.op_count, self.count.take()).unwrap_or(1);
+                    let range = linewise_range(&self.text, self.cursor, total);
+                    let chars = to_chars(&self.text);
+                    let first = line_of(&chars, range.start);
+                    let last = line_of(&chars, range.end.min(chars.len()));
+                    self.do_commentary(ctx, first, last, "gcc".into());
+                }
+                Key::Char('g') => {
+                    self.pending_commentary = Some(ctx);
+                    self.pending_g = true;
+                }
+                Key::Char('i') | Key::Char('a') => {
+                    self.pending_commentary_textobj =
+                        Some((key == Key::Char('a'), ctx, self.count.take()));
+                }
+                Key::Char('f') | Key::Char('F') | Key::Char('t') | Key::Char('T') => {
+                    let kind = match key {
+                        Key::Char('f') => FindOf::ToNext,
+                        Key::Char('F') => FindOf::ToPrev,
+                        Key::Char('t') => FindOf::TillNext,
+                        _ => FindOf::TillPrev,
+                    };
+                    self.pending_find = Some(PendingFind {
+                        kind,
+                        op: None,
+                        motion_count: self.count.take(),
+                        commentary: Some(ctx),
+                    });
+                }
+                Key::Char(c) => match parse_motion(&c.to_string()) {
+                    Some(mut spec) => {
+                        spec.count = self.count.take().and_then(NonZeroUsize::new);
+                        self.complete_commentary_motion(spec, ctx);
+                    }
+                    None => self.cancel_pending(),
+                },
+                _ => {
+                    self.cancel_pending();
+                }
+            }
             return;
         }
         // Pending replace char.
@@ -1097,6 +1203,7 @@ impl VimState {
                     kind,
                     op: None,
                     motion_count: self.count.take(),
+                    commentary: None,
                 });
             }
             'd' | 'c' | 'y' | '>' | '<' | '=' | '~' => {
@@ -1178,6 +1285,33 @@ impl VimState {
             self.cancel_pending();
             return;
         };
+        // Commentary `gcgg`/`gcge` motions (pending `gc` operator).
+        if let Some(ctx) = self.pending_commentary.take() {
+            match c {
+                'g' | 'e' | 'E' => {
+                    let motion = match c {
+                        'g' => Motion::FirstLine,
+                        'e' => Motion::WordEndBackward,
+                        _ => Motion::WordEndBackwardBig,
+                    };
+                    let spec = MotionSpec {
+                        motion,
+                        count: self.count.take().and_then(NonZeroUsize::new),
+                    };
+                    self.complete_commentary_motion(spec, ctx);
+                }
+                _ => self.cancel_pending(),
+            }
+            return;
+        }
+        // Commentary operator `gc` when no operator is pending (#98).
+        if self.pending_operator.is_none() && c == 'c' {
+            self.pending_commentary = Some(CommentCtx {
+                op_count: self.count.take(),
+                prefix: self.take_register_prefix(),
+            });
+            return;
+        }
         // Operator `g~`/`gu`/`gU` when no operator is pending.
         if self.pending_operator.is_none() && matches!(c, '~' | 'u' | 'U') {
             let op = match c {
@@ -1248,6 +1382,7 @@ impl VimState {
                     kind,
                     op,
                     motion_count: self.count.take(),
+                    commentary: None,
                 });
             }
             Key::Char('i') | Key::Char('a') => {
@@ -1364,6 +1499,9 @@ impl VimState {
                         self.count = None;
                         self.do_gv();
                     }
+                    'c' => {
+                        self.do_visual_commentary();
+                    }
                     _ => self.cancel_visual_pending(),
                 }
             }
@@ -1457,6 +1595,7 @@ impl VimState {
                     kind,
                     op: None,
                     motion_count: self.count.take(),
+                    commentary: None,
                 });
             }
             'i' | 'a' => {
@@ -1600,6 +1739,100 @@ impl VimState {
                 self.cursor = clamp_normal_cursor(&chars, range.start);
             }
         }
+    }
+
+    fn complete_commentary_motion(&mut self, raw_spec: MotionSpec, ctx: CommentCtx) {
+        let spec = effective_spec(raw_spec, ctx.op_count);
+        let Some(range) = range_for_motion(&self.text, self.cursor, spec, &mut self.motion_ctx)
+        else {
+            self.cancel_pending_counts();
+            return;
+        };
+        let (first, last) = range_line_span(&self.text, &range);
+        let motion_digits = raw_spec
+            .count
+            .map(|n| n.get().to_string())
+            .unwrap_or_default();
+        let body = format!("gc{}{}", motion_digits, motion_body_keys(spec.motion));
+        self.do_commentary(ctx, first, last, body);
+    }
+
+    fn complete_commentary_text_object(
+        &mut self,
+        spec: TextObjectSpec,
+        ctx: CommentCtx,
+        motion_count: Option<usize>,
+    ) {
+        let count = multiply_counts(ctx.op_count, motion_count).unwrap_or(1);
+        let Some(range) = range_for_text_object(&self.text, self.cursor, spec, count) else {
+            self.cancel_pending_counts();
+            return;
+        };
+        let (first, last) = range_line_span(&self.text, &range);
+        let mut body = format!(
+            "gc{}",
+            motion_count.map(|n| n.to_string()).unwrap_or_default()
+        );
+        body.push_str(&text_object_keys(spec));
+        self.do_commentary(ctx, first, last, body);
+    }
+
+    fn do_commentary(
+        &mut self,
+        ctx: CommentCtx,
+        first_line: usize,
+        last_line: usize,
+        body: String,
+    ) {
+        let pre = (self.text.clone(), self.cursor);
+        let cs = CommentString::parse(&self.commentstring);
+        let out = toggle_comment(&self.text, self.cursor, first_line, last_line, &cs);
+        if !out.changed {
+            self.sync_goal();
+            return;
+        }
+        self.text = out.text;
+        self.cursor = out.cursor;
+        self.modified = true;
+        self.push_undo_snapshot_taken(pre);
+        self.last_change = Some(DotChange {
+            prefix: ctx.prefix,
+            count: ctx.op_count,
+            body,
+            insert: String::new(),
+            enter_insert: false,
+        });
+        self.sync_goal();
+        self.clamp_cursor();
+    }
+
+    fn do_visual_commentary(&mut self) {
+        let Some(v) = self.visual else { return };
+        self.count = None;
+        let sel = v.selection(&self.text, self.cursor);
+        let chars = to_chars(&self.text);
+        let first_line = line_of(&chars, sel.ranges[0].start);
+        let last_seg_end = sel.ranges[sel.ranges.len() - 1].end;
+        let last_line = line_of(&chars, last_seg_end.saturating_sub(1).min(chars.len()));
+        self.last_visual = Some(capture_visual(&v, self.cursor, &self.text));
+        let pre = (self.text.clone(), self.cursor);
+        let cs = CommentString::parse(&self.commentstring);
+        let out = toggle_comment(&self.text, self.cursor, first_line, last_line, &cs);
+        self.visual = None;
+        self.mode = crate::Mode::Normal;
+        if out.changed {
+            self.text = out.text;
+            self.modified = true;
+            self.push_undo_snapshot_taken(pre);
+        }
+        // Visual operators park the cursor at the start of the
+        // selection (first affected line's start in new coordinates).
+        let new_chars = to_chars(&self.text);
+        let ranges = line_ranges(&new_chars);
+        let li = first_line.min(ranges.len() - 1);
+        self.cursor = ranges[li].0;
+        self.sync_goal();
+        self.clamp_cursor();
     }
 
     fn select_text_object(&mut self, spec: TextObjectSpec) {
@@ -2487,6 +2720,8 @@ impl VimState {
         self.pending_find = None;
         self.pending_g = false;
         self.pending_textobj = None;
+        self.pending_commentary = None;
+        self.pending_commentary_textobj = None;
         self.pending_replace = false;
         self.register_prefix = None;
     }
@@ -2535,6 +2770,16 @@ impl VimState {
             self.motion_ctx.goal_column = GoalColumn::Column(col);
         }
     }
+}
+
+/// First/last 0-based lines touched by an operated range (the last
+/// line is the line of the range's final character).
+fn range_line_span(text: &str, range: &OpRange) -> (usize, usize) {
+    let chars = to_chars(text);
+    let last_pos = range.end.saturating_sub(1).min(chars.len());
+    let first = line_of(&chars, range.start.min(chars.len()));
+    let last = line_of(&chars, last_pos).max(first);
+    (first, last)
 }
 
 fn line_col_of(text: &str, pos: usize) -> (usize, usize) {
@@ -3009,6 +3254,77 @@ mod tests {
         s.feed("c");
         assert_eq!(s.text(), "vals = [one, , three]");
         assert_eq!(s.mode(), crate::Mode::Insert);
+    }
+
+    #[test]
+    fn replay_commentary() {
+        // `gcc` at column 0 keeps the cursor on the marker.
+        let mut s = st("int x = 1;\nint y = 2;\nint z = 3;");
+        s.feed("gcc");
+        assert_eq!(s.text(), "// int x = 1;\nint y = 2;\nint z = 3;");
+        assert_eq!(s.cursor(), 0);
+        // Mid-line: cursor tracks its character.
+        let mut s = st("int x = 1;\nint y = 2;\nint z = 3;");
+        s.set_cursor(15);
+        s.feed("gcc");
+        assert_eq!(s.text(), "int x = 1;\n// int y = 2;\nint z = 3;");
+        assert_eq!(s.cursor(), 18);
+        // Toggle back off.
+        s.feed("gcc");
+        assert_eq!(s.text(), "int x = 1;\nint y = 2;\nint z = 3;");
+        assert_eq!(s.cursor(), 15);
+        // Counts comment from the cursor line downward.
+        let mut s = st("int x = 1;\nint y = 2;\nint z = 3;");
+        s.set_cursor(11);
+        s.feed("3gcc");
+        assert_eq!(s.text(), "int x = 1;\n// int y = 2;\n// int z = 3;");
+        assert_eq!(s.cursor(), 11);
+        // `gc{motion}` over the touched lines.
+        let mut s = st("int x = 1;\nint y = 2;\nint z = 3;");
+        s.feed("gcj");
+        assert_eq!(s.text(), "// int x = 1;\n// int y = 2;\nint z = 3;");
+        let mut s = st("int x = 1;\nint y = 2;\nint z = 3;");
+        s.set_cursor(13);
+        s.feed("gck");
+        assert_eq!(s.text(), "// int x = 1;\n// int y = 2;\nint z = 3;");
+        assert_eq!(s.cursor(), 19);
+        let mut s = st("int x = 1;\nint y = 2;\nint z = 3;");
+        s.set_cursor(4);
+        s.feed("gcw");
+        assert_eq!(s.text(), "// int x = 1;\nint y = 2;\nint z = 3;");
+        assert_eq!(s.cursor(), 7);
+        // Text-object and find forms.
+        let mut s = st("int x = 1;\nint y = 2;");
+        s.set_cursor(15);
+        s.feed("gciw");
+        assert_eq!(s.text(), "int x = 1;\n// int y = 2;");
+        let mut s = st("int x = 1;\nint y = 2;");
+        s.feed("gcf ");
+        assert_eq!(s.text(), "// int x = 1;\nint y = 2;");
+        // Visual `gc` comments the selected lines and exits visual.
+        let mut s = st("int x = 1;\nint y = 2;\nint z = 3;");
+        s.feed("Vjgc");
+        assert_eq!(s.text(), "// int x = 1;\n// int y = 2;\nint z = 3;");
+        assert_eq!(s.mode(), crate::Mode::Normal);
+        assert_eq!(s.cursor(), 0);
+        // Dot-repeat replays the toggle.
+        let mut s = st("int x = 1;\nint y = 2;\nint z = 3;");
+        s.feed("gcc");
+        s.feed("j.");
+        assert_eq!(s.text(), "// int x = 1;\n// int y = 2;\nint z = 3;");
+        // Empty line: no-op, no undo entry.
+        let mut s = st("int x;\n\nint y;");
+        s.set_cursor(7);
+        s.feed("gcc");
+        assert_eq!(s.text(), "int x;\n\nint y;");
+        assert_eq!(s.cursor(), 7);
+        // A different commentstring (shell-supplied) round-trips.
+        let mut s = st("int x;");
+        s.set_commentstring("/* %s */");
+        s.feed("gcc");
+        assert_eq!(s.text(), "/* int x; */");
+        s.feed("gcc");
+        assert_eq!(s.text(), "int x;");
     }
 
     #[test]
