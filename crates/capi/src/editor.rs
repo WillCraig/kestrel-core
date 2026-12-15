@@ -204,7 +204,7 @@ use kestrel_buffer::{Buffer, Encoding, LineEnding, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{
     Editor, EditorCommand, ExternalChange, FindError, FindOptions,
-    HighlightSpan as EditorHighlightSpan, Selection, SelectionSet, Viewport,
+    HighlightSpan as EditorHighlightSpan, SavedFingerprint, Selection, SelectionSet, Viewport,
 };
 use kestrel_project::fs::{block_on, Fs, FsErrorKind, LocalFs};
 use kestrel_remote_proto::{Response, Stream};
@@ -308,6 +308,15 @@ struct EditorState {
     /// Buffer text changed since `syntax_language` highlights were
     /// computed (or they never were); the next frame refreshes them.
     highlights_dirty: bool,
+    /// Fingerprint of the buffer at the last
+    /// [`kestrel_editor_save_bytes`] capture (issue #642). The shell
+    /// writes those bytes asynchronously and then calls
+    /// [`kestrel_editor_mark_saved`]; the mark only adopts the live
+    /// buffer as saved while it still matches this capture, so an
+    /// edit landing between capture and mark is never falsely
+    /// clean. Cleared when a mark adopts, on reseed, and after a
+    /// successful `save_to_path`; `None` until the first capture.
+    pending_save: Option<SavedFingerprint>,
 }
 
 impl Drop for EditorState {
@@ -1859,6 +1868,7 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             syntax_head_version: None,
             syntax_cache_version: None,
             highlights_dirty: false,
+            pending_save: None,
         },
     }))
 }
@@ -2191,10 +2201,18 @@ fn save_bytes_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> Kestrel
     }
     // SAFETY: caller guarantees `out` is writable for one KestrelString.
     unsafe { *out = KestrelString::EMPTY };
-    // SAFETY: null handle is reported by state_ref, not dereferenced.
-    let Ok(state) = (unsafe { state_ref(ed) }) else {
+    // SAFETY: the handle allocation is a `Box` created by
+    // `editor_handle` and every export takes the same handle on the
+    // creating thread, so a captured `*const` may mutate through
+    // `cast_mut` exactly like the `*mut` exports do; a null handle is
+    // reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed.cast_mut()) }) else {
         return KestrelStatus::NullHandle;
     };
+    // Record exactly what is being captured (issue #642): the
+    // matching `mark_saved` may only adopt this content, never an
+    // edit that lands while the shell writes these bytes out.
+    state.pending_save = Some(state.editor.current_fingerprint());
     let bytes = state.editor.buffer().to_bytes();
     // SAFETY: `out` checked non-null above and writable per the contract.
     unsafe { *out = owned_string(&bytes) };
@@ -2215,8 +2233,10 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     };
     // A reseed ends any IME composition (its range belongs to the old
     // text); the Vim bridge, if enabled, reseeds its snapshot from
-    // the editor on the next feed.
+    // the editor on the next feed. A pending save capture belongs to
+    // the old text too (issue #642) and must not gate later marks.
     state.marked = None;
+    state.pending_save = None;
     if state.editor.reseed(buffer) {
         state.push_buffer_changed();
     }
@@ -2250,6 +2270,18 @@ fn mark_saved_impl(ed: *mut KestrelEditor) -> KestrelStatus {
     let Ok(state) = (unsafe { state_mut(ed) }) else {
         return KestrelStatus::NullHandle;
     };
+    // Issue #642: when save_bytes captured a pending save, the mark
+    // adopts only if the live buffer still matches that capture.
+    // A mismatch means an edit landed while the shell wrote the
+    // captured bytes — they are NOT what is on disk for the live
+    // buffer, so stay dirty (and keep the capture) until the shell
+    // recaptures. With no capture, keep the unconditional form.
+    if let Some(pending) = state.pending_save {
+        if !state.editor.current_fingerprint().matches_content(&pending) {
+            return KestrelStatus::Ok;
+        }
+        state.pending_save = None;
+    }
     state.editor.mark_saved();
     KestrelStatus::Ok
 }
@@ -2348,6 +2380,9 @@ fn save_to_path_impl(ed: *mut KestrelEditor, path: *const c_char, guarded: bool)
         return KestrelStatus::IoError;
     }
     state.editor.mark_saved();
+    // The bytes just written are the live buffer's, synchronously:
+    // any earlier save_bytes capture is superseded (issue #642).
+    state.pending_save = None;
     KestrelStatus::Ok
 }
 
@@ -3605,7 +3640,10 @@ pub unsafe extern "C" fn kestrel_editor_is_dirty(
 /// (issue #450): call after durably writing [`kestrel_editor_save_bytes`]
 /// output yourself. (Save-to-path does this for you.) Afterwards
 /// [`kestrel_editor_is_dirty`] reports clean until the content
-/// diverges again.
+/// diverges again. When a save capture is pending (issue #642), the
+/// mark only adopts while the live buffer still matches the captured
+/// content — an edit that landed while the shell wrote the captured
+/// bytes keeps the editor dirty instead of reading falsely clean.
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported).
@@ -5027,6 +5065,71 @@ mod tests {
                 kestrel_editor_mark_saved(std::ptr::null_mut()),
                 KestrelStatus::NullHandle
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn mark_saved_after_interleaved_edit_stays_dirty() {
+        // Issue #642: save_bytes captures a snapshot with no
+        // bookkeeping, and mark_saved used to re-fingerprint the
+        // LIVE buffer unconditionally. When the shell writes
+        // asynchronously (capture -> write -> mark) and a keystroke
+        // lands in between, the interleaved edit was silently
+        // marked saved although disk holds the older snapshot.
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            fn paste(ed: *mut KestrelEditor, text: &std::ffi::CStr) {
+                assert_eq!(
+                    unsafe {
+                        kestrel_editor_handle_command(
+                            ed,
+                            KestrelCommand::Paste.as_i32(),
+                            text.as_ptr(),
+                        )
+                    },
+                    KestrelStatus::Ok
+                );
+            }
+            fn dirty(ed: *mut KestrelEditor) -> i32 {
+                let mut value: i32 = 99;
+                assert_eq!(
+                    unsafe { kestrel_editor_is_dirty(ed, &mut value) },
+                    KestrelStatus::Ok
+                );
+                value
+            }
+
+            // Capture the bytes the shell is about to write...
+            assert_eq!(ffi_save_bytes(ed), b"abc".to_vec());
+            // ...a keystroke lands before the write/mark completes...
+            paste(ed, c"!");
+            assert_eq!(dirty(ed), 1, "interleaved edit dirties");
+            // ...and mark_saved must not adopt the live buffer as
+            // saved: disk (when the shell finishes) holds "abc",
+            // but the buffer has moved on to "!abc".
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(
+                dirty(ed),
+                1,
+                "mark_saved must refuse the stale capture (buffer moved since save_bytes)"
+            );
+            // A fresh capture of the live buffer then marks clean.
+            assert_eq!(ffi_save_bytes(ed), b"!abc".to_vec());
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(dirty(ed), 0, "mark_saved after recapture cleans");
+
+            // Content that returns to the capture (undo) still
+            // adopts: the pending check is by content, not version.
+            assert_eq!(ffi_save_bytes(ed), b"!abc".to_vec());
+            paste(ed, c"?");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(dirty(ed), 0, "undo back to the capture cleans");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
