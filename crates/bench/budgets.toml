@@ -63,6 +63,10 @@ name = "buffer/anchor_resolve_10k_after_1k_edits"
 max_ns_per_iter = 100000000
 
 [[bench]]
+name = "buffer/anchor_resolve_batch_10k_after_1k_edits"
+max_ns_per_iter = 3100000 # measured ~0.78ms after batch sweep (issue #126; was ~11.7ms per-anchor); ~4x headroom
+
+[[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
 max_ns_per_iter = 5000000
 

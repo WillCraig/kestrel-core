@@ -282,6 +282,19 @@ fn anchor_benches(c: &mut Criterion) {
         })
     });
 
+    // Batch counterpart (issue #126): one sweep of the edit log for
+    // all 10k anchors instead of a replay per anchor.
+    c.bench_function("buffer/anchor_resolve_batch_10k_after_1k_edits", |b| {
+        b.iter(|| {
+            black_box(
+                edited
+                    .resolve_anchors(black_box(&anchors))
+                    .iter()
+                    .sum::<usize>(),
+            )
+        })
+    });
+
     // Baseline: same anchors, no intervening edits (empty replay).
     let pristine = Buffer::from_text(&text);
     let pristine_anchors: Vec<Anchor> = (0..10_000)
