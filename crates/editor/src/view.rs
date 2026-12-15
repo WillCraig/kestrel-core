@@ -432,9 +432,21 @@ impl Editor {
     /// prompt, and the "including undo that lands back on the saved
     /// content" case (clean again — see the [`crate::dirty`] module
     /// for the version + hash model).
+    ///
+    /// Large files (issue #570) skip the content-hash fallback: once
+    /// the version has moved they read dirty by version alone, so a
+    /// per-keystroke dirty poll never re-hashes megabytes. The price
+    /// is false-dirty on huge files only (undo/edit back to the
+    /// exact saved bytes still reads dirty until the next save,
+    /// which rewrites identical bytes harmlessly). Explicit
+    /// classification via [`Self::check_external_change`] /
+    /// [`Self::current_fingerprint`] still hashes in full.
     pub fn is_dirty(&self) -> bool {
         if self.buffer.version() == self.saved_fingerprint.buffer_version {
             return false;
+        }
+        if self.buffer.is_large_file() {
+            return true;
         }
         !self
             .current_fingerprint()
