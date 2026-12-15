@@ -2716,6 +2716,7 @@ dependencies = [
  "kestrel-settings",
  "kestrel-tasks",
  "kestrel-vim",
+ "lsp-types",
  "proptest",
  "serde_json",
 ]
