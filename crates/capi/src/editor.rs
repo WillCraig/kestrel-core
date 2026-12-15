@@ -3813,8 +3813,17 @@ fn queue_problems_json(
     });
     let buffer_for = |path: &str| -> Option<Buffer> {
         let name = filename.as_deref()?;
-        let suffix = format!("/{path}");
-        (name == path || name.ends_with(&suffix)).then(|| buffer.clone())
+        // Symmetric suffix match (#773): the editor filename
+        // may be the longer form (absolute path vs the
+        // root-relative resolved problem path) or the shorter
+        // one (bare basename from `:e Day15.java` vs a
+        // dir-carrying problem path). Either way the basename
+        // agreement means "this editor's file" for column
+        // measurement purposes.
+        let by_path_suffix = format!("/{path}");
+        let by_name_suffix = format!("/{name}");
+        (name == path || name.ends_with(&by_path_suffix) || path.ends_with(&by_name_suffix))
+            .then(|| buffer.clone())
     };
     // The editor's own file is the first bare-name candidate
     // (#594): a stack frame naming the file being edited resolves
@@ -6604,6 +6613,41 @@ mod tests {
                 );
                 assert!(ffi_next_event(ed).is_none(), "nothing queued");
             }
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn push_problems_measures_columns_when_editor_filename_is_bare() {
+        // Issue #773: the own-buffer match was asymmetric — an
+        // absolute editor filename vs a root-relative problem path
+        // measured columns against the buffer, but a bare editor
+        // filename (`Day15.java`, e.g. from `:e Day15.java`) vs a
+        // dir-carrying problem path (`src/Day15.java`) fell back
+        // to `col - 1`, off by one on the emoji line below.
+        let ed = unsafe { kestrel_editor_open(c"ab\nx\u{1F600}yz\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_filename(ed, c"Day15.java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            while ffi_next_event(ed).is_some() {}
+            let problems = r#"[
+                {"severity":"error","message":"cannot find symbol","file":"src/Day15.java","line":2,"col":3,"code":null,"kind":"java","context":[]}
+            ]"#;
+            let cs = |text: &str| CString::new(text).unwrap();
+            assert_eq!(
+                kestrel_editor_push_problems_json(ed, cs(problems).as_ptr(), cs("/aoc").as_ptr()),
+                KestrelStatus::Ok
+            );
+            let first = ffi_next_event(ed).expect("diagnostic");
+            assert_eq!(first.0, KestrelEventKind::Diagnostic);
+            assert_eq!(
+                first.4, 3,
+                "char col 3 measured as UTF-16 col 3, not the col-1 fallback (2)"
+            );
+            assert_eq!(first.6, "src/Day15.java");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
