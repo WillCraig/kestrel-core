@@ -293,15 +293,15 @@ max_ns_per_iter = 100_000
 
 [[bench]]
 name = "search/project_50k_files/literal/50000"
-max_ns_per_iter = 3_000_000_000
+max_ns_per_iter = 600_000_000 # measured ~121ms after parallel chunked collect (issue #126; was ~271ms sequential)
 
 [[bench]]
 name = "search/project_50k_files/regex/50000"
-max_ns_per_iter = 3_000_000_000
+max_ns_per_iter = 600_000_000 # measured ~115ms after parallel chunked collect (issue #126; was ~254ms sequential)
 
 [[bench]]
 name = "search/project_50k_files/streaming_parallel/50000"
-max_ns_per_iter = 3_000_000_000
+max_ns_per_iter = 900_000_000 # measured ~181ms after owned-match channel sink (issue #126; was ~199ms)
 
 # File finder (issue #56): per-keystroke query over 100k paths must stay
 # under the ARCHITECTURE.md budget of 16 ms; measured ~5.12 ms (empty
@@ -623,6 +623,16 @@ frame_path = true
 
 [[bench]]
 name = "vim/feed_macro_play"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_diq"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_dib"
 max_ns_per_iter = 50000
 frame_path = true
 

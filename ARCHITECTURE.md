@@ -501,7 +501,8 @@ a host running **`kestrel-remote`** (macOS or Linux).
   `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures
   and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
-  restricts `Fs` to configured roots.
+  `--root` restricts `Exec`/`PtyOpen`/`LspSpawn` cwd and `Fs`/`Search` paths to configured roots (issue #102;
+  see the runner runbook below).
 - **PTY sessions (`crates/remote/src/pty.rs`):** `PtyOpen` allocates a real PTY (portable-pty, MIT)
   and spawns the command — the user's shell when `command` is `None` — with the request's `cwd`/`env`
   layered over the inherited environment (`TERM=xterm-256color` when unset). Output is decoded with an
@@ -556,6 +557,69 @@ a host running **`kestrel-remote`** (macOS or Linux).
   the negotiated `exec` capability; a full remote build is
   `Hello` → `Exec` (compile) → `Output`… → `Exit 0` → `Exec` (run) → `Exit`,
   with problems accumulated across both steps into one `RunSummary`.
+
+### Mac/Linux runner runbook (`kestrel-remote`)
+
+How to put the daemon on a Mac or Linux host and point the iPad at it — the setup behind a
+live session (e.g. Advent of Code over SSH). The daemon is a per-session `--stdio` process:
+there is no systemd/launchd unit and no listening port to manage.
+
+1. **Build and install the binary for the host.** The client picks the candidate matching
+   `uname -sm` exactly (`client::host::HostInfo::target_triple`: `Darwin arm64` →
+   `aarch64-apple-darwin`, `Linux x86_64` → `x86_64-unknown-linux-gnu`, …). Either build on
+   the host or cross-build, then copy it into place:
+
+   ```sh
+   cargo build --release -p kestrel-remote --locked            # on the host, or --target <triple>
+   mkdir -p ~/.kestrel/bin
+   cp target/release/kestrel-remote ~/.kestrel/bin/kestrel-remote
+   chmod 755 ~/.kestrel/bin/kestrel-remote
+   ```
+
+   You normally never do this by hand: at connect time the client runs
+   `~/.kestrel/bin/kestrel-remote --version`, and uploads the matching shipped binary
+   (`.tmp` + `chmod 755` + atomic rename) whenever the reported version differs. Manual
+   install is for a first setup without the app, or for debugging a stuck host.
+
+2. **Check version pairing.** `kestrel-remote --version` prints `kestrel-remote <version>`
+   (the workspace `CARGO_PKG_VERSION`). It must equal the engine version inside the app's
+   XCFramework — that string is also the `Pong.version`. The protocol major is negotiated
+   separately in `Hello`/`Pong` (`PROTOCOL_VERSION = 1`); a mismatch on either aborts the
+   handshake with `unsupported_protocol`, never a silent downgrade — rebuild/re-upload the
+   daemon so both match the app build.
+
+3. **Launch it the way the client does.** Over SSH the bootstrap execs exactly:
+
+   ```sh
+   ~/.kestrel/bin/kestrel-remote --stdio --root ~/work/advent-of-code --root ~/work/shared
+   ```
+
+   i.e. `<bin> --stdio` plus one shell-quoted `--root <dir>` per configured root
+   (`client::bootstrap::daemon_start_command`, from `BootstrapConfig.roots`). By hand, the
+   equivalent smoke tests are `ssh you@mac '~/.kestrel/bin/kestrel-remote --version'` and
+   `... --help`; a bare `--stdio` session speaks framed protocol v1 on stdout (stderr stays
+   free for diagnostics) until the SSH session closes, then exits.
+
+4. **Configure roots.** `--root <dir>` is repeatable; this is the containment boundary:
+
+   - Roots must exist and be directories at startup — a typo exits `2` with the offending
+     path on stderr before serving anything. A leading `~/` expands to `$HOME`; roots are
+     canonicalized (symlinks resolved) once at startup.
+   - A relative `Exec`/`PtyOpen` cwd or `Fs`/`Search` path resolves against the **first**
+     root; a missing cwd means the first root.
+   - An absolute (or escaping `..`) path outside **every** root is refused with a terminal
+     `Error { code: forbidden }` and nothing is spawned, opened, read or written.
+   - With no `--root` at all, process cwds (`Exec`/`PtyOpen`/`LspSpawn`) are unrestricted
+     and `Fs`/`Search` are confined to the daemon's working directory (the #49 default);
+     the daemon prints a stderr warning saying so. Fine on a single-user box over SSH, but
+     pass `--root`s for any host you share — they then confine every path kind above.
+
+   Containment is a routing boundary, not a sandbox: `Exec` program/arguments are arbitrary
+   and run as the SSH user (that is the point of a build runner), so the check stops a
+   misrouted client from working in the wrong tree; it does not confine a malicious one.
+   Startup prints the effective roots (or the no-root warning) on stderr, and
+   `kestrel-remote --help` documents the flags and exit codes (`0` ok/help/version,
+   `2` usage/configuration, `1` runtime failure).
 
 ### Remote filesystem, watch and search (`kestrel-remote::fs`, issue #49)
 

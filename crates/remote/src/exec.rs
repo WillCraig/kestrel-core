@@ -22,6 +22,13 @@
 //! and still report its terminal `Exit` frame. A grandchild that inherits a
 //! child's pipes can delay that child's terminal frame until it closes them
 //! — the same caveat as `std::process::Command::output`.
+//!
+//! Root restriction (issue #102): a manager built with
+//! [`ExecManager::with_roots`] resolves every cwd through the
+//! [`RootSet`](crate::roots::RootSet) — a missing cwd is the first root,
+//! a relative cwd resolves against it, and a cwd outside every root
+//! ends the exec immediately with [`ErrorCode::Forbidden`] and spawns
+//! nothing. [`ExecManager::new`] keeps the legacy unrestricted mode.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
@@ -32,7 +39,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use std::path::PathBuf;
+
 use kestrel_remote_proto::{EnvEntry, ErrorCode, Request, Response, Stream};
+
+use crate::roots::RootSet;
 
 /// Bytes read from a child pipe per syscall; also bounds one `Output` frame.
 const READ_CHUNK: usize = 8 * 1024;
@@ -153,6 +164,9 @@ impl LossyUtf8Decoder {
 /// exists on Unix; the manager itself is platform-neutral.)
 pub struct ExecManager {
     tx: SyncSender<Response>,
+    /// `None` is the legacy unrestricted mode; `Some` restricts every
+    /// cwd to the daemon roots (see the module docs).
+    roots: Option<Arc<RootSet>>,
     /// Running execs by id, mapped to their kill flag (see the `KILL_*`
     /// constants). Flags are set by [`shutdown`](ExecManager::shutdown) or
     /// [`kill`](ExecManager::kill); the child's waiter thread observes them
@@ -169,8 +183,29 @@ impl ExecManager {
     pub fn new(tx: SyncSender<Response>) -> Self {
         Self {
             tx,
+            roots: None,
             registry: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Creates a manager that restricts every cwd to `roots`: a missing
+    /// cwd becomes the first root, a relative cwd resolves against it,
+    /// and a cwd outside every root is refused with
+    /// [`ErrorCode::Forbidden`] without spawning anything (see the
+    /// module docs).
+    pub fn with_roots(tx: SyncSender<Response>, roots: Arc<RootSet>) -> Self {
+        Self {
+            tx,
+            roots: Some(roots),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The roots this manager restricts cwds to, or `None` when
+    /// unrestricted.
+    #[must_use]
+    pub fn roots(&self) -> Option<&RootSet> {
+        self.roots.as_deref()
     }
 
     /// [`spawn_with`](ExecManager::spawn_with) without stdin or a timeout.
@@ -193,7 +228,9 @@ impl ExecManager {
     /// [`Response::Exit`] when the child finishes (signal-killed children
     /// report `128 + signo`, see the [module docs](self)), or
     /// [`Response::Error`] immediately when `id` is already running
-    /// ([`ErrorCode::InvalidInput`]) or the spawn itself fails
+    /// ([`ErrorCode::InvalidInput`]), the cwd resolves outside the
+    /// manager's roots ([`ErrorCode::Forbidden`], nothing is spawned),
+    /// or the spawn itself fails
     /// ([`ErrorCode::Io`]: missing program, bad cwd, ...). An id may be
     /// reused once its terminal frame has been sent.
     #[allow(clippy::too_many_arguments)] // mirrors the wire Exec fields one-to-one
@@ -207,6 +244,23 @@ impl ExecManager {
         stdin: Option<&str>,
         timeout_ms: Option<u64>,
     ) {
+        // Root restriction first: a forbidden cwd spawns nothing and
+        // never enters the registry, so the id stays reusable.
+        let cwd_dir: Option<PathBuf> = match &self.roots {
+            Some(roots) => match roots.resolve_cwd(cwd) {
+                Ok(dir) => Some(dir),
+                Err(forbidden) => {
+                    let _ = self.tx.send(Response::Error {
+                        id,
+                        code: ErrorCode::Forbidden,
+                        message: forbidden.to_string(),
+                    });
+                    return;
+                }
+            },
+            None => cwd.map(PathBuf::from),
+        };
+
         let kill_flag = Arc::new(AtomicU8::new(KILL_NONE));
         {
             let mut registry = self.registry.lock().unwrap();
@@ -232,8 +286,8 @@ impl ExecManager {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
+        if let Some(dir) = &cwd_dir {
+            command.current_dir(dir);
         }
         for entry in env {
             command.env(&entry.key, &entry.value);
@@ -852,5 +906,99 @@ mod tests {
             frames.last().unwrap(),
             &Response::Exit { id: 12, code: 137 }
         );
+    }
+
+    #[cfg(unix)]
+    mod roots {
+        use super::*;
+        use crate::roots::RootSet;
+
+        /// A base temp dir with `root/` (the daemon root) and an
+        /// `outside/` sibling the manager must refuse.
+        fn fixture() -> (PathBuf, PathBuf, Arc<RootSet>) {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "kestrel-exec-roots-{}-{unique}",
+                std::process::id()
+            ));
+            let root = base.join("root");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let roots = Arc::new(RootSet::new([root.clone()]).unwrap());
+            (base, outside, roots)
+        }
+
+        #[test]
+        fn cwd_outside_roots_is_forbidden_and_spawns_nothing() {
+            let (base, outside, roots) = fixture();
+            let marker = outside.join("marker");
+            let (tx, rx) = channel();
+            let manager = ExecManager::with_roots(tx, roots);
+            manager.spawn(
+                20,
+                "sh",
+                &["-c".to_string(), "touch marker".to_string()],
+                Some(outside.to_str().unwrap()),
+                &[],
+            );
+            let frame = rx.recv_timeout(TIMEOUT).expect("no frame");
+            assert!(
+                matches!(&frame, Response::Error { id: 20, code: ErrorCode::Forbidden, message } if message.contains("outside the daemon roots")),
+                "unexpected frame: {frame:?}"
+            );
+            assert!(!marker.exists(), "forbidden exec must not spawn");
+            assert_eq!(manager.running_count(), 0);
+            // The daemon keeps serving, and the id is reusable.
+            manager.spawn(20, "echo", &["ok".to_string()], None, &[]);
+            let frames = collect_until_terminal(&rx, 20);
+            assert_eq!(output_text(&frames, Stream::Stdout), "ok\n");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn relative_and_missing_cwd_resolve_to_first_root() {
+            let (base, _outside, roots) = fixture();
+            let root_name = roots
+                .first_root()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let (tx, rx) = channel();
+            let manager = ExecManager::with_roots(tx, roots);
+            // Relative cwd: inside the first root.
+            manager.spawn(
+                21,
+                "sh",
+                &["-c".to_string(), "pwd".to_string()],
+                Some("sub"),
+                &[],
+            );
+            let frames = collect_until_terminal(&rx, 21);
+            let pwd = output_text(&frames, Stream::Stdout);
+            assert!(pwd.trim_end().ends_with("sub"), "pwd was {pwd:?}");
+            assert!(pwd.contains(&root_name), "pwd was {pwd:?}");
+            // Missing cwd: the first root itself.
+            manager.spawn(22, "sh", &["-c".to_string(), "pwd".to_string()], None, &[]);
+            let frames = collect_until_terminal(&rx, 22);
+            let pwd = output_text(&frames, Stream::Stdout);
+            assert!(pwd.trim_end().ends_with(&root_name), "pwd was {pwd:?}");
+            // An escaping relative cwd is refused.
+            manager.spawn(23, "echo", &["no".to_string()], Some("../outside"), &[]);
+            let frame = rx.recv_timeout(TIMEOUT).expect("no frame");
+            assert!(matches!(
+                frame,
+                Response::Error {
+                    id: 23,
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

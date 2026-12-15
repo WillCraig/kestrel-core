@@ -26,6 +26,13 @@ pub struct BootstrapConfig {
     /// Absolute remote directory holding `bin/kestrel-remote`.
     /// `None` resolves `$HOME/.kestrel` over SSH.
     pub remote_dir: Option<String>,
+    /// Project roots passed to the daemon as `--root <dir>` flags
+    /// (issue #102): client `Exec`/`PtyOpen` cwds and `Fs`/`Search`
+    /// paths must resolve inside one of them or the daemon refuses
+    /// with `forbidden`. Paths are interpreted by the host daemon
+    /// (a leading `~/` expands there). Empty — the default — starts
+    /// the daemon unrestricted, exactly as before.
+    pub roots: Vec<String>,
 }
 
 /// Result of a successful [`ensure_daemon`]: the framed daemon channel plus
@@ -84,6 +91,18 @@ pub async fn daemon_path(conn: &SshConnection, config: &BootstrapConfig) -> Resu
     Ok(format!("{dir}/bin/kestrel-remote"))
 }
 
+/// The remote command line that starts the daemon:
+/// `<bin> --stdio [--root <dir>]...`, every word shell-quoted.
+#[must_use]
+pub fn daemon_start_command(path: &str, roots: &[String]) -> String {
+    let mut cmd = format!("{} --stdio", shell_quote(path));
+    for root in roots {
+        cmd.push_str(" --root ");
+        cmd.push_str(&shell_quote(root));
+    }
+    cmd
+}
+
 /// Returns the installed daemon version at `path`, or `None` if the binary
 /// is missing/unreadable (any non-zero exit).
 async fn installed_version(conn: &SshConnection, path: &str) -> Option<String> {
@@ -124,7 +143,7 @@ pub async fn ensure_daemon(
     }
 
     let session = conn.open_session().await?;
-    let start_cmd = format!("{} --stdio", shell_quote(&path));
+    let start_cmd = daemon_start_command(&path, &config.roots);
     session
         .exec(false, start_cmd.as_bytes())
         .await
@@ -144,4 +163,33 @@ pub async fn ensure_daemon(
         daemon_version,
         channel,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_command_without_roots_is_unchanged() {
+        assert_eq!(
+            daemon_start_command("/home/u/.kestrel/bin/kestrel-remote", &[]),
+            "'/home/u/.kestrel/bin/kestrel-remote' --stdio"
+        );
+    }
+
+    #[test]
+    fn start_command_appends_shell_quoted_roots() {
+        let roots = vec![
+            "/home/u/work/advent-of-code".to_string(),
+            "/home/u/my projects".to_string(),
+            "/home/u/a;b".to_string(),
+        ];
+        assert_eq!(
+            daemon_start_command("/home/u/.kestrel/bin/kestrel-remote", &roots),
+            "'/home/u/.kestrel/bin/kestrel-remote' --stdio \
+             --root '/home/u/work/advent-of-code' \
+             --root '/home/u/my projects' \
+             --root '/home/u/a;b'"
+        );
+    }
 }

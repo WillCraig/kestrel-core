@@ -517,6 +517,38 @@ async fn ensure_daemon_uploads_missing_binary_then_handshakes() {
 }
 
 #[tokio::test]
+async fn ensure_daemon_passes_roots_to_daemon_start_command() {
+    let (addr, state, host_pub) = start_fake_server(test_state()).await;
+    let conn = SshConnection::connect(&config_for(
+        addr,
+        Identity::generate_ed25519().unwrap(),
+        fixed_verifier(&host_pub),
+    ))
+    .await
+    .unwrap();
+
+    let binaries = [linux_binary()];
+    let config = BootstrapConfig {
+        roots: vec![
+            "/home/testuser/work/advent-of-code".to_string(),
+            "/home/testuser/my projects".to_string(),
+        ],
+        ..Default::default()
+    };
+    let mut daemon = ensure_daemon(&conn, &binaries, &config).await.unwrap();
+    let commands = state.commands.lock().unwrap().clone();
+    assert!(
+        commands.iter().any(|c| c.contains(
+            "--root '/home/testuser/work/advent-of-code' \
+             --root '/home/testuser/my projects'"
+        )),
+        "expected --root flags in start command; commands: {commands:?}"
+    );
+    daemon.channel.close().await;
+    conn.disconnect().await;
+}
+
+#[tokio::test]
 async fn ensure_daemon_skips_upload_when_version_current() {
     let mut state = test_state();
     state.installed_version = Some("0.2.0".to_string());
