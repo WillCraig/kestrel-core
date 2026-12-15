@@ -654,12 +654,7 @@ fn motions_needs_22() {
 /// unlisted case regresses *or* a listed case starts passing (delete it
 /// from this list then).
 const KNOWN_ENGINE_GAPS: &[&str] = &[
-    "op-dw-eol-001",    // cursor after dw at end of line
-    "obj-quote-009",    // cursor after yi" (should land on first inner char)
-    "obj-para-003",     // cursor after dip
     "op-cc-004",        // cc on an empty line keeps autoindent
-    "op-yy-001",        // yy keeps the cursor column
-    "op-yy-002",        // 2yy keeps the cursor column
     "op-case-line-003", // g~~ toggles the whole line
     "op-misc-007",      // 3rx cursor lands on the last replaced char
     "op-misc-012",      // J cursor on the join point

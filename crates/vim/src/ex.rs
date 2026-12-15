@@ -502,7 +502,7 @@ pub fn execute_ex(
     confirm: &mut dyn FnMut(usize, &str, &str) -> bool,
 ) -> ExOutcome {
     let chars_all: Vec<char> = text.chars().collect();
-    let cursor = clamp_normal_cursor(chars_all.len(), cursor);
+    let cursor = clamp_normal_cursor(&chars_all, cursor);
     match cmd {
         ExCommand::Write { path } => ExOutcome {
             effects: vec![ExEffect::Write { path: path.clone() }],

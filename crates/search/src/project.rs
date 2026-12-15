@@ -29,7 +29,6 @@
 //! what the line would become after replacement. Nothing is written to disk;
 //! applying replacements is a separate, later concern.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -392,7 +391,6 @@ struct Prepared {
 struct CountState {
     matched_lines: u64,
     total_matches: u64,
-    files_with_matches: HashSet<PathBuf>,
 }
 
 fn lock_counts(counts: &Mutex<CountState>) -> MutexGuard<'_, CountState> {
@@ -415,9 +413,13 @@ struct Shared<'s> {
     include: Option<GlobSet>,
     exclude: Option<GlobSet>,
     token: CancellationToken,
-    sink: &'s (dyn Fn(&SearchMatch) -> bool + Send + Sync),
+    sink: &'s (dyn Fn(SearchMatch) -> bool + Send + Sync),
     counts: Mutex<CountState>,
     files_searched: AtomicU64,
+    // Distinct files with matches, incremented by the per-file sink
+    // on its first delivered line (see `ForwardSink::flush`) instead
+    // of a `HashSet<PathBuf>` insert (path clone + hash) per match.
+    files_with_matches: AtomicU64,
     bytes_searched: AtomicU64,
     files_skipped: AtomicU64,
     truncated: AtomicBool,
@@ -429,7 +431,7 @@ impl<'s> Shared<'s> {
         prepared: Prepared,
         options: SearchOptions,
         token: CancellationToken,
-        sink: &'s (dyn Fn(&SearchMatch) -> bool + Send + Sync),
+        sink: &'s (dyn Fn(SearchMatch) -> bool + Send + Sync),
     ) -> Self {
         let truncated = options.max_results == Some(0);
         Shared {
@@ -443,6 +445,7 @@ impl<'s> Shared<'s> {
             sink,
             counts: Mutex::new(CountState::default()),
             files_searched: AtomicU64::new(0),
+            files_with_matches: AtomicU64::new(0),
             bytes_searched: AtomicU64::new(0),
             files_skipped: AtomicU64::new(0),
             // A zero cap truncates before anything is delivered.
@@ -452,7 +455,11 @@ impl<'s> Shared<'s> {
 
     /// Counts and delivers one matched line, enforcing cancellation and
     /// the result cap. Returns whether the search should continue.
-    fn emit(&self, matched: &SearchMatch) -> bool {
+    /// `first_in_file` marks the sink's first delivered line for its
+    /// file, for the distinct-files counter. Taking the match by
+    /// value lets the streaming sink hand it to its channel without
+    /// cloning the line and ranges first.
+    fn emit(&self, matched: SearchMatch, first_in_file: bool) -> bool {
         if self.token.is_cancelled() {
             return false;
         }
@@ -464,9 +471,11 @@ impl<'s> Shared<'s> {
             }
             counts.matched_lines += 1;
             counts.total_matches += matched.ranges.len() as u64;
-            counts.files_with_matches.insert(matched.path.clone());
             matches!(self.options.max_results, Some(max) if counts.matched_lines >= max as u64)
         };
+        if first_in_file {
+            self.files_with_matches.fetch_add(1, Ordering::Relaxed);
+        }
         let keep_going = (self.sink)(matched);
         if over_limit || !keep_going {
             self.truncated.store(true, Ordering::Relaxed);
@@ -489,7 +498,7 @@ impl<'s> Shared<'s> {
         let counts = lock_counts(&self.counts);
         SearchStats {
             files_searched: self.files_searched.load(Ordering::Relaxed),
-            files_with_matches: counts.files_with_matches.len() as u64,
+            files_with_matches: self.files_with_matches.load(Ordering::Relaxed),
             matched_lines: counts.matched_lines,
             total_matches: counts.total_matches,
             bytes_searched: self.bytes_searched.load(Ordering::Relaxed),
@@ -517,6 +526,7 @@ impl<'s> Shared<'s> {
             shared: self,
             path: path.to_path_buf(),
             pending: None,
+            counted_in_file: false,
         };
         if searcher
             .search_path(&self.matcher, path, &mut sink)
@@ -539,13 +549,24 @@ struct ForwardSink<'a, 's> {
     shared: &'a Shared<'s>,
     path: PathBuf,
     pending: Option<SearchMatch>,
+    /// Whether this file's first delivered line already counted the
+    /// file in `files_with_matches`. A sink instance serves exactly
+    /// one file, so this is the distinct-file tracking the old
+    /// `HashSet<PathBuf>` did, without cloning/hashing paths.
+    counted_in_file: bool,
 }
 
 impl ForwardSink<'_, '_> {
     /// Delivers the buffered line, if any. Returns whether to continue.
     fn flush(&mut self) -> bool {
         match self.pending.take() {
-            Some(matched) => self.shared.emit(&matched),
+            Some(matched) => {
+                let first_in_file = !self.counted_in_file;
+                // Set before emit: if emit declines (limit/cancel) the
+                // search stops, so no later line of this file flushes.
+                self.counted_in_file = true;
+                self.shared.emit(matched, first_in_file)
+            }
             None => true,
         }
     }
@@ -855,38 +876,208 @@ pub fn search_with_sink(
     // The search is sequential, so the lock is uncontended; it exists only
     // to satisfy the shared-sink shape used by the parallel walker.
     let sink = Mutex::new(sink);
-    let adapter = |matched: &SearchMatch| {
+    let adapter = |matched: SearchMatch| {
         let mut guard = sink.lock().unwrap_or_else(|p| p.into_inner());
         let f: &mut (dyn FnMut(&SearchMatch) -> bool + Send) = &mut **guard;
-        f(matched)
+        f(&matched)
     };
+    Ok(run_prepared(
+        root, prepared, options, token, false, &adapter,
+    ))
+}
+
+/// Runs a prepared search with an owned-match sink and returns its
+/// stats. `parallel` selects the parallel walker for directory roots
+/// (see [`run_dispatch`]).
+fn run_prepared(
+    root: &Path,
+    prepared: Prepared,
+    options: &SearchOptions,
+    token: &CancellationToken,
+    parallel: bool,
+    sink: &(dyn Fn(SearchMatch) -> bool + Send + Sync),
+) -> SearchStats {
     let shared = Shared::new(
         root.to_path_buf(),
         prepared,
         options.clone(),
         token.clone(),
-        &adapter,
+        sink,
     );
-    run_dispatch(&shared, false);
-    Ok(shared.stats())
+    run_dispatch(&shared, parallel);
+    shared.stats()
 }
 
-/// Searches `root` and collects every matched line into a `Vec`.
+/// Searches `root` and collects every matched line into a `Vec`,
+/// sorted by (path, line number).
 ///
-/// Equivalent to [`search_with_sink`] with an appending sink; sequential
-/// and deterministic. Intended for tests, tooling, and small trees — the
-/// editor UI should prefer [`search_streaming`] so a huge result set does
-/// not have to fit in memory before anything can be shown.
+/// Directory roots are scanned with the parallel walker (unless
+/// `threads == 1`, a result cap is set, or the root is a single file,
+/// which keep the deterministic sequential path so truncation picks
+/// exactly the first matches in sorted order); results are sorted
+/// afterwards, so the returned order matches the sequential scan
+/// either way. Intended for tests, tooling, and small trees — the
+/// editor UI should prefer [`search_streaming`] so a huge result set
+/// does not have to fit in memory before anything can be shown.
 pub fn collect_matches(
     root: &Path,
     options: &SearchOptions,
     token: &CancellationToken,
 ) -> Result<(Vec<SearchMatch>, SearchStats), SearchError> {
-    let mut matches = Vec::new();
-    let stats = search_with_sink(root, options, token, &mut |matched| {
-        matches.push(matched.clone());
+    let prepared = prepare(root, options)?;
+    let parallel = !prepared.root_is_file && options.max_results.is_none() && options.threads != 1;
+    if parallel {
+        return collect_parallel_sorted(root, prepared, options, token);
+    }
+    let collected: Mutex<Vec<SearchMatch>> = Mutex::new(Vec::new());
+    let sink = |matched: SearchMatch| {
+        collected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(matched);
         true
-    })?;
+    };
+    let stats = run_prepared(root, prepared, options, token, false, &sink);
+    let matches = collected
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok((matches, stats))
+}
+
+/// Parallel collector for directory roots: walks once in sorted-path
+/// order, then searches contiguous chunks of the path list on
+/// scoped worker threads and concatenates the per-chunk results.
+/// Chunk order is path order, so the output matches the sequential
+/// collector exactly with no result sort (sorting 50k matches by
+/// `Path` cost more than the walk saved). Each worker runs its own
+/// [`Shared`] state over clones of the prepared matcher/globs and
+/// merges stats at the end. Only called when no result cap is set,
+/// so workers never race a truncation limit.
+fn collect_parallel_sorted(
+    root: &Path,
+    prepared: Prepared,
+    options: &SearchOptions,
+    token: &CancellationToken,
+) -> Result<(Vec<SearchMatch>, SearchStats), SearchError> {
+    // Walk phase: the same sorted, filtered file list the sequential
+    // path searches.
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut files_skipped: u64 = 0;
+    {
+        let mut builder = walk_builder(root, options);
+        builder.sort_by_file_path(|a, b| a.cmp(b));
+        for entry in builder.build() {
+            if token.is_cancelled() {
+                break;
+            }
+            match entry {
+                Ok(entry) => {
+                    if entry.depth() == 0 || !is_searchable(&entry) {
+                        continue;
+                    }
+                    let path = entry.path().to_path_buf();
+                    let included = match &prepared.exclude {
+                        Some(exclude) if glob_matches(exclude, root, &path) => false,
+                        _ => match &prepared.include {
+                            Some(include) => glob_matches(include, root, &path),
+                            None => true,
+                        },
+                    };
+                    if included {
+                        paths.push(path);
+                    }
+                }
+                Err(_) => files_skipped += 1,
+            }
+        }
+    }
+    if token.is_cancelled() {
+        return Ok((
+            Vec::new(),
+            SearchStats {
+                files_skipped,
+                cancelled: true,
+                ..SearchStats::default()
+            },
+        ));
+    }
+
+    let workers = if options.threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    } else {
+        options.threads
+    }
+    .clamp(1, 16)
+    .min(paths.len().max(1));
+    let chunk_size = paths.len().div_ceil(workers.max(1));
+    // Clone the prepared matcher/globs per worker before scoping.
+    let prepared_per_worker: Vec<Prepared> = (0..workers)
+        .map(|_| Prepared {
+            root_is_file: false,
+            matcher: prepared.matcher.clone(),
+            include: prepared.include.clone(),
+            exclude: prepared.exclude.clone(),
+        })
+        .collect();
+    let chunks: Vec<&[PathBuf]> = paths.chunks(chunk_size.max(1)).collect();
+
+    let per_worker: Vec<(Vec<SearchMatch>, SearchStats)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .zip(prepared_per_worker)
+            .map(|(chunk, prepared_w)| {
+                let root = root.to_path_buf();
+                let options = options.clone();
+                let token = token.clone();
+                scope.spawn(move || {
+                    let collected: Mutex<Vec<SearchMatch>> = Mutex::new(Vec::new());
+                    let sink = |matched: SearchMatch| {
+                        collected
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(matched);
+                        true
+                    };
+                    let shared = Shared::new(root, prepared_w, options, token, &sink);
+                    let mut searcher = build_searcher();
+                    for path in *chunk {
+                        if shared.stopped() {
+                            break;
+                        }
+                        shared.search_one(&mut searcher, path);
+                    }
+                    let stats = shared.stats();
+                    let matches = collected
+                        .into_inner()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (matches, stats)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("search worker panicked"))
+            .collect()
+    });
+
+    let mut matches: Vec<SearchMatch> = Vec::new();
+    let mut stats = SearchStats {
+        files_skipped,
+        ..SearchStats::default()
+    };
+    for (worker_matches, worker_stats) in per_worker {
+        matches.extend(worker_matches);
+        stats.files_searched += worker_stats.files_searched;
+        stats.files_with_matches += worker_stats.files_with_matches;
+        stats.matched_lines += worker_stats.matched_lines;
+        stats.total_matches += worker_stats.total_matches;
+        stats.bytes_searched += worker_stats.bytes_searched;
+        stats.files_skipped += worker_stats.files_skipped;
+        stats.cancelled |= worker_stats.cancelled;
+        stats.truncated |= worker_stats.truncated;
+    }
     Ok((matches, stats))
 }
 
@@ -958,7 +1149,7 @@ pub fn search_streaming_with_capacity(
     let token = token.clone();
     let stream_token = token.clone();
     let handle = std::thread::spawn(move || {
-        let channel_sink = |matched: &SearchMatch| sender.send(matched.clone()).is_ok();
+        let channel_sink = |matched: SearchMatch| sender.send(matched).is_ok();
         let shared = Shared::new(root, prepared, options, token, &channel_sink);
         run_dispatch(&shared, true);
         shared.stats()
@@ -1641,6 +1832,36 @@ mod tests {
         stream.join().unwrap();
         let (sequential, _) = collect(&fx.root, &SearchOptions::literal("needle"));
         assert_eq!(streamed, sequential);
+    }
+
+    #[test]
+    fn collect_matches_parallel_equals_sequential() {
+        // Default threads (0 = auto) takes the parallel collector;
+        // it must return exactly the sequential scan's matches in
+        // the same (path, line) order, with the same stats.
+        let fx = Fixture::new();
+        for dir in 0..6 {
+            for file in 0..10 {
+                fx.write(
+                    &format!("dir{dir}/sub/file{file}.txt"),
+                    "needle\nnope\nx needle y\n",
+                );
+            }
+        }
+        fx.write("top.txt", "needle needle\n");
+        let parallel = collect(
+            &fx.root,
+            &SearchOptions::literal("needle").with_case(CaseSensitivity::Sensitive),
+        );
+        let sequential = collect(
+            &fx.root,
+            &SearchOptions::literal("needle")
+                .with_case(CaseSensitivity::Sensitive)
+                .with_threads(1),
+        );
+        assert_eq!(parallel.0, sequential.0);
+        assert_eq!(parallel.1, sequential.1);
+        assert_eq!(parallel.1.files_with_matches, 61);
     }
 
     #[test]

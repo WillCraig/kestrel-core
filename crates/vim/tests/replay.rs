@@ -382,6 +382,41 @@ fn macros_and_case_operators() {
 }
 
 #[test]
+fn yank_and_delete_cursor_positions() {
+    // `yy`/`2yy` leave the cursor where it is (Vim linewise yank).
+    let mut s = st("one\ntwo\nthree\nfour\nfive");
+    s.set_cursor(10);
+    s.feed("yy");
+    assert_eq!(s.cursor(), 10);
+    let mut s = st("one\ntwo\nthree\nfour\nfive");
+    s.set_cursor(9);
+    s.feed("2yy");
+    assert_eq!(s.cursor(), 9);
+
+    // `yi"` with the cursor on the opening quote lands on the first
+    // inner char.
+    let mut s = st("say \"hello world\" loudly please");
+    s.set_cursor(4);
+    s.feed("yi\"");
+    assert_eq!(s.cursor(), 5);
+
+    // `dw` at the last word deletes to EOL; cursor rests on the last
+    // remaining char of the line.
+    let mut s = st("hello world\nnext line");
+    s.set_cursor(6);
+    s.feed("dw");
+    assert_eq!(s.text(), "hello \nnext line");
+    assert_eq!(s.cursor(), 5);
+
+    // `dip` at EOF leaves the cursor on the empty trailing line.
+    let mut s = st("first para line\nsecond line\n\nnext para here\nmore text");
+    s.set_cursor(31);
+    s.feed("dip");
+    assert_eq!(s.text(), "first para line\nsecond line\n");
+    assert_eq!(s.cursor(), 28);
+}
+
+#[test]
 fn joins_and_toggles() {
     let mut s = st("one two\nthree four");
     s.feed("J");

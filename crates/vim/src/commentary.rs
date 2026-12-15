@@ -235,8 +235,8 @@ pub fn toggle_comment(
         out.extend(new_chars);
         out.extend(tail);
     }
+    let cursor = clamp_normal_cursor(&out, mapped_cursor);
     let text: String = out.iter().collect();
-    let cursor = clamp_normal_cursor(text.chars().count(), mapped_cursor);
     CommentaryOutcome {
         text,
         cursor,

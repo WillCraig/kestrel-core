@@ -52,7 +52,10 @@ mod known_hosts;
 mod transport;
 
 pub use backoff::{Backoff, BackoffPolicy};
-pub use bootstrap::{daemon_path, detect_host, ensure_daemon, BootstrapConfig, BootstrappedDaemon};
+pub use bootstrap::{
+    daemon_path, daemon_start_command, detect_host, ensure_daemon, BootstrapConfig,
+    BootstrappedDaemon,
+};
 pub use channel::{CommandOutput, DaemonChannel, FrameStream};
 pub use config::{ConnectionConfig, Identity, IdentityKind, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT};
 pub use error::{Error, Result};

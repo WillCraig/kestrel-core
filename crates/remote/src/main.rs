@@ -1,5 +1,6 @@
-//! kestrel-remote binary. Usage:
-//! `kestrel-remote --version | --stdio [--root <path>]...`
+//! kestrel-remote binary. Usage: `kestrel-remote --version`,
+//! `kestrel-remote --help`, or
+//! `kestrel-remote --stdio [--root <dir>]...` (see `--help`).
 //!
 //! `--stdio` serves framed requests on stdin/stdout until EOF. PTY, `Exec` and
 //! LSP requests are handed to a [`PtyManager`], [`ExecManager`] and
@@ -18,6 +19,14 @@
 //! request whose capability the `Hello` handshake did not negotiate is
 //! refused with `Forbidden`. Watch events and search hits stream over
 //! the same bounded channel as PTY output.
+//!
+//! Root restriction (issue #102): with `--root`, the same roots also
+//! confine `Exec`/`PtyOpen` cwds (inside their managers) and
+//! `LspSpawn` cwd (gated in the loop below) — a cwd outside every root
+//! ends the request with `Forbidden` and spawns nothing. Without
+//! `--root`, process cwds stay unrestricted (the startup warning says
+//! so) while `Fs`/`Search` keep the current-directory confinement
+//! above. Diagnostics go to stderr — stdout is the wire.
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{channel, sync_channel};
@@ -25,15 +34,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use kestrel_remote::cli::{parse_args, CliMode, HELP, USAGE};
 use kestrel_remote::exec::ExecManager;
 use kestrel_remote::lsp::LspManager;
 use kestrel_remote::pty::PtyManager;
-use kestrel_remote::{handle, DaemonFs, VERSION};
+use kestrel_remote::roots::RootSet;
+use kestrel_remote::{forbidden_response, handle_with_roots, DaemonFs, VERSION};
 use kestrel_remote_proto::{
     decode, encode, try_encode, Capabilities, Capability, ErrorCode, Request, Response,
 };
-
-use std::path::PathBuf;
 
 /// Frames the PTY output channel holds before session threads block
 /// (backpressure; see `pty` module docs).
@@ -58,48 +67,67 @@ fn frame_response(resp: &Response) -> Vec<u8> {
 /// holding a PTY slave open must not hang the daemon forever).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-fn main() -> io::Result<()> {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let stdio = args.iter().any(|arg| arg == "--stdio");
-    if args.iter().any(|arg| arg == "--version") && !stdio {
-        println!("kestrel-remote {VERSION}");
-        return Ok(());
-    }
-    if !stdio {
-        eprintln!("usage: kestrel-remote --version | --stdio [--root <path>]...");
-        std::process::exit(2);
-    }
-    let mut roots: Vec<PathBuf> = Vec::new();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--stdio" => {}
-            "--root" => match iter.next() {
-                Some(path) => roots.push(PathBuf::from(path)),
-                None => {
-                    eprintln!("--root requires a path argument");
-                    std::process::exit(2);
+    match parse_args(&args) {
+        Ok(CliMode::Version) => {
+            println!("kestrel-remote {VERSION}");
+        }
+        Ok(CliMode::Help) => {
+            print!("{HELP}");
+        }
+        Ok(CliMode::Serve { roots }) => {
+            let root_set = if roots.is_empty() {
+                None
+            } else {
+                match RootSet::new(roots) {
+                    Ok(set) => Some(Arc::new(set)),
+                    Err(e) => {
+                        eprintln!("kestrel-remote: {e}");
+                        std::process::exit(2);
+                    }
                 }
-            },
-            _ if arg.starts_with("--root=") => {
-                roots.push(PathBuf::from(&arg["--root=".len()..]));
-            }
-            _ => {
-                eprintln!("usage: kestrel-remote --version | --stdio [--root <path>]...");
-                std::process::exit(2);
+            };
+            if let Err(e) = serve_stdio(root_set) {
+                eprintln!("kestrel-remote: {e}");
+                std::process::exit(1);
             }
         }
+        Err(e) => {
+            eprintln!("kestrel-remote: {e}\n{USAGE}");
+            std::process::exit(2);
+        }
     }
-    if roots.is_empty() {
-        roots.push(std::env::current_dir()?);
-    }
-    serve_stdio(roots)
 }
 
 /// Serves framed requests on stdin/stdout until EOF, a framing error, or
-/// a stdout write failure; then terminates every PTY session and exits.
-fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
-    let fs = Arc::new(DaemonFs::new(roots)?);
+/// a stdout write failure; then terminates every session and exits.
+/// `roots` restricts process cwds and `Fs`/`Search` paths (see the
+/// module docs); `None` leaves cwds unrestricted and confines
+/// `Fs`/`Search` to the working directory.
+fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
+    let fs_roots = match &roots {
+        Some(set) => set.roots().to_vec(),
+        None => vec![std::env::current_dir()?],
+    };
+    match &roots {
+        Some(set) => {
+            let dirs: Vec<String> = set
+                .roots()
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect();
+            eprintln!("kestrel-remote: serving (roots: {})", dirs.join(", "));
+        }
+        None => {
+            eprintln!(
+                "kestrel-remote: warning: no --root configured; \
+                 Exec/Pty/LSP cwds are unrestricted, Fs/Search confined to {}",
+                fs_roots[0].display()
+            );
+        }
+    }
+    let fs = Arc::new(DaemonFs::new(fs_roots)?);
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let (pty_tx, pty_rx) = sync_channel::<Response>(PTY_OUTPUT_QUEUE_CAPACITY);
     let (done_tx, done_rx) = channel::<()>();
@@ -116,8 +144,18 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
         }
         let _ = done_tx.send(());
     });
-    let exec = ExecManager::new(pty_tx.clone());
-    let manager = PtyManager::new(pty_tx.clone());
+    let exec = match &roots {
+        Some(set) => ExecManager::with_roots(pty_tx.clone(), Arc::clone(set)),
+        None => ExecManager::new(pty_tx.clone()),
+    };
+    let manager = match &roots {
+        Some(set) => PtyManager::with_config_and_roots(
+            pty_tx.clone(),
+            kestrel_remote::pty::PtyConfig::default(),
+            Arc::clone(set),
+        ),
+        None => PtyManager::new(pty_tx.clone()),
+    };
     // Language-server sessions share the same bounded output channel
     // and forwarder thread: their frames multiplex by id exactly like
     // PTY frames.
@@ -149,7 +187,16 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
                             if manager.handle(&req) || exec.handle(&req) {
                                 continue;
                             }
-                            if lsp_manager.handle(&req) {
+                            // #102 for LSP: the one cwd-bearing request
+                            // no manager constructor takes roots for.
+                            // A forbidden cwd must not reach LspManager.
+                            let root_forbidden = match &roots {
+                                Some(set) if matches!(req, Request::LspSpawn { .. }) => {
+                                    forbidden_response(&req, set)
+                                }
+                                _ => None,
+                            };
+                            if root_forbidden.is_none() && lsp_manager.handle(&req) {
                                 continue;
                             }
                             // Fs/Search requests need their capability
@@ -167,18 +214,22 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
                             });
                             let permitted = fs_capability
                                 .is_none_or(|capability| capability.enabled_in(&negotiated));
-                            if permitted && fs.handle(&req, &pty_tx) {
+                            if root_forbidden.is_none() && permitted && fs.handle(&req, &pty_tx) {
                                 continue;
                             }
-                            let replies = match fs_capability {
-                                Some(capability) if !permitted => vec![Response::Error {
-                                    id: req.id(),
-                                    code: ErrorCode::Forbidden,
-                                    message: format!(
-                                        "{capability:?} capability was not negotiated in the Hello handshake"
-                                    ),
-                                }],
-                                _ => handle(&req),
+                            let replies = if let Some(resp) = root_forbidden {
+                                vec![resp]
+                            } else {
+                                match fs_capability {
+                                    Some(capability) if !permitted => vec![Response::Error {
+                                        id: req.id(),
+                                        code: ErrorCode::Forbidden,
+                                        message: format!(
+                                            "{capability:?} capability was not negotiated in the Hello handshake"
+                                        ),
+                                    }],
+                                    _ => handle_with_roots(&req, roots.as_deref()),
+                                }
                             };
                             for resp in &replies {
                                 if let Response::Pong { capabilities, .. } = resp {

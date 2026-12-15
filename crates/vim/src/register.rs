@@ -546,7 +546,7 @@ fn put_blockwise(
         let repeated: Vec<char> = row.chars().collect::<Vec<_>>().repeat(count.min(100_000));
         splice(chars, ls + col..ls + col, &repeated);
     }
-    clamp_normal_cursor(chars.len(), cursor)
+    clamp_normal_cursor(chars, cursor)
 }
 
 /// Replaces `range` in `chars` with `replacement`.
