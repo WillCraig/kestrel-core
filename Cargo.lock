@@ -1190,6 +1190,7 @@ dependencies = [
  "kestrel-text",
  "kestrel-theme",
  "kestrel-vim",
+ "lsp-types",
  "proptest",
 ]
 
@@ -1238,6 +1239,7 @@ dependencies = [
 name = "kestrel-lsp"
 version = "0.1.0"
 dependencies = [
+ "kestrel-search",
  "lsp-types",
  "proptest",
  "serde",

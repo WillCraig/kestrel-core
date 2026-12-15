@@ -8,6 +8,7 @@ use kestrel_bench::{
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_lsp::completion::{expand_snippet, CompletionSession, TriggerPolicy};
 use kestrel_lsp::{encode_message, FrameDecoder};
 use kestrel_project::{FileTree, ScanOptions};
 use kestrel_render::encode::{
@@ -24,6 +25,7 @@ use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
+use lsp_types::CompletionItem;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -850,6 +852,26 @@ fn lsp_benches(c: &mut Criterion) {
             let mut dec = FrameDecoder::new();
             dec.feed(black_box(&framed8)).unwrap_or_default().len()
         })
+    });
+
+    // Completion local re-filter (issue #38): 5,000 server items, query
+    // matches every one (worst case for scoring + sorting), top 100
+    // kept. The acceptance budget is < 2 ms per keystroke.
+    let items: Vec<CompletionItem> = (0..5_000)
+        .map(|i| CompletionItem {
+            label: format!("symbol_{i}"),
+            ..Default::default()
+        })
+        .collect();
+    let session = CompletionSession::from_items(TriggerPolicy::default(), items, false);
+    c.bench_function("lsp/completion_refilter_5k", |b| {
+        b.iter(|| session.refilter(black_box("symb"), black_box(100)).len())
+    });
+
+    // Snippet expansion on a realistic function-signature snippet.
+    let snippet = "fn ${1:name}(${2:args: ${3:&self}}) -> ${4:void} { $0 }";
+    c.bench_function("lsp/snippet_expand", |b| {
+        b.iter(|| expand_snippet(black_box(snippet)).text.len())
     });
 }
 

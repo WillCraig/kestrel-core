@@ -8,6 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# Completion (issue #38) re-filters server items locally with the
+# kestrel-search fuzzy scorer. kestrel-search is a lower-level crate
+# (project walker + matchers) with no path back into kestrel-lsp, so
+# this edge cannot cycle, and it adds no new external dependency.
+kestrel-search = { path = "../search" }
 lsp-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

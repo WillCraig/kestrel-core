@@ -9,6 +9,9 @@
 //!   by id with cancellation and timeouts, server-request and
 //!   notification handlers, and versioned document sync
 //!   (`didOpen`/`didChange`/`didSave`/`didClose`), built on `lsp-types`.
+//! * [`completion`] — trigger policy, a session that re-filters server
+//!   items locally per keystroke (with `isIncomplete` refresh and lazy
+//!   `completionItem/resolve`), and the snippet parser/expander.
 //!
 //! ```
 //! use kestrel_lsp::{decode_message, encode_message};
@@ -20,7 +23,15 @@
 //! ```
 
 pub mod client;
+pub mod completion;
 pub mod transport;
+
+pub use completion::{
+    completion_params, expand_item, expand_snippet, fetch_completion, filter_text,
+    CompletionInsertion, CompletionMatch, CompletionOptionsProvider, CompletionSession,
+    CompletionTrigger, ExpandedSnippet, QueryOutcome, Snippet, SnippetNode, TabStop, TriggerPolicy,
+    DEFAULT_COMPLETION_LIMIT,
+};
 
 pub use client::{
     any_document_selector, default_client_capabilities, initialize_params,

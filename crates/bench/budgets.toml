@@ -414,3 +414,14 @@ max_ns_per_iter = 2_000_000
 [[bench]]
 name = "editor/undo_multi_cursor_100"
 max_ns_per_iter = 500_000
+
+# Completion (issue #38): local re-filter of 5,000 server items per
+# keystroke. Measured ~828us (criterion, sample-size 30, cloud VM);
+# the acceptance budget is < 2 ms, this entry leaves CI headroom.
+[[bench]]
+name = "lsp/completion_refilter_5k"
+max_ns_per_iter = 4_000_000 # measured ~828µs; acceptance < 2ms
+
+[[bench]]
+name = "lsp/snippet_expand"
+max_ns_per_iter = 50_000 # measured ~1.35µs

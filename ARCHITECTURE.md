@@ -183,6 +183,31 @@ file leaves the old settings in place, reporting the effective keys that changed
 `Settings::json_schema()` emits the JSON Schema editors use to complete a
 settings file.
 
+### Completion contract (`kestrel-lsp::completion`)
+
+`CompletionSession` owns one popup's worth of state (issue #38):
+
+- **Trigger.** A `TriggerPolicy` transcribed from the server's
+  `CompletionOptions` (trigger characters, resolve provider) decides
+  when typing auto-triggers; manual invocation is always available.
+  The policy is built through the `CompletionOptionsProvider` trait —
+  implemented for the negotiated capabilities now, and for registry
+  entries (issue #41) when that lands.
+- **Local re-filter.** After the single `textDocument/completion`
+  request, every further keystroke re-ranks the held items locally
+  with the `kestrel-search` fuzzy scorer over each item's
+  `filterText` (or label): < 2 ms for 5,000 items
+  (`lsp/completion_refilter_5k` bench), with matched indices computed
+  only for displayed items. Servers that mark the list `isIncomplete`
+  are re-asked with trigger kind 3 instead. Responses are
+  generation-guarded so stale results drop.
+- **Resolve + snippets.** `completionItem/resolve` runs lazily on
+  selection, only when the server advertised a resolve provider.
+  Snippet insert text is parsed by a total, fuzzed parser
+  (`kestrel_lsp::completion::snippet`, tabstops/placeholders/choices/
+  variables, mirrored indices, `$0` final stop) and expanded to plain
+  text plus byte-range tabstops before insertion.
+
 ### Text layout contract (`kestrel-text::layout`)
 
 - `Shaper::shape(line, font, size) -> LaidOutLine` is pure and object-safe.
