@@ -1375,15 +1375,18 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
         }
     }
     // Highlight only the covered range from the committed tree.
+    // Go through the session cache (head == committed here) so
+    // the spans survive into the next edit's issuance serve —
+    // highlighting directly left the cache empty and the first
+    // edit after open/reseed served no colours at all (#604).
     let spans = {
         let session = state
             .syntax_session
-            .as_ref()
+            .as_mut()
             .expect("session present after sync");
-        let (Some(tree), Some(source)) = (session.committed_tree(), session.committed_source())
-        else {
+        if session.committed_tree().is_none() || session.committed_source().is_none() {
             return;
-        };
+        }
         let buffer = state.editor.buffer();
         let start_char = buffer.line_start_char(covered_start);
         let end_char = if covered_end >= buffer.line_count() {
@@ -1392,7 +1395,7 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
             buffer.line_start_char(covered_end)
         };
         let byte_range = buffer.char_to_byte(start_char)..buffer.char_to_byte(end_char);
-        session.highlighter().highlight(tree, source, byte_range)
+        session.highlight_viewport(byte_range)
     };
     state
         .editor
@@ -7066,6 +7069,38 @@ BUILD FAILED in 2s\n";
             assert!(
                 after >= before + 6,
                 "inserted `public` coloured after background reparse: {before} -> {after}"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn first_frame_after_edit_keeps_surviving_highlight_colours() {
+        // Regression (#604): the synchronous highlight path must
+        // populate the session cache, or the first edit after
+        // open serves an empty cache and every colour vanishes
+        // until the background reparse commits.
+        let ed = unsafe { kestrel_editor_open(c"public final class Day01 { }".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(before >= 10, "keywords coloured after open: {before}");
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"x ".as_ptr()),
+                KestrelStatus::Ok
+            );
+            // The issuance frame dispatches the background reparse
+            // inside this very refresh, so it deterministically
+            // serves the edit-invalidated cache: keywords away
+            // from the edit (`final`, `class`, shifted) survive.
+            let issuance = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(
+                issuance > 0,
+                "surviving keywords stay coloured while reparse is pending: {before} -> {issuance}"
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
