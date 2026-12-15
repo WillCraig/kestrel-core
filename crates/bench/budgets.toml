@@ -76,7 +76,7 @@ max_ns_per_iter = 5000000 # measured 107µs
 
 [[bench]]
 name = "workloads/scroll_sweep_100k_lines"
-max_ns_per_iter = 500000000 # measured 57.3ms
+max_ns_per_iter = 120000000 # measured ~12.6ms after streaming line API (issue #126; was ~52.3ms)
 
 [[bench]]
 name = "workloads/open_100mb_log_chunked"
@@ -432,6 +432,10 @@ name = "syntax/tsx/parse_highlight_5k_lines"
 max_ns_per_iter = 200000000 # measured 49ms
 
 [[bench]]
+name = "syntax/java/parse_highlight_5k_lines"
+max_ns_per_iter = 110000000 # measured 27.4ms (--quick, cloud VM, issue #103); ~4x headroom
+
+[[bench]]
 name = "syntax/blood/fallback_highlight_5k_lines"
 max_ns_per_iter = 3000000 # measured 0.59ms (lexer, no tree-sitter parse)
 
@@ -506,6 +510,10 @@ max_ns_per_iter = 20000
 [[bench]]
 name = "commands/parse_sequence"
 max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/palette_query"
+max_ns_per_iter = 100000 # measured ~6.2µs locally (28 commands × 4 fields); ~16x headroom
 
 [[bench]]
 name = "capi/insert_1char_100k_lines"

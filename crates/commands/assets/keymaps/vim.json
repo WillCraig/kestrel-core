@@ -1,0 +1,14 @@
+{
+  "bindings": [
+    {
+      "keys": "escape",
+      "command": "vim.toNormalMode",
+      "when": "vim-insert || vim-visual || vim-visual-line || vim-visual-block || vim-replace"
+    },
+    {
+      "keys": "ctrl-[",
+      "command": "vim.toNormalMode",
+      "when": "vim-insert || vim-visual || vim-visual-line || vim-visual-block || vim-replace"
+    }
+  ]
+}
