@@ -1,7 +1,8 @@
 //! `:` ex commands: parsing and execution for the common set
 //! (`:w`, `:q`, `:wq`/`:x`, `:e`, `:bd[elete][!] [name]` (#532),
 //! `:s///` with flags, `:<line>`, `:noh`,
-//! `:d`, `:g`/`:v` with pure-ex inner commands, and `:normal` parsing —
+//! `:d`, `:j`/`:join`, `:>`/`:<`, `:p`/`:print` (#629),
+//! `:g`/`:v` with pure-ex inner commands, and `:normal` parsing —
 //! `:normal` and `:g` with a `:normal` inner run in the VimState replay
 //! layer, which feeds keys; [`execute_ex`] reports those as E492).
 //!
@@ -51,7 +52,7 @@
 //!
 //! let mut search = SearchState::default();
 //! let cmd = parse_ex(":%s/foo/qux/g").unwrap();
-//! let ctx = ExContext { filename: None, modified: false, last_substitute: None, marks: &[] };
+//! let ctx = ExContext { filename: None, modified: false, last_substitute: None, marks: &[], shiftwidth: 8 };
 //! let out = execute_ex("foo bar foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
 //! assert_eq!(out.text, "qux bar qux");
 //! assert_eq!(out.substituted, 2);
@@ -586,6 +587,40 @@ pub enum ExCommand {
         /// Register named after the command (`:y a`).
         register: Option<RegisterName>,
     },
+    /// `:j[oin][!]` — join the range lines into one (#629). The
+    /// default range is the cursor line and the next one; a single
+    /// address likewise takes that line and the next. `!` joins the
+    /// lines verbatim (no leading-blank trim, no inserted space);
+    /// without it, leading blanks of each joined line are dropped
+    /// and a space is inserted between lines (two after a sentence
+    /// end, Vim's default `'joinspaces'`).
+    Join {
+        /// Address range; `None` joins the cursor line and next.
+        range: Option<AddressRange>,
+        /// `!` — concatenate lines exactly as written.
+        force: bool,
+    },
+    /// `:>` / `:<` — shift the range lines right/left by
+    /// `shiftwidth` columns per step (#629), like the `>>`/`<<`
+    /// operators. A doubled word (`:>>`, `:> >`) shifts `times`
+    /// steps (the run length as typed).
+    Shift {
+        /// Address range; `None` means the cursor line.
+        range: Option<AddressRange>,
+        /// `true` for `:>`, `false` for `:<`.
+        right: bool,
+        /// How many shift steps were typed (`>>` = 2).
+        times: usize,
+    },
+    /// `:p[rint] [count]` — print the range lines as the outcome
+    /// message (#629). With a `count`, that many lines are printed
+    /// starting at the range's last line instead of the range.
+    Print {
+        /// Address range; `None` means the cursor line.
+        range: Option<AddressRange>,
+        /// Optional positive line count after the command word.
+        count: Option<usize>,
+    },
     /// `:g/pat/cmd`, `:v/pat/cmd` (and `:g!/pat/cmd`): run `cmd`
     /// on every matching (or, when `invert`, non-matching) line
     /// inside `range` (whole buffer when `None`).
@@ -637,6 +672,12 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
                 offset: 0,
             }),
         });
+    }
+    // `:>` / `:<` have no alphabetic command word: intercept them
+    // here, or `split_command_name` yields an empty name and the
+    // command falls through to Unknown/E492 (#629).
+    if rest.starts_with('>') || rest.starts_with('<') {
+        return parse_shift(range, rest);
     }
     let (name, args) = split_command_name(rest);
     let (name, force) = match name.strip_suffix('!') {
@@ -706,6 +747,15 @@ pub fn parse_ex(input: &str) -> Result<ExCommand, String> {
             range,
             register: parse_register_arg(args)?,
         },
+        // `:j[oin][!]` (#629): no argument is allowed.
+        "j" | "jo" | "joi" | "join" => {
+            if !args.is_empty() {
+                return Err(format!("E488: Trailing characters: {args}"));
+            }
+            ExCommand::Join { range, force }
+        }
+        // `:p[rint] [count]` (#629).
+        "p" | "pr" | "pri" | "prin" | "print" => parse_print(range, args, force)?,
         "g" | "global" => parse_global(range, args, force)?,
         "v" | "vglobal" => parse_global(range, args, true)?,
         "norm" | "normal" => {
@@ -766,9 +816,12 @@ fn dot_line_expr() -> LineExpr {
 }
 
 /// Whether what follows can only be a command (or nothing), so a
-/// missing comma side may default to `.` (issue #643).
+/// missing comma side may default to `.` (issue #643). The bare
+/// `:>`/`:<` shift words count as commands too (#629).
 fn command_follows(s: &str) -> bool {
-    s.chars().next().is_none_or(|c| c.is_ascii_alphabetic())
+    s.chars()
+        .next()
+        .is_none_or(|c| c.is_ascii_alphabetic() || matches!(c, '>' | '<'))
 }
 
 /// Parses an optional address (or `a,b` / `%`) prefix. Returns the
@@ -1088,6 +1141,73 @@ fn parse_move_copy(
     })
 }
 
+/// Parses `:>` / `:<` shift words (#629): a run of the same shift
+/// character (blanks may separate them, as in `:> >`), then nothing
+/// else. Each character is one shift step, so `:>>` shifts twice.
+/// `!` is E477 (Vim-probed); anything else trailing is E488.
+fn parse_shift(range: Option<AddressRange>, rest: &str) -> Result<ExCommand, String> {
+    let right = rest.starts_with('>');
+    let ch = if right { '>' } else { '<' };
+    let mut times = 0usize;
+    let mut rest = rest;
+    loop {
+        let after_blanks = skip_blanks(rest);
+        match after_blanks.strip_prefix(ch) {
+            Some(stripped) => {
+                times += 1;
+                rest = stripped;
+            }
+            None => {
+                rest = after_blanks;
+                break;
+            }
+        }
+    }
+    let rest = rest.trim();
+    if rest.starts_with('!') {
+        return Err("E477: No ! allowed".into());
+    }
+    if !rest.is_empty() {
+        return Err(format!("E488: Trailing characters: {rest}"));
+    }
+    Ok(ExCommand::Shift {
+        range,
+        right,
+        times,
+    })
+}
+
+/// Parses `:p[rint] [count]` bodies (#629): an optional positive
+/// line count and nothing else. `!` is E477; a zero count is E939;
+/// other trailing text is E488 (all Vim-probed).
+fn parse_print(range: Option<AddressRange>, args: &str, force: bool) -> Result<ExCommand, String> {
+    if force {
+        return Err("E477: No ! allowed".into());
+    }
+    let args = args.trim();
+    if args.is_empty() {
+        return Ok(ExCommand::Print { range, count: None });
+    }
+    let digits: usize = args.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return Err(format!("E488: Trailing characters: {args}"));
+    }
+    // Only overflow can fail the parse (the slice is all digits);
+    // an absurd count just prints to EOF like Vim's clamped one.
+    let count: usize = args[..digits].parse().unwrap_or(usize::MAX);
+    let rest = args[digits..].trim();
+    if !rest.is_empty() {
+        return Err(format!("E488: Trailing characters: {rest}"));
+    }
+    if count == 0 {
+        return Err("E939: Positive count required".into());
+    }
+    Ok(ExCommand::Print {
+        range,
+        count: Some(count),
+    })
+}
+
 /// Parses `:g{delim}{pat}{delim}{cmd}` / `:v…` bodies. The command
 /// after the second delimiter is verbatim (it may contain the
 /// delimiter, e.g. an inner `:s/a/b/`); a missing second delimiter
@@ -1193,6 +1313,9 @@ pub struct ExContext<'a> {
     /// Marks as `(name, 0-based line)` pairs for mark addresses
     /// (`'a`, `'<,'>`, …); empty when the caller tracks none.
     pub marks: &'a [(char, usize)],
+    /// Indent step in columns for `:>`/`:<` (Vim `'shiftwidth'`,
+    /// #629); `0` is treated as 1 by the shift executor.
+    pub shiftwidth: usize,
 }
 
 /// The outcome of executing an ex command.
@@ -1393,6 +1516,17 @@ pub fn execute_ex(
         }
         ExCommand::Yank { range, register } => {
             execute_yank(text, cursor, search, range.clone(), *register, ctx)
+        }
+        ExCommand::Join { range, force } => {
+            execute_join(text, cursor, search, range.clone(), *force, ctx)
+        }
+        ExCommand::Shift {
+            range,
+            right,
+            times,
+        } => execute_shift(text, cursor, search, range.clone(), *right, *times, ctx),
+        ExCommand::Print { range, count } => {
+            execute_print(text, cursor, search, range.clone(), *count, ctx)
         }
         ExCommand::Global {
             range,
@@ -1614,6 +1748,269 @@ fn execute_yank(
             register.unwrap_or(RegisterName::Unnamed),
             yanked_text.join("\n"),
         )),
+        ..ExOutcome::unchanged(text, cursor)
+    }
+}
+
+/// Resolves the range for `:j`/`:>`/`:p`-style commands (#629):
+/// the typed range, or the cursor line when none was typed.
+fn resolve_line_range(
+    text: &str,
+    cursor: usize,
+    search: &mut SearchState,
+    range: &Option<AddressRange>,
+    ctx: &ExContext<'_>,
+    chars: &[char],
+) -> Result<(usize, usize), String> {
+    match range {
+        Some(r) => resolve_range_lines(r, text, cursor, ctx.marks, search),
+        None => {
+            let cur = line_of(chars, cursor);
+            Ok((cur, cur))
+        }
+    }
+}
+
+/// `:j[oin][!]`: join the range lines into a single line (#629).
+/// Default (and single-address) ranges span two lines: the first
+/// line and the next one. Without `!`, each following line loses
+/// its leading blanks and a space is inserted before it — two
+/// spaces after a sentence end (`.`/`!`/`?`, Vim's default
+/// `'joinspaces'`), none when the accumulated text already ends
+/// in a blank; an all-blank joined line consumes the sentence
+/// extra, so the next insertion is a single space. With `!` the
+/// lines are concatenated verbatim. The cursor lands on the first
+/// non-blank of the joined line; a range that is a single last
+/// line joins nothing and the cursor keeps its column there.
+fn execute_join(
+    text: &str,
+    cursor: usize,
+    search: &mut SearchState,
+    range: Option<AddressRange>,
+    force: bool,
+    ctx: &ExContext<'_>,
+) -> ExOutcome {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let failed = |message: String| ExOutcome {
+        message: Some(message),
+        ..ExOutcome::unchanged(text, cursor)
+    };
+    let (first, mut last) = match resolve_line_range(text, cursor, search, &range, ctx, &chars) {
+        Ok(pair) => pair,
+        Err(e) => return failed(e),
+    };
+    if first == last {
+        // Default/single-address form: take the next line too.
+        last = (first + 1).min(ranges.len() - 1);
+    }
+    if first == last {
+        // A single last line: Vim joins nothing and keeps the
+        // cursor column (clamped to the line) on that line.
+        let cur_line = line_of(&chars, cursor);
+        let cur_col = cursor - ranges[cur_line].0;
+        let (ls, le) = ranges[first];
+        let col = if le > ls { cur_col.min(le - ls - 1) } else { 0 };
+        return ExOutcome {
+            cursor: ls + col,
+            ..ExOutcome::unchanged(text, cursor)
+        };
+    }
+    let lines: Vec<String> = ranges
+        .iter()
+        .map(|&(a, b)| chars[a..b].iter().collect())
+        .collect();
+    let joined = if force {
+        lines[first..=last].concat()
+    } else {
+        join_lines_vim(&lines[first..=last])
+    };
+    let mut new_lines: Vec<String> = lines[..first].to_vec();
+    new_lines.push(joined);
+    new_lines.extend_from_slice(&lines[last + 1..]);
+    let new_text = new_lines.join("\n");
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let new_ranges = line_ranges(&new_chars);
+    ExOutcome {
+        text: new_text,
+        cursor: first_nonblank(&new_chars, new_ranges[first]),
+        ..ExOutcome::unchanged(text, cursor)
+    }
+}
+
+/// The non-`!` join of [`execute_join`]'s docs over `segment`
+/// lines, in order.
+fn join_lines_vim(segment: &[String]) -> String {
+    let mut joined = String::new();
+    // Whether the previous segment line was all blanks: such a
+    // line inserts nothing itself and suppresses the sentence
+    // extra for the next insertion (Vim-probed).
+    let mut prev_blank = false;
+    for (i, line) in segment.iter().enumerate() {
+        if i == 0 {
+            joined.push_str(line);
+            prev_blank = line.trim_matches([' ', '\t']).is_empty();
+            continue;
+        }
+        let seg = line.trim_start_matches([' ', '\t']);
+        if seg.is_empty() {
+            prev_blank = true;
+            continue;
+        }
+        if !joined.is_empty() {
+            if prev_blank {
+                if !joined.ends_with([' ', '\t']) {
+                    joined.push(' ');
+                }
+            } else {
+                joined.push_str(join_separator(&joined));
+            }
+        }
+        joined.push_str(seg);
+        prev_blank = false;
+    }
+    joined
+}
+
+/// The separator inserted before a joined segment (#629): Vim's
+/// `'joinspaces'` rule for the `>`-side text built so far. A
+/// trailing tab (or other blank ending) keeps what is there,
+/// except that trailing spaces after a sentence end are topped
+/// up to two; a bare sentence end gets two spaces, anything else
+/// one.
+fn join_separator(joined: &str) -> &'static str {
+    let trailing_spaces = joined.len() - joined.trim_end_matches(' ').len();
+    let before_trailing = &joined.as_bytes()[..joined.len() - trailing_spaces];
+    let sentence_end = before_trailing
+        .iter()
+        .rev()
+        .find(|&&b| b != b' ' && b != b'\t')
+        .is_some_and(|&b| matches!(b, b'.' | b'!' | b'?'));
+    if joined.ends_with('\t') {
+        return "";
+    }
+    if trailing_spaces > 0 {
+        // Top a single trailing space after a sentence end up to two.
+        return if sentence_end && trailing_spaces == 1 {
+            " "
+        } else {
+            ""
+        };
+    }
+    if sentence_end {
+        "  "
+    } else {
+        " "
+    }
+}
+
+/// `:>` / `:<`: shift the range lines by `shiftwidth` columns per
+/// step (#629), mirroring the `>>`/`<<` operators
+/// (`shift_lines_str`): right inserts that many spaces at each
+/// non-empty line start (empty lines stay empty); left drops up
+/// to that many columns of leading blanks (a tab counts as one
+/// full step). The cursor lands on the first non-blank of the
+/// range's last line.
+fn execute_shift(
+    text: &str,
+    cursor: usize,
+    search: &mut SearchState,
+    range: Option<AddressRange>,
+    right: bool,
+    times: usize,
+    ctx: &ExContext<'_>,
+) -> ExOutcome {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let failed = |message: String| ExOutcome {
+        message: Some(message),
+        ..ExOutcome::unchanged(text, cursor)
+    };
+    let (first, last) = match resolve_line_range(text, cursor, search, &range, ctx, &chars) {
+        Ok(pair) => pair,
+        Err(e) => return failed(e),
+    };
+    let sw = ctx.shiftwidth.max(1);
+    let step = sw.saturating_mul(times.max(1));
+    let mut new_lines: Vec<String> = ranges
+        .iter()
+        .map(|&(a, b)| chars[a..b].iter().collect())
+        .collect();
+    for line in &mut new_lines[first..=last] {
+        if right {
+            if !line.is_empty() {
+                *line = format!("{}{line}", " ".repeat(step));
+            }
+        } else {
+            let mut cols = 0usize;
+            let mut remove_end = 0usize;
+            for c in line.chars() {
+                if cols >= step {
+                    break;
+                }
+                match c {
+                    ' ' => {
+                        cols += 1;
+                        remove_end += c.len_utf8();
+                    }
+                    '\t' => {
+                        cols += sw;
+                        remove_end += c.len_utf8();
+                    }
+                    _ => break,
+                }
+            }
+            line.drain(..remove_end);
+        }
+    }
+    let new_text = new_lines.join("\n");
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let new_ranges = line_ranges(&new_chars);
+    ExOutcome {
+        text: new_text,
+        cursor: first_nonblank(&new_chars, new_ranges[last]),
+        ..ExOutcome::unchanged(text, cursor)
+    }
+}
+
+/// `:p[rint] [count]`: report the range lines in the outcome
+/// message (#629); the cursor lands at the start of the last
+/// printed line. With a count, that many lines starting at the
+/// range's last line are printed instead (clamped at EOF).
+fn execute_print(
+    text: &str,
+    cursor: usize,
+    search: &mut SearchState,
+    range: Option<AddressRange>,
+    count: Option<usize>,
+    ctx: &ExContext<'_>,
+) -> ExOutcome {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = line_ranges(&chars);
+    let (first, last) = match resolve_line_range(text, cursor, search, &range, ctx, &chars) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return ExOutcome {
+                message: Some(e),
+                ..ExOutcome::unchanged(text, cursor)
+            };
+        }
+    };
+    let (from, to) = match count {
+        Some(n) => {
+            let to = last
+                .saturating_add(n.saturating_sub(1))
+                .min(ranges.len() - 1);
+            (last, to)
+        }
+        None => (first, last),
+    };
+    let printed: Vec<String> = (from..=to)
+        .map(|li| chars[ranges[li].0..ranges[li].1].iter().collect())
+        .collect();
+    ExOutcome {
+        cursor: ranges[to].0,
+        message: Some(printed.join("\n")),
         ..ExOutcome::unchanged(text, cursor)
     }
 }
@@ -2099,6 +2496,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         execute_ex(text, 0, &mut search, &cmd, &ctx, &mut |_, _, _| true)
     }
@@ -2266,6 +2664,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         let out = execute_ex("foo foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         assert_eq!(out.text, "baz baz");
@@ -2280,6 +2679,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         let _ = execute_ex("foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         assert_eq!(search.pattern(), "foo");
@@ -2305,6 +2705,7 @@ mod tests {
             modified: true,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         let out = execute_ex("x", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         assert!(out.effects.is_empty());
@@ -2329,6 +2730,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         let out = execute_ex("one", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         assert_eq!(out.effects, vec![ExEffect::ClearHighlight]);
@@ -2345,6 +2747,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         let mut answers = vec![true, false].into_iter();
         let out = execute_ex("foo foo", 0, &mut search, &cmd, &ctx, &mut |_, _, _| {
@@ -2526,6 +2929,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks,
+            shiftwidth: 8,
         };
         execute_ex(text, 0, &mut search, &cmd, &ctx, &mut |_, _, _| true)
     }
@@ -2538,6 +2942,7 @@ mod tests {
             modified: false,
             last_substitute: last,
             marks: &[],
+            shiftwidth: 8,
         };
         execute_ex(text, 0, &mut search, &cmd, &ctx, &mut |_, _, _| true)
     }
@@ -2630,6 +3035,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         let out = execute_ex(text, cursor, &mut search, &cmd, &ctx, &mut |_, _, _| true);
         (out, search)
@@ -3160,6 +3566,293 @@ mod tests {
         let out = run("a\nb\nc", ":1,2y a");
         assert_eq!(out.yanked.unwrap().1, "a\nb");
         assert!(out.deleted.is_none());
+    }
+
+    /// Runs a command with a chosen cursor and `shiftwidth`
+    /// (the range commands of #629 read it from the context).
+    fn run_at(text: &str, cmd_line: &str, cursor: usize, shiftwidth: usize) -> ExOutcome {
+        let cmd = parse_ex(cmd_line).unwrap();
+        let mut search = SearchState::default();
+        let ctx = ExContext {
+            filename: None,
+            modified: false,
+            last_substitute: None,
+            marks: &[],
+            shiftwidth,
+        };
+        execute_ex(text, cursor, &mut search, &cmd, &ctx, &mut |_, _, _| true)
+    }
+
+    #[test]
+    fn join_parses_and_executes() {
+        // Parsing: `j[oin]` truncations, the `!` flag, ranges.
+        for name in ["j", "jo", "joi", "join"] {
+            assert!(
+                matches!(
+                    parse_ex(&format!(":1,3{name}")).unwrap(),
+                    ExCommand::Join { .. }
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            parse_ex(":1,3join!").unwrap(),
+            ExCommand::Join {
+                range: Some(AddressRange {
+                    start: LineExpr {
+                        base: LineBase::Absolute(1),
+                        offset: 0,
+                    },
+                    end: LineExpr {
+                        base: LineBase::Absolute(3),
+                        offset: 0,
+                    },
+                }),
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse_ex(":1,3join foo").err().as_deref(),
+            Some("E488: Trailing characters: foo")
+        );
+
+        let text = "one two\n  three\nfour\n  five six.";
+        // Explicit range (issue probe `:1,3j`): leading blanks of
+        // joined lines drop, one space separates them.
+        let out = run(text, ":1,3j");
+        assert_eq!(out.text, "one two three four\n  five six.");
+        assert_eq!(out.cursor, 0);
+        assert_eq!(out.message, None);
+        // No range: cursor line and the next one.
+        let out = run(text, ":join");
+        assert_eq!(out.text, "one two three\nfour\n  five six.");
+        // Single address: that line and the next.
+        let out = run(text, ":2join");
+        assert_eq!(out.text, "one two\n  three four\n  five six.");
+        assert_eq!(out.cursor, 10, "first non-blank of line 2");
+        // Whole buffer, and a reversed range (auto-swapped).
+        assert_eq!(run(text, ":%join").text, "one two three four five six.");
+        assert_eq!(
+            run(text, ":3,1join").text,
+            "one two three four\n  five six."
+        );
+        // Cursor lands on the first non-blank of the joined line,
+        // wherever it started in the range.
+        let out = run_at("  aaa\nbbb\nccc", ":1,3join", 5, 8);
+        assert_eq!(out.text, "  aaa bbb ccc");
+        assert_eq!(out.cursor, 2);
+        // `!` concatenates verbatim: leading blanks kept, no space.
+        let out = run(text, ":1,3join!");
+        assert_eq!(out.text, "one two  threefour\n  five six.");
+        let out = run(text, ":join!");
+        assert_eq!(out.text, "one two  three\nfour\n  five six.");
+        // Spacing edges (Vim-probed): existing trailing blanks
+        // are kept and suppress the inserted space; empty and
+        // blank-only lines contribute nothing.
+        assert_eq!(run("foo \nbar", ":1,2join").text, "foo bar");
+        assert_eq!(run("foo  \nbar", ":1,2join").text, "foo  bar");
+        assert_eq!(run("foo\t\nbar", ":1,2join").text, "foo\tbar");
+        assert_eq!(run("foo\n\nbar", ":1,3join").text, "foo bar");
+        assert_eq!(run("foo\n   \nbar", ":1,3join").text, "foo bar");
+        assert_eq!(run("\nbar\nbaz", ":1,3join").text, "bar baz");
+        assert_eq!(run("foo\n\tbar", ":1,2join").text, "foo bar");
+        // 'joinspaces' (Vim default): two spaces after `.`/`!`/`?`,
+        // one elsewhere; trailing spaces after a sentence end top
+        // up to two; an empty line consumes the sentence extra.
+        assert_eq!(run("end.\nnext line", ":1,2join").text, "end.  next line");
+        assert_eq!(run("end!\nnext", ":1,2join").text, "end!  next");
+        assert_eq!(run("end?\nnext", ":1,2join").text, "end?  next");
+        assert_eq!(run("end:\nnext", ":1,2join").text, "end: next");
+        assert_eq!(run("end. \nnext", ":1,2join").text, "end.  next");
+        assert_eq!(run("end.  \nnext", ":1,2join").text, "end.  next");
+        assert_eq!(run("end.\n\nnext", ":1,3join").text, "end. next");
+        assert_eq!(run("end.\"\nnext", ":1,2join").text, "end.\" next");
+        // A single last line joins nothing; the cursor keeps its
+        // column on that line (clamped).
+        let out = run("a\nb\nc", ":$join");
+        assert_eq!(out.text, "a\nb\nc");
+        assert_eq!(out.cursor, 4);
+        let out = run_at("aaa\n  bbb", ":join", 7, 8);
+        assert_eq!(out.text, "aaa\n  bbb");
+        assert_eq!(out.cursor, 7);
+        // Out-of-buffer ranges are E16, unchanged (issue #598 rules).
+        let out = run("a\nb", ":1,999join");
+        assert_eq!(out.text, "a\nb");
+        assert_eq!(out.message.as_deref(), Some("E16: Invalid range"));
+    }
+
+    #[test]
+    fn shift_parses_and_executes() {
+        // Parsing: the bare `>`/`<` words (no alphabetic name),
+        // run-length step counts, and argument errors.
+        assert_eq!(
+            parse_ex(":>").unwrap(),
+            ExCommand::Shift {
+                range: None,
+                right: true,
+                times: 1,
+            }
+        );
+        assert!(matches!(
+            parse_ex(":1,2>>").unwrap(),
+            ExCommand::Shift {
+                right: true,
+                times: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_ex(":<<").unwrap(),
+            ExCommand::Shift {
+                right: false,
+                times: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_ex(":> >").unwrap(),
+            ExCommand::Shift { times: 2, .. }
+        ));
+        assert!(!matches!(
+            parse_ex(":1,2>").unwrap(),
+            ExCommand::Unknown { .. }
+        ));
+        assert_eq!(
+            parse_ex(":1,2>foo").err().as_deref(),
+            Some("E488: Trailing characters: foo")
+        );
+        assert_eq!(
+            parse_ex(":1,2>!").err().as_deref(),
+            Some("E477: No ! allowed")
+        );
+        assert_eq!(
+            parse_ex(":><").err().as_deref(),
+            Some("E488: Trailing characters: <")
+        );
+
+        // Right shift by shiftwidth (4 here): spaces at line
+        // starts, empty lines stay empty, blank-only lines grow.
+        let out = run_at("foo\n\nbar", ":%>", 0, 4);
+        assert_eq!(out.text, "    foo\n\n    bar");
+        assert_eq!(out.cursor, 13, "first non-blank of the last line");
+        let out = run_at("foo\n   \nbar", ":%>", 0, 4);
+        assert_eq!(out.text, "    foo\n       \n    bar");
+        // No range: the cursor line only.
+        let out = run_at("a\nb", ":>", 2, 4);
+        assert_eq!(out.text, "a\n    b");
+        assert_eq!(out.cursor, 6);
+        // Doubled word shifts twice; typed ranges restrict lines.
+        let out = run_at("foo", ":>>", 0, 4);
+        assert_eq!(out.text, "        foo");
+        let out = run_at("a\nb\nc", ":2>", 0, 4);
+        assert_eq!(out.text, "a\n    b\nc");
+        // Default context width (8), like `>>`: spaces, no tab.
+        let out = run("foo\nbar", ":1,2>");
+        assert_eq!(out.text, "        foo\n        bar");
+        // Left shift drops up to shiftwidth columns of leading
+        // blanks; a tab counts as one step (mirrors `<<`).
+        let out = run_at("    foo\n  bar\nbaz", ":1,2<", 0, 4);
+        assert_eq!(out.text, "foo\nbar\nbaz");
+        assert_eq!(out.cursor, 4, "first non-blank of the last line");
+        assert_eq!(run_at("  foo", ":<", 0, 4).text, "foo");
+        assert_eq!(run_at("\tfoo", ":<", 0, 4).text, "foo");
+        assert_eq!(run_at("        foo", ":<<", 0, 4).text, "foo");
+        assert_eq!(run_at("   \n  x", ":%<", 0, 4).text, "\nx");
+        assert_eq!(run_at("foo", ":<", 0, 4).text, "foo");
+        // Reversed ranges swap; out-of-buffer ranges are E16.
+        let out = run_at("a\nb\nc", ":3,1>", 0, 4);
+        assert_eq!(out.text, "    a\n    b\n    c");
+        let out = run_at("a\nb", ":1,999>", 0, 4);
+        assert_eq!(out.text, "a\nb");
+        assert_eq!(out.message.as_deref(), Some("E16: Invalid range"));
+        // A missing comma side before a shift word defaults to `.`.
+        assert!(matches!(
+            parse_ex(":1,>").unwrap(),
+            ExCommand::Shift { range: Some(_), .. }
+        ));
+    }
+
+    #[test]
+    fn print_parses_and_executes() {
+        // Parsing: `p[rint]` truncations and the count argument.
+        for name in ["p", "pr", "pri", "prin", "print"] {
+            assert!(
+                matches!(
+                    parse_ex(&format!(":2{name}")).unwrap(),
+                    ExCommand::Print { .. }
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            parse_ex(":printf").unwrap(),
+            ExCommand::Unknown {
+                name: "printf".to_string()
+            }
+        );
+        assert!(matches!(
+            parse_ex(":1,2print 3").unwrap(),
+            ExCommand::Print { count: Some(3), .. }
+        ));
+        assert_eq!(
+            parse_ex(":print 0").err().as_deref(),
+            Some("E939: Positive count required")
+        );
+        assert_eq!(
+            parse_ex(":1print!").err().as_deref(),
+            Some("E477: No ! allowed")
+        );
+        assert_eq!(
+            parse_ex(":print 2x").err().as_deref(),
+            Some("E488: Trailing characters: x")
+        );
+        assert_eq!(
+            parse_ex(":print foo").err().as_deref(),
+            Some("E488: Trailing characters: foo")
+        );
+
+        let text = "one two\n  three\nfour\n  five six.";
+        // Issue probe `:1p`: message only, text unchanged, cursor
+        // at the (single) printed line's start.
+        let out = run(text, ":1p");
+        assert_eq!(out.text, text);
+        assert_eq!(out.message.as_deref(), Some("one two"));
+        assert_eq!(out.cursor, 0);
+        // No range: the cursor line; cursor to its line start.
+        let out = run_at(text, ":print", 10, 8);
+        assert_eq!(out.message.as_deref(), Some("  three"));
+        assert_eq!(out.cursor, 8);
+        // Range: all of it, cursor to the last printed line.
+        let out = run(text, ":1,3print");
+        assert_eq!(out.message.as_deref(), Some("one two\n  three\nfour"));
+        assert_eq!(out.cursor, 16);
+        let out = run(text, ":%print");
+        assert_eq!(
+            out.message.as_deref(),
+            Some("one two\n  three\nfour\n  five six.")
+        );
+        assert_eq!(out.cursor, 21);
+        // Reversed ranges swap.
+        let out = run(text, ":3,1print");
+        assert_eq!(out.message.as_deref(), Some("one two\n  three\nfour"));
+        // Count form: N lines starting at the range's last line.
+        let out = run_at(text, ":print 2", 0, 8);
+        assert_eq!(out.message.as_deref(), Some("one two\n  three"));
+        assert_eq!(out.cursor, 8);
+        let out = run(text, ":1,2print 2");
+        assert_eq!(out.message.as_deref(), Some("  three\nfour"));
+        assert_eq!(out.cursor, 16);
+        let out = run(text, ":3print 99");
+        assert_eq!(out.message.as_deref(), Some("four\n  five six."));
+        assert_eq!(out.cursor, 21);
+        // An empty line prints as an empty (but present) message.
+        let out = run("\nx", ":1print");
+        assert_eq!(out.message.as_deref(), Some(""));
+        assert_eq!(out.cursor, 0);
+        // Out-of-buffer ranges are E16, unchanged.
+        let out = run(text, ":999print");
+        assert_eq!(out.text, text);
+        assert_eq!(out.message.as_deref(), Some("E16: Invalid range"));
     }
 
     #[test]

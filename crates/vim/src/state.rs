@@ -2823,6 +2823,7 @@ impl VimState {
             modified: self.modified,
             last_substitute: self.last_substitute.as_deref(),
             marks: &mark_lines,
+            shiftwidth: self.shiftwidth,
         };
         let mut confirmations = std::mem::take(&mut self.confirmations);
         let out = {
@@ -10008,5 +10009,46 @@ mod tests {
         s.feed(":1d _<CR>");
         assert_eq!(s.text(), "two");
         assert!(s.registers.get(RegisterName::Numbered(1)).is_none());
+    }
+
+    #[test]
+    fn join_shift_print_via_feed() {
+        // #629 issue probes via feed: `:1,3j`, `:1,2>`, `:1p`
+        // used to be E492 (and `:>` parsed to an empty name).
+        let mut s = st("one two\n  three\nfour\nfive");
+        s.feed(":1,3j<CR>");
+        assert_eq!(s.text(), "one two three four\nfive");
+        assert_eq!(s.cursor(), 0);
+        // Shift uses the state's shiftwidth (4 here, via the ex
+        // context), and one undo restores the whole command.
+        let mut s = st("foo\nbar\nbaz");
+        s.set_shiftwidth(4);
+        s.feed(":1,2><CR>");
+        assert_eq!(s.text(), "    foo\n    bar\nbaz");
+        s.feed("u");
+        assert_eq!(s.text(), "foo\nbar\nbaz");
+        let mut s = st("    foo\n  bar");
+        s.set_shiftwidth(4);
+        // `<lt>` feeds a literal `<` (a bare `<` would start a
+        // `<…>` key token in feed notation).
+        s.feed(":1,2<lt><CR>");
+        assert_eq!(s.text(), "foo\nbar");
+        // Print leaves the text, lands on the last printed line,
+        // and reports the lines as a message (no E492).
+        let mut s = st("one\ntwo\nthree");
+        let effects = s.feed(":1p<CR>");
+        assert_eq!(s.text(), "one\ntwo\nthree");
+        assert_eq!(s.cursor(), 0);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            VimEffect::Message(m) if m == "one"
+        )));
+        let mut s = st("one\ntwo\nthree");
+        let effects = s.feed(":1,2print<CR>");
+        assert_eq!(s.cursor(), 4);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            VimEffect::Message(m) if m == "one\ntwo"
+        )));
     }
 }
