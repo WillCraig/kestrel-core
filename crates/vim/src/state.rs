@@ -526,6 +526,11 @@ struct SearchInput {
     origin: usize,
     buf: String,
     count: Option<usize>,
+    /// `<Up>`/`<Down>` history navigation (#623): index into the
+    /// search history while a recalled entry is being edited
+    /// (`None` = the in-progress line), plus that line's saved text.
+    hist_pos: Option<usize>,
+    hist_saved: String,
 }
 
 /// Total *nested* macro-playback / dot-repeat / recursive-mapping
@@ -599,6 +604,15 @@ pub struct VimState {
     /// literally (Vim's cmdline quoting, e.g. `<C-V><Esc>` inside
     /// a `:normal` argument).
     pending_ex_quote: bool,
+    /// Executed ex commands, oldest first (#623): the `<Up>`/
+    /// `<Down>` history for the `:` prompt (the search prompt uses
+    /// `SearchState`'s history). Capped like the search history.
+    ex_history: Vec<String>,
+    /// Ex-prompt history navigation (#623): index into
+    /// `ex_history` while editing a recalled entry.
+    ex_hist_pos: Option<usize>,
+    /// Ex-prompt line saved when history navigation started.
+    ex_hist_saved: String,
     /// Non-zero while a `:g`/`:normal` range loop runs: inner undo
     /// snapshots are suppressed so the whole loop is one undo.
     undo_suppress: usize,
@@ -677,6 +691,8 @@ pub struct VimState {
     pending_ctrl_w: bool,
     /// `z` typed, awaiting the fold-command char (consumed, no-op).
     pending_z: bool,
+    /// `Z` typed, awaiting `Z` (write + quit) or `Q` (quit) (#624).
+    pending_zz: bool,
     /// `gs` typed (built-in fallback), awaiting `a`/`d`/`r`.
     pending_gs: bool,
     /// Pending commentary `gc` operator.
@@ -789,6 +805,9 @@ impl VimState {
             pending_ex: None,
             pending_ex_from_visual: false,
             pending_ex_quote: false,
+            ex_history: Vec::new(),
+            ex_hist_pos: None,
+            ex_hist_saved: String::new(),
             undo_suppress: 0,
             pending_register_name: false,
             pending_macro: None,
@@ -833,6 +852,7 @@ impl VimState {
             normal_timeout: None,
             pending_ctrl_w: false,
             pending_z: false,
+            pending_zz: false,
             pending_gs: false,
             pending_plugin_op: None,
             pending_surround: None,
@@ -1060,6 +1080,9 @@ impl VimState {
         self.pending_register_name = false;
         self.pending_ctrl_w = false;
         self.pending_z = false;
+        self.ex_hist_pos = None;
+        self.ex_hist_saved.clear();
+        self.pending_zz = false;
         self.insert_session = None;
         self.mapping_buffer.clear();
         self.count = None;
@@ -1445,6 +1468,12 @@ impl VimState {
     /// The search state (pattern, direction, highlight, history).
     pub fn search(&self) -> &SearchState {
         &self.search
+    }
+
+    /// Executed ex commands, oldest first (#623) — the `:` prompt's
+    /// `<Up>`/`<Down>` history and the shell's `:history` listing.
+    pub fn ex_history(&self) -> &[String] {
+        &self.ex_history
     }
 
     /// Mutable search state (e.g. change options from `:set` handling
@@ -2211,6 +2240,23 @@ impl VimState {
             self.pending_z = false;
             return;
         }
+        if self.pending_zz {
+            // `ZZ` write-if-modified + quit (like `:x`), `ZQ` quit
+            // discarding changes (like `:q!`) (#624). Anything else
+            // cancels the prefix silently (Vim beeps).
+            self.pending_zz = false;
+            self.count = None;
+            match key {
+                Key::Char('Z') => self.effects.push(VimEffect::WriteQuit {
+                    only_if_modified: true,
+                    force: false,
+                    path: None,
+                }),
+                Key::Char('Q') => self.effects.push(VimEffect::Quit),
+                _ => {}
+            }
+            return;
+        }
         if self.pending_gs {
             self.pending_gs = false;
             self.handle_gs_alias(key);
@@ -2306,6 +2352,23 @@ impl VimState {
 
     // -- search / ex cmdline inputs ------------------------------------
 
+    /// Recomputes the incsearch preview after the search prompt
+    /// text changed (#623): the match for the current text, the
+    /// origin when there is none (or the text is empty).
+    fn refresh_search_preview(&mut self, input: &SearchInput) {
+        if input.buf.is_empty() || !self.search.options().incsearch {
+            self.cursor = input.origin;
+        } else if let Some((start, _)) =
+            self.search
+                .incsearch_match(&self.text, input.origin, &input.buf, input.dir)
+        {
+            self.cursor = start;
+        } else {
+            self.cursor = input.origin;
+        }
+        self.sync_goal();
+    }
+
     fn dispatch_search_input(&mut self, key: Key) {
         let mut input = self.pending_search.take().unwrap();
         match key {
@@ -2362,25 +2425,61 @@ impl VimState {
                     }
                 }
             }
-            Key::Backspace => {
+            Key::Backspace | Key::Ctrl('h') => {
                 input.buf.pop();
-                self.cursor = input.origin;
-                self.sync_goal();
+                self.refresh_search_preview(&input);
                 self.pending_search = Some(input);
             }
             Key::Char(c) => {
                 input.buf.push(c);
-                if self.search.options().incsearch {
-                    if let Some((start, _)) =
-                        self.search
-                            .incsearch_match(&self.text, input.origin, &input.buf, input.dir)
-                    {
-                        // Preview moves the cursor; origin is kept for
-                        // cancel/accept math. Zero-width guard: incsearch
-                        // match at origin is fine.
-                        self.cursor = start;
+                self.refresh_search_preview(&input);
+                self.pending_search = Some(input);
+            }
+            // Cmdline editing keys (#623): `<C-U>` clears the line,
+            // `<C-W>` deletes the word before the cursor.
+            Key::Ctrl('u') => {
+                input.buf.clear();
+                self.refresh_search_preview(&input);
+                self.pending_search = Some(input);
+            }
+            Key::Ctrl('w') => {
+                delete_word_before_cursor(&mut input.buf);
+                self.refresh_search_preview(&input);
+                self.pending_search = Some(input);
+            }
+            // `<Up>`/`<Down>` walk the search history (#623); past
+            // the newest entry restores the in-progress line.
+            Key::Up | Key::Down => {
+                let hist: Vec<String> = self.search.history().to_vec();
+                if key == Key::Up {
+                    match input.hist_pos {
+                        None => {
+                            if let Some(last) = hist.last() {
+                                input.hist_saved = std::mem::take(&mut input.buf);
+                                input.buf = last.clone();
+                                input.hist_pos = Some(hist.len() - 1);
+                            }
+                        }
+                        Some(0) => {}
+                        Some(p) => {
+                            input.hist_pos = Some(p - 1);
+                            input.buf = hist[p - 1].clone();
+                        }
+                    }
+                } else {
+                    match input.hist_pos {
+                        None => {}
+                        Some(p) if p + 1 < hist.len() => {
+                            input.hist_pos = Some(p + 1);
+                            input.buf = hist[p + 1].clone();
+                        }
+                        Some(_) => {
+                            input.hist_pos = None;
+                            input.buf = std::mem::take(&mut input.hist_saved);
+                        }
                     }
                 }
+                self.refresh_search_preview(&input);
                 self.pending_search = Some(input);
             }
             Key::Tab => {
@@ -2390,9 +2489,10 @@ impl VimState {
             Key::Ctrl(_) | Key::Alt(_) => {
                 self.pending_search = Some(input);
             }
-            // No cmdline cursor/history in the core; the shell
-            // rewrites the buffer itself when it handles these.
-            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+            // No cmdline cursor in the core (the prompt model is
+            // append-at-end); the shell rewrites the buffer itself
+            // when it handles these.
+            Key::Left | Key::Right | Key::Home | Key::End => {
                 self.pending_search = Some(input);
             }
         }
@@ -2430,15 +2530,30 @@ impl VimState {
                 // Cancelling from a visual-opened prompt returns to
                 // the selection, as in Vim.
                 self.pending_ex_from_visual = false;
+                self.ex_hist_pos = None;
+                self.ex_hist_saved.clear();
             }
             Key::Enter => {
+                // Record the command for `<Up>`/`<Down>` recall
+                // (#623), consecutive duplicates collapsed like the
+                // search history.
+                if !buf.is_empty()
+                    && self.ex_history.last().map(|s| s.as_str()) != Some(buf.as_str())
+                {
+                    self.ex_history.push(buf.clone());
+                    if self.ex_history.len() > 100 {
+                        self.ex_history.remove(0);
+                    }
+                }
+                self.ex_hist_pos = None;
+                self.ex_hist_saved.clear();
                 if self.pending_ex_from_visual {
                     self.pending_ex_from_visual = false;
                     self.exit_visual();
                 }
                 self.run_ex(&buf);
             }
-            Key::Backspace => {
+            Key::Backspace | Key::Ctrl('h') => {
                 buf.pop();
                 self.pending_ex = Some(buf);
             }
@@ -2446,12 +2561,53 @@ impl VimState {
                 buf.push(c);
                 self.pending_ex = Some(buf);
             }
+            // Cmdline editing keys (#623).
+            Key::Ctrl('u') => {
+                buf.clear();
+                self.pending_ex = Some(buf);
+            }
+            Key::Ctrl('w') => {
+                delete_word_before_cursor(&mut buf);
+                self.pending_ex = Some(buf);
+            }
+            Key::Up | Key::Down => {
+                if key == Key::Up {
+                    match self.ex_hist_pos {
+                        None => {
+                            if let Some(last) = self.ex_history.last().cloned() {
+                                self.ex_hist_saved = std::mem::take(&mut buf);
+                                buf = last;
+                                self.ex_hist_pos = Some(self.ex_history.len() - 1);
+                            }
+                        }
+                        Some(0) => {}
+                        Some(p) => {
+                            self.ex_hist_pos = Some(p - 1);
+                            buf = self.ex_history[p - 1].clone();
+                        }
+                    }
+                } else {
+                    match self.ex_hist_pos {
+                        None => {}
+                        Some(p) if p + 1 < self.ex_history.len() => {
+                            self.ex_hist_pos = Some(p + 1);
+                            buf = self.ex_history[p + 1].clone();
+                        }
+                        Some(_) => {
+                            self.ex_hist_pos = None;
+                            buf = std::mem::take(&mut self.ex_hist_saved);
+                        }
+                    }
+                }
+                self.pending_ex = Some(buf);
+            }
             Key::Tab | Key::Ctrl(_) | Key::Alt(_) => {
                 self.pending_ex = Some(buf);
             }
-            // No cmdline cursor/history in the core; the shell
-            // rewrites the buffer itself when it handles these.
-            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+            // No cmdline cursor in the core (the prompt model is
+            // append-at-end); the shell rewrites the buffer itself
+            // when it handles these.
+            Key::Left | Key::Right | Key::Home | Key::End => {
                 self.pending_ex = Some(buf);
             }
         }
@@ -4369,6 +4525,9 @@ impl VimState {
             'z' => {
                 self.pending_z = true;
             }
+            'Z' => {
+                self.pending_zz = true;
+            }
             '[' | ']' => {
                 self.pending_bracket = Some(c);
             }
@@ -5076,6 +5235,9 @@ impl VimState {
             }
             'z' => {
                 self.pending_z = true;
+            }
+            'Z' => {
+                self.pending_zz = true;
             }
             'I' | 'A' => {
                 self.do_visual_block_insert(c == 'A');
@@ -7263,6 +7425,8 @@ impl VimState {
             origin: self.cursor,
             buf: String::new(),
             count,
+            hist_pos: None,
+            hist_saved: String::new(),
         });
     }
 
@@ -7323,6 +7487,7 @@ impl VimState {
         self.pending_surround = None;
         self.pending_gs = false;
         self.pending_ctrl_w = false;
+        self.pending_zz = false;
     }
 
     fn cancel_visual_pending(&mut self) {
@@ -7760,7 +7925,7 @@ fn select_mode_of(kind: VisualKind) -> crate::Mode {
 fn effective_spec(raw: MotionSpec, op_count: Option<usize>) -> MotionSpec {
     let total = multiply_counts(op_count, raw.count.map(NonZeroUsize::get));
     let count = match raw.motion {
-        Motion::FirstLine | Motion::LastLine | Motion::Percent => {
+        Motion::FirstLine | Motion::LastLine | Motion::Percent | Motion::Column => {
             raw.count
                 .or_else(|| op_count.and_then(NonZeroUsize::new))
                 .or_else(|| {
@@ -7807,6 +7972,32 @@ fn parse_normal_keys(keys: &str) -> Vec<Key> {
         .collect()
 }
 
+/// Cmdline `<C-W>` (#623): delete the word before the cursor the
+/// way Vim does — trailing blanks go with the preceding word run,
+/// and a "word" is a run of one character class (keyword chars,
+/// or other non-blank chars), so `:s/two/three|` loses only
+/// `three`. The prompt model keeps its cursor at the end.
+fn delete_word_before_cursor(buf: &mut String) {
+    let class_of = |c: char| -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if c.is_alphanumeric() || c == '_' {
+            1
+        } else {
+            2
+        }
+    };
+    while buf.chars().last().is_some_and(|c| class_of(c) == 0) {
+        buf.pop();
+    }
+    if let Some(last) = buf.chars().last() {
+        let run = class_of(last);
+        while buf.chars().last().is_some_and(|c| class_of(c) == run) {
+            buf.pop();
+        }
+    }
+}
+
 /// Whether an effect is a Vim-style `E###:` error message.
 fn is_error_message(e: &VimEffect) -> bool {
     matches!(e, VimEffect::Message(m)
@@ -7829,6 +8020,7 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::WordEndBackwardBig => "gE".into(),
         Motion::LineStart => "0".into(),
         Motion::FirstNonBlank => "^".into(),
+        Motion::Column => "|".into(),
         Motion::LineEnd => "$".into(),
         Motion::FirstLine => "gg".into(),
         Motion::LastLine => "G".into(),
