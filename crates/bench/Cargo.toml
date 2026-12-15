@@ -29,6 +29,8 @@ kestrel-git = { path = "../git" }
 kestrel-vim = { path = "../vim" }
 kestrel-commands = { path = "../commands" }
 kestrel-capi = { path = "../capi" }
+kestrel-tasks = { path = "../tasks" }
+kestrel-terminal = { path = "../terminal" }
 
 [[bench]]
 name = "core"

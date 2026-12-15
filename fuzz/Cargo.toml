@@ -26,6 +26,8 @@ kestrel-git = { path = "../crates/git" }
 kestrel-vim = { path = "../crates/vim" }
 kestrel-commands = { path = "../crates/commands" }
 kestrel-capi = { path = "../crates/capi" }
+kestrel-tasks = { path = "../crates/tasks" }
+kestrel-terminal = { path = "../crates/terminal" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -154,5 +156,15 @@ path = "targets/keymap_json.rs"
 [[bin]]
 name = "capi_insert"
 path = "fuzz_targets/capi_insert.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_tasks_file"
+path = "fuzz_targets/parse_tasks_file.rs"
+
+[[bin]]
+name = "terminal"
+path = "fuzz_targets/terminal.rs"
 test = false
 doc = false

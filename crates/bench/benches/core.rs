@@ -24,6 +24,9 @@ use kestrel_search::project::{
 use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
 use kestrel_settings::{jsonc, Settings, SettingsStack};
 use kestrel_syntax::{Language, LanguageRegistry, Parser};
+use kestrel_tasks::defaults::detect_kinds;
+use kestrel_tasks::spec::{parse_tasks_file, TaskContext, TaskGroup, TaskSpec, TasksFile};
+use kestrel_terminal::Terminal;
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
@@ -319,6 +322,17 @@ fn text_benches(c: &mut Criterion) {
         b.iter(|| {
             let col = char_offset_to_column(black_box(&long_line), probe_char, 4);
             column_to_char_offset(black_box(&long_line), col, 4)
+        })
+    });
+
+    // Same probe on a long ASCII line (~2k chars of code-like text):
+    // the overwhelmingly common caret-mapping case.
+    let ascii_line = sample_text(40).replace('\n', " ");
+    let ascii_probe = ascii_line.chars().count() * 9 / 10;
+    c.bench_function("text/column_mapping_ascii_line", |b| {
+        b.iter(|| {
+            let col = char_offset_to_column(black_box(&ascii_line), ascii_probe, 4);
+            column_to_char_offset(black_box(&ascii_line), col, 4)
         })
     });
 }
@@ -1000,6 +1014,112 @@ fn capi_benches(c: &mut Criterion) {
     assert_eq!(unsafe { kestrel_buffer_free(buf) }, KestrelStatus::Ok);
 }
 
+fn tasks_benches(c: &mut Criterion) {
+    // A hand-grown project tasks file: 50 tasks carrying $FILE/$ROOT/$LINE
+    // variables, like a real .kestrel/tasks.json.
+    let groups = [TaskGroup::Build, TaskGroup::Run, TaskGroup::Test];
+    let tasks: Vec<TaskSpec> = (0..50)
+        .map(|i| {
+            let mut t = TaskSpec::new(format!("Task {i}"), "cargo");
+            t.args = vec![
+                "build".to_string(),
+                "--file=$FILE".to_string(),
+                "${ROOT}/out:$LINE".to_string(),
+            ];
+            t.cwd = Some("$ROOT".to_string());
+            t.env.insert("TARGET".to_string(), "$FILE".to_string());
+            t.group = Some(groups[i % groups.len()]);
+            t
+        })
+        .collect();
+    let file = TasksFile::new(tasks);
+    let json = file.to_json();
+    let ctx = TaskContext::new("/workspaces/demo")
+        .with_file("src/main.rs")
+        .with_line(128);
+
+    c.bench_function("tasks/parse_50_tasks", |b| {
+        b.iter(|| parse_tasks_file(black_box(&json)))
+    });
+    c.bench_function("tasks/expand_50_tasks", |b| {
+        b.iter(|| {
+            file.tasks.iter().for_each(|t| {
+                black_box(t.expand(&ctx));
+            });
+        })
+    });
+
+    // Detection over a large directory listing, markers buried at the end.
+    let mut paths: Vec<PathBuf> = (0..10_000)
+        .map(|i| PathBuf::from(format!("src/module_{i}/file_{i}.rs")))
+        .collect();
+    paths.push(PathBuf::from("Cargo.toml"));
+    paths.push(PathBuf::from("package.json"));
+    c.bench_function("tasks/detect_10k_paths", |b| {
+        b.iter(|| black_box(detect_kinds(paths.iter().map(PathBuf::as_path))))
+    });
+}
+
+fn cargo_build_output_10mb() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(10_500_000);
+    let mut i = 0u32;
+    while out.len() < 10_000_000 {
+        out.extend_from_slice(
+            format!(
+                "\x1b[1m\x1b[36m   Compiling\x1b[0m demo_crate_{} v0.1.{}\r\n",
+                i % 500,
+                i % 97
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(
+            format!(
+                "\x1b[1m\x1b[33mwarning\x1b[0m: unused variable `value_{i}`\r\n \
+                 \x1b[1m\x1b[94m-->\x1b[0m src/module_{}/file_{}.rs:{}:{}\r\n",
+                i % 500,
+                i % 500,
+                (i % 4000) + 1,
+                (i % 120) + 1
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(
+            format!(
+                "\x1b[38;5;196merror[E0308]\x1b[0m: mismatched types in \
+                 src/lib.rs:{}:{} (expected u32, found String)\r\n",
+                (i % 9000) + 1,
+                (i % 80) + 1
+            )
+            .as_bytes(),
+        );
+        // Progress-bar style carriage-return overwrites.
+        for pct in [3, 17, 42, 68, 100] {
+            out.extend_from_slice(
+                format!("\r  Building {i} [{pct:>3}%] ##########          ").as_bytes(),
+            );
+        }
+        out.extend_from_slice(b"\r\n\x1b[38;2;20;200;120m    Finished\x1b[0m in 12.34s\r\n");
+        i += 1;
+    }
+    out
+}
+
+fn terminal_benches(c: &mut Criterion) {
+    let data = cargo_build_output_10mb();
+    let mut group = c.benchmark_group("terminal");
+    group.throughput(Throughput::Bytes(data.len() as u64));
+    // 10 MB per sample is already expensive; 10 samples bound bench time.
+    group.sample_size(10);
+    group.bench_function("ingest_10mb_cargo_output", |b| {
+        b.iter(|| {
+            let mut t = Terminal::with_scrollback(120, 40, 10_000);
+            t.feed(black_box(&data));
+            black_box(t.grid().scrollback_len())
+        })
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -1020,6 +1140,8 @@ criterion_group!(
     lsp_benches,
     vim_benches,
     commands_benches,
-    capi_benches
+    capi_benches,
+    tasks_benches,
+    terminal_benches
 );
 criterion_main!(benches);

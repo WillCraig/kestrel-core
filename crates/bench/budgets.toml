@@ -92,7 +92,7 @@ max_ns_per_iter = 50000000 # measured 2.00ms
 
 [[bench]]
 name = "text/layout_viewport_60_cold"
-max_ns_per_iter = 2000000
+max_ns_per_iter = 250000 # measured ~33µs after the ASCII shaper fast path (was ~80µs); ~7x headroom
 
 [[bench]]
 name = "text/layout_viewport_60_warm"
@@ -100,7 +100,11 @@ max_ns_per_iter = 250000
 
 [[bench]]
 name = "text/layout_viewport_60_cold_no_cache"
-max_ns_per_iter = 2000000
+max_ns_per_iter = 250000 # measured ~23µs after the ASCII shaper fast path (was ~62µs); ~10x headroom
+
+[[bench]]
+name = "text/column_mapping_ascii_line"
+max_ns_per_iter = 50000 # measured ~3.4µs after the ASCII column-mapping fast paths (was ~21.7µs)
 
 [[bench]]
 name = "text/hit_test_column_for_x"
@@ -112,7 +116,15 @@ max_ns_per_iter = 1000000000
 
 [[bench]]
 name = "text/incremental_edit_100k_lines"
-max_ns_per_iter = 100000000
+max_ns_per_iter = 100000000 # per iter is apply+revert (2 edits); measured ~0.56µs after the bench stopped timing map clone/drop (issue #121)
+
+[[bench]]
+name = "text/incremental_edit_same_rows_100k_lines"
+max_ns_per_iter = 50000 # measured ~0.49µs per apply+revert pair; ceiling leaves headroom for CI runners
+
+[[bench]]
+name = "text/incremental_edit_row_delta_100k_lines"
+max_ns_per_iter = 5000000 # measured ~284µs per apply+revert pair: suffix memmove + first_row adjustment, the known flat-Vec cost (issue #126)
 
 [[bench]]
 name = "movement/next_grapheme_line_sweep"
@@ -457,3 +469,21 @@ max_ns_per_iter = 100
 name = "capi/text_out_100k_lines"
 # Measured ~17.9 ms (allocates + copies + frees ~4 MB).
 max_ns_per_iter = 100_000_000
+
+[[bench]]
+name = "tasks/parse_50_tasks"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "tasks/expand_50_tasks"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "tasks/detect_10k_paths"
+max_ns_per_iter = 5000000
+
+[[bench]]
+name = "terminal/ingest_10mb_cargo_output"
+# One iteration ingests ~10 MB of cargo build output into the styled grid.
+# Measured 118ms (~81 MiB/s) on a linux x86_64 VM (see PR #86).
+max_ns_per_iter = 2_000_000_000

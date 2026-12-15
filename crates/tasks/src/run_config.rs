@@ -686,6 +686,9 @@ mod tests {
             label: "Mine".to_string(),
             command: "python3".to_string(),
             args: vec!["$FILE".to_string()],
+            cwd: None,
+            env: Default::default(),
+            group: None,
         };
         let ctx = RunContext {
             line: Some(7),

@@ -108,7 +108,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | `kestrel-theme` | Theme model (UI colors + scope→style JSON in `assets/themes/`) and built-ins: "Kestrel Night", its WCAG-AA high-contrast variant, and light "Kestrel Day" | serde |
 | `kestrel-render` | GPU-agnostic display list: rects, glyph runs, carets, quads | text, theme |
 | `kestrel-tasks` | Run/build task definitions and execution (local stub, remote real) | remote-proto |
-| `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | — |
+| `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | vte |
 | `kestrel-capi` | C ABI for the Swift shell (`include/kestrel.h`) | everything above |
 | `kestrel-bench` | Criterion benches and the perf harness fixtures | — |
 
@@ -201,6 +201,13 @@ settings file.
   (ties downstream) and clamps out-of-range input. Lines are shaped without
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
+
+Terminal contract (`kestrel-terminal`): streamed PTY/exec bytes are parsed by the
+`vte` state machine into a styled cell grid (SGR 16/256/truecolor, cursor motion,
+erasure, scroll regions, alternate screen) with capped scrollback. Rows track
+soft-wrap, so resize reflows logical lines and re-maps the cursor. LF defaults to
+CRLF (captured exec output uses bare `\n`); strict LF is available via mode 20/IND.
+Build panes query `file:line:col` references from grid rows for click-to-open.
 
 ### Frame pipeline (`kestrel-editor::view` + `::frame`, issue #54)
 

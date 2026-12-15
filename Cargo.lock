@@ -85,6 +85,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1218,6 +1224,8 @@ dependencies = [
  "kestrel-search",
  "kestrel-settings",
  "kestrel-syntax",
+ "kestrel-tasks",
+ "kestrel-terminal",
  "kestrel-text",
  "kestrel-theme",
  "kestrel-vim",
@@ -1359,6 +1367,9 @@ dependencies = [
 name = "kestrel-tasks"
 version = "0.1.0"
 dependencies = [
+ "kestrel-remote-proto",
+ "kestrel-terminal",
+ "proptest",
  "serde",
  "serde_json",
 ]
@@ -1366,6 +1377,10 @@ dependencies = [
 [[package]]
 name = "kestrel-terminal"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "vte",
+]
 
 [[package]]
 name = "kestrel-text"
@@ -2710,6 +2725,16 @@ checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
 dependencies = [
  "crypto-common",
  "ctutils",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
 ]
 
 [[package]]
