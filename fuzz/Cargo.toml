@@ -24,6 +24,10 @@ kestrel-lsp = { path = "../crates/lsp" }
 serde_json = "1"
 kestrel-git = { path = "../crates/git" }
 kestrel-editor = { path = "../crates/editor" }
+kestrel-tasks = { path = "../crates/tasks" }
+kestrel-terminal = { path = "../crates/terminal" }
+kestrel-vim = { path = "../crates/vim" }
+kestrel-commands = { path = "../crates/commands" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -155,6 +159,27 @@ bench = false
 [[bin]]
 name = "fuzzy_match"
 path = "fuzz_targets/fuzzy_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keystroke_parse"
+path = "fuzz_targets/keystroke_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "terminal_output"
+path = "fuzz_targets/terminal_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "task_substitute"
+path = "fuzz_targets/task_substitute.rs"
 test = false
 doc = false
 bench = false
