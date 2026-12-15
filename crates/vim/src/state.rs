@@ -1302,7 +1302,12 @@ impl VimState {
         }
     }
 
-    fn effective_timeout(&self) -> bool {
+    /// Whether pending mappings expire *right now*: the autocmd-
+    /// derived per-mode timeout override (`InsertEnter`/`InsertLeave`,
+    /// #461) when configured, else the base `timeout` option. This
+    /// can differ from `options().timeout` in Insert mode under
+    /// Will's which-key autocmds.
+    pub fn effective_timeout(&self) -> bool {
         match self.mode {
             crate::Mode::Insert | crate::Mode::Replace => {
                 self.insert_timeout.unwrap_or(self.options.timeout)
