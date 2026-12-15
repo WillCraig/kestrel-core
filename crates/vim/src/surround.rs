@@ -36,7 +36,7 @@
 //! assert_eq!(cursor, 6);
 //! ```
 
-use crate::operator::bracket_pairs_for;
+use crate::operator::{bracket_pairs_for, unescaped_quote_positions};
 use crate::text::*;
 
 /// A located delimiter pair: char offsets of the opening and
@@ -109,7 +109,11 @@ pub fn surround_pair(chars: &[char], cursor: usize, target: char) -> Option<Surr
     }
     let ls = line_start(chars, cursor);
     let le = line_end(chars, cursor);
-    let positions: Vec<usize> = (ls..le).filter(|&i| chars[i] == target).collect();
+    let positions: Vec<usize> = if matches!(target, '"' | '\'' | '`') {
+        unescaped_quote_positions(chars, ls, le, target)
+    } else {
+        (ls..le).filter(|&i| chars[i] == target).collect()
+    };
     let pairs: Vec<(usize, usize)> = positions
         .chunks(2)
         .filter(|p| p.len() == 2)

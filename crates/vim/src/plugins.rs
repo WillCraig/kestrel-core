@@ -12,6 +12,7 @@
 //! These are first-principles reimplementations of the documented
 //! behaviours; no vim-surround/commentary/mini.nvim source was used.
 
+use crate::operator::unescaped_quote_positions;
 use crate::text::*;
 
 /// Comment syntax for a language: line prefix plus optional suffix
@@ -375,7 +376,7 @@ fn find_bracket_pair(chars: &[char], cursor: usize, open: char) -> Option<(usize
 fn find_quote_pair(chars: &[char], cursor: usize, quote: char) -> Option<(usize, usize)> {
     let ls = line_start(chars, cursor.min(chars.len().saturating_sub(1)));
     let le = line_end(chars, ls);
-    let positions: Vec<usize> = (ls..le).filter(|&i| chars[i] == quote).collect();
+    let positions = unescaped_quote_positions(chars, ls, le, quote);
     let pairs: Vec<(usize, usize)> = positions
         .chunks(2)
         .filter(|p| p.len() == 2)

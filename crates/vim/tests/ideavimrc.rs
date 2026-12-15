@@ -2207,3 +2207,20 @@ fn ideajoin_strips_trailing_blanks_on_join() {
     s.feed("J");
     assert_eq!(s.text(), "hello   world");
 }
+
+#[test]
+fn quote_objects_skip_escaped_quotes_in_java_strings() {
+    // Regression (#728): `\"` inside a string literal is content, so
+    // ci"/diq from after the escape still select the whole content.
+    // Buffer: String s = "a\"b";  (cursor on `b`, char offset 15)
+    let mut s = shipped(r#"String s = "a\"b";"#);
+    s.set_cursor_exact(15);
+    s.feed("ci\"");
+    assert_eq!(s.text(), "String s = \"\";");
+    assert_eq!(s.mode(), Mode::Insert);
+
+    let mut s = shipped(r#"String s = "a\"b";"#);
+    s.set_cursor_exact(15);
+    s.feed("diq");
+    assert_eq!(s.text(), "String s = \"\";");
+}

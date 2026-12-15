@@ -571,6 +571,31 @@ fn word_range(
     Some((start, end))
 }
 
+/// Positions of `quote` in `chars[ls..le]` that are not
+/// backslash-escaped (an odd run of `\` immediately before the quote
+/// escapes it, as in a Java string `"a\"b"`), in line order.
+pub(crate) fn unescaped_quote_positions(
+    chars: &[char],
+    ls: usize,
+    le: usize,
+    quote: char,
+) -> Vec<usize> {
+    (ls..le)
+        .filter(|&i| {
+            if chars[i] != quote {
+                return false;
+            }
+            let mut slashes = 0;
+            let mut j = i;
+            while j > ls && chars[j - 1] == '\\' {
+                slashes += 1;
+                j -= 1;
+            }
+            slashes % 2 == 0
+        })
+        .collect()
+}
+
 fn quote_range(
     chars: &[char],
     cursor: usize,
@@ -581,7 +606,7 @@ fn quote_range(
     let ls = line_start(chars, cursor);
     let le = line_end(chars, cursor);
     // Collect quote positions on the line and pair them left to right.
-    let positions: Vec<usize> = (ls..le).filter(|&i| chars[i] == quote).collect();
+    let positions = unescaped_quote_positions(chars, ls, le, quote);
     if positions.len() < 2 {
         return None;
     }
@@ -699,7 +724,7 @@ fn any_quote_range(
     let le = line_end(chars, cursor);
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for q in ['"', '\'', '`'] {
-        let positions: Vec<usize> = (ls..le).filter(|&i| chars[i] == q).collect();
+        let positions = unescaped_quote_positions(chars, ls, le, q);
         for pair in positions.chunks(2) {
             if pair.len() == 2 {
                 pairs.push((pair[0], pair[1]));
@@ -1880,6 +1905,35 @@ mod tests {
         // Nested: cursor in inner pair counts outward with count 2.
         let out = apply_operator_text_object("f(g(a))", 4, Operator::Delete, inner, 2, 4).unwrap();
         assert_eq!(out.text, "f()");
+    }
+
+    #[test]
+    fn quote_text_objects_skip_escaped_quotes() {
+        // Regression (#728): `\"` inside a Java-style string literal is
+        // content, not a delimiter. Cursor offsets are char offsets in
+        // `"a\"b" rest` (0 `"`, 1 `a`, 2 `\`, 3 `"`, 4 `b`, 5 `"`).
+        let text = "\"a\\\"b\" rest";
+        let inner = TextObjectSpec {
+            kind: TextObjectKind::Quote('"'),
+            outer: false,
+        };
+        // Cursor after the escaped quote (on `b`): whole content goes.
+        let out = apply_operator_text_object(text, 4, Operator::Delete, inner, 1, 4).unwrap();
+        assert_eq!(out.text, "\"\" rest");
+        // Cursor before it (on `a`): same span, not `a\`.
+        let out = apply_operator_text_object(text, 1, Operator::Delete, inner, 1, 4).unwrap();
+        assert_eq!(out.text, "\"\" rest");
+        // Cursor on the closing quote: still the content span.
+        let out = apply_operator_text_object(text, 5, Operator::Delete, inner, 1, 4).unwrap();
+        assert_eq!(out.text, "\"\" rest");
+        // An even backslash run does not escape: `"a\\" b` closes at 4.
+        let text2 = "\"a\\\\\" b";
+        let inner = TextObjectSpec {
+            kind: TextObjectKind::Quote('"'),
+            outer: false,
+        };
+        let out = apply_operator_text_object(text2, 1, Operator::Delete, inner, 1, 4).unwrap();
+        assert_eq!(out.text, "\"\" b");
     }
 
     #[test]
