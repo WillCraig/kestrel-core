@@ -919,3 +919,95 @@ fn user_config_overrides_shipped_leader() {
     assert_eq!(commands(&fx), vec!["vim.clearSearchHighlight"]);
     assert_eq!(s.mappings().leader(), &[Key::Char(',')][..]);
 }
+
+#[test]
+fn ctrl_a_ctrl_x_increment_decrement_numbers() {
+    // Issue #517: <C-a>/<C-x> were silent no-ops.
+    let mut s = shipped("x = 41 + 1");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "x = 42 + 1");
+    assert_eq!(s.cursor(), 4, "cursor parks on the number");
+    s.feed("3<C-x>");
+    assert_eq!(s.text(), "x = 39 + 1", "count before the key applies");
+    s.feed("u");
+    assert_eq!(s.text(), "x = 42 + 1", "one undo step per invocation");
+
+    // Number after the cursor on the same line is found.
+    let mut s = shipped("n = 7");
+    s.set_cursor(0);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "n = 8");
+
+    // No number on the line: text untouched.
+    let mut s = shipped("no digits here");
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "no digits here");
+
+    // Crossing zero, negatives, and width preservation.
+    let mut s = shipped("v = 5");
+    s.set_cursor(4);
+    s.feed("<C-x>");
+    assert_eq!(s.text(), "v = 4");
+    s.feed("9<C-x>");
+    assert_eq!(s.text(), "v = -5");
+    let mut s = shipped("v = 099");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "v = 100");
+    let mut s = shipped("v = -5");
+    s.set_cursor(5);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "v = -4", "cursor on the digit keeps the sign");
+    let mut s = shipped("v = 123");
+    s.set_cursor(5);
+    s.feed("<C-a>");
+    assert_eq!(
+        s.text(),
+        "v = 124",
+        "cursor mid-number edits the whole number"
+    );
+    let mut s = shipped("v = 3-5");
+    s.set_cursor(6);
+    s.feed("<C-a>");
+    assert_eq!(
+        s.text(),
+        "v = 3-6",
+        "a digit before '-' means subtraction, not a sign"
+    );
+
+    // Hex (prefix + case + width) and octal (leading zero).
+    let mut s = shipped("m = 0x0f");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "m = 0x10");
+    let mut s = shipped("m = 0XAB");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "m = 0XAC");
+    let mut s = shipped("m = 010");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "m = 011", "leading-zero stays octal");
+    s.feed("<C-x>");
+    assert_eq!(s.text(), "m = 010");
+    s.feed("8<C-a>");
+    assert_eq!(s.text(), "m = 020");
+
+    // Visual: every selected line's first number moves together,
+    // as one undo step, and Visual is exited.
+    let mut s = shipped("a = 1\nb = 2\nc = 3");
+    s.feed("Vj");
+    s.feed("<C-a>");
+    assert_eq!(s.text(), "a = 2\nb = 3\nc = 3");
+    assert_eq!(s.mode(), Mode::Normal);
+    s.feed("u");
+    assert_eq!(s.text(), "a = 1\nb = 2\nc = 3");
+
+    // Dot-repeat reapplies at the next number.
+    let mut s = shipped("x = 10\ny = 20");
+    s.set_cursor(4);
+    s.feed("<C-a>");
+    s.feed("j.");
+    assert_eq!(s.text(), "x = 11\ny = 21");
+}
