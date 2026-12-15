@@ -1,6 +1,7 @@
 //! Error type for the SSH client transport.
 
 use std::fmt;
+use std::time::Duration;
 
 /// Errors returned by the client transport.
 ///
@@ -36,6 +37,36 @@ pub enum Error {
     BadKey(russh::keys::Error),
     /// A connect or handshake exceeded the configured timeout.
     Timeout,
+    /// A caller-chosen deadline expired before the operation
+    /// completed (see the `*_timeout` variants on
+    /// [`DaemonChannel`](super::DaemonChannel) /
+    /// [`SshConnection`](super::SshConnection)). Distinct from
+    /// [`Timeout`](Error::Timeout), which is reserved for the
+    /// connection-setup deadline, so callers can tell *which*
+    /// phase stalled and after how long.
+    DeadlineExceeded {
+        /// The operation that stalled (e.g. `"DaemonChannel::recv"`,
+        /// `"SshConnection::exec"`).
+        operation: &'static str,
+        /// The deadline that expired.
+        timeout: Duration,
+    },
+    /// A one-shot remote command produced more output on one stream
+    /// than the caller's cap allows (see
+    /// [`ExecLimits`](super::ExecLimits)). The command's channel is
+    /// dropped; no partial output is returned.
+    OutputTooLarge {
+        /// The command that was executed on the host.
+        command: String,
+        /// The stream that overflowed: `"stdout"` or `"stderr"`.
+        stream: &'static str,
+        /// The configured cap for that stream, in bytes.
+        limit: usize,
+    },
+    /// A caller argument is invalid (e.g. `max_attempts == 0` in
+    /// [`connect_with_backoff`](super::connect_with_backoff)) —
+    /// a programming error, not a network condition.
+    InvalidArgument(String),
     /// The peer closed the channel or connection mid-operation.
     Closed,
     /// A frame from the daemon could not be decoded.
@@ -91,6 +122,19 @@ impl fmt::Display for Error {
             Error::KnownHosts(e) => write!(f, "known_hosts error: {e}"),
             Error::BadKey(e) => write!(f, "invalid identity key: {e}"),
             Error::Timeout => write!(f, "connection timed out"),
+            Error::DeadlineExceeded {
+                operation,
+                timeout,
+            } => write!(f, "{operation} timed out after {timeout:?}"),
+            Error::OutputTooLarge {
+                command,
+                stream,
+                limit,
+            } => write!(
+                f,
+                "remote command `{command}` produced more than {limit} bytes of {stream} output"
+            ),
+            Error::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
             Error::Closed => write!(f, "connection closed by peer"),
             Error::Protocol(e) => write!(f, "daemon protocol error: {e}"),
             Error::Encode(e) => write!(f, "cannot frame request: {e}"),
@@ -163,3 +207,34 @@ impl From<kestrel_remote_proto::EncodeError> for Error {
 
 /// Convenience alias used throughout the client.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The deadline instant for a caller-chosen `timeout`, or `None`
+/// (unbounded) when `timeout` is zero — the convention shared by
+/// [`ConnectionConfig::connect_timeout`](super::ConnectionConfig::connect_timeout)
+/// and the bootstrap command timeout.
+pub(crate) fn deadline_from(timeout: Duration) -> Option<tokio::time::Instant> {
+    if timeout.is_zero() {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + timeout)
+    }
+}
+
+/// Awaits `fut` under `deadline`, failing with
+/// [`Error::DeadlineExceeded`] for `operation` when it expires.
+/// `timeout` is the original duration, reported in the error; with
+/// no deadline (`None`) the future simply runs to completion.
+pub(crate) async fn with_deadline<T>(
+    operation: &'static str,
+    timeout: Duration,
+    deadline: Option<tokio::time::Instant>,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match deadline {
+        None => fut.await,
+        Some(deadline) => match tokio::time::timeout_at(deadline, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::DeadlineExceeded { operation, timeout }),
+        },
+    }
+}

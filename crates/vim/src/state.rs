@@ -53,7 +53,7 @@
 
 use crate::commentary::{toggle_comment, CommentString};
 use crate::config::{Diagnostic, VimConfig};
-use crate::ex::{execute_ex, parse_ex, ExContext, ExEffect};
+use crate::ex::{execute_ex, parse_ex, AddressRange, ExCommand, ExContext, ExEffect};
 use crate::keymap_vim::{
     action_to_command, Mapping, MappingTable, RhsToken, SCOPE_INSERT, SCOPE_NORMAL, SCOPE_OPERATOR,
     SCOPE_SELECT, SCOPE_VISUAL,
@@ -65,7 +65,7 @@ use crate::operator::{
 };
 use crate::options::VimOptions;
 use crate::plugins::{self, SurroundTarget};
-use crate::register::{apply_put, Action, RegisterName, Registers};
+use crate::register::{apply_put, Action, RegisterContent, RegisterName, Registers};
 use crate::search::{word_at, word_search_pattern, SearchDirection, SearchOptions, SearchState};
 use crate::sneak::sneak_target;
 use crate::surround::{
@@ -487,6 +487,13 @@ pub struct VimState {
     /// prefilled): Enter ends the visual selection first (Vim
     /// sets `'<`/`'>` from it), Esc returns to it untouched.
     pending_ex_from_visual: bool,
+    /// `<C-V>` typed in the ex prompt: the next key is inserted
+    /// literally (Vim's cmdline quoting, e.g. `<C-V><Esc>` inside
+    /// a `:normal` argument).
+    pending_ex_quote: bool,
+    /// Non-zero while a `:g`/`:normal` range loop runs: inner undo
+    /// snapshots are suppressed so the whole loop is one undo.
+    undo_suppress: usize,
     pending_register_name: bool,
     pending_macro: Option<MacroKind>,
     pending_replace: bool,
@@ -641,6 +648,8 @@ impl VimState {
             pending_search: None,
             pending_ex: None,
             pending_ex_from_visual: false,
+            pending_ex_quote: false,
+            undo_suppress: 0,
             pending_register_name: false,
             pending_macro: None,
             pending_replace: false,
@@ -748,6 +757,7 @@ impl VimState {
         self.pending_search = None;
         self.pending_ex = None;
         self.pending_ex_from_visual = false;
+        self.pending_ex_quote = false;
         self.pending_mark = None;
         self.pending_set_mark = false;
         self.pending_macro = None;
@@ -1653,7 +1663,32 @@ impl VimState {
 
     fn dispatch_ex_input(&mut self, key: Key) {
         let mut buf = self.pending_ex.take().unwrap();
+        // `<C-V>` quoting: insert the next key literally (control
+        // keys become their control characters, which the
+        // `:normal` key parser maps back to the named keys).
+        if self.pending_ex_quote {
+            self.pending_ex_quote = false;
+            match key {
+                Key::Esc => buf.push('\u{1b}'),
+                Key::Enter => buf.push('\r'),
+                Key::Char(c) => buf.push(c),
+                Key::Ctrl(c) => {
+                    let code = (c as u32).saturating_sub('a' as u32 - 1);
+                    if let Some(ch) = char::from_u32(code) {
+                        buf.push(ch);
+                    }
+                }
+                Key::Tab => buf.push('\t'),
+                _ => {}
+            }
+            self.pending_ex = Some(buf);
+            return;
+        }
         match key {
+            Key::Ctrl('v') => {
+                self.pending_ex_quote = true;
+                self.pending_ex = Some(buf);
+            }
             Key::Esc | Key::Ctrl('c') => {
                 // Cancelling from a visual-opened prompt returns to
                 // the selection, as in Vim.
@@ -1804,14 +1839,25 @@ impl VimState {
                 return;
             }
         };
+        // `:normal` (and `:g`/`:v` whose inner command is `:normal`
+        // or another `:g`/`:v`) needs the key replay engine; those
+        // run in the line loop below. Pure inner ex commands go
+        // through `execute_ex`'s `:g` recursion.
+        let needs_state = match &cmd {
+            ExCommand::Normal { .. } => true,
+            ExCommand::Global { cmd: inner, .. } => matches!(
+                parse_ex(inner),
+                Ok(ExCommand::Normal { .. } | ExCommand::Global { .. })
+            ),
+            _ => false,
+        };
+        if needs_state {
+            self.run_ex_global_normal(&cmd);
+            return;
+        }
         let pre_text = self.text.clone();
         let pre_cursor = self.cursor;
-        let mark_lines: Vec<(char, usize)> = self
-            .motion_ctx
-            .marks
-            .iter()
-            .map(|(name, (line, _))| (*name, *line))
-            .collect();
+        let mark_lines = self.mark_lines_vec();
         let ctx = ExContext {
             filename: self.filename.as_deref(),
             modified: self.modified,
@@ -1841,6 +1887,9 @@ impl VimState {
         }
         self.cursor = out.cursor;
         self.sync_goal();
+        if let Some((reg, deleted_text)) = &out.deleted {
+            self.store_deleted_lines(*reg, deleted_text);
+        }
         if let Some(body) = &out.last_substitute {
             self.last_substitute = Some(body.clone());
         }
@@ -1861,6 +1910,220 @@ impl VimState {
         }
         if let Some(msg) = out.message {
             self.effects.push(VimEffect::Message(msg));
+        }
+    }
+
+    /// Marks as `(name, 0-based line)` pairs for ex resolution.
+    fn mark_lines_vec(&self) -> Vec<(char, usize)> {
+        self.motion_ctx
+            .marks
+            .iter()
+            .map(|(name, (line, _))| (*name, *line))
+            .collect()
+    }
+
+    /// Stores `:d`-deleted lines with large-delete routing
+    /// (probed: `:d a` fills both `a` and the numbered `1`;
+    /// black hole discards everything).
+    fn store_deleted_lines(&mut self, reg: RegisterName, text: &str) {
+        let content = RegisterContent::linewise(text.to_string());
+        match reg {
+            RegisterName::BlackHole => {}
+            RegisterName::Unnamed => {
+                self.registers.store(reg, content, Action::Delete, true);
+            }
+            other => {
+                self.registers
+                    .store(other, content.clone(), Action::Delete, true);
+                self.registers
+                    .store(RegisterName::Unnamed, content, Action::Delete, true);
+            }
+        }
+    }
+
+    fn resolve_ex_range(&self, range: Option<AddressRange>) -> Result<(usize, usize), String> {
+        match range {
+            Some(r) => {
+                let marks = self.mark_lines_vec();
+                crate::ex::resolve_range_lines(&r, &self.text, self.cursor, &marks)
+            }
+            None => {
+                let li = line_of_char(&self.text, self.cursor);
+                Ok((li, li))
+            }
+        }
+    }
+
+    fn line_count_now(&self) -> usize {
+        self.text.bytes().filter(|&b| b == b'\n').count() + 1
+    }
+
+    fn goto_line_start(&mut self, li: usize) {
+        let (ls, _) = line_range_by_index_char(&self.text, li);
+        self.cursor = ls;
+        self.sync_goal();
+    }
+
+    /// Executes a `:normal` key string through the replay engine,
+    /// sharing the outer feed's key budget (like macro playback).
+    /// Insert/Replace left open by the keys is ended, and a Visual
+    /// selection left open is dropped — Vim ends both at the end
+    /// of each `:normal` line (probed).
+    fn feed_normal_keys_str(&mut self, keys: &str) {
+        for key in parse_normal_keys(keys) {
+            if self.key_budget == 0 {
+                break;
+            }
+            self.feed_key_inner(key);
+        }
+        if matches!(self.mode, crate::Mode::Insert | crate::Mode::Replace) {
+            self.leave_insert();
+        } else if matches!(
+            self.mode,
+            crate::Mode::Visual | crate::Mode::VisualLine | crate::Mode::VisualBlock
+        ) {
+            self.exit_visual();
+        }
+        self.clamp_cursor();
+    }
+
+    /// VimState-layer `:normal` / `:g` / `:v` execution (see
+    /// `run_ex`): per-line cursor placement at column 0, inner
+    /// commands through `run_ex` or the key replay, one undo
+    /// snapshot for the whole range.
+    fn run_ex_global_normal(&mut self, cmd: &ExCommand) {
+        let pre = (self.text.clone(), self.cursor);
+        self.undo_suppress += 1;
+        match cmd {
+            ExCommand::Normal { range, keys } => {
+                let keys = keys.clone();
+                match self.resolve_ex_range(*range) {
+                    Ok((first, last)) => {
+                        let mut delta: i64 = 0;
+                        for li in first..=last {
+                            let total = self.line_count_now();
+                            let target = (li as i64 + delta).clamp(0, total as i64 - 1) as usize;
+                            self.goto_line_start(target);
+                            let before = total as i64;
+                            self.feed_normal_keys_str(&keys);
+                            delta += self.line_count_now() as i64 - before;
+                        }
+                    }
+                    Err(e) => self.effects.push(VimEffect::Message(e)),
+                }
+            }
+            ExCommand::Global {
+                range,
+                pattern,
+                invert,
+                cmd: inner,
+            } => {
+                let inner = inner.clone();
+                let pattern = pattern.clone();
+                let invert = *invert;
+                let range = *range;
+                self.run_global_lines(range, &pattern, invert, &inner);
+            }
+            _ => {}
+        }
+        self.undo_suppress = self.undo_suppress.saturating_sub(1);
+        if self.text != pre.0 {
+            self.push_undo_snapshot_taken(pre);
+            self.modified = true;
+        }
+        self.clamp_cursor();
+        self.sync_goal();
+    }
+
+    fn run_global_lines(
+        &mut self,
+        range: Option<AddressRange>,
+        pattern: &str,
+        invert: bool,
+        inner: &str,
+    ) {
+        let pat = if pattern.is_empty() {
+            self.search.pattern().to_string()
+        } else {
+            pattern.to_string()
+        };
+        if pat.is_empty() {
+            self.effects.push(VimEffect::Message(
+                "E35: No previous regular expression".into(),
+            ));
+            return;
+        }
+        let case = crate::search::case_sensitivity(&pat, &self.search.options());
+        let re = match crate::search::compile_with_case(&pat, case) {
+            Ok(re) => re,
+            Err(e) => {
+                self.effects.push(VimEffect::Message(e));
+                return;
+            }
+        };
+        // Vim: `:g` sets the search pattern (probed via getreg('/')).
+        let _ = self.search.set_pattern(&pat, SearchDirection::Forward);
+        self.registers.set_search_text(pat.clone());
+        // No range on `:g`/`:v` means the whole buffer (unlike
+        // `:normal`, whose default is the cursor line).
+        let (first, last) = match range {
+            Some(_) => match self.resolve_ex_range(range) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.effects.push(VimEffect::Message(e));
+                    return;
+                }
+            },
+            None => (0, self.line_count_now() - 1),
+        };
+        let mut matched: Vec<usize> = Vec::new();
+        for li in first..=last {
+            let (ls, le) = line_range_by_index_char(&self.text, li);
+            let line = slice_char_range(&self.text, ls..le);
+            if re.is_match(&line) != invert {
+                matched.push(li);
+            }
+        }
+        if inner.trim().is_empty() {
+            // Bare `:g/pat/` prints the selected lines (probed).
+            if let Some(&last_m) = matched.last() {
+                self.goto_line_start(last_m);
+            }
+            if !matched.is_empty() {
+                let lines: Vec<String> = matched
+                    .iter()
+                    .map(|&li| {
+                        let (ls, le) = line_range_by_index_char(&self.text, li);
+                        slice_char_range(&self.text, ls..le)
+                    })
+                    .collect();
+                self.effects.push(VimEffect::Message(lines.join("\n")));
+            }
+            return;
+        }
+        let mut delta: i64 = 0;
+        for &li in &matched {
+            let total = self.line_count_now();
+            let target = (li as i64 + delta).clamp(0, total as i64 - 1) as usize;
+            self.goto_line_start(target);
+            let before = total as i64;
+            let fx_before = self.effects.len();
+            match parse_ex(inner) {
+                Ok(ExCommand::Normal { keys, .. }) => {
+                    let keys = keys.clone();
+                    self.feed_normal_keys_str(&keys);
+                }
+                _ => self.run_ex(inner),
+            }
+            // Inner `E###` errors inside `:g` are suppressed and
+            // processing continues (probed against Vim 9.1).
+            let tail: Vec<VimEffect> = self
+                .effects
+                .drain(fx_before..)
+                .filter(|e| !is_error_message(e))
+                .collect();
+            self.effects.extend(tail);
+            delta += self.line_count_now() as i64 - before;
         }
     }
 
@@ -2725,6 +2988,10 @@ impl VimState {
         };
         let was_replace = self.mode == crate::Mode::Replace;
         if let Some(block) = &session.block {
+            // The `.` register holds what was typed (probed in Vim:
+            // a block insert of `xx` leaves `xx` in `".`).
+            let typed = block.typed.clone();
+            self.registers.set_insert_text(typed);
             self.apply_block_insert(block);
             // Length differs ⇒ changed without a full compare; the
             // snapshot moves into the undo stack instead of cloning
@@ -2739,6 +3006,20 @@ impl VimState {
             self.cursor = clamp_normal_cursor_str(&self.text, self.cursor);
             self.sync_goal();
             return;
+        }
+        // The `.` register holds the typed segment once, captured
+        // before count-repetition expansion below (probed in Vim:
+        // `2ihello<Esc>` leaves `hello` in `".`, and an empty insert
+        // clears it). Replace mode stores the overwriting text the
+        // same way.
+        {
+            let seg_start = session.insert_start.min(self.cursor);
+            let segment = if self.cursor > seg_start {
+                slice_char_range(&self.text, seg_start..self.cursor)
+            } else {
+                String::new()
+            };
+            self.registers.set_insert_text(segment);
         }
         // Count repetition (`3i...<Esc>`): repeat the typed segment.
         if session.repeat > 1 && !was_replace {
@@ -5660,6 +5941,9 @@ impl VimState {
     }
 
     fn push_undo_snapshot_taken(&mut self, snap: (String, usize)) {
+        if self.undo_suppress > 0 {
+            return;
+        }
         self.undo_stack.push_back(snap);
         if self.undo_stack.len() > 1000 {
             // O(1) eviction (#375): `Vec::remove(0)` memmoved the
@@ -5813,6 +6097,28 @@ fn notation_char(c: char) -> String {
     } else {
         c.to_string()
     }
+}
+
+/// Parses a `:normal` argument into keys: literal characters plus
+/// `<…>` notation (via [`parse_keys`]), with `<C-V>`-quoted control
+/// characters (stored raw in the cmdline buffer) mapped back to
+/// the named keys they were quoted from.
+fn parse_normal_keys(keys: &str) -> Vec<Key> {
+    parse_keys(keys)
+        .into_iter()
+        .map(|k| match k {
+            Key::Char('\u{1b}') => Key::Esc,
+            Key::Char('\r') => Key::Enter,
+            Key::Char('\u{3}') => Key::Ctrl('c'),
+            other => other,
+        })
+        .collect()
+}
+
+/// Whether an effect is a Vim-style `E###:` error message.
+fn is_error_message(e: &VimEffect) -> bool {
+    matches!(e, VimEffect::Message(m)
+        if m.starts_with('E') && m.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
 }
 
 fn motion_body_keys(motion: Motion) -> String {
@@ -6112,6 +6418,62 @@ mod tests {
         let mut s = st("aa\nbb\ncc\ndd");
         s.feed("2:<Esc>j");
         assert_eq!(line_of_char(s.text(), s.cursor()), 1);
+    }
+
+    #[test]
+    fn dot_register_holds_last_insert() {
+        // Plain insert: `".` = typed text, and `".p` pastes it (#419,
+        // probed in Vim). Cursor after Esc sits on the last typed
+        // char, so `p` inserts right after it.
+        let mut s = st("ab\ncd");
+        s.feed("ihello<Esc>");
+        assert_eq!(s.text(), "helloab\ncd");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "hello"
+        );
+        s.feed("\".p");
+        assert_eq!(s.text(), "hellohelloab\ncd");
+        // A delete does not clobber `".`.
+        s.feed("dw");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "hello"
+        );
+        // An empty insert clears it (probed).
+        s.feed("i<Esc>");
+        assert_eq!(s.registers().get(RegisterName::InsertText), None);
+    }
+
+    #[test]
+    fn dot_register_counted_insert_stores_segment_once() {
+        let mut s = st("ab");
+        s.feed("2ihello<Esc>");
+        assert_eq!(s.text(), "hellohelloab");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "hello"
+        );
+    }
+
+    #[test]
+    fn dot_register_replace_and_block_insert() {
+        // Replace mode stores the overwriting text (probed).
+        let mut s = st("abc");
+        s.feed("Rxy<Esc>");
+        assert_eq!(s.text(), "xyc");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "xy"
+        );
+        // Visual-block insert stores the typed text (probed).
+        let mut s = st("ab\ncd");
+        s.feed("<C-V>jIxx<Esc>");
+        assert_eq!(s.text(), "xxab\nxxcd");
+        assert_eq!(
+            s.registers().get(RegisterName::InsertText).unwrap().text,
+            "xx"
+        );
     }
 
     #[test]
@@ -6814,5 +7176,99 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, VimEffect::Message(m) if m == "E20: Mark not set")));
+    }
+
+    #[test]
+    fn global_delete_and_substitute_via_feed() {
+        let mut s = st("foo1\nbar\nfoo2");
+        s.feed(":g/foo/d<CR>");
+        assert_eq!(s.text(), "bar");
+        // The last `:d` wins the numbered register (Vim-probed).
+        assert_eq!(
+            s.registers.get(RegisterName::Numbered(1)).unwrap().text,
+            "foo2"
+        );
+        let mut s = st("foo1\nbar\nfoo2");
+        s.feed(":v/foo/d<CR>");
+        assert_eq!(s.text(), "foo1\nfoo2");
+        let mut s = st("foo1\nbar\nfoo2");
+        s.feed(":g/foo/s/foo/FOO/g<CR>");
+        assert_eq!(s.text(), "FOO1\nbar\nFOO2");
+        // Typed range restricts candidates (probed: 1,2 only).
+        let mut s = st("foo1\nfoo2\nfoo3");
+        s.feed(":1,2g/foo/d<CR>");
+        assert_eq!(s.text(), "foo3");
+        // One undo restores the whole :g (single snapshot).
+        let mut s = st("foo1\nbar\nfoo2");
+        s.feed(":g/foo/d<CR>");
+        s.feed("u");
+        assert_eq!(s.text(), "foo1\nbar\nfoo2");
+    }
+
+    #[test]
+    fn normal_command_ranges_via_feed() {
+        // Bare :normal acts on the cursor line, keys at column 0.
+        let mut s = st("aa\n  bb\ncc");
+        s.feed(":2normal ix<CR>");
+        assert_eq!(s.text(), "aa\nx  bb\ncc");
+        assert_eq!(s.mode(), crate::Mode::Normal); // insert ended
+                                                   // %normal appends per line; cursor ends on the last line.
+        let mut s = st("aa\nbb\ncc");
+        s.feed(":%normal A!<CR>");
+        assert_eq!(s.text(), "aa!\nbb!\ncc!");
+        assert_eq!(s.cursor(), 10);
+        // Explicit range.
+        let mut s = st("aa\nbb\ncc");
+        s.feed(":2,3normal A!<CR>");
+        assert_eq!(s.text(), "aa\nbb!\ncc!");
+        // <C-V><Esc> inside the argument quotes a literal Esc, so
+        // keys can continue after leaving Insert (Vim-probed).
+        let mut s = st("aa\nbb");
+        s.feed(":normal ix<C-V><Esc>j<CR>");
+        assert_eq!(s.text(), "xaa\nbb");
+        assert_eq!(s.cursor(), 4); // line 2 column 0 (`j` ran)
+                                   // One undo for the whole ranged :normal.
+        let mut s = st("aa\nbb");
+        s.feed(":%normal A!<CR>");
+        s.feed("u");
+        assert_eq!(s.text(), "aa\nbb");
+    }
+
+    #[test]
+    fn global_with_normal_inner_via_feed() {
+        let mut s = st("  foo a\nbar\n  foo b");
+        s.feed(":g/foo/normal ix<CR>");
+        assert_eq!(s.search.pattern(), "foo"); // :g sets @/ (probed)
+        assert_eq!(s.text(), "x  foo a\nbar\nx  foo b");
+        // Inner insert left open is ended per line (probed).
+        assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    #[test]
+    fn delete_command_and_registers_via_feed() {
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":2d<CR>");
+        assert_eq!(s.text(), "one\nthree");
+        assert_eq!(
+            s.registers.get(RegisterName::Numbered(1)).unwrap().text,
+            "two"
+        );
+        assert_eq!(s.registers.get(RegisterName::Unnamed).unwrap().text, "two");
+        // `:d a` fills both the named register and `1` (probed).
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":2d a<CR>");
+        assert_eq!(
+            s.registers.get(RegisterName::Named('a')).unwrap().text,
+            "two"
+        );
+        assert_eq!(
+            s.registers.get(RegisterName::Numbered(1)).unwrap().text,
+            "two"
+        );
+        // Black hole discards.
+        let mut s = st("one\ntwo");
+        s.feed(":1d _<CR>");
+        assert_eq!(s.text(), "two");
+        assert!(s.registers.get(RegisterName::Numbered(1)).is_none());
     }
 }
