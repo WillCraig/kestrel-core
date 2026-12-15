@@ -330,7 +330,9 @@ pub fn linewise_range(text: &str, cursor: usize, count: usize) -> OpRange {
     let chars: Vec<char> = text.chars().collect();
     let ranges = line_ranges(&chars);
     let first = line_of(&chars, cursor).min(ranges.len() - 1);
-    let last = (first + count.saturating_sub(1)).min(ranges.len() - 1);
+    let last = first
+        .saturating_add(count.saturating_sub(1))
+        .min(ranges.len() - 1);
     OpRange {
         start: ranges[first].0,
         end: ranges[last].1,
@@ -506,8 +508,10 @@ fn quote_range(
         .iter()
         .position(|&(a, b)| cursor >= a && cursor <= b)
         .or_else(|| pairs.iter().position(|&(a, _)| a > cursor))?;
-    let first = idx.saturating_sub(count - 1).min(idx);
-    let last = (idx + count - 1).min(pairs.len() - 1);
+    let first = idx.saturating_sub(count.saturating_sub(1)).min(idx);
+    let last = idx
+        .saturating_add(count.saturating_sub(1))
+        .min(pairs.len() - 1);
     let (start, mut end) = if outer {
         (pairs[first].0, pairs[last].1 + 1)
     } else {
@@ -546,8 +550,15 @@ fn bracket_range(
     let mut found = None;
     for _ in 0..count.min(100_000) {
         // Scan backward for an unmatched open, skipping nested pairs.
-        let lo = find_bracket_open(chars, from, open, close)?;
-        let hi = find_bracket_close(chars, lo, open, close)?;
+        // A count beyond the nesting depth clamps to the outermost
+        // pair found (as the other text objects do); it must not
+        // discard `found` and cancel the operator.
+        let Some(lo) = find_bracket_open(chars, from, open, close) else {
+            break;
+        };
+        let Some(hi) = find_bracket_close(chars, lo, open, close) else {
+            break;
+        };
         found = Some((lo, hi));
         if lo == 0 {
             break;
@@ -799,7 +810,7 @@ fn argument_range(
             idx = k;
         }
     }
-    let last_idx = (idx + count.max(1) - 1).min(raw.len() - 1);
+    let last_idx = idx.saturating_add(count.max(1) - 1).min(raw.len() - 1);
     let trim = |mut s: usize, mut e: usize| {
         while s < e && matches!(chars[s], ' ' | '\t' | '\n' | '\r') {
             s += 1;
@@ -942,7 +953,7 @@ fn sentence_range(
         .position(|&(_, end)| cursor < end)
         .unwrap_or(sentences.len() - 1);
     if count > 1 {
-        idx = (idx + count - 1).min(sentences.len() - 1);
+        idx = idx.saturating_add(count - 1).min(sentences.len() - 1);
     }
     let (start, term_end) = sentences[idx];
     let span_end = if idx + 1 < sentences.len() {
