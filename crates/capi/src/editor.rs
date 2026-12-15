@@ -323,8 +323,10 @@ struct EditorState {
     /// [`kestrel_editor_mark_saved`]; the mark only adopts the live
     /// buffer as saved while it still matches this capture, so an
     /// edit landing between capture and mark is never falsely
-    /// clean. Cleared when a mark adopts, on reseed, and after a
-    /// successful `save_to_path`; `None` until the first capture.
+    /// clean. Cleared when a mark adopts and after a successful
+    /// `save_to_path`; it survives a reseed so a stale mark cannot
+    /// falsely clean a post-reseed edit (issue #723). `None` until
+    /// the first capture.
     pending_save: Option<SavedFingerprint>,
 }
 
@@ -2243,10 +2245,12 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     };
     // A reseed ends any IME composition (its range belongs to the old
     // text); the Vim bridge, if enabled, reseeds its snapshot from
-    // the editor on the next feed. A pending save capture belongs to
-    // the old text too (issue #642) and must not gate later marks.
+    // the editor on the next feed. The pending save capture is kept
+    // on purpose (issue #723): adoption in mark_saved is keyed to
+    // the captured content, so a stale mark for the shell's in-flight
+    // write still matches exactly the bytes it wrote, while a mark
+    // arriving after a post-reseed edit mismatches and stays dirty.
     state.marked = None;
-    state.pending_save = None;
     if state.editor.reseed(buffer) {
         state.push_buffer_changed();
     }
@@ -5272,6 +5276,58 @@ mod tests {
             );
             assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
             assert_eq!(dirty(ed), 0, "undo back to the capture cleans");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn mark_saved_after_reseed_and_edit_stays_dirty() {
+        // Regression (issue #723): replace_bytes used to clear the
+        // pending-save capture, so a mark_saved for the shell's
+        // in-flight write adopted unconditionally — an edit made
+        // after the reseed was falsely marked saved although disk
+        // holds the captured bytes.
+        let ed = unsafe { kestrel_editor_open_bytes(b"abc".as_ptr(), 3) };
+        assert!(!ed.is_null());
+        unsafe {
+            fn dirty(ed: *mut KestrelEditor) -> i32 {
+                let mut value: i32 = 99;
+                assert_eq!(
+                    unsafe { kestrel_editor_is_dirty(ed, &mut value) },
+                    KestrelStatus::Ok
+                );
+                value
+            }
+            // Capture "abc" (the shell is writing those bytes)...
+            assert_eq!(ffi_save_bytes(ed), b"abc".to_vec());
+            // ...an external edit reseeds the buffer to "xyz"...
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, b"xyz".as_ptr(), 3),
+                KestrelStatus::Ok
+            );
+            assert_eq!(dirty(ed), 0, "reseed is clean");
+            // ...and a keystroke lands before the shell's mark.
+            assert_eq!(
+                kestrel_editor_handle_command(
+                    ed,
+                    KestrelCommand::Paste.as_i32(),
+                    c"!".as_ptr()
+                ),
+                KestrelStatus::Ok
+            );
+            assert_eq!(dirty(ed), 1, "post-reseed edit dirties");
+            // The stale mark must not adopt: disk holds "abc",
+            // the buffer is "!xyz".
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(
+                dirty(ed),
+                1,
+                "stale mark_saved must not falsely clean the post-reseed edit"
+            );
+            // A fresh capture of the live buffer then marks clean.
+            assert_eq!(ffi_save_bytes(ed), b"!xyz".to_vec());
+            assert_eq!(kestrel_editor_mark_saved(ed), KestrelStatus::Ok);
+            assert_eq!(dirty(ed), 0, "mark_saved after recapture cleans");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
