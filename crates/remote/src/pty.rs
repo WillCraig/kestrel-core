@@ -64,6 +64,14 @@
 //! then waits for that grandchild to close the slave or produce EOF, the
 //! same caveat as `std::process::Command::output` pipes.
 //!
+//! Root restriction (issue #102): a manager built with
+//! [`PtyManager::with_config_and_roots`] resolves every session cwd
+//! through the [`RootSet`](crate::roots::RootSet); a cwd outside every
+//! root fails the open with [`PtyError::Forbidden`] before any PTY is
+//! allocated. Like `Exec`, containment is not a sandbox — the session
+//! program itself is arbitrary — but it stops a misrouted client from
+//! opening a terminal in an unconfigured directory.
+//!
 //! # Example
 //!
 //! ```rust
@@ -113,6 +121,8 @@ use std::time::{Duration, Instant};
 
 use kestrel_remote_proto::{EnvEntry, ErrorCode, Request, Response};
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
+
+use crate::roots::RootSet;
 
 /// Bytes read from the PTY master per syscall (the default
 /// [`PtyConfig::reader_chunk_bytes`]).
@@ -309,6 +319,11 @@ pub enum PtyError {
     SpawnFailed(String),
     /// Resizing the PTY failed.
     ResizeFailed(String),
+    /// The requested cwd resolves outside every daemon root (the
+    /// [`RootSet`] restriction, issue #102); nothing was spawned. The
+    /// payload is the [`ForbiddenPath`](crate::roots::ForbiddenPath)
+    /// diagnostic.
+    Forbidden(String),
 }
 
 impl std::fmt::Display for PtyError {
@@ -330,6 +345,7 @@ impl std::fmt::Display for PtyError {
             }
             PtyError::SpawnFailed(message) => write!(f, "failed to start pty session: {message}"),
             PtyError::ResizeFailed(message) => write!(f, "failed to resize pty: {message}"),
+            PtyError::Forbidden(message) => write!(f, "forbidden: {message}"),
         }
     }
 }
@@ -343,6 +359,7 @@ impl PtyError {
             PtyError::InvalidSize { .. } | PtyError::DuplicateId(_) => ErrorCode::InvalidInput,
             PtyError::NotFound(_) => ErrorCode::NotFound,
             PtyError::SpawnFailed(_) | PtyError::ResizeFailed(_) => ErrorCode::Io,
+            PtyError::Forbidden(_) => ErrorCode::Forbidden,
             // No wire code fits resource exhaustion or a full input queue;
             // both are daemon-side conditions, reported as Internal.
             PtyError::TooManySessions { .. } | PtyError::InputQueueFull(_) => ErrorCode::Internal,
@@ -605,6 +622,9 @@ struct SessionHandle {
 pub struct PtyManager {
     tx: SyncSender<Response>,
     config: PtyConfig,
+    /// `None` is unrestricted; `Some` restricts every session cwd to
+    /// the daemon roots (see the module docs).
+    roots: Option<Arc<RootSet>>,
     sessions: Arc<Mutex<HashMap<u64, SessionState>>>,
 }
 
@@ -625,8 +645,34 @@ impl PtyManager {
         Self {
             tx,
             config: config.sanitized(),
+            roots: None,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Creates a manager with an explicit `config` that additionally
+    /// restricts every session cwd to `roots` (issue #102): a missing
+    /// cwd is the first root, a relative cwd resolves against it, and a
+    /// cwd outside every root fails the open with
+    /// [`PtyError::Forbidden`] without spawning anything.
+    pub fn with_config_and_roots(
+        tx: SyncSender<Response>,
+        config: PtyConfig,
+        roots: Arc<RootSet>,
+    ) -> Self {
+        Self {
+            tx,
+            config: config.sanitized(),
+            roots: Some(roots),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The roots this manager restricts cwds to, or `None` when
+    /// unrestricted.
+    #[must_use]
+    pub fn roots(&self) -> Option<&RootSet> {
+        self.roots.as_deref()
     }
 
     /// The manager's (sanitized) configuration.
@@ -682,6 +728,22 @@ impl PtyManager {
             send_response(&self.tx, err.to_response(id));
             return Err(err);
         }
+        // Root restriction before any state is reserved: a forbidden
+        // cwd spawns nothing and leaves the id reusable.
+        let cwd_string: Option<String> = match &self.roots {
+            Some(roots) => match roots.resolve_cwd(cwd) {
+                // Roots come from CLI strings and the wire cwd is text,
+                // so lossy conversion only ever affects a $HOME with
+                // invalid UTF-8 — still a usable directory either way.
+                Ok(dir) => Some(dir.to_string_lossy().into_owned()),
+                Err(forbidden) => {
+                    let err = PtyError::Forbidden(forbidden.to_string());
+                    send_response(&self.tx, err.to_response(id));
+                    return Err(err);
+                }
+            },
+            None => cwd.map(str::to_string),
+        };
         {
             let mut sessions = self.sessions.lock().unwrap();
             if sessions.contains_key(&id) {
@@ -722,7 +784,7 @@ impl PtyManager {
             }
         };
         let portable_pty::PtyPair { master, slave } = pair;
-        let builder = build_command(command, args, cwd, env);
+        let builder = build_command(command, args, cwd_string.as_deref(), env);
         let mut child = match slave.spawn_command(builder) {
             Ok(child) => child,
             Err(err) => {
@@ -2102,6 +2164,59 @@ mod tests {
             assert_eq!(manager.running_count(), 0);
             assert!(!manager.contains(1));
             assert_eq!(manager.input(1, "x"), Err(PtyError::NotFound(1)));
+        }
+
+        #[test]
+        fn cwd_outside_roots_is_forbidden_and_inside_opens() {
+            use crate::roots::RootSet;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir()
+                .join(format!("kestrel-pty-roots-{}-{nonce}", std::process::id()));
+            let root = base.join("root");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let roots = Arc::new(RootSet::new([root.clone()]).unwrap());
+
+            let (tx, rx) = sync_channel(64);
+            let manager = PtyManager::with_config_and_roots(tx, PtyConfig::default(), roots);
+            let err = manager
+                .open(
+                    1,
+                    Some("/bin/sh"),
+                    &[],
+                    Some(outside.to_str().unwrap()),
+                    &[],
+                    80,
+                    24,
+                )
+                .unwrap_err();
+            assert!(matches!(err, PtyError::Forbidden(_)), "{err:?}");
+            assert!(matches!(
+                recv(&rx),
+                Response::Error {
+                    id: 1,
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            ));
+            assert_eq!(manager.running_count(), 0);
+
+            // Inside the root (here: the root itself via a missing cwd)
+            // opens normally and the id is reusable.
+            manager
+                .open(1, Some("/bin/sh"), &[], None, &[], 80, 24)
+                .unwrap();
+            manager.input(1, "exit 0\r\n").unwrap();
+            let frames = collect_until(&rx, 1, is_terminal);
+            assert!(matches!(
+                frames.last(),
+                Some(Response::Exit { id: 1, code: 0 })
+            ));
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }
