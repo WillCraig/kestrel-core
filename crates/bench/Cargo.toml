@@ -12,10 +12,67 @@ kestrel-buffer = { path = "../buffer" }
 
 [dev-dependencies]
 criterion = { workspace = true }
+kestrel-buffer = { path = "../buffer" }
+kestrel-editor = { path = "../editor" }
+kestrel-project = { path = "../project" }
 kestrel-search = { path = "../search" }
+kestrel-text = { path = "../text" }
+kestrel-render = { path = "../render" }
+kestrel-remote-proto = { path = "../remote-proto" }
+kestrel-theme = { path = "../theme" }
+kestrel-settings = { path = "../settings" }
+kestrel-remote = { path = "../remote" }
+proptest = { workspace = true }
+kestrel-syntax = { path = "../syntax" }
+kestrel-lsp = { path = "../lsp" }
+kestrel-git = { path = "../git" }
+kestrel-vim = { path = "../vim" }
+kestrel-commands = { path = "../commands" }
+kestrel-capi = { path = "../capi" }
+kestrel-tasks = { path = "../tasks" }
+kestrel-terminal = { path = "../terminal" }
 
 [[bench]]
 name = "core"
+harness = false
+
+[[bench]]
+name = "wrap"
+harness = false
+
+[[bench]]
+name = "movement"
+harness = false
+
+
+[[bench]]
+name = "remote_proto"
+harness = false
+
+
+[[bench]]
+name = "remote"
+harness = false
+
+[[bench]]
+name = "pty"
+harness = false
+
+
+[[bench]]
+name = "workloads"
+harness = false
+
+[[bench]]
+name = "find"
+harness = false
+
+[[bench]]
+name = "diff"
+harness = false
+
+[[bench]]
+name = "syntax_highlight"
 harness = false
 
 [lints]

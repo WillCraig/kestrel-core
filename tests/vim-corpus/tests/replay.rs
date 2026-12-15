@@ -1,0 +1,570 @@
+//! Replay harness for the Vim conformance corpus.
+//!
+//! Live today:
+//! - schema/coverage checks over every case (`corpus_well_formed`),
+//! - final-mode assertions through `kestrel_vim::transition` for cases
+//!   flagged `live_mode` (`live_mode_transitions_match_scaffold`),
+//! - motion replay for `needs: null` cases against
+//!   `kestrel-editor::movement` (`live_motions_replay`),
+//! - engine motion replay for `needs: "22"` cases against
+//!   `kestrel-vim::motion` (`vim_engine_motions_replay`; the `{n}|`
+//!   column cases remain ignored).
+//!
+//! Everything else sits behind one `#[ignore = "needs #N"]` test per
+//! issue (#21 keymap layer, #22 motions, #51 operators/text-objects/
+//! registers, #52 visual/search/ex, #98 surround/commentary/mini-ai/
+//! argtextobj). As each issue lands, delete its ignore and wire
+//! `replay_full` to the real `kestrel-vim` engine; see README.md.
+
+use std::collections::{BTreeMap, HashSet};
+
+use kestrel_buffer::Buffer;
+use kestrel_editor::movement::{
+    line_end, line_start, move_down, move_up, next_grapheme, next_word_start, prev_grapheme,
+    prev_word_start, WordKind,
+};
+use kestrel_vim::motion::{apply_motion, parse_motion, GoalColumn, MotionContext, MotionSpec};
+use kestrel_vim::transition;
+use kestrel_vim_corpus::{
+    char_to_lc, load_corpus, mode_of, valid_insert_cursor, valid_on_char_cursor, Case, Corpus,
+    CATEGORY_ALLOWED_NEEDS, CATEGORY_MINIMUMS, MIN_TOTAL_CASES,
+};
+
+fn cases_by_category(corpus: &Corpus) -> BTreeMap<&str, usize> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for case in &corpus.cases {
+        *counts.entry(case.category.as_str()).or_default() += 1;
+    }
+    counts
+}
+
+#[test]
+fn corpus_well_formed() {
+    let corpus = load_corpus();
+    assert_eq!(corpus.version, 1);
+    assert!(
+        corpus.cases.len() >= MIN_TOTAL_CASES,
+        "corpus has {} cases, need >= {MIN_TOTAL_CASES}",
+        corpus.cases.len()
+    );
+
+    let mut ids = HashSet::new();
+    let counts = cases_by_category(&corpus);
+    for (category, minimum) in CATEGORY_MINIMUMS {
+        let found = counts.get(*category).copied().unwrap_or(0);
+        assert!(
+            found >= *minimum,
+            "category {category} has {found} cases, need >= {minimum}"
+        );
+    }
+
+    let mut needs_seen: HashSet<Option<String>> = HashSet::new();
+    for case in &corpus.cases {
+        assert!(
+            ids.insert(case.id.as_str()),
+            "duplicate case id {}",
+            case.id
+        );
+        needs_seen.insert(case.needs.clone());
+
+        let allowed = CATEGORY_ALLOWED_NEEDS
+            .iter()
+            .find(|(name, _)| *name == case.category)
+            .map(|(_, needs)| *needs)
+            .unwrap_or_else(|| panic!("unknown category {}", case.category));
+        assert!(
+            allowed.contains(&case.needs.as_deref()),
+            "case {}: category {} may not carry needs {:?}",
+            case.id,
+            case.category,
+            case.needs
+        );
+        if let Some(issue) = &case.needs {
+            assert!(
+                ["21", "22", "51", "52", "98"].contains(&issue.as_str()),
+                "case {}: unknown needs issue {issue}",
+                case.id
+            );
+        }
+        if case.needs.is_none() {
+            assert_eq!(
+                case.category, "motions",
+                "case {}: only motions replay live today",
+                case.id
+            );
+            assert_eq!(
+                case.expect_buffer, case.buffer,
+                "case {}: live motion cases must not change the buffer",
+                case.id
+            );
+        }
+
+        assert_eq!(
+            case.mode, "normal",
+            "case {}: corpus invariant is starting in Normal mode",
+            case.id
+        );
+        assert!(!case.keys.is_empty(), "case {}: no keys", case.id);
+        for token in &case.keys {
+            let valid =
+                token.chars().count() == 1 || (token.starts_with('<') && token.ends_with('>'));
+            assert!(valid, "case {}: bad key token {token:?}", case.id);
+        }
+
+        assert_eq!(
+            char_to_lc(&case.buffer, case.cursor),
+            case.cursor_lc,
+            "case {}: initial cursor/lc disagree",
+            case.id
+        );
+        assert!(
+            valid_on_char_cursor(&case.buffer, case.cursor),
+            "case {}: initial cursor {} is not on a character",
+            case.id,
+            case.cursor
+        );
+        assert_eq!(
+            char_to_lc(&case.expect_buffer, case.expect_cursor),
+            case.expect_cursor_lc,
+            "case {}: expected cursor/lc disagree",
+            case.id
+        );
+        let expect_ok = if case.expect_mode == "insert" {
+            valid_insert_cursor(&case.expect_buffer, case.expect_cursor)
+        } else {
+            valid_on_char_cursor(&case.expect_buffer, case.expect_cursor)
+        };
+        assert!(
+            expect_ok,
+            "case {}: expected cursor {} invalid for mode {}",
+            case.id, case.expect_cursor, case.expect_mode
+        );
+        if let Some(anchor) = case.sel_anchor {
+            assert!(
+                valid_on_char_cursor(&case.buffer, anchor),
+                "case {}: sel_anchor {anchor} out of range",
+                case.id
+            );
+        }
+        if let Some(anchor) = case.expect_sel_anchor {
+            assert!(
+                valid_on_char_cursor(&case.expect_buffer, anchor),
+                "case {}: expect_sel_anchor {anchor} out of range",
+                case.id
+            );
+        }
+        if let Some(registers) = &case.registers {
+            for name in registers.keys() {
+                assert_eq!(
+                    name.chars().count(),
+                    1,
+                    "case {}: register name {name:?} must be one character",
+                    case.id
+                );
+            }
+        }
+        if case.live_mode {
+            assert!(
+                mode_of(&case.expect_mode).is_some(),
+                "case {}: live_mode cases need a scaffold Mode",
+                case.id
+            );
+        }
+    }
+
+    for issue in ["21", "22", "51", "52", "98"] {
+        assert!(
+            needs_seen.contains(&Some(issue.to_string())),
+            "corpus must contain needs #{issue} cases for its ignore group"
+        );
+    }
+}
+
+fn transition_key(token: &str) -> &str {
+    match token {
+        "<Esc>" => "escape",
+        other => other,
+    }
+}
+
+#[test]
+fn live_mode_transitions_match_scaffold() {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    for case in &corpus.cases {
+        if !case.live_mode {
+            continue;
+        }
+        checked += 1;
+        let mut mode = mode_of(&case.mode).expect("corpus modes map to scaffold Mode");
+        for token in &case.keys {
+            mode = transition(mode, transition_key(token));
+        }
+        assert_eq!(
+            Some(mode),
+            mode_of(&case.expect_mode),
+            "case {}: scaffold final mode mismatch",
+            case.id
+        );
+    }
+    assert!(checked > 0, "expected some live_mode cases");
+}
+
+/// Vim Normal-mode invariant applied after raw `movement` results:
+/// the cursor sits on a character (column 0 on an empty line).
+fn vim_clamp(text: &str, pos: usize) -> usize {
+    let ls = line_start(text, pos);
+    let le = line_end(text, pos);
+    if le == ls {
+        ls
+    } else {
+        pos.min(prev_grapheme(text, le))
+    }
+}
+
+fn first_nonblank(text: &str, pos: usize) -> usize {
+    let mut p = line_start(text, pos);
+    while matches!(text.chars().nth(p), Some(' ' | '\t')) {
+        p += 1;
+    }
+    p
+}
+
+/// Vertical steps for a counted `j`/`k`: Vim clamps the count to the
+/// lines that exist (extra steps do not slide to the document end),
+/// while a single step on the boundary line itself still applies the
+/// movement crate's edge behaviour. `move_down` on the last line would
+/// otherwise overshoot when a count exceeds the remaining lines.
+fn vertical_steps(text: &str, pos: usize, count: usize, down: bool) -> usize {
+    let buffer = Buffer::from_text(text);
+    let line = buffer.line_of_char(pos.min(buffer.len_chars()));
+    let last = buffer.line_count().saturating_sub(1);
+    let room = if down { last - line } else { line };
+    if room == 0 {
+        1
+    } else {
+        count.min(room)
+    }
+}
+
+fn goto_line(text: &str, one_based: usize) -> usize {
+    let buffer = Buffer::from_text(text);
+    let idx = one_based
+        .saturating_sub(1)
+        .min(buffer.line_count().saturating_sub(1));
+    first_nonblank(text, buffer.line_start_char(idx))
+}
+
+/// Minimal live interpreter: only the motions backed by
+/// `kestrel-editor::movement` today (h l w b 0 ^ $ j k gj gk gg G with
+/// counts). `gj`/`gk` equal `j`/`k` because Will's config sets `nowrap`
+/// (and the expr mapping falls back to real lines whenever a count is
+/// present). `h`/`l` are clamped to the current line (Vim never crosses
+/// a break); every motion ends with the Normal-mode cursor clamp.
+fn replay_live_motions(case: &Case) -> usize {
+    let text = &case.buffer;
+    let mut pos = case.cursor;
+    let mut goal: Option<usize> = None;
+    let mut count: Option<usize> = None;
+    let mut pending_g = false;
+
+    let n_of = |count: Option<usize>| count.unwrap_or(1);
+
+    for token in &case.keys {
+        if pending_g {
+            pending_g = false;
+            let n = n_of(count);
+            count = None;
+            match token.as_str() {
+                "g" => {
+                    pos = goto_line(text, n);
+                    goal = None;
+                }
+                "j" => {
+                    for _ in 0..vertical_steps(text, pos, n, true) {
+                        let (p, g) = move_down(text, pos, goal);
+                        pos = p;
+                        goal = g;
+                    }
+                }
+                "k" => {
+                    for _ in 0..vertical_steps(text, pos, n, false) {
+                        let (p, g) = move_up(text, pos, goal);
+                        pos = p;
+                        goal = g;
+                    }
+                }
+                other => panic!("case {}: unsupported g-token {other:?}", case.id),
+            }
+            pos = vim_clamp(text, pos);
+            continue;
+        }
+
+        let mut chars = token.chars();
+        let single = if token.chars().count() == 1 {
+            chars.next()
+        } else {
+            None
+        };
+        if let Some(digit) = single.filter(|c| c.is_ascii_digit()) {
+            if digit == '0' && count.is_none() {
+                pos = line_start(text, pos);
+                goal = None;
+                pos = vim_clamp(text, pos);
+            } else {
+                let d = digit.to_digit(10).expect("ascii digit") as usize;
+                count = Some(count.unwrap_or(0) * 10 + d);
+            }
+            continue;
+        }
+
+        match token.as_str() {
+            "g" => pending_g = true,
+            "h" => {
+                for _ in 0..n_of(count) {
+                    let ls = line_start(text, pos);
+                    pos = prev_grapheme(text, pos).max(ls);
+                }
+                goal = None;
+                count = None;
+            }
+            "l" => {
+                for _ in 0..n_of(count) {
+                    let ls = line_start(text, pos);
+                    let le = line_end(text, pos);
+                    let max_pos = if le == ls {
+                        ls
+                    } else {
+                        prev_grapheme(text, le)
+                    };
+                    pos = next_grapheme(text, pos).min(max_pos);
+                }
+                goal = None;
+                count = None;
+            }
+            "w" => {
+                for _ in 0..n_of(count) {
+                    pos = next_word_start(text, pos, WordKind::Word);
+                }
+                goal = None;
+                count = None;
+            }
+            "b" => {
+                for _ in 0..n_of(count) {
+                    pos = prev_word_start(text, pos, WordKind::Word);
+                }
+                goal = None;
+                count = None;
+            }
+            "$" => {
+                for _ in 1..n_of(count) {
+                    let (p, _) = move_down(text, pos, None);
+                    pos = p;
+                }
+                pos = line_end(text, pos);
+                goal = None;
+                count = None;
+            }
+            "^" => {
+                pos = first_nonblank(text, pos);
+                goal = None;
+                count = None;
+            }
+            "j" => {
+                for _ in 0..vertical_steps(text, pos, n_of(count), true) {
+                    let (p, g) = move_down(text, pos, goal);
+                    pos = p;
+                    goal = g;
+                }
+                count = None;
+            }
+            "k" => {
+                for _ in 0..vertical_steps(text, pos, n_of(count), false) {
+                    let (p, g) = move_up(text, pos, goal);
+                    pos = p;
+                    goal = g;
+                }
+                count = None;
+            }
+            "G" => {
+                let buffer = Buffer::from_text(text);
+                let line = count.unwrap_or_else(|| buffer.line_count());
+                pos = goto_line(text, line);
+                goal = None;
+                count = None;
+            }
+            "<Esc>" => {}
+            other => panic!(
+                "case {}: live harness cannot replay token {other:?}; \
+                 move the case behind its needs-issue ignore group",
+                case.id
+            ),
+        }
+        pos = vim_clamp(text, pos);
+    }
+
+    pos
+}
+
+#[test]
+fn live_motions_replay() {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    for case in &corpus.cases {
+        if case.needs.is_some() {
+            continue;
+        }
+        checked += 1;
+        let pos = replay_live_motions(case);
+        assert_eq!(
+            pos, case.expect_cursor,
+            "case {}: live motion replay landed at {pos}, expected {} (keys {:?})",
+            case.id, case.expect_cursor, case.keys
+        );
+        assert_eq!(
+            case.expect_mode, "normal",
+            "case {}: live motions end Normal",
+            case.id
+        );
+    }
+    assert!(checked > 0, "expected some live motion cases");
+}
+
+/// Splits a case's key tokens into engine motions, greedily: corpus
+/// motion sequences are one or two motions (`fx;`, `3fx`), and a buffer
+/// of tokens parses only once the motion body is complete.
+fn split_engine_motions(case: &Case) -> Vec<MotionSpec> {
+    let mut specs = Vec::new();
+    let mut buf = String::new();
+    for token in &case.keys {
+        buf.push_str(token);
+        if let Some(spec) = parse_motion(&buf) {
+            specs.push(spec);
+            buf.clear();
+        }
+    }
+    assert!(
+        buf.is_empty(),
+        "case {}: trailing unparseable motion keys {buf:?}",
+        case.id
+    );
+    specs
+}
+
+/// Replays a `needs: "22"` motion case against `kestrel-vim::motion`
+/// (#22/#87). A failed motion (`None`) leaves the cursor in place,
+/// matching the corpus's no-move expectations.
+fn replay_engine_motions(case: &Case) -> usize {
+    let buffer = Buffer::from_text(&case.buffer);
+    let line = buffer.line_of_char(case.cursor.min(buffer.len_chars()));
+    let col = case.cursor - buffer.line_start_char(line);
+    let mut ctx = MotionContext::new(GoalColumn::Column(col));
+    let mut pos = case.cursor;
+    for spec in split_engine_motions(case) {
+        if let Some(next) = apply_motion(&case.buffer, pos, spec, &mut ctx) {
+            pos = next;
+        }
+    }
+    pos
+}
+
+#[test]
+fn vim_engine_motions_replay() {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    let mut deferred = 0_usize;
+    let mut failures: Vec<String> = Vec::new();
+    for case in &corpus.cases {
+        if case.needs_issue() != Some(22) {
+            continue;
+        }
+        // `{n}|` (column motion) is outside `kestrel-vim::motion`'s scope
+        // for now; those cases stay in the ignored #22 group below.
+        if case.id.starts_with("motion-column-") {
+            deferred += 1;
+            continue;
+        }
+        checked += 1;
+        let pos = replay_engine_motions(case);
+        if pos != case.expect_cursor
+            || case.expect_buffer != case.buffer
+            || case.expect_mode != "normal"
+        {
+            failures.push(format!(
+                "{}: landed at {pos}, expected {} (keys {:?})",
+                case.id, case.expect_cursor, case.keys
+            ));
+        }
+    }
+    assert!(
+        checked > 50,
+        "expected the #22 motion families to replay live"
+    );
+    assert!(
+        deferred > 0,
+        "column-motion cases should remain deferred to #22"
+    );
+    assert!(
+        failures.is_empty(),
+        "engine motion mismatches ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Full replay against the `kestrel-vim` engine. Wired up per issue as
+/// the engine lands; until then it fails loudly if an ignore is lifted
+/// early, instead of passing vacuously.
+fn replay_full(case: &Case) -> ! {
+    let _ = case;
+    unimplemented!(
+        "wire replay_full to the kestrel-vim engine when its needs-issue lands; see tests/vim-corpus/README.md"
+    )
+}
+
+fn replay_needs(issue: u32) {
+    let corpus = load_corpus();
+    for case in &corpus.cases {
+        if case.needs_issue() == Some(issue) {
+            replay_full(case);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs #22"]
+fn motions_needs_22() {
+    // Everything #22 except the column motion `{n}|`, which
+    // `kestrel-vim::motion` does not parse yet, replays live in
+    // `vim_engine_motions_replay` above.
+    let corpus = load_corpus();
+    for case in &corpus.cases {
+        if case.needs_issue() == Some(22) && case.id.starts_with("motion-column-") {
+            replay_full(case);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs #51"]
+fn operators_needs_51() {
+    replay_needs(51);
+}
+
+#[test]
+#[ignore = "needs #52"]
+fn visual_search_needs_52() {
+    replay_needs(52);
+}
+
+#[test]
+#[ignore = "needs #21"]
+fn config_needs_21() {
+    replay_needs(21);
+}
+
+#[test]
+#[ignore = "needs #98"]
+fn plugins_needs_98() {
+    replay_needs(98);
+}

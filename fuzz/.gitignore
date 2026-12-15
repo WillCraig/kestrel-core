@@ -1,3 +1,7 @@
-/artifacts
 /target
-/Cargo.lock
+/artifacts
+/corpus/lsp_framing/crash-*
+/corpus/lsp_framing/leak-*
+/corpus/lsp_framing/oom-*
+/corpus/lsp_framing/timeout-*
+Cargo.lock

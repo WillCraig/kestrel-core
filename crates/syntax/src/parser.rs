@@ -1,0 +1,673 @@
+//! Incremental tree-sitter parsing and the language registry.
+//!
+//! A [`LanguageDefinition`] bundles everything one grammar plugs into the
+//! engine: its [`Language`], how to obtain its tree-sitter language, and its
+//! highlight query source. [`LanguageRegistry`] collects definitions (one
+//! module per language lives under [`crate::languages`]) and hands out
+//! [`Parser`]s and highlighters.
+//!
+//! Parsing is incremental: keep the previous [`SyntaxTree`], tell it about
+//! an edit with [`SyntaxTree::edit_for_replacement`], then re-parse the new
+//! source passing the old tree. tree-sitter only redoes the work around the
+//! edit, which is what keeps a keystroke-to-rehighlight cycle inside the
+//! frame budget (see ARCHITECTURE.md, "Incremental reparse after one edit").
+//!
+//! `Parser` wraps a tree-sitter parser, which is neither `Sync` nor meant to
+//! be shared between threads. Create one parser per thread (or per editor
+//! view) and keep it alive across parses; [`SyntaxTree`]s are owned values
+//! that can be moved to a background thread for highlighting.
+
+use crate::highlight::Highlighter;
+use crate::Language;
+use std::fmt;
+use std::ops::Range;
+use std::path::Path;
+
+/// Loads a grammar's tree-sitter language.
+pub type TreeSitterLanguageFn = fn() -> tree_sitter::Language;
+
+/// Everything the engine needs to parse and highlight one language.
+///
+/// Definitions are plain values built from function pointers and string
+/// literals, so a per-language module can hand out a `const`-friendly
+/// definition (see `crate::languages::rust::definition`).
+#[derive(Debug, Clone, Copy)]
+pub struct LanguageDefinition {
+    language: Language,
+    tree_sitter_language: TreeSitterLanguageFn,
+    highlight_query: &'static str,
+}
+
+/// Two definitions are equal when they serve the same language with the same
+/// highlight query. The loader function pointer is deliberately not compared:
+/// function-pointer addresses are not guaranteed unique across codegen units.
+impl PartialEq for LanguageDefinition {
+    fn eq(&self, other: &Self) -> bool {
+        self.language == other.language && self.highlight_query == other.highlight_query
+    }
+}
+
+impl Eq for LanguageDefinition {}
+
+impl LanguageDefinition {
+    /// Creates a definition from a language, a loader for its tree-sitter
+    /// language, and its highlight query source.
+    pub const fn new(
+        language: Language,
+        tree_sitter_language: TreeSitterLanguageFn,
+        highlight_query: &'static str,
+    ) -> Self {
+        Self {
+            language,
+            tree_sitter_language,
+            highlight_query,
+        }
+    }
+
+    /// The [`Language`] this definition serves.
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Display name (`"Rust"`, `"Swift"`, ...). See [`Language::name`].
+    pub fn name(&self) -> &'static str {
+        self.language.name()
+    }
+
+    /// The tree-sitter language for this definition.
+    pub fn tree_sitter_language(&self) -> tree_sitter::Language {
+        (self.tree_sitter_language)()
+    }
+
+    /// Highlight query source (the contents of `queries/<lang>/highlights.scm`).
+    pub fn highlight_query(&self) -> &'static str {
+        self.highlight_query
+    }
+
+    /// Compiles this definition's highlight query into a [`Highlighter`].
+    pub fn highlighter(&self) -> Result<Highlighter, SyntaxError> {
+        Highlighter::from_query(self.tree_sitter_language(), self.highlight_query)
+    }
+
+    /// Creates a [`Parser`] bound to this definition's grammar.
+    pub fn parser(&self) -> Result<Parser, SyntaxError> {
+        Parser::new(*self)
+    }
+}
+
+/// A collection of [`LanguageDefinition`]s other grammars plug into.
+///
+/// Register a definition per language with [`LanguageRegistry::register`];
+/// registering the same language twice replaces the previous definition.
+/// [`LanguageRegistry::builtin`] returns the registry shipped with
+/// kestrel-core (currently Rust; see [`crate::languages`]).
+#[derive(Debug, Clone, Default)]
+pub struct LanguageRegistry {
+    definitions: Vec<LanguageDefinition>,
+}
+
+impl LanguageRegistry {
+    /// An empty registry (no grammars).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kestrel_syntax::{Language, LanguageRegistry};
+    ///
+    /// let registry = LanguageRegistry::new();
+    /// assert!(registry.get(Language::Rust).is_none());
+    /// assert_eq!(registry.definition_for_path("main.rs"), None);
+    /// ```
+    pub fn new() -> Self {
+        Self {
+            definitions: Vec::new(),
+        }
+    }
+
+    /// The registry shipped with kestrel-core: every grammar that has
+    /// landed (Rust today; Swift, C, C++, Python, TypeScript plug in the
+    /// same way as their grammars arrive).
+    pub fn builtin() -> Self {
+        let mut registry = Self::new();
+        for definition in crate::languages::builtin_definitions() {
+            registry.register(definition);
+        }
+        registry
+    }
+
+    /// Adds (or replaces) the definition for `definition.language()`.
+    pub fn register(&mut self, definition: LanguageDefinition) {
+        if let Some(existing) = self
+            .definitions
+            .iter_mut()
+            .find(|d| d.language() == definition.language())
+        {
+            *existing = definition;
+        } else {
+            self.definitions.push(definition);
+        }
+    }
+
+    /// The definition for `language`, if one is registered.
+    pub fn get(&self, language: Language) -> Option<&LanguageDefinition> {
+        self.definitions.iter().find(|d| d.language() == language)
+    }
+
+    /// All registered definitions, in registration order.
+    pub fn definitions(&self) -> &[LanguageDefinition] {
+        &self.definitions
+    }
+
+    /// Whether a definition for `language` is registered.
+    pub fn is_registered(&self, language: Language) -> bool {
+        self.get(language).is_some()
+    }
+
+    /// Number of registered definitions.
+    pub fn len(&self) -> usize {
+        self.definitions.len()
+    }
+
+    /// Whether no definitions are registered.
+    pub fn is_empty(&self) -> bool {
+        self.definitions.is_empty()
+    }
+
+    /// The definition for the language detected from `path`'s extension,
+    /// if that language has a grammar registered.
+    pub fn definition_for_path(&self, path: impl AsRef<Path>) -> Option<&LanguageDefinition> {
+        Language::from_path(path.as_ref()).and_then(|language| self.get(language))
+    }
+
+    /// Creates a [`Parser`] for `language`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError::UnknownLanguage`] when no definition is
+    /// registered for `language`.
+    pub fn parser(&self, language: Language) -> Result<Parser, SyntaxError> {
+        self.get(language)
+            .ok_or(SyntaxError::UnknownLanguage(language))?
+            .parser()
+    }
+
+    /// Compiles the [`Highlighter`] for `language`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError::UnknownLanguage`] when no definition is
+    /// registered for `language`.
+    pub fn highlighter(&self, language: Language) -> Result<Highlighter, SyntaxError> {
+        self.get(language)
+            .ok_or(SyntaxError::UnknownLanguage(language))?
+            .highlighter()
+    }
+}
+
+/// Errors from parsing, query compilation and registry lookups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyntaxError {
+    /// No grammar is registered for this language.
+    UnknownLanguage(Language),
+    /// The grammar's tree-sitter language could not be loaded (usually a
+    /// grammar/core version mismatch). The payload is a human-readable
+    /// description.
+    Language(String),
+    /// A highlight query failed to compile against its grammar.
+    HighlightQuery {
+        /// Zero-based query row containing the error.
+        row: usize,
+        /// Zero-based query column containing the error.
+        column: usize,
+        /// tree-sitter's error kind (`NodeType`, `Field`, `Capture`, ...).
+        kind: String,
+    },
+    /// tree-sitter refused to produce a tree (no language set, or the
+    /// parse was cancelled). With a successfully constructed [`Parser`]
+    /// this does not happen for ordinary input.
+    ParseFailed,
+}
+
+impl fmt::Display for SyntaxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SyntaxError::UnknownLanguage(language) => {
+                write!(f, "no grammar registered for {}", language.name())
+            }
+            SyntaxError::Language(message) => {
+                write!(f, "could not load tree-sitter language: {message}")
+            }
+            SyntaxError::HighlightQuery { row, column, kind } => {
+                write!(f, "highlight query error ({kind}) at {row}:{column}")
+            }
+            SyntaxError::ParseFailed => write!(f, "tree-sitter produced no tree"),
+        }
+    }
+}
+
+impl std::error::Error for SyntaxError {}
+
+/// A tree-sitter parser bound to one grammar.
+///
+/// Reuse a single `Parser` across parses of the same document: incremental
+/// parsing needs the previous tree, and constructing a parser is cheap but
+/// not free. A `Parser` is not `Sync`; background highlighting works on
+/// [`SyntaxTree`] snapshots instead (see the module docs).
+pub struct Parser {
+    inner: tree_sitter::Parser,
+    definition: LanguageDefinition,
+}
+
+impl Parser {
+    /// Creates a parser for `definition`'s grammar.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError::Language`] if the grammar cannot be loaded.
+    pub fn new(definition: LanguageDefinition) -> Result<Self, SyntaxError> {
+        let mut inner = tree_sitter::Parser::new();
+        inner
+            .set_language(&definition.tree_sitter_language())
+            .map_err(|error| SyntaxError::Language(format!("{error:?}")))?;
+        Ok(Self { inner, definition })
+    }
+
+    /// The definition this parser was created from.
+    pub fn definition(&self) -> LanguageDefinition {
+        self.definition
+    }
+
+    /// The language this parser parses.
+    pub fn language(&self) -> Language {
+        self.definition.language()
+    }
+
+    /// Parses `source`, reusing `old_tree` for an incremental reparse when
+    /// given. A `None` old tree means a full parse.
+    ///
+    /// `source` may be arbitrary bytes, including invalid UTF-8: untrusted
+    /// file contents must never panic the engine. Syntactically invalid
+    /// input still yields a tree (with `ERROR` nodes); inspect it with
+    /// [`SyntaxTree::has_error`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kestrel_syntax::{Language, LanguageRegistry};
+    ///
+    /// let registry = LanguageRegistry::builtin();
+    /// let mut parser = registry.parser(Language::Rust).unwrap();
+    /// let tree = parser.parse(b"fn main() {}", None).unwrap();
+    /// assert_eq!(tree.root_node().kind(), "source_file");
+    /// assert!(!tree.has_error());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError::ParseFailed`] if tree-sitter produces no tree.
+    pub fn parse(
+        &mut self,
+        source: &[u8],
+        old_tree: Option<&SyntaxTree>,
+    ) -> Result<SyntaxTree, SyntaxError> {
+        let tree = self
+            .inner
+            .parse(source, old_tree.map(|tree| tree.tree_sitter_tree()))
+            .ok_or(SyntaxError::ParseFailed)?;
+        Ok(SyntaxTree { inner: tree })
+    }
+
+    /// Parses UTF-8 `source`; see [`Parser::parse`].
+    pub fn parse_str(
+        &mut self,
+        source: &str,
+        old_tree: Option<&SyntaxTree>,
+    ) -> Result<SyntaxTree, SyntaxError> {
+        self.parse(source.as_bytes(), old_tree)
+    }
+}
+
+/// An owned parse tree.
+///
+/// Keep the tree from the previous version of a document around, tell it
+/// about your edit with [`SyntaxTree::edit_for_replacement`], and pass it
+/// back to [`Parser::parse`] so tree-sitter can reuse unchanged subtrees.
+pub struct SyntaxTree {
+    inner: tree_sitter::Tree,
+}
+
+impl SyntaxTree {
+    /// The root node of the tree.
+    pub fn root_node(&self) -> tree_sitter::Node<'_> {
+        self.inner.root_node()
+    }
+
+    /// The underlying tree-sitter tree, for callers that need raw
+    /// tree-sitter APIs (cursors, node fields) not surfaced here.
+    pub fn tree_sitter_tree(&self) -> &tree_sitter::Tree {
+        &self.inner
+    }
+
+    /// S-expression rendering of the tree; handy for tests and debugging.
+    pub fn to_sexp(&self) -> String {
+        self.root_node().to_sexp()
+    }
+
+    /// Whether the tree contains any `ERROR` nodes.
+    pub fn has_error(&self) -> bool {
+        self.root_node().has_error()
+    }
+
+    /// Byte length of the parsed source (the root node's end byte).
+    pub fn len_bytes(&self) -> usize {
+        self.root_node().end_byte()
+    }
+
+    /// Tells this tree that `old_source[range]` was replaced by `inserted`,
+    /// in preparation for an incremental reparse of the new source.
+    ///
+    /// `old_source` is the text this tree was parsed from and `inserted` is
+    /// the replacement text alone (not the whole new document), so the new
+    /// source is `old_source[..range.start] + inserted + old_source[range.end..]`.
+    /// Ranges past the end of `old_source` are clamped; an inverted range
+    /// is treated as empty at its clamped start. This never panics.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kestrel_syntax::{Language, LanguageRegistry};
+    ///
+    /// let registry = LanguageRegistry::builtin();
+    /// let mut parser = registry.parser(Language::Rust).unwrap();
+    /// let mut tree = parser.parse_str("fn main() { let x = 1; }", None).unwrap();
+    /// tree.edit_for_replacement(b"fn main() { let x = 1; }", 19..20, b"2");
+    /// let reparsed = parser
+    ///     .parse_str("fn main() { let x = 2; }", Some(&tree))
+    ///     .unwrap();
+    /// assert!(!reparsed.has_error());
+    /// ```
+    pub fn edit_for_replacement(
+        &mut self,
+        old_source: &[u8],
+        range: Range<usize>,
+        inserted: &[u8],
+    ) {
+        let start_byte = range.start.min(old_source.len());
+        let old_end_byte = range.end.min(old_source.len()).max(start_byte);
+        let start_position = point_at(old_source, start_byte);
+        let old_end_position = point_at(old_source, old_end_byte);
+        let new_end_position = advance_point(start_position, inserted);
+        self.inner.edit(&tree_sitter::InputEdit {
+            start_byte,
+            old_end_byte,
+            new_end_byte: start_byte + inserted.len(),
+            start_position,
+            old_end_position,
+            new_end_position,
+        });
+    }
+
+    /// Applies a raw tree-sitter [`tree_sitter::InputEdit`]. Prefer
+    /// [`SyntaxTree::edit_for_replacement`] unless you already track edits
+    /// in tree-sitter terms.
+    pub fn edit(&mut self, edit: &tree_sitter::InputEdit) {
+        self.inner.edit(edit);
+    }
+}
+
+/// Zero-based (row, byte-column) point at `byte` in `source`.
+fn point_at(source: &[u8], byte: usize) -> tree_sitter::Point {
+    let prefix = &source[..byte.min(source.len())];
+    let row = prefix.iter().filter(|&&b| b == b'\n').count();
+    let column = match prefix.iter().rposition(|&b| b == b'\n') {
+        Some(newline) => prefix.len() - newline - 1,
+        None => prefix.len(),
+    };
+    tree_sitter::Point::new(row, column)
+}
+
+/// Advances `start` by the span of `inserted` (rows count `\n` bytes,
+/// columns are byte counts).
+fn advance_point(start: tree_sitter::Point, inserted: &[u8]) -> tree_sitter::Point {
+    let newlines = inserted.iter().filter(|&&b| b == b'\n').count();
+    if newlines == 0 {
+        tree_sitter::Point::new(start.row, start.column + inserted.len())
+    } else {
+        let last_newline = inserted.iter().rposition(|&b| b == b'\n').unwrap_or(0);
+        tree_sitter::Point::new(start.row + newlines, inserted.len() - last_newline - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::highlight::HighlightSpan;
+
+    fn rust_parser() -> Parser {
+        LanguageRegistry::builtin().parser(Language::Rust).unwrap()
+    }
+
+    #[test]
+    fn builtin_registry_has_ready_languages() {
+        let registry = LanguageRegistry::builtin();
+        assert!(registry.is_registered(Language::Rust));
+        assert!(registry.is_registered(Language::Swift));
+        assert!(registry.is_registered(Language::C));
+        assert!(registry.is_registered(Language::Cpp));
+        assert!(registry.is_registered(Language::Python));
+        assert!(registry.is_registered(Language::TypeScript));
+        assert!(registry.is_registered(Language::Tsx));
+        assert!(!registry.is_registered(Language::Blood));
+        assert_eq!(registry.len(), 7);
+        let definition = registry.get(Language::Rust).unwrap();
+        assert_eq!(definition.language(), Language::Rust);
+        assert_eq!(definition.name(), "Rust");
+        assert_eq!(
+            registry
+                .definition_for_path("src/main.rs")
+                .map(|d| d.language()),
+            Some(Language::Rust)
+        );
+        assert_eq!(
+            registry
+                .definition_for_path("main.swift")
+                .map(|d| d.language()),
+            Some(Language::Swift)
+        );
+        assert_eq!(
+            registry
+                .definition_for_path("app.tsx")
+                .map(|d| d.language()),
+            Some(Language::Tsx)
+        );
+        assert_eq!(
+            registry.parser(Language::Blood).map(|_| ()),
+            Err(SyntaxError::UnknownLanguage(Language::Blood))
+        );
+    }
+
+    #[test]
+    fn empty_registry_and_reregistration_replaces() {
+        let mut registry = LanguageRegistry::new();
+        assert!(registry.is_empty());
+        let definition = LanguageRegistry::builtin()
+            .get(Language::Rust)
+            .copied()
+            .unwrap();
+        registry.register(definition);
+        registry.register(definition);
+        assert_eq!(registry.len(), 1, "re-registering replaces, not duplicates");
+    }
+
+    #[test]
+    fn parses_rust_source_file() {
+        let mut parser = rust_parser();
+        let tree = parser.parse_str("fn main() { let x = 1; }", None).unwrap();
+        assert_eq!(tree.root_node().kind(), "source_file");
+        assert!(!tree.has_error());
+        assert_eq!(tree.len_bytes(), "fn main() { let x = 1; }".len());
+    }
+
+    #[test]
+    fn parses_arbitrary_bytes_without_panicking() {
+        let mut parser = rust_parser();
+        for source in [
+            &b""[..],
+            b"\x00\xff\xfe not utf-8 \x80\x81",
+            b"fn broken( {",
+            b"{{{{",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            assert_eq!(tree.len_bytes(), source.len());
+        }
+        assert!(parser.parse(b"\xff", None).unwrap().has_error());
+    }
+
+    #[test]
+    fn incremental_reparse_matches_fresh_parse() {
+        let mut parser = rust_parser();
+        let cases: &[(&str, Range<usize>, &str)] = &[
+            // single-byte replacement inside a line
+            ("fn main() { let x = 1; }", 19..20, "2"),
+            // insertion at the start
+            ("let x = 1;", 0..0, "// note\n"),
+            // insertion at EOF
+            ("fn f() {}", 9..9, "\nfn g() {}"),
+            // multi-line replacement where the inserted text has newlines
+            ("fn f() {\n    let a = 1;\n}", 17..18, "42;\n    let b = 2"),
+            // deletion of a whole line (replaced by nothing)
+            ("fn a() {}\nfn b() {}\n", 10..20, ""),
+            // replacement spanning lines with no trailing newline
+            ("let x = foo(\n    1,\n);", 4..21, "y = bar(2)"),
+        ];
+        for (old_source, range, inserted) in cases {
+            let mut tree = parser.parse_str(old_source, None).unwrap();
+            tree.edit_for_replacement(old_source.as_bytes(), range.clone(), inserted.as_bytes());
+            let new_source = format!(
+                "{}{}{}",
+                &old_source[..range.start],
+                inserted,
+                &old_source[range.end..]
+            );
+            let incremental = parser.parse_str(&new_source, Some(&tree)).unwrap();
+            let fresh = parser.parse_str(&new_source, None).unwrap();
+            assert_eq!(
+                incremental.to_sexp(),
+                fresh.to_sexp(),
+                "old={old_source:?} range={range:?} inserted={inserted:?}"
+            );
+            assert_eq!(incremental.has_error(), fresh.has_error());
+            // Highlighting the incrementally built tree must agree too.
+            let highlighter = LanguageRegistry::builtin()
+                .highlighter(Language::Rust)
+                .unwrap();
+            assert_eq!(
+                highlighter.highlight_all(&incremental, new_source.as_bytes()),
+                highlighter.highlight_all(&fresh, new_source.as_bytes()),
+                "highlight mismatch for {new_source:?}"
+            );
+        }
+    }
+
+    // The inverted range below is the point of that assertion.
+    #[allow(clippy::reversed_empty_ranges)]
+    #[test]
+    fn edit_for_replacement_clamps_out_of_range_ranges() {
+        let mut parser = rust_parser();
+        let source = "fn f() {}";
+        let mut tree = parser.parse_str(source, None).unwrap();
+        // Entirely past EOF and inverted: must not panic.
+        tree.edit_for_replacement(source.as_bytes(), 999..3, b"x");
+        tree.edit_for_replacement(source.as_bytes(), 5..999, b"");
+        let _ = tree.len_bytes();
+        let _span = HighlightSpan {
+            start_byte: 0,
+            end_byte: 0,
+            scope: crate::highlight::Scope::None,
+        };
+    }
+
+    /// Deterministic expected S-expressions for the fixture in
+    /// `crate::highlight::tests`, cross-checked here via a fresh parse.
+    #[test]
+    fn point_helpers_count_rows_and_columns() {
+        let source = b"ab\ncde\n";
+        assert_eq!(point_at(source, 0), tree_sitter::Point::new(0, 0));
+        assert_eq!(point_at(source, 2), tree_sitter::Point::new(0, 2));
+        assert_eq!(point_at(source, 3), tree_sitter::Point::new(1, 0));
+        assert_eq!(point_at(source, 7), tree_sitter::Point::new(2, 0));
+        assert_eq!(point_at(source, 999), tree_sitter::Point::new(2, 0));
+        assert_eq!(
+            advance_point(tree_sitter::Point::new(1, 2), b"xy"),
+            tree_sitter::Point::new(1, 4)
+        );
+        assert_eq!(
+            advance_point(tree_sitter::Point::new(1, 2), b"xy\nz"),
+            tree_sitter::Point::new(2, 1)
+        );
+        assert_eq!(
+            advance_point(tree_sitter::Point::new(1, 2), b"\n"),
+            tree_sitter::Point::new(2, 0)
+        );
+    }
+
+    mod proptest_cases {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn soup() -> impl Strategy<Value = Vec<u8>> {
+            prop::collection::vec(
+                prop::sample::select(vec![
+                    b'f', b'n', b'l', b'e', b't', b' ', b'(', b')', b'{', b'}', b';', b'"', b'0',
+                    b'1', b'\n', b'x', b'=', b'/', b'#', b'[', b']',
+                ]),
+                0..120,
+            )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            /// The core incremental invariant: editing the old tree and
+            /// re-parsing the new source must produce exactly the tree a
+            /// fresh parse of the new source produces — same S-expression,
+            /// same error-ness, same highlighting.
+            #[test]
+            fn incremental_reparse_matches_fresh_for_random_edits(
+                prefix in soup(),
+                removed in soup(),
+                suffix in soup(),
+                inserted in soup(),
+            ) {
+                // ASCII soup is always valid UTF-8, so byte ranges are
+                // also char ranges.
+                let old_source = String::from_utf8(
+                    [prefix.as_slice(), removed.as_slice(), suffix.as_slice()].concat(),
+                )
+                .unwrap();
+                let inserted = String::from_utf8(inserted).unwrap();
+                let range = prefix.len()..prefix.len() + removed.len();
+                let new_source = format!(
+                    "{}{}{}",
+                    &old_source[..range.start],
+                    inserted,
+                    &old_source[range.end..]
+                );
+
+                let registry = LanguageRegistry::builtin();
+                let mut parser = registry.parser(Language::Rust).unwrap();
+                let highlighter = registry.highlighter(Language::Rust).unwrap();
+                let mut tree = parser.parse_str(&old_source, None).unwrap();
+                tree.edit_for_replacement(old_source.as_bytes(), range, inserted.as_bytes());
+                let incremental = parser.parse_str(&new_source, Some(&tree)).unwrap();
+                let fresh = parser.parse_str(&new_source, None).unwrap();
+                prop_assert_eq!(incremental.to_sexp(), fresh.to_sexp());
+                prop_assert_eq!(incremental.has_error(), fresh.has_error());
+                prop_assert_eq!(
+                    highlighter.highlight_all(&incremental, new_source.as_bytes()),
+                    highlighter.highlight_all(&fresh, new_source.as_bytes())
+                );
+            }
+        }
+    }
+}

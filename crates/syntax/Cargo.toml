@@ -8,7 +8,31 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# MIT (tree-sitter core) and MIT (tree-sitter-rust grammar): see LICENSING.md.
+# Core 0.25 pairs with tree-sitter-rust 0.24 (grammar ABI 15; core 0.24
+# tops out at ABI 14 and refuses the grammar).
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+# MIT grammar crates (issue #33), checked against crates.io 2026-12-15:
+# tree-sitter-swift 0.7 (alex-pinkus, MIT, grammar ABI 15),
+# tree-sitter-c 0.24 (MIT, ABI 15), tree-sitter-cpp 0.23 (MIT, ABI 14;
+# tree-sitter core 0.25 accepts ABI 13-15). All three depend only on
+# tree-sitter-language ^0.1, already in the graph via tree-sitter-rust.
+tree-sitter-swift = "0.7"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+# MIT grammar crates (issue #34), checked against crates.io 2026-12-15:
+# tree-sitter-python 0.25 (MIT, ABI 15) and tree-sitter-typescript 0.23
+# (MIT, ABI 14; ships both the TypeScript and TSX grammars). Same
+# tree-sitter-language ^0.1 dependency as the other grammars.
+tree-sitter-python = "0.25"
+tree-sitter-typescript = "0.23"
+# MIT OR Apache-2.0: tree-sitter 0.25's QueryMatches iterator trait.
+streaming-iterator = "0.1"
 
+[dev-dependencies]
+# MIT OR Apache-2.0; property tests for parse/highlight invariants.
+proptest = { workspace = true }
 
 [lints]
 workspace = true
