@@ -454,8 +454,11 @@ mod tests {
         assert!(registry.is_registered(Language::Swift));
         assert!(registry.is_registered(Language::C));
         assert!(registry.is_registered(Language::Cpp));
-        assert!(!registry.is_registered(Language::Python));
-        assert_eq!(registry.len(), 4);
+        assert!(registry.is_registered(Language::Python));
+        assert!(registry.is_registered(Language::TypeScript));
+        assert!(registry.is_registered(Language::Tsx));
+        assert!(!registry.is_registered(Language::Blood));
+        assert_eq!(registry.len(), 7);
         let definition = registry.get(Language::Rust).unwrap();
         assert_eq!(definition.language(), Language::Rust);
         assert_eq!(definition.name(), "Rust");
@@ -472,8 +475,14 @@ mod tests {
             Some(Language::Swift)
         );
         assert_eq!(
-            registry.parser(Language::Python).map(|_| ()),
-            Err(SyntaxError::UnknownLanguage(Language::Python))
+            registry
+                .definition_for_path("app.tsx")
+                .map(|d| d.language()),
+            Some(Language::Tsx)
+        );
+        assert_eq!(
+            registry.parser(Language::Blood).map(|_| ()),
+            Err(SyntaxError::UnknownLanguage(Language::Blood))
         );
     }
 

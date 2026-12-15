@@ -13,13 +13,18 @@
 use kestrel_syntax::{HighlightSpan, Language, LanguageRegistry};
 
 /// `(fixture name, language)` pairs covered by golden files. Blood has
-/// no grammar yet and is covered by its fallback test in the Blood PR;
-/// the harness gains a fallback case there.
+/// no tree-sitter grammar yet; its fixture exercises the lexer
+/// fallback (see `languages/blood.rs`) instead of a parser, so it is
+/// exempt from the clean-parse assertion.
 const CASES: &[(&str, Language)] = &[
     ("rust", Language::Rust),
     ("swift", Language::Swift),
     ("c", Language::C),
     ("cpp", Language::Cpp),
+    ("python", Language::Python),
+    ("typescript", Language::TypeScript),
+    ("tsx", Language::Tsx),
+    ("blood", Language::Blood),
 ];
 
 fn fixture_dir() -> std::path::PathBuf {
@@ -57,6 +62,11 @@ fn assert_invariants(source_len: usize, spans: &[HighlightSpan]) {
 
 fn highlight_fixture(language: Language, source: &str) -> Vec<HighlightSpan> {
     let registry = LanguageRegistry::builtin();
+    if language == Language::Blood {
+        return registry
+            .fallback_highlight(language, source.as_bytes())
+            .expect("Blood must have a fallback highlighter");
+    }
     let definition = registry
         .get(language)
         .unwrap_or_else(|| panic!("no builtin definition for {language:?}"));
