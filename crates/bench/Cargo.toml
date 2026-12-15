@@ -18,7 +18,6 @@ toml = "0.8"
 # Used by benches/ and the lib unit test, not by the gate binary.
 kestrel-buffer = { path = "../buffer" }
 criterion = { workspace = true }
-kestrel-buffer = { path = "../buffer" }
 kestrel-editor = { path = "../editor" }
 kestrel-project = { path = "../project" }
 kestrel-search = { path = "../search" }
