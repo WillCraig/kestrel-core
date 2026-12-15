@@ -29,7 +29,7 @@ use std::sync::atomic::AtomicBool;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit};
 use gix::refs::{FullName, Target};
 
-use crate::repo::{bytes_to_path, write_atomic, AheadBehind, GitError, Repository};
+use crate::repo::{bytes_to_path, write_atomic_with_mode, AheadBehind, GitError, Repository};
 use crate::status::{CancelToken, FileWorktreeStatus, StatusOptions, UntrackedFiles};
 
 /// Upstream tracking details for a local branch (internal helper).
@@ -697,7 +697,8 @@ impl WorktreeSnapshot {
                     // No symlinks off Unix: keep the target bytes as a
                     // regular file (mirrors `write_blob_path`) instead
                     // of deleting the path and losing them.
-                    write_atomic(abs, target.as_os_str().as_encoded_bytes()).map_err(err)?;
+                    crate::repo::write_atomic(abs, target.as_os_str().as_encoded_bytes())
+                        .map_err(err)?;
                 }
                 Ok(())
             }
@@ -705,8 +706,13 @@ impl WorktreeSnapshot {
                 if let Some(parent) = abs.parent() {
                     std::fs::create_dir_all(parent).map_err(err)?;
                 }
-                write_atomic(abs, bytes).map_err(err)?;
-                set_file_mode(abs, *mode).map_err(err)
+                // The snapshot mode applies to the temp before its
+                // content lands and before the rename (issue #757,
+                // the #506 window): chmodding after `write_atomic`
+                // left the dirty bytes briefly at the checkout
+                // result's mode (e.g. a dirty 0o600 file readable
+                // at 0o644 until the post-write chmod).
+                write_atomic_with_mode(abs, bytes, Some(*mode)).map_err(err)
             }
         }
     }
@@ -721,17 +727,6 @@ fn file_mode(meta: &std::fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn file_mode(_meta: &std::fs::Metadata) -> u32 {
     0o100644
-}
-
-#[cfg(unix)]
-fn set_file_mode(path: &Path, mode: u32) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_file_mode(_path: &Path, _mode: u32) -> Result<(), std::io::Error> {
-    Ok(())
 }
 
 /// Raw path bytes for index entry insertion.
@@ -907,6 +902,35 @@ mod tests {
             "restore over a directory must error, got {result:?}"
         );
         assert!(abs.is_dir(), "the directory must be left in place");
+    }
+
+    /// Issue #757: a dirty 0o600 file restored over a 0o644
+    /// checkout result lands at 0o600 with its bytes exact. The
+    /// end state also held under the old post-write chmod; the fix
+    /// is structural (mode applied to the temp before content and
+    /// rename, no post-write window) — this pins the invariant
+    /// against refactors reintroducing the #506-class window.
+    #[cfg(unix)]
+    #[test]
+    fn restore_file_applies_snapshot_mode_not_existing_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = SnapshotTempDir::new("mode-window");
+        let abs = dir.0.join("dirty.txt");
+        std::fs::write(&abs, b"dirty bytes").unwrap();
+        std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let snapshot = WorktreeSnapshot::of(&abs).unwrap();
+        // Simulate the checkout result at the same path.
+        std::fs::write(&abs, b"checkout bytes").unwrap();
+        std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        snapshot.restore(&abs).unwrap();
+
+        assert_eq!(std::fs::read(&abs).unwrap(), b"dirty bytes");
+        assert_eq!(
+            std::fs::metadata(&abs).unwrap().mode() & 0o7777,
+            0o600,
+            "restored mode comes from the snapshot, not the replaced file"
+        );
     }
 
     #[test]

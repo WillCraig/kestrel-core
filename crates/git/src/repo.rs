@@ -528,14 +528,34 @@ fn atomic_temp_name(file_name: &OsString) -> String {
 /// symlink path they intend to write *through*: the rename replaces
 /// the link itself (the discard path refuses symlinks outright).
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, None)
+}
+
+/// Like [`write_atomic`], but the temp file carries
+/// `mode_override` (unix perm bits) instead of the existing
+/// destination's mode when `Some` (issue #757): the mode applies to
+/// the temp *before* any content lands and before the rename, so
+/// the bytes are never briefly visible at the destination's (or the
+/// umask's) mode — the #506 window. Checkout snapshot-restore
+/// knows the intended mode up front and passes it here instead of
+/// chmodding after the write.
+pub(crate) fn write_atomic_with_mode(
+    path: &Path,
+    data: &[u8],
+    mode_override: Option<u32>,
+) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
     })?;
     #[cfg(unix)]
-    let existing_mode = std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|md| md.file_type().is_file())
-        .map(|md| md.permissions().mode() & 0o7777);
+    let existing_mode = mode_override.or_else(|| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|md| md.file_type().is_file())
+            .map(|md| md.permissions().mode() & 0o7777)
+    });
+    #[cfg(not(unix))]
+    let _ = mode_override;
     let file_name = path
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
@@ -692,6 +712,23 @@ mod tests {
         write_atomic(&file, b"#!/bin/sh\nexit 0\n").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o750);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_mode_applies_override_before_rename() {
+        // Issue #757: the override wins over both the existing
+        // destination's mode and the umask default for a new file.
+        let temp = TempDir::new();
+        let file = temp.path().join("secret.txt");
+        write_atomic_with_mode(&file, b"dirty", Some(0o600)).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "override applies to a new file");
+        write_atomic_with_mode(&file, b"cleaner", Some(0o644)).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "override beats the existing mode");
+        assert_eq!(std::fs::read(&file).unwrap(), b"cleaner");
+        assert_eq!(temp.names(), ["secret.txt"]);
     }
 
     #[test]
