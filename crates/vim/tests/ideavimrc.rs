@@ -734,7 +734,10 @@ fn operator_search_motion() {
     s.feed("/two<CR>");
     assert_eq!(s.cursor(), 4);
     s.feed("dn");
-    assert_eq!(s.text(), "one wo");
+    // Vim 9.1 (probed): `dn` deletes from the cursor up to the target
+    // match, exclusive of it — "one " + the target "two" remains.
+    assert_eq!(s.text(), "one two");
+    assert_eq!(s.cursor(), 4);
 }
 
 #[test]

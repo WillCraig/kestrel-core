@@ -16,9 +16,10 @@ fn bridged_replay_matches_vim_state_alone() {
     let mut checked = 0usize;
     let mut skipped: Vec<String> = Vec::new();
     for case in &corpus.cases {
-        // Reference: VimState alone. Cases the engine itself panics
-        // on (unfinished-feature bugs, e.g. block-operator ranges)
-        // cannot conform; they are pinned by id below.
+        // Reference: VimState alone. A case the engine itself
+        // panics on cannot conform; that is a failure, not a skip —
+        // the caught panics are asserted empty below (the former
+        // `search-dn-001` pin was removed when #229 landed).
         let reference = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut vim = VimState::new(&case.buffer);
             vim.set_cursor(case.cursor);
@@ -73,12 +74,7 @@ fn bridged_replay_matches_vim_state_alone() {
         checked += 1;
     }
     assert!(checked >= 500, "expected the full corpus, ran {checked}");
-    // Pinned: `search-dn-001` panics inside VimState alone
-    // (operator-pending `dn` after a `?` search builds a reversed
-    // OpRange; tracked as #229). Remove when the engine fix lands.
-    assert_eq!(
-        skipped,
-        ["search-dn-001"],
-        "VimState-alone panics changed; update the pin"
-    );
+    // No case may panic inside VimState alone (#229 fixed the last
+    // one, `search-dn-001`); a future panic fails here by id.
+    assert!(skipped.is_empty(), "VimState-alone panics: {skipped:?}");
 }
