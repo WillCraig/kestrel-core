@@ -139,20 +139,28 @@ max_ns_per_iter = 500000
 
 [[bench]]
 name = "remote-proto/encode_exec"
-max_ns = 5_000
+max_ns_per_iter = 5000
 
 [[bench]]
 name = "remote-proto/decode_exec"
-max_ns = 20_000
+max_ns_per_iter = 20000
 
 [[bench]]
 name = "remote-proto/decode_hello"
-max_ns = 20_000
+max_ns_per_iter = 20000
 
 [[bench]]
 name = "remote-proto/decode_stream_100_frames"
-max_ns = 500_000
+max_ns_per_iter = 500000
 
 [[bench]]
 name = "remote-proto/encode_error"
-max_ns = 2_000
+max_ns_per_iter = 2000
+
+[[bench]]
+name = "buffer/load_streaming_10mb"
+max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
+
+[[bench]]
+name = "buffer/load_streaming_100mb"
+max_ns_per_iter = 1000000000 # measured ~224ms for a full streaming load

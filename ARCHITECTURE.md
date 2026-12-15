@@ -233,6 +233,18 @@ an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
 Files over a threshold (default 8 MB) open in **large-file mode**: chunked lazy load into the rope,
 highlighting limited to the viewport ± margin, no soft wrap by default, LSP disabled unless asked.
 
+Loading is implemented by `Buffer::load` / `Buffer::load_with_progress` in `kestrel-buffer`
+(`crates/buffer/src/load.rs`): the reader is consumed in 64 KiB chunks and decoded incrementally
+(UTF-8 with/without BOM, UTF-16 LE/BE by BOM or heuristic; invalid bytes become U+FFFD and are
+flagged in `LoadMetadata`, never a panic). The progress callback fires after the first sample
+chunk (2 KiB) and after every chunk with the partially-loaded buffer, so the first viewport can
+paint before the full load completes; peak memory during load is the rope plus one chunk.
+Line endings (LF/CRLF/CR/mixed) are preserved verbatim in the rope and detected into the load
+metadata, so saving reproduces the file's original bytes in its original encoding.
+`LargeFileMode` (threshold + feature policy: soft wrap off, viewport-only highlight, LSP off by
+default above the threshold) classifies the loaded file; benches and budgets for 10 MB / 100 MB
+loads live in `crates/bench`.
+
 ## Testing strategy
 
 - Every crate has unit tests; behaviour-level tests over implementation tests.
