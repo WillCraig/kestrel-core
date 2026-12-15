@@ -15,6 +15,10 @@ kestrel-buffer = { path = "../buffer" }
 # Editor surface (issue #57): Editor, commands, Viewport and the frame
 # encoder, pulled in transitively by kestrel-editor.
 kestrel-editor = { path = "../editor" }
+# Vim bridge (issue #205): VimState feeds applied onto the editor as
+# single undo transactions behind `kestrel_vim_feed`. Workspace-internal
+# (MIT, this repo); no new external dependencies.
+kestrel-vim = { path = "../vim" }
 
 [dev-dependencies]
 # Property tests for the FFI error/round-trip invariants (MIT/Apache-2.0).

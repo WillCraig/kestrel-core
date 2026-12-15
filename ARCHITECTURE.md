@@ -874,3 +874,19 @@ one key-sequence replay engine on top:
   `ia`/`aa` (quote-aware argument splitting, `aa` takes the
   following separator, or the preceding blanks on the last
   argument). All four replay live against `tests/vim-corpus`.
+- Editor bridge (#205, `kestrel-vim::bridge` + capi `kestrel_vim_*`):
+  `VimBridge::feed(editor, notation)` runs the replay engine and
+  applies the minimal common-prefix/suffix diff to the editor via
+  `Editor::apply_replace_range` — one feed is one undo transaction
+  (standalone), except single-char insert-mode insertions which
+  group like typed input. Selections come from
+  `VimState::visual_selections()` (blockwise = per-line
+  multi-cursors; the segment containing the Vim cursor carries it as
+  its head). External editor changes reconcile in
+  `sync_from_editor` (cursor adopts in place; divergent text
+  reseeds). Conformance: `tests/vim-corpus/tests/bridge_replay.rs`
+  replays the whole corpus bridged vs `VimState` alone (one pinned
+  reference-engine panic, #229). Capi exposes
+  `kestrel_editor_set_vim_enabled` / `kestrel_vim_feed` /
+  `kestrel_vim_mode` / `kestrel_vim_enabled`; engine effects (`:w`,
+  messages) are not yet surfaced through the event queue.

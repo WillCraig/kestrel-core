@@ -25,7 +25,10 @@
 //!   line toggling over a `commentstring` (#98).
 //! * [`surround`] — vim-surround `ys`/`ds`/`cs`/visual `S` edits and
 //!   pair finding (#98).
+//! * [`bridge`] — translates [`state::VimState`] changes onto a
+//!   `kestrel-editor` editor as single undo transactions (#205).
 
+pub mod bridge;
 pub mod commentary;
 pub mod config;
 pub mod ex;
@@ -57,6 +60,53 @@ pub enum Mode {
     /// Blockwise Select mode (VisualBlock toggled with `<C-G>`).
     SelectBlock,
     Replace,
+}
+
+impl Mode {
+    /// All variants, in stable-code order.
+    pub const ALL: [Self; 9] = [
+        Self::Normal,
+        Self::Insert,
+        Self::Visual,
+        Self::VisualLine,
+        Self::VisualBlock,
+        Self::Select,
+        Self::SelectLine,
+        Self::SelectBlock,
+        Self::Replace,
+    ];
+
+    /// Stable integer code crossing the C boundary (issue #205);
+    /// append-only like the capi discriminants.
+    pub fn as_i32(self) -> i32 {
+        match self {
+            Self::Normal => 0,
+            Self::Insert => 1,
+            Self::Visual => 2,
+            Self::VisualLine => 3,
+            Self::VisualBlock => 4,
+            Self::Select => 5,
+            Self::SelectLine => 6,
+            Self::SelectBlock => 7,
+            Self::Replace => 8,
+        }
+    }
+
+    /// Maps a stable code back to a mode, or `None` for unknown codes.
+    pub fn from_i32(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Normal,
+            1 => Self::Insert,
+            2 => Self::Visual,
+            3 => Self::VisualLine,
+            4 => Self::VisualBlock,
+            5 => Self::Select,
+            6 => Self::SelectLine,
+            7 => Self::SelectBlock,
+            8 => Self::Replace,
+            _ => return None,
+        })
+    }
 }
 
 /// Mode transition for a single key. Scaffold covers only mode switches.

@@ -41,6 +41,19 @@
 //! consumption; queued-but-unconsumed messages are freed by
 //! [`kestrel_editor_close`].
 //!
+//! # Vim mode
+//!
+//! [`kestrel_editor_set_vim_enabled`] attaches the `kestrel-vim`
+//! bridge (issue #205) to the editor; while enabled,
+//! [`kestrel_vim_feed`] applies notation sequences (`"dw"`,
+//! `"ciwbye<Esc>"`, `"."`) onto the editor as one undo transaction
+//! per feed (insert-mode typing fed key by key groups like typed
+//! input), queues a buffer-changed event when the text changed, and
+//! [`kestrel_vim_mode`] reports the engine mode for the status line.
+//! Cursor/visual selections are readable through the ordinary
+//! selection exports. While Vim is enabled, undo goes through Vim
+//! (`u`); see `kestrel-vim::bridge` for the reconciliation rules.
+//!
 //! # Example
 //!
 //! ```
@@ -74,6 +87,7 @@ use std::ops::Range;
 
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{Editor, EditorCommand, Selection, SelectionSet, Viewport};
+use kestrel_vim::bridge::VimBridge;
 
 use crate::{guard, guard_status, string_free_impl, text_checked, KestrelStatus, KestrelString};
 
@@ -93,6 +107,8 @@ pub struct KestrelEditor {
 struct EditorState {
     editor: Editor,
     events: VecDeque<KestrelEvent>,
+    /// Live Vim bridge when Vim mode is enabled (issue #205).
+    vim: Option<VimBridge>,
     /// Char range of the current IME composition, if any.
     marked: Option<Range<usize>>,
     /// Reused encode buffer for [`kestrel_frame`]; the blob handed out
@@ -490,6 +506,7 @@ fn open_impl(text: *const c_char) -> *mut KestrelEditor {
         inner: EditorState {
             editor,
             events: VecDeque::new(),
+            vim: None,
             marked: None,
             frame_blob: Vec::new(),
         },
@@ -703,6 +720,68 @@ fn text_impl(ed: *const KestrelEditor, out: *mut KestrelString) -> KestrelStatus
     let text = text_checked(state.editor.buffer());
     // SAFETY: `out` checked non-null above and writable per the contract.
     unsafe { *out = text };
+    KestrelStatus::Ok
+}
+
+fn vim_set_enabled_impl(ed: *mut KestrelEditor, enabled: i32) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    if enabled != 0 {
+        if state.vim.is_none() {
+            state.vim = Some(VimBridge::new(&state.editor));
+        }
+    } else {
+        state.vim = None;
+    }
+    KestrelStatus::Ok
+}
+
+fn vim_feed_impl(ed: *mut KestrelEditor, notation: *const c_char) -> KestrelStatus {
+    // SAFETY: null handle is reported by state_mut, not dereferenced.
+    let Ok(state) = (unsafe { state_mut(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    // SAFETY: caller guarantees `notation` is NUL-terminated or null.
+    let Ok(bytes) = (unsafe { c_str_bytes(notation) }) else {
+        return KestrelStatus::NullString;
+    };
+    let Ok(valid) = utf8_text(bytes) else {
+        return KestrelStatus::InvalidUtf8;
+    };
+    let notation = valid.to_owned();
+    let Some(bridge) = state.vim.as_mut() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // A Vim feed is an explicit command: it ends any IME composition
+    // the same way apply_command does (the composed text stays).
+    state.marked = None;
+    let before = bridge.vim().text().to_owned();
+    // Disjoint field borrows: the bridge and the editor it drives.
+    let _effects = bridge.feed(&mut state.editor, &notation);
+    let changed = bridge.vim().text() != before;
+    if changed {
+        state.push_buffer_changed();
+    }
+    KestrelStatus::Ok
+}
+
+fn vim_mode_impl(ed: *const KestrelEditor, out: *mut i32) -> KestrelStatus {
+    if out.is_null() {
+        return KestrelStatus::InvalidArgument;
+    }
+    // SAFETY: caller guarantees `out` is writable for one i32.
+    unsafe { *out = 0 };
+    // SAFETY: null handle is reported by state_ref, not dereferenced.
+    let Ok(state) = (unsafe { state_ref(ed) }) else {
+        return KestrelStatus::NullHandle;
+    };
+    let Some(bridge) = state.vim.as_ref() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // SAFETY: checked non-null above and writable per the contract.
+    unsafe { *out = bridge.mode().as_i32() };
     KestrelStatus::Ok
 }
 
@@ -984,6 +1063,82 @@ pub unsafe extern "C" fn kestrel_editor_len_utf16(ed: *const KestrelEditor) -> u
         unsafe { state_ref(ed) }.map_or(0, |s| s.editor.buffer().len_utf16())
     })
     .unwrap_or(0)
+}
+
+/// Enables (`enabled != 0`) or disables Vim mode on an editor
+/// (issue #205). Enabling seeds the Vim engine from the editor's
+/// current text + primary cursor; enabling an already-enabled
+/// editor is a no-op (engine state is kept). Disabling drops the
+/// engine; the editor text/selections already reflect every feed.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_vim_enabled(
+    ed: *mut KestrelEditor,
+    enabled: i32,
+) -> KestrelStatus {
+    guard_status(|| vim_set_enabled_impl(ed, enabled))
+}
+
+/// Whether Vim mode is currently enabled on the editor (1/0); 0 for
+/// a null handle or on panic.
+///
+/// # Safety
+/// `ed` must be a live handle from `kestrel_editor_open`, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_enabled(ed: *const KestrelEditor) -> i32 {
+    guard(|| {
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        unsafe { state_ref(ed) }.map_or(0, |s| i32::from(s.vim.is_some()))
+    })
+    .unwrap_or(0)
+}
+
+/// Feeds one Vim notation sequence (`"dw"`, `"ciwbye<Esc>"`, `"."`)
+/// through the bridge onto the editor (issue #205): the resulting
+/// text change is applied as one undo transaction per feed
+/// (insert-mode typing fed key by key groups like typed input),
+/// selections follow the Vim cursor/visual segments, and a
+/// [`KestrelEventKind::BufferChanged`] event is queued iff the text
+/// changed. Feeding ends any IME composition (its text stays).
+///
+/// Engine effects (`:w`, messages, shell commands) are not surfaced
+/// through the event queue yet; the shell reads mode/cursor through
+/// [`kestrel_vim_mode`] and the selection exports.
+///
+/// Returns [`KestrelStatus::InvalidArgument`] when Vim mode is
+/// disabled, [`KestrelStatus::NullString`] for a null `notation`,
+/// and [`KestrelStatus::InvalidUtf8`] for non-UTF-8 bytes; on any
+/// error the editor is untouched.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `notation` a
+/// valid NUL-terminated string (or null, likewise reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_feed(
+    ed: *mut KestrelEditor,
+    notation: *const c_char,
+) -> KestrelStatus {
+    guard_status(|| vim_feed_impl(ed, notation))
+}
+
+/// Writes the current Vim mode code (see `kestrel_vim::Mode::as_i32`:
+/// 0 normal, 1 insert, 2 visual, 3 visual-line, 4 visual-block,
+/// 5 select, 6 select-line, 7 select-block, 8 replace) to `out`.
+/// `*out` is zeroed first, so on error it holds 0. Reports
+/// [`KestrelStatus::InvalidArgument`] for a null `out` or when Vim
+/// mode is disabled.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out`
+/// writable for one `i32` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_vim_mode(
+    ed: *const KestrelEditor,
+    out: *mut i32,
+) -> KestrelStatus {
+    guard_status(|| vim_mode_impl(ed, out))
 }
 
 #[cfg(test)]
@@ -1386,6 +1541,111 @@ mod tests {
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
             assert_eq!(kestrel_editor_pending_events(std::ptr::null()), 0);
             assert_eq!(kestrel_editor_len_utf16(std::ptr::null()), 0);
+        }
+    }
+
+    #[test]
+    fn vim_feed_through_c_abi_applies_mode_cursor_and_one_undo_step() {
+        let ed = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            // Disabled: feed/mode report InvalidArgument, mode out
+            // is zeroed, text untouched.
+            let mut mode = 99;
+            assert_eq!(
+                kestrel_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_vim_mode(ed, &mut mode),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(mode, 0);
+            assert_eq!(kestrel_vim_enabled(ed), 0);
+            assert_eq!(ffi_editor_text(ed), "hello world");
+
+            // Null handle / null notation / invalid UTF-8 errors.
+            assert_eq!(
+                kestrel_editor_set_vim_enabled(std::ptr::null_mut(), 1),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_vim_feed(std::ptr::null_mut(), c"dw".as_ptr()),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_vim_mode(std::ptr::null(), &mut mode),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(kestrel_vim_enabled(std::ptr::null()), 0);
+
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            assert_eq!(kestrel_vim_enabled(ed), 1);
+            assert_eq!(
+                kestrel_vim_feed(ed, std::ptr::null()),
+                KestrelStatus::NullString
+            );
+            let invalid: [u8; 2] = [0xFF, 0x00];
+            assert_eq!(
+                kestrel_vim_feed(ed, invalid.as_ptr().cast()),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_vim_mode(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+
+            // One feed = one undo transaction + one BufferChanged.
+            assert_eq!(kestrel_vim_feed(ed, c"dw".as_ptr()), KestrelStatus::Ok);
+            assert_eq!(ffi_editor_text(ed), "world");
+            assert_eq!(kestrel_vim_mode(ed, &mut mode), KestrelStatus::Ok);
+            assert_eq!(mode, 0, "normal mode");
+            assert_eq!(kestrel_editor_pending_events(ed), 1);
+            assert_eq!(
+                ffi_next_event(ed).map(|ev| ev.0),
+                Some(KestrelEventKind::BufferChanged)
+            );
+
+            // Visual feed: mode + head readable, Esc returns normal.
+            assert_eq!(kestrel_vim_feed(ed, c"vll".as_ptr()), KestrelStatus::Ok);
+            assert_eq!(kestrel_vim_mode(ed, &mut mode), KestrelStatus::Ok);
+            assert_eq!(mode, 2, "visual mode");
+            let (mut anchor, mut head) = (9, 9);
+            assert_eq!(
+                kestrel_editor_selection_utf16(ed, &mut anchor, &mut head),
+                KestrelStatus::Ok
+            );
+            assert_eq!((anchor, head), (0, 2));
+            assert_eq!(kestrel_vim_feed(ed, c"<Esc>".as_ptr()), KestrelStatus::Ok);
+            assert_eq!(kestrel_vim_mode(ed, &mut mode), KestrelStatus::Ok);
+            assert_eq!(mode, 0);
+
+            // Insert feed applies text; each feed was its own
+            // transaction, so two undos walk both feeds back.
+            // Cursor sits at offset 2 after the visual feed, so the
+            // insert lands mid-word.
+            assert_eq!(kestrel_vim_feed(ed, c"iX<Esc>".as_ptr()), KestrelStatus::Ok);
+            assert_eq!(ffi_editor_text(ed), "woXrld");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "world", "insert feed undone");
+            assert_eq!(
+                kestrel_editor_handle_command(ed, KestrelCommand::Undo.as_i32(), std::ptr::null()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "hello world", "`dw` feed undone");
+            while ffi_next_event(ed).is_some() {}
+
+            // Disabling drops the engine: feeds/mode refuse again.
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 0), KestrelStatus::Ok);
+            assert_eq!(kestrel_vim_enabled(ed), 0);
+            assert_eq!(
+                kestrel_vim_feed(ed, c"dw".as_ptr()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
 
