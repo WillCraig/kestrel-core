@@ -533,6 +533,10 @@ pub struct ReparseJob {
     source: Arc<[u8]>,
     base_version: u64,
     target_version: u64,
+    /// Session incarnation this job belongs to (issue #640): bumped
+    /// every time the session is reopened on a new document, whose
+    /// version numbering restarts from 0.
+    epoch: u64,
     viewport: Option<Range<usize>>,
     timeout: Option<Duration>,
     exact_changed_ranges: bool,
@@ -553,6 +557,13 @@ impl ReparseJob {
     /// The source snapshot to parse.
     pub fn source(&self) -> &[u8] {
         &self.source
+    }
+
+    /// The session incarnation this job belongs to. Jobs from an
+    /// earlier incarnation (a previous document on the same session)
+    /// commit as stale (issue #640).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Caps the parse at roughly `timeout` from when
@@ -619,6 +630,7 @@ impl ReparseJob {
             source: Arc::clone(&self.source),
             base_version: self.base_version,
             target_version: self.target_version,
+            epoch: self.epoch,
             changed_ranges,
             fell_back_full_parse,
             viewport: self.viewport.clone(),
@@ -652,6 +664,7 @@ pub struct ReparseResult {
     source: Arc<[u8]>,
     base_version: u64,
     target_version: u64,
+    epoch: u64,
     changed_ranges: Vec<Range<usize>>,
     fell_back_full_parse: bool,
     viewport: Option<Range<usize>>,
@@ -677,6 +690,12 @@ impl ReparseResult {
     /// Buffer version of the source this result describes.
     pub fn target_version(&self) -> u64 {
         self.target_version
+    }
+
+    /// The session incarnation this result belongs to (see
+    /// [`ReparseJob::epoch`]).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Byte ranges (new-source coordinates) to invalidate in the
@@ -707,7 +726,8 @@ pub enum CommitOutcome {
     Applied,
     /// The result was not newer than the committed tree (a later
     /// version already committed, or the same version committed
-    /// twice) and was dropped without touching session state.
+    /// twice), or it belongs to an earlier session incarnation
+    /// (issue #640), and was dropped without touching session state.
     StaleDropped,
 }
 
@@ -733,6 +753,12 @@ pub struct IncrementalSession {
     head_source: Option<Arc<[u8]>>,
     head_version: Option<u64>,
     cache: HighlightCache,
+    /// Incarnation counter, bumped by every reopen
+    /// ([`initial_job`](Self::initial_job) /
+    /// [`parse_initial`](Self::parse_initial)): a reopened document's
+    /// versions restart at 0, so version numbers alone cannot reject
+    /// a previous document's held result (issue #640).
+    epoch: u64,
 }
 
 impl IncrementalSession {
@@ -752,6 +778,7 @@ impl IncrementalSession {
             head_source: None,
             head_version: None,
             cache: HighlightCache::new(),
+            epoch: 0,
         })
     }
 
@@ -778,6 +805,13 @@ impl IncrementalSession {
     /// Newest buffer version an edit has been issued for, if any.
     pub fn latest_version(&self) -> Option<u64> {
         self.head_version
+    }
+
+    /// The current session incarnation: bumped on every reopen
+    /// ([`initial_job`](Self::initial_job)). Results carrying any
+    /// other epoch commit as stale (issue #640).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// The highlight cache (spans + coverage for the committed tree).
@@ -834,11 +868,13 @@ impl IncrementalSession {
         self.cache.clear();
         self.head_source = Some(Arc::clone(&source));
         self.head_version = Some(version);
+        self.epoch = self.epoch.wrapping_add(1);
         ReparseJob {
             old_tree: None,
             source,
             base_version: version,
             target_version: version,
+            epoch: self.epoch,
             viewport: None,
             timeout: None,
             exact_changed_ranges: false,
@@ -891,6 +927,7 @@ impl IncrementalSession {
             source: new_source,
             base_version,
             target_version: new_version,
+            epoch: self.epoch,
             viewport,
             timeout: None,
             exact_changed_ranges: false,
@@ -903,6 +940,12 @@ impl IncrementalSession {
     /// result's changed ranges are invalidated and viewport spans from
     /// the job replace whatever was cached there.
     pub fn commit(&mut self, result: ReparseResult) -> CommitOutcome {
+        if result.epoch != self.epoch {
+            // Produced for a previous document on this session
+            // (issue #640): its version numbers restart-collide with
+            // the current document's, so only the epoch separates them.
+            return CommitOutcome::StaleDropped;
+        }
         if let Some(committed) = self.committed_version {
             if result.target_version <= committed {
                 return CommitOutcome::StaleDropped;
@@ -1222,6 +1265,48 @@ mod tests {
         assert_eq!(session.committed_version(), Some(1));
         let fresh = parser.parse(&new_source, None).unwrap();
         assert_eq!(session.committed_tree().unwrap().to_sexp(), fresh.to_sexp());
+    }
+
+    #[test]
+    fn held_result_from_previous_document_cannot_commit_over_new_one() {
+        // Regression (issue #640): versions restart at 0 for a reopened
+        // document, so a result produced for document A (target
+        // version 1) held across the reopen would otherwise commit
+        // over document B (version 0) and wedge it — B's own edits at
+        // version <= A's would all drop as stale.
+        let doc_a = "fn a() { let x = 1; }";
+        let (mut session, mut parser) = session_with(doc_a);
+        let edit = ByteEdit::new(17..18, b"2".to_vec());
+        let src_a: Arc<[u8]> = Arc::from(edit.apply_to(doc_a.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&src_a), 1, None);
+        let token = CancellationToken::new();
+        let held_a = job.run(&mut parser, session.highlighter(), &token).unwrap();
+
+        let doc_b = "fn bbbbb() { let yyyyy = \"hello\"; }";
+        session
+            .parse_initial(&mut parser, Arc::from(doc_b.as_bytes()), 0)
+            .unwrap();
+
+        assert_eq!(session.commit(held_a), CommitOutcome::StaleDropped);
+        assert_eq!(session.committed_version(), Some(0));
+        assert_eq!(session.committed_source().unwrap(), doc_b.as_bytes());
+        let fresh_b = parser.parse_str(doc_b, None).unwrap();
+        assert_eq!(
+            session.committed_tree().unwrap().to_sexp(),
+            fresh_b.to_sexp()
+        );
+
+        // And the same hold across an uncommitted initial_job(B):
+        // nothing from A may land while B has no committed tree.
+        let (mut session, mut parser) = session_with(doc_a);
+        let edit = ByteEdit::new(17..18, b"2".to_vec());
+        let src_a: Arc<[u8]> = Arc::from(edit.apply_to(doc_a.as_bytes()).as_slice());
+        let job = session.apply_edit(edit, Arc::clone(&src_a), 1, None);
+        let held_a = job.run(&mut parser, session.highlighter(), &token).unwrap();
+        let _initial_b = session.initial_job(Arc::from(doc_b.as_bytes()), 0);
+        assert_eq!(session.commit(held_a), CommitOutcome::StaleDropped);
+        assert_eq!(session.committed_version(), None);
+        assert!(session.committed_tree().is_none());
     }
 
     #[test]
