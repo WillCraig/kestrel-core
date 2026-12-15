@@ -1156,43 +1156,57 @@ MQ = "x = \"hello\" + 'world' end"
 _ph = MQ.index("hello") + 1
 _pw = MQ.index("world") + 1
 _sr, _er = any_quote_range(MQ, _ph, False)
-add("mini-ai", "98", MQ, _ph, ["d", "i", "q"], MQ[:_sr] + MQ[_er:], _sr, live_mode=None,
+add("mini-ai", None, MQ, _ph, ["d", "i", "q"], MQ[:_sr] + MQ[_er:], _sr, live_mode=None,
     registers={'"': MQ[_sr:_er]}, id_prefix="miniai-diq")
 _sr, _er = any_quote_range(MQ, _ph, False)
-add("mini-ai", "98", MQ, _ph, ["c", "i", "q"], MQ[:_sr] + MQ[_er:], _sr, exp_mode="insert",
+add("mini-ai", None, MQ, _ph, ["c", "i", "q"], MQ[:_sr] + MQ[_er:], _sr, exp_mode="insert",
     live_mode=None, registers={'"': MQ[_sr:_er]}, id_prefix="miniai-ciq")
 _sr, _er = any_quote_range(MQ, _ph, True)
-add("mini-ai", "98", MQ, _ph, ["y", "a", "q"], MQ, _ph, live_mode=None,
-    registers={'"': MQ[_sr:_er], "0": MQ[_sr:_er]}, id_prefix="miniai-yaq")
+add("mini-ai", None, MQ, _ph, ["y", "a", "q"], MQ, _sr, live_mode=None,
+    registers={'"': MQ[_sr:_er], "0": MQ[_sr:_er]},
+    notes="yank leaves the cursor at the start of the yanked region (Vim change.txt; probed yiw/yi\" on Vim 9.1)",
+    id_prefix="miniai-yaq")
 _sr, _er = any_quote_range(MQ, _pw, True)
-add("mini-ai", "98", MQ, _pw, ["d", "a", "q"], MQ[:_sr] + MQ[_er:], _sr, live_mode=None,
+add("mini-ai", None, MQ, _pw, ["d", "a", "q"], MQ[:_sr] + MQ[_er:], _sr, live_mode=None,
     registers={'"': MQ[_sr:_er]}, notes="aq picks the single-quote pair around the cursor", id_prefix="miniai-daq")
 _pplus = MQ.index("+")
 _sr, _er = any_quote_range(MQ, _pplus, False)
-add("mini-ai", "98", MQ, _pplus, ["d", "i", "q"], MQ[:_sr] + MQ[_er:], _sr, live_mode=None,
+add("mini-ai", None, MQ, _pplus, ["d", "i", "q"], MQ[:_sr] + MQ[_er:], _sr, live_mode=None,
     notes="verify: iq between pairs picks the nearest forward pair (mini-ai any-quote)", id_prefix="miniai-between")
 MB = "run `make build` now"
 _pb = MB.index("make") + 1
 _sr, _er = any_quote_range(MB, _pb, False)
-add("mini-ai", "98", MB, _pb, ["d", "i", "q"], MB[:_sr] + MB[_er:], _sr, live_mode=None,
+add("mini-ai", None, MB, _pb, ["d", "i", "q"], MB[:_sr] + MB[_er:], _sr, live_mode=None,
     registers={'"': MB[_sr:_er]}, notes="backtick is a mini-ai quote character", id_prefix="miniai-backtick")
 _sr, _er = any_bracket_range(TB2, 6, False)
-add("mini-ai", "98", TB2, 6, ["d", "i", "b"], TB2[:_sr] + TB2[_er:], _sr, live_mode=None,
+add("mini-ai", None, TB2, 6, ["d", "i", "b"], TB2[:_sr] + TB2[_er:], _sr, live_mode=None,
     registers={'"': TB2[_sr:_er]}, notes="ib picks the innermost bracket pair of any type", id_prefix="miniai-dib")
 _sr, _er = any_bracket_range(TB2, 6, True)
-add("mini-ai", "98", TB2, 6, ["d", "a", "b"], TB2[:_sr] + TB2[_er:], _sr, live_mode=None,
+add("mini-ai", None, TB2, 6, ["d", "a", "b"], TB2[:_sr] + TB2[_er:], _sr, live_mode=None,
     registers={'"': TB2[_sr:_er]}, id_prefix="miniai-dab")
 _sr, _er = any_bracket_range(TB2, 2, False)
-add("mini-ai", "98", TB2, 2, ["d", "i", "b"], TB2[:_sr] + TB2[_er:], _sr, live_mode=None,
+add("mini-ai", None, TB2, 2, ["d", "i", "b"], TB2[:_sr] + TB2[_er:], _sr, live_mode=None,
     registers={'"': TB2[_sr:_er]}, notes="ib on an outer-only position picks the outer pair", id_prefix="miniai-dib-outer")
 BD = "cfg = {key: [1, 2], other: 3}"
 _p2 = BD.index("2")
 _sr, _er = any_bracket_range(BD, _p2, False)
-add("mini-ai", "98", BD, _p2, ["d", "i", "b"], BD[:_sr] + BD[_er:], _sr, live_mode=None,
+add("mini-ai", None, BD, _p2, ["d", "i", "b"], BD[:_sr] + BD[_er:], _sr, live_mode=None,
     registers={'"': BD[_sr:_er]}, notes="ib prefers the [] pair over the enclosing {} pair", id_prefix="miniai-dib-dict")
 _sr, _er = any_bracket_range(BD, BD.index("key") + 1, True)
-add("mini-ai", "98", BD, BD.index("key") + 1, ["y", "a", "b"], BD, BD.index("key") + 1, live_mode=None,
-    registers={'"': BD[_sr:_er], "0": BD[_sr:_er]}, id_prefix="miniai-yab")
+add("mini-ai", None, BD, BD.index("key") + 1, ["y", "a", "b"], BD, _sr, live_mode=None,
+    registers={'"': BD[_sr:_er], "0": BD[_sr:_er]},
+    notes="yank leaves the cursor at the start of the yanked region (see miniai-yaq)",
+    id_prefix="miniai-yab")
+_sr, _er = any_quote_range(MQ, _ph, False)
+add("mini-ai", None, MQ, _ph, ["y", "i", "q"], MQ, _sr, live_mode=None,
+    registers={'"': MQ[_sr:_er], "0": MQ[_sr:_er]},
+    notes="yank leaves the cursor at the start of the yanked region (see miniai-yaq)",
+    id_prefix="miniai-yiq")
+_sr, _er = any_quote_range(MQ, _ph, False)
+add("mini-ai", None, MQ, _ph, ["v", "i", "q"], MQ, _er - 1, exp_mode="visual",
+    live_mode=None, exp_sel_anchor=_sr,
+    notes="visual iq selects the inner quote text without an operator",
+    id_prefix="miniai-viq")
 
 # =========================================================================
 # argtextobj: ia/aa argument objects (needs #98).

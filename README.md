@@ -8,7 +8,7 @@ project search, Vim mode, and remote build/run/terminal through the `kestrel-rem
 
 The iPad app shell lives in [WillCraig/kestrel](https://github.com/WillCraig/kestrel).
 
-Languages: Swift, Blood, Rust, C++, C, Python, TypeScript.
+Languages: Swift, Blood, Rust, C++, C, Python, TypeScript, Java.
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — goals, budgets, crates, threading, FFI, remote protocol
 - [CONTRIBUTING.md](CONTRIBUTING.md) — issue-first agent workflow
@@ -18,6 +18,18 @@ Languages: Swift, Blood, Rust, C++, C, Python, TypeScript.
 cargo test --workspace
 cargo run -p kestrel-remote -- --version
 ```
+
+## Remote runner (Mac/Linux host)
+
+Builds and terminals run on a host daemon restricted to your project roots:
+
+```sh
+cargo build --release -p kestrel-remote
+~/.kestrel/bin/kestrel-remote --stdio --root ~/work/advent-of-code
+```
+
+Install path, version pairing (`--version` vs the app's XCFramework), the exact SSH launch
+line, and `--root` semantics: see “Mac/Linux runner runbook” in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Status: scaffold. Work is tracked in issues by wave.
 

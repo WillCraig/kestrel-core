@@ -121,19 +121,22 @@ pub enum TextObjectKind {
     /// `i"`/`a"`, `i'`/`a'`, ``i` ``/`a``` — quoted text on the line.
     Quote(char),
     /// `i(`/`a(`, `i[`/`a[`, `i{`/`a{`, `i<`/`a<` (and the closing forms
-    /// `i)`… and the alias `ib`): bracketed text, nesting-aware.
+    /// `i)`…): bracketed text of one bracket type, nesting-aware.
     Bracket(char),
+    /// `iq`/`aq` (mini.ai, #98) — the nearest quote pair of any quote
+    /// character (`'`, `"`, `` ` ``) on the cursor's line.
+    AnyQuote,
+    /// `ib`/`ab` (mini.ai, #98) — the nearest bracket pair of any
+    /// bracket type (`()`, `[]`, `{}`). This replaces Vim's classic
+    /// `ib` = parentheses alias: with mini.ai enabled (Will's config)
+    /// `ib` means any bracket, and `i(`/`a(` remain available for the
+    /// paren-specific object.
+    AnyBracket,
     /// `ip`/`ap` — a paragraph (run of non-blank lines).
     Paragraph,
     /// `is`/`as` — a sentence (up to `.`/`!`/`?` plus following blanks
     /// for the outer form).
     Sentence,
-    /// `iq`/`aq` — inside/around *any* quote (`"`, `'`, or `` ` ``)
-    /// on the line (mini-ai).
-    AnyQuote,
-    /// `ib`/`ab` — inside/around *any* bracket pair (mini-ai; plain
-    /// Vim's `ib` is the `()` alias, folded into this kind).
-    AnyBracket,
     /// `ia`/`aa` — a function argument, comma-aware (argtextobj).
     Argument,
 }
@@ -239,10 +242,9 @@ pub fn range_for_motion(
     spec: MotionSpec,
     ctx: &mut MotionContext,
 ) -> Option<OpRange> {
-    let chars_len = text.chars().count();
-    let cursor = clamp_normal_cursor(chars_len, cursor);
-    let effect = spec.effect(ctx);
     let chars: Vec<char> = text.chars().collect();
+    let cursor = clamp_normal_cursor(&chars, cursor);
+    let effect = spec.effect(ctx);
     let target = match apply_motion(text, cursor, spec, ctx) {
         Some(t) => t,
         None => {
@@ -343,13 +345,15 @@ pub fn range_for_text_object(
     count: usize,
 ) -> Option<OpRange> {
     let chars: Vec<char> = text.chars().collect();
-    let cursor = clamp_normal_cursor(chars.len(), cursor);
+    let cursor = clamp_normal_cursor(&chars, cursor);
     let count = count.max(1);
     let (start, end) = match spec.kind {
         TextObjectKind::Word => word_range(&chars, cursor, false, spec.outer, count)?,
         TextObjectKind::BigWord => word_range(&chars, cursor, true, spec.outer, count)?,
         TextObjectKind::Quote(q) => quote_range(&chars, cursor, q, spec.outer, count)?,
         TextObjectKind::Bracket(open) => bracket_range(&chars, cursor, open, spec.outer, count)?,
+        TextObjectKind::AnyQuote => any_quote_range(&chars, cursor, spec.outer, count)?,
+        TextObjectKind::AnyBracket => any_bracket_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Paragraph => paragraph_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Sentence => sentence_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::AnyQuote => any_quote_range(&chars, cursor, spec.outer, count)?,
@@ -555,6 +559,104 @@ fn bracket_range(
     }
 }
 
+/// All matched `(open, close)` pairs of one bracket type in `chars`,
+/// using a per-type stack scan (unmatched closers are ignored), like
+/// the corpus generator's reference pairing.
+fn bracket_pairs_for(chars: &[char], open: char, close: char) -> Vec<(usize, usize)> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pairs = Vec::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == open {
+            stack.push(i);
+        } else if c == close {
+            if let Some(o) = stack.pop() {
+                pairs.push((o, i));
+            }
+        }
+    }
+    pairs
+}
+
+/// mini.ai `iq`/`aq` (#98): the nearest quote pair (any of `'`, `"`,
+/// `` ` ``) on the cursor's line. A pair *contains* the cursor when
+/// `open < cursor <= close`; the smallest containing pair wins. When
+/// no pair contains the cursor (it sits between pairs), the nearest
+/// following pair wins (mini.ai searches forward first). `count`
+/// expands through successively larger containing pairs, or the
+/// following pairs when none contains. The outer form is exactly the
+/// pair including its quotes — unlike Vim's `a"`, it does not absorb
+/// trailing blanks. Returns `None` when the line holds no quote pair
+/// at or after the cursor (mini.ai then does nothing).
+fn any_quote_range(
+    chars: &[char],
+    cursor: usize,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let ls = line_start(chars, cursor);
+    let le = line_end(chars, cursor);
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for q in ['"', '\'', '`'] {
+        let positions: Vec<usize> = (ls..le).filter(|&i| chars[i] == q).collect();
+        for pair in positions.chunks(2) {
+            if pair.len() == 2 {
+                pairs.push((pair[0], pair[1]));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut containing: Vec<(usize, usize)> = pairs
+        .iter()
+        .copied()
+        .filter(|&(o, c)| o < cursor && cursor <= c)
+        .collect();
+    let (o, c) = if !containing.is_empty() {
+        containing.sort_by_key(|&(o, c)| (c - o, o));
+        containing[(count.max(1) - 1).min(containing.len() - 1)]
+    } else {
+        let mut forward: Vec<(usize, usize)> = pairs
+            .iter()
+            .copied()
+            .filter(|&(o, _)| o >= cursor)
+            .collect();
+        if forward.is_empty() {
+            return None;
+        }
+        forward.sort_by_key(|&(o, c)| (o, c));
+        forward[(count.max(1) - 1).min(forward.len() - 1)]
+    };
+    Some(if outer { (o, c + 1) } else { (o + 1, c) })
+}
+
+/// mini.ai `ib`/`ab` (#98): the innermost bracket pair of any bracket
+/// type (`()`, `[]`, `{}` — angle brackets excluded) containing the
+/// cursor, matched with per-type stack scans over the whole buffer.
+/// `count` expands to successively outer pairs. Returns `None` when
+/// no pair contains the cursor (mini.ai then does nothing).
+fn any_bracket_range(
+    chars: &[char],
+    cursor: usize,
+    outer: bool,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let mut containing: Vec<(usize, usize)> = Vec::new();
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        for pair in bracket_pairs_for(chars, open, close) {
+            if pair.0 <= cursor && cursor <= pair.1 {
+                containing.push(pair);
+            }
+        }
+    }
+    if containing.is_empty() {
+        return None;
+    }
+    containing.sort_by_key(|&(o, c)| (c - o, o));
+    let (o, c) = containing[(count.max(1) - 1).min(containing.len() - 1)];
+    Some(if outer { (o, c + 1) } else { (o + 1, c) })
+}
+
 fn find_bracket_open(chars: &[char], cursor: usize, open: char, close: char) -> Option<usize> {
     if cursor >= chars.len() {
         return None;
@@ -619,90 +721,6 @@ fn match_pair_backward(chars: &[char], close_pos: usize, open: char, close: char
     }
 }
 
-fn any_quote_range(
-    chars: &[char],
-    cursor: usize,
-    outer: bool,
-    count: usize,
-) -> Option<(usize, usize)> {
-    let ls = line_start(chars, cursor);
-    let le = line_end(chars, cursor);
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    for q in ['"', '\'', '`'] {
-        let positions: Vec<usize> = (ls..le).filter(|&i| chars[i] == q).collect();
-        pairs.extend(
-            positions
-                .chunks(2)
-                .filter(|pair| pair.len() == 2)
-                .map(|pair| (pair[0], pair[1])),
-        );
-    }
-    pairs.sort_unstable();
-    if pairs.is_empty() {
-        return None;
-    }
-    let idx = pairs
-        .iter()
-        .position(|&(a, b)| cursor >= a && cursor <= b)
-        .or_else(|| pairs.iter().position(|&(a, _)| a > cursor))?;
-    let first = idx.saturating_sub(count - 1).min(idx);
-    let last = (idx + count - 1).min(pairs.len() - 1);
-    let (start, mut end) = if outer {
-        (pairs[first].0, pairs[last].1 + 1)
-    } else {
-        (pairs[first].0 + 1, pairs[last].1)
-    };
-    if outer {
-        while end < le && is_blank(chars[end]) {
-            end += 1;
-        }
-    }
-    Some((start, end))
-}
-
-/// All matched bracket pairs (any type) by a stack scan.
-fn all_bracket_pairs(chars: &[char]) -> Vec<(usize, usize)> {
-    let mut stack: Vec<(char, usize)> = Vec::new();
-    let mut pairs = Vec::new();
-    for (i, &c) in chars.iter().enumerate() {
-        match c {
-            '(' | '[' | '{' | '<' => stack.push((c, i)),
-            ')' | ']' | '}' | '>' => {
-                let want = match c {
-                    ')' => '(',
-                    ']' => '[',
-                    '}' => '{',
-                    _ => '<',
-                };
-                if let Some(pos) = stack.iter().rposition(|&(o, _)| o == want) {
-                    let (_, lo) = stack.remove(pos);
-                    pairs.push((lo, i));
-                }
-            }
-            _ => {}
-        }
-    }
-    pairs
-}
-
-fn any_bracket_range(
-    chars: &[char],
-    cursor: usize,
-    outer: bool,
-    count: usize,
-) -> Option<(usize, usize)> {
-    let mut containing: Vec<(usize, usize)> = all_bracket_pairs(chars)
-        .into_iter()
-        .filter(|&(lo, hi)| cursor >= lo && cursor <= hi)
-        .collect();
-    containing.sort_by_key(|&(lo, hi)| hi - lo);
-    let (lo, hi) = containing
-        .get(count - 1)
-        .copied()
-        .or_else(|| containing.last().copied())?;
-    Some(if outer { (lo, hi + 1) } else { (lo + 1, hi) })
-}
-
 fn argument_range(
     chars: &[char],
     cursor: usize,
@@ -712,10 +730,11 @@ fn argument_range(
     // Container: innermost bracket pair holding the cursor, else the
     // cursor's line.
     let (content_start, content_end) = {
-        let mut containing: Vec<(usize, usize)> = all_bracket_pairs(chars)
-            .into_iter()
-            .filter(|&(lo, hi)| cursor >= lo && cursor <= hi)
-            .collect();
+        let mut containing: Vec<(usize, usize)> = Vec::new();
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')] {
+            containing.extend(bracket_pairs_for(chars, open, close));
+        }
+        containing.retain(|&(lo, hi)| cursor >= lo && cursor <= hi);
         containing.sort_by_key(|&(lo, hi)| hi - lo);
         match containing.first() {
             Some(&(lo, hi)) => (lo + 1, hi),
@@ -955,12 +974,22 @@ pub fn apply_operator(
     shiftwidth: usize,
 ) -> OpOutcome {
     let mut chars = to_chars(text);
-    let cursor = clamp_normal_cursor(chars.len(), cursor);
+    let cursor = clamp_normal_cursor(&chars, cursor);
     let content = range.content(&chars);
     match op {
         Operator::Yank => OpOutcome {
             text: text.to_string(),
-            cursor: range.start.min(cursor),
+            // Vim puts the cursor on the first yanked char — even when
+            // the range starts ahead of it (`yi"` with the cursor on
+            // the opening quote lands on the first inner char) — but a
+            // linewise yank (`yy`, `yj`, …) leaves the cursor where it
+            // is. Text-object yanks override the linewise case to the
+            // object start (see `apply_operator_text_object`).
+            cursor: if range.kind == RangeKind::Linewise {
+                cursor
+            } else {
+                range.start
+            },
             content: Some(content),
             enter_insert: false,
             changed: false,
@@ -1026,9 +1055,20 @@ pub fn apply_operator(
                 }
                 *c = mapped;
             }
+            // Vim lands on the first operated char: the range start
+            // charwise (even ahead of the cursor, `gUi"` on the quote),
+            // the first non-blank of the first line when linewise
+            // (`gUU` on an indented line).
+            let case_cursor = if range.kind == RangeKind::Linewise {
+                let (first, _) = range.lines(&chars);
+                let ranges = line_ranges(&chars);
+                first_nonblank(&chars, ranges[first.min(ranges.len() - 1)])
+            } else {
+                range.start
+            };
             OpOutcome {
                 text: chars.iter().collect(),
-                cursor: range.start.min(cursor),
+                cursor: case_cursor,
                 content: None,
                 enter_insert: false,
                 changed,
@@ -1050,7 +1090,7 @@ pub fn apply_operator(
 fn delete_range(chars: &mut Vec<char>, range: OpRange) -> usize {
     if range.kind == RangeKind::Charwise {
         splice(chars, range.start..range.end.min(chars.len()), &[]);
-        return clamp_normal_cursor(chars.len(), range.start);
+        return clamp_normal_cursor(chars, range.start);
     }
     let ranges = line_ranges(chars);
     let first_line = ranges
@@ -1218,7 +1258,15 @@ pub fn apply_operator_text_object(
             changed: true,
         });
     }
-    Some(apply_operator(text, cursor, op, range, shiftwidth))
+    let mut out = apply_operator(text, cursor, op, range, shiftwidth);
+    if op == Operator::Yank && range.kind == RangeKind::Linewise {
+        // A paragraph text-object yank lands on the object's first
+        // line start, unlike a linewise motion yank (`yy`/`yj`), which
+        // leaves the cursor put (probed against Vim 9.1: `yip`/`yap`
+        // move, `yy`/`yj`/`yk`/`yG` do not).
+        out.cursor = range.start;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1258,6 +1306,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.text, "hello \nnext");
+        // Cursor rests on the last char of the line, not on the break.
+        assert_eq!(out.cursor, 5);
     }
 
     #[test]
@@ -1461,6 +1511,44 @@ mod tests {
     }
 
     #[test]
+    fn yank_cursor_rules() {
+        // Charwise yank lands on the first yanked char, even ahead of
+        // the cursor: `yi"` with the cursor on the opening quote.
+        let spec = TextObjectSpec {
+            kind: TextObjectKind::Quote('"'),
+            outer: false,
+        };
+        let out =
+            apply_operator_text_object("say \"hello world\" loudly", 4, Operator::Yank, spec, 1, 4)
+                .unwrap();
+        assert_eq!(out.cursor, 5);
+        // Linewise motion yank (`yy` range) leaves the cursor put.
+        let out = apply_operator(
+            "one\ntwo\nthree",
+            6,
+            Operator::Yank,
+            linewise_range("one\ntwo\nthree", 6, 1),
+            4,
+        );
+        assert_eq!(out.cursor, 6);
+        // Paragraph text-object yank lands on the object start.
+        let spec = TextObjectSpec {
+            kind: TextObjectKind::Paragraph,
+            outer: false,
+        };
+        let out = apply_operator_text_object(
+            "first para\nsecond\n\nnext para",
+            14,
+            Operator::Yank,
+            spec,
+            1,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.cursor, 0);
+    }
+
+    #[test]
     fn yank_does_not_change_text() {
         let mut c = ctx();
         let out = apply_operator_motion(
@@ -1475,5 +1563,69 @@ mod tests {
         assert_eq!(out.text, "hello world");
         assert!(!out.changed);
         assert_eq!(out.content.unwrap().text, "hello ");
+    }
+
+    #[test]
+    fn mini_ai_parse() {
+        assert_eq!(
+            TextObjectSpec::parse("iq").unwrap().0.kind,
+            TextObjectKind::AnyQuote
+        );
+        assert_eq!(
+            TextObjectSpec::parse("ab").unwrap().0.kind,
+            TextObjectKind::AnyBracket
+        );
+        // The classic ib=parens alias is replaced by any-bracket.
+        assert_eq!(
+            TextObjectSpec::parse("ib").unwrap().0.kind,
+            TextObjectKind::AnyBracket
+        );
+        assert_eq!(
+            TextObjectSpec::parse("i(").unwrap().0.kind,
+            TextObjectKind::Bracket('(')
+        );
+    }
+
+    fn obj_range(text: &str, cursor: usize, keys: &str, count: usize) -> Option<(usize, usize)> {
+        let spec = TextObjectSpec::parse(keys).unwrap().0;
+        range_for_text_object(text, cursor, spec, count).map(|r| (r.start, r.end))
+    }
+
+    #[test]
+    fn mini_ai_any_quote() {
+        let t = "x = \"hello\" + 'world' end";
+        // Inside the double-quote pair.
+        assert_eq!(obj_range(t, 6, "iq", 1), Some((5, 10)));
+        assert_eq!(obj_range(t, 6, "aq", 1), Some((4, 11)));
+        // Inside the single-quote pair.
+        assert_eq!(obj_range(t, 16, "aq", 1), Some((14, 21)));
+        // Between pairs ('+' at 12): nearest forward pair wins.
+        assert_eq!(obj_range(t, 12, "iq", 1), Some((15, 20)));
+        // On the opening quote itself: forward rule picks that pair.
+        assert_eq!(obj_range(t, 4, "iq", 1), Some((5, 10)));
+        // Backtick pairs count as quotes.
+        assert_eq!(obj_range("run `make build` now", 6, "iq", 1), Some((5, 15)));
+        // No quote pair at/after the cursor: no object.
+        assert_eq!(obj_range("plain text", 2, "iq", 1), None);
+        assert_eq!(obj_range(t, 24, "iq", 1), None);
+        // Count when between pairs expands forward, clamped at the
+        // last following pair.
+        assert_eq!(obj_range(t, 12, "iq", 2), Some((15, 20)));
+    }
+
+    #[test]
+    fn mini_ai_any_bracket() {
+        let t = "f(a, (b, c), d)";
+        assert_eq!(obj_range(t, 6, "ib", 1), Some((6, 10)));
+        assert_eq!(obj_range(t, 6, "ab", 1), Some((5, 11)));
+        assert_eq!(obj_range(t, 6, "ib", 2), Some((2, 14)));
+        // Cursor inside the outer pair only.
+        assert_eq!(obj_range(t, 2, "ib", 1), Some((2, 14)));
+        // Innermost of any type beats the enclosing {} pair.
+        let d = "cfg = {key: [1, 2], other: 3}";
+        assert_eq!(obj_range(d, 16, "ib", 1), Some((13, 17)));
+        assert_eq!(obj_range(d, 8, "ab", 1), Some((6, 29)));
+        // Outside every pair: no object.
+        assert_eq!(obj_range(t, 0, "ib", 1), None);
     }
 }

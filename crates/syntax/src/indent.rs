@@ -83,7 +83,8 @@ impl IndentOptions {
             | Language::Rust
             | Language::Cpp
             | Language::C
-            | Language::Python => Self::spaces(4),
+            | Language::Python
+            | Language::Java => Self::spaces(4),
         }
     }
 
@@ -107,7 +108,8 @@ pub const fn default_indent_unit(language: Language) -> &'static str {
         | Language::Rust
         | Language::Cpp
         | Language::C
-        | Language::Python => "    ",
+        | Language::Python
+        | Language::Java => "    ",
     }
 }
 

@@ -79,6 +79,26 @@ fn vim_benches(c: &mut Criterion) {
         )
     });
 
+    // mini.ai any-quote text object (#98): `diq` inside a string.
+    c.bench_function("vim/feed_diq", |b| {
+        b.iter(|| {
+            let mut vim = VimState::new(black_box("let greeting = \"hello world\";\n"));
+            vim.set_cursor(black_box(18));
+            black_box(vim.feed("diq"));
+            black_box(vim.cursor())
+        })
+    });
+
+    // mini.ai any-bracket text object (#98): `dib` inside nested calls.
+    c.bench_function("vim/feed_dib", |b| {
+        b.iter(|| {
+            let mut vim = VimState::new(black_box("outer(inner(alpha, beta), gamma)\n"));
+            vim.set_cursor(black_box(17));
+            black_box(vim.feed("dib"));
+            black_box(vim.cursor())
+        })
+    });
+
     // One macro play: record `dw`, then replay it with `@a`.
     c.bench_function("vim/feed_macro_play", |b| {
         b.iter(|| {

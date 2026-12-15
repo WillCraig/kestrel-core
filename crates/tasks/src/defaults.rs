@@ -31,17 +31,22 @@ pub enum ProjectKind {
     Make,
     Python,
     TypeScript,
+    /// Java projects built with Gradle (`build.gradle` /
+    /// `build.gradle.kts`, usually with the `gradlew` wrapper);
+    /// mirrors `Language::Java` in `kestrel-syntax` (issue #103).
+    Gradle,
     Blood,
 }
 
 impl ProjectKind {
-    pub const ALL: [ProjectKind; 7] = [
+    pub const ALL: [ProjectKind; 8] = [
         ProjectKind::Swift,
         ProjectKind::Rust,
         ProjectKind::CMake,
         ProjectKind::Make,
         ProjectKind::Python,
         ProjectKind::TypeScript,
+        ProjectKind::Gradle,
         ProjectKind::Blood,
     ];
 
@@ -54,6 +59,7 @@ impl ProjectKind {
             ProjectKind::Make => "C/C++ (Make)",
             ProjectKind::Python => "Python",
             ProjectKind::TypeScript => "TypeScript",
+            ProjectKind::Gradle => "Java (Gradle)",
             ProjectKind::Blood => "Blood",
         }
     }
@@ -73,14 +79,25 @@ impl ProjectKind {
     /// markers; the variant exists so the API is complete when the
     /// compiler ships.
     pub fn marker(self) -> Option<&'static str> {
+        self.markers().first().copied()
+    }
+
+    /// Every workspace-root file name that identifies this kind.
+    ///
+    /// Most kinds have exactly one marker; Gradle has three (the Groovy
+    /// and Kotlin build scripts plus the `gradlew` wrapper), any one of
+    /// which identifies a Gradle project — `gradlew` alone implies a
+    /// build script sits next to it. Blood has none yet.
+    pub fn markers(self) -> &'static [&'static str] {
         match self {
-            ProjectKind::Swift => Some("Package.swift"),
-            ProjectKind::Rust => Some("Cargo.toml"),
-            ProjectKind::CMake => Some("CMakeLists.txt"),
-            ProjectKind::Make => Some("Makefile"),
-            ProjectKind::Python => Some("pyproject.toml"),
-            ProjectKind::TypeScript => Some("package.json"),
-            ProjectKind::Blood => None,
+            ProjectKind::Swift => &["Package.swift"],
+            ProjectKind::Rust => &["Cargo.toml"],
+            ProjectKind::CMake => &["CMakeLists.txt"],
+            ProjectKind::Make => &["Makefile"],
+            ProjectKind::Python => &["pyproject.toml"],
+            ProjectKind::TypeScript => &["package.json"],
+            ProjectKind::Gradle => &["build.gradle", "build.gradle.kts", "gradlew"],
+            ProjectKind::Blood => &[],
         }
     }
 
@@ -93,7 +110,7 @@ impl ProjectKind {
         Self::ALL
             .iter()
             .copied()
-            .find(|kind| kind.marker() == Some(file_name))
+            .find(|kind| kind.markers().contains(&file_name))
     }
 }
 
@@ -152,8 +169,11 @@ fn task(label: &str, command: &str, args: &[&str], group: TaskGroup) -> TaskSpec
 ///
 /// Every non-TBD kind gets at least a build and a test task. Run tasks are
 /// included where the entry point is conventional (Swift/Rust packages,
-/// `make run`, `python3 $FILE`, `npm start`); CMake gets configure + build
-/// instead, because the produced binary's name is project-specific.
+/// `./gradlew run`, `make run`, `python3 $FILE`, `npm start`); CMake gets
+/// configure + build instead, because the produced binary's name is
+/// project-specific. Gradle defaults go through the `gradlew` wrapper
+/// (the convention `run_config`'s project plan also uses); projects on a
+/// bare system `gradle` override the command in `.kestrel/tasks.json`.
 ///
 /// These are conventions, not guarantees: e.g. `npm run build` assumes a
 /// `build` script exists in `package.json`. Users refine them in
@@ -247,6 +267,21 @@ pub fn default_tasks_for(kind: ProjectKind) -> Vec<TaskSpec> {
                 TaskGroup::Build,
             ),
         ],
+        ProjectKind::Gradle => vec![
+            task(
+                "Java: Build (Gradle)",
+                "./gradlew",
+                &["build"],
+                TaskGroup::Build,
+            ),
+            task("Java: Run (Gradle)", "./gradlew", &["run"], TaskGroup::Run),
+            task(
+                "Java: Test (Gradle)",
+                "./gradlew",
+                &["test"],
+                TaskGroup::Test,
+            ),
+        ],
         ProjectKind::Blood => Vec::new(),
     }
 }
@@ -285,6 +320,7 @@ mod tests {
             ("Makefile", ProjectKind::Make),
             ("pyproject.toml", ProjectKind::Python),
             ("package.json", ProjectKind::TypeScript),
+            ("build.gradle", ProjectKind::Gradle),
         ];
         for (marker, kind) in cases {
             assert_eq!(ProjectKind::from_marker(marker), Some(kind), "{marker}");
@@ -315,6 +351,62 @@ mod tests {
         );
         assert_eq!(ProjectKind::from_marker(""), None);
         assert_eq!(ProjectKind::from_marker("Cargo.toml.bak"), None);
+    }
+
+    #[test]
+    fn gradle_markers_kts_and_wrapper_detect_once() {
+        // Kotlin DSL build script and the wrapper each identify Gradle
+        // on their own (issue #103).
+        for marker in ["build.gradle", "build.gradle.kts", "gradlew"] {
+            assert_eq!(
+                ProjectKind::from_marker(marker),
+                Some(ProjectKind::Gradle),
+                "{marker}"
+            );
+            assert_eq!(
+                detect_kinds([Path::new(marker)]),
+                vec![ProjectKind::Gradle],
+                "{marker}"
+            );
+        }
+        // All three markers together still report one Gradle kind.
+        assert_eq!(
+            detect_kinds([
+                Path::new("build.gradle.kts"),
+                Path::new("/aoc/gradlew"),
+                Path::new("/aoc/settings.gradle.kts"),
+                Path::new("sub/build.gradle"),
+            ]),
+            vec![ProjectKind::Gradle]
+        );
+        // `marker()` stays the primary (Groovy) build script; matching
+        // is exact, so near-misses and wrong case do not detect.
+        assert_eq!(ProjectKind::Gradle.marker(), Some("build.gradle"));
+        assert_eq!(
+            ProjectKind::Gradle.markers(),
+            ["build.gradle", "build.gradle.kts", "gradlew"]
+        );
+        assert_eq!(ProjectKind::from_marker("Build.gradle"), None);
+        assert_eq!(ProjectKind::from_marker("gradle"), None);
+        assert_eq!(ProjectKind::from_marker("settings.gradle"), None);
+    }
+
+    #[test]
+    fn gradle_defaults_use_the_wrapper() {
+        let tasks = default_tasks_for(ProjectKind::Gradle);
+        assert_eq!(tasks.len(), 3);
+        for t in &tasks {
+            assert_eq!(t.command, "./gradlew", "{}", t.label);
+        }
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|t| t.group == Some(TaskGroup::Run))
+                .unwrap()
+                .args,
+            ["run"]
+        );
+        assert!(!ProjectKind::Gradle.is_tbd());
     }
 
     #[test]
@@ -390,6 +482,7 @@ mod tests {
             ProjectKind::Make,
             ProjectKind::Python,
             ProjectKind::TypeScript,
+            ProjectKind::Gradle,
         ] {
             assert!(
                 has_group(&default_tasks_for(kind), TaskGroup::Run),
@@ -438,13 +531,16 @@ mod tests {
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::write(root.join("Package.swift"), "").unwrap();
         std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        std::fs::write(root.join("build.gradle.kts"), "").unwrap();
+        std::fs::write(root.join("gradlew"), "").unwrap();
         std::fs::write(root.join("nested/pyproject.toml"), "").unwrap();
 
         // Nested markers are the caller's responsibility; only the top
-        // level is scanned here.
+        // level is scanned here. Both Gradle markers deduplicate into
+        // one kind, in ALL order.
         assert_eq!(
             detect_in_dir(&root),
-            vec![ProjectKind::Swift, ProjectKind::Rust]
+            vec![ProjectKind::Swift, ProjectKind::Rust, ProjectKind::Gradle]
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -470,11 +566,15 @@ mod tests {
                 "Makefile",
                 "pyproject.toml",
                 "package.json",
+                "build.gradle",
+                "build.gradle.kts",
+                "gradlew",
                 "README.md",
                 "src/main.rs",
                 "cargo.toml",
                 "x/Cargo.toml",
                 "deep/nested/Makefile",
+                "deep/nested/build.gradle.kts",
             ])
             .prop_map(PathBuf::from)
         }
@@ -501,10 +601,11 @@ mod tests {
                 // Soundness: every reported kind's marker was in the input.
                 // (Make may be suppressed by CMake, never invented.)
                 for kind in &kinds {
-                    let marker = kind.marker().unwrap();
                     prop_assert!(
-                        paths.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some(marker)),
-                        "kind {kind:?} reported but marker {marker} absent"
+                        kind.markers().iter().any(|marker| paths
+                            .iter()
+                            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(*marker))),
+                        "kind {kind:?} reported but no marker present"
                     );
                 }
                 // CMake precedence holds for any input.
