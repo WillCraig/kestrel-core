@@ -397,6 +397,7 @@ dependencies = [
  "kestrel-buffer",
  "kestrel-editor",
  "kestrel-project",
+ "kestrel-remote-proto",
  "kestrel-render",
  "kestrel-search",
  "kestrel-text",
@@ -460,6 +461,7 @@ dependencies = [
 name = "kestrel-remote-proto"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
 ]

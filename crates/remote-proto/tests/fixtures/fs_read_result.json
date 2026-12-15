@@ -1,0 +1,7 @@
+{
+  "type": "fs_read_result",
+  "id": 31,
+  "path": "/work/app/src/main.rs",
+  "data": "fn main() {}\n",
+  "eof": true
+}

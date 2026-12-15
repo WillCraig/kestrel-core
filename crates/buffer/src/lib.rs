@@ -3,12 +3,24 @@
 //! Backed by ropey today. ARCHITECTURE.md describes the plan to evaluate a
 //! custom SumTree rope with anchors and snapshots.
 //!
+//! Files are loaded through the streaming loader in [`load`]
+//! ([`Buffer::load`]), which detects encoding and line endings and
+//! classifies large files for feature degradation.
+//!
 //! Every edit is recorded in an edit log (see the [`anchor`] module) so that
 //! [`Anchor`] positions captured earlier keep resolving to the right place
 //! after any sequence of insertions and deletions.
 //! [`mod@index`] provides the offset conversions every other crate builds
 //! on: char <-> byte <-> UTF-16 <-> [`Point`], all O(log n) and clamping
 //! instead of panicking.
+
+pub mod load;
+
+pub use load::{
+    detect_encoding, detect_line_endings, Encoding, FeaturePolicy, HighlightScope, LargeFileMode,
+    LineEnding, LineEndingCounts, LoadError, LoadMetadata, LoadOptions, LoadProgress,
+    DEFAULT_CHUNK_SIZE, DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
+};
 
 pub mod anchor;
 
@@ -25,6 +37,7 @@ pub use index::Point;
 pub struct Buffer {
     rope: Rope,
     version: u64,
+    meta: LoadMetadata,
     log: EditLog,
 }
 
@@ -39,6 +52,7 @@ impl Buffer {
         Self {
             rope: Rope::from_str(text),
             version: 0,
+            meta: LoadMetadata::for_str(text),
             log: EditLog::new(),
         }
     }

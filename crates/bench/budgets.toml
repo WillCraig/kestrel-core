@@ -96,13 +96,58 @@ name = "render/encode_60_line_viewport"
 # Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
 max_ns_per_iter = 500000
 
-# Full parallel scan (with ignore rules) of a generated tree with
-# 100_000 files / 101_100 entries; one iteration is one whole scan.
-# Measured locally at ~277ms when added (issue #17 PR), so this cap
-# leaves several-x headroom for GitHub-hosted runner variance while
-# still catching a catastrophic (e.g. accidentally quadratic)
-# regression. The on-device budget (M-series iPad) is <1s to first
-# paint for a 100 MB file.
+[[bench]]
+name = "remote-proto/encode_exec"
+max_ns_per_iter = 5000
+
+[[bench]]
+name = "remote-proto/decode_exec"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_hello"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_stream_100_frames"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_error"
+max_ns_per_iter = 2000
+
+[[bench]]
+name = "buffer/load_streaming_10mb"
+max_ns_per_iter = 100000000 # measured ~21ms for a full streaming load
+
+[[bench]]
+name = "buffer/load_streaming_100mb"
+max_ns_per_iter = 1000000000 # measured ~224ms for a full streaming load
+
+[[bench]]
+name = "editor/type_char_1000_cursors_100k_lines"
+max_ns_per_iter = 4_000_000 # measured 763-886µs mean locally (issue #4 target: <1ms)
+
+[[bench]]
+name = "editor/undo_record_typing_100"
+max_ns_per_iter = 50000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_record_standalone_100"
+max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_undo_redo_burst_100"
+max_ns_per_iter = 50000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_jump_to_root_100_nodes"
+max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_record_with_pruning_200"
+max_ns_per_iter = 5000000 # restored from #65 (dropped in its merge-conflict resolution)
+
 [[bench]]
 name = "project/scan_100k_files"
 max_ns_per_iter = 2_000_000_000
@@ -110,6 +155,7 @@ max_ns_per_iter = 2_000_000_000
 # Incremental rescan of one 100-file directory inside the same tree:
 # the work a filesystem event should cost, orders of magnitude below
 # a full scan. Measured locally at ~1.4ms when added.
+
 [[bench]]
 name = "project/rescan_one_dir_100_files"
 max_ns_per_iter = 100_000_000

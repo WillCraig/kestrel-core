@@ -12,6 +12,8 @@ libfuzzer-sys = "0.4"
 unicode-segmentation = "1"
 kestrel-text = { path = "../crates/text" }
 kestrel-render = { path = "../crates/render" }
+kestrel-remote-proto = { path = "../crates/remote-proto" }
+kestrel-buffer = { path = "../crates/buffer" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -32,5 +34,19 @@ doc = false
 [[bin]]
 name = "decode_frame"
 path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_request"
+path = "fuzz_targets/decode_request.rs"
+
+[[bin]]
+name = "decode_response"
+path = "fuzz_targets/decode_response.rs"
+
+[[bin]]
+name = "load"
+path = "fuzz_targets/load.rs"
 test = false
 doc = false

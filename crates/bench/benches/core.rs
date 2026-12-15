@@ -14,6 +14,17 @@ use kestrel_render::encode::{
 use kestrel_search::fuzzy_score;
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
+use std::io::Cursor;
+
+/// Synthetic file contents of at least `target` bytes (repeated code lines).
+fn synthetic_file_bytes(target: usize) -> Vec<u8> {
+    let line = b"    let value = compute(input, 42); // kestrel bench fixture\n";
+    let mut data = Vec::with_capacity(target + line.len());
+    while data.len() < target {
+        data.extend_from_slice(line);
+    }
+    data
+}
 
 fn buffer_benches(c: &mut Criterion) {
     let text = sample_text(100_000);
@@ -135,6 +146,22 @@ fn search_benches(c: &mut Criterion) {
                 .count()
         })
     });
+}
+
+fn load_benches(c: &mut Criterion) {
+    // Streaming load (Buffer::load) of large synthetic files. Budgets for
+    // these names live in crates/bench/budgets.toml.
+    for (name, target) in [
+        ("buffer/load_streaming_10mb", 10 * 1024 * 1024),
+        ("buffer/load_streaming_100mb", 100 * 1024 * 1024),
+    ] {
+        let data = synthetic_file_bytes(target);
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                Buffer::load(Cursor::new(black_box(&data))).expect("in-memory load cannot fail")
+            });
+        });
+    }
 }
 
 fn anchor_benches(c: &mut Criterion) {
@@ -536,6 +563,7 @@ fn project_benches(c: &mut Criterion) {
 criterion_group!(
     benches,
     buffer_benches,
+    load_benches,
     index_benches,
     search_benches,
     anchor_benches,

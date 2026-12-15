@@ -17,6 +17,7 @@ kestrel-project = { path = "../project" }
 kestrel-search = { path = "../search" }
 kestrel-text = { path = "../text" }
 kestrel-render = { path = "../render" }
+kestrel-remote-proto = { path = "../remote-proto" }
 
 [[bench]]
 name = "core"
@@ -28,6 +29,11 @@ harness = false
 
 [[bench]]
 name = "movement"
+harness = false
+
+
+[[bench]]
+name = "remote_proto"
 harness = false
 
 [lints]
