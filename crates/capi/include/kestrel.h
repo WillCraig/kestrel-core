@@ -1128,7 +1128,8 @@ enum KestrelStatus kestrel_editor_save_to_path_guarded(struct KestrelEditor *ed,
 /**
  * Writes the buffer's load metadata as a JSON object to `out`
  * (issue #452; caller frees with [`kestrel_string_free`], errors
- * zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"`),
+ * zero `*out`): `encoding` (`"utf8"` / `"utf16le"` / `"utf16be"` /
+ * `"utf32le"` / `"utf32be"`),
  * `had_bom`, `replacement_count` (U+FFFD substitutions made while
  * loading — warn before saving bakes them in),
  * `encoding_low_confidence` (BOM-less UTF-16 heuristic on weak
