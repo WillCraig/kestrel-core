@@ -733,12 +733,22 @@ impl Editor {
         let first_edit = step.edits.first().and_then(|tx| tx.edits().first());
         let (first_line_pre, removed_lines_pre) = match first_edit {
             Some(first) => {
-                let lo = first.range.start.min(self.buffer.len_chars());
-                let hi = step
-                    .edits
-                    .last()
-                    .and_then(|tx| tx.edits().last())
-                    .map_or(lo, |e| e.range.end.min(self.buffer.len_chars()));
+                // Union span over every edit in the step, not the
+                // first/last endpoints: a grouped node lists its
+                // transactions in application order, and grouped
+                // backspaces delete at *decreasing* positions, so
+                // the last edit can end before the first one starts
+                // (across lines) — the endpoint form underflowed
+                // `last_line + 1 - first_line` (#392).
+                let len = self.buffer.len_chars();
+                let mut lo = first.range.start.min(len);
+                let mut hi = first.range.end.min(len);
+                for tx in &step.edits {
+                    for e in tx.edits() {
+                        lo = lo.min(e.range.start.min(len));
+                        hi = hi.max(e.range.end.min(len));
+                    }
+                }
                 let first_line = self.buffer.line_of_char(lo);
                 let last_line = self.buffer.line_of_char(hi);
                 (first_line, last_line + 1 - first_line)
@@ -956,6 +966,44 @@ mod tests {
         editor.handle(EditorCommand::Redo).unwrap();
         assert_eq!(editor.buffer().text(), "xa xb xc");
         assert_eq!(cursors(&editor), vec![1, 4, 7]);
+    }
+
+    #[test]
+    fn grouped_backspaces_across_lines_undo_and_redo() {
+        // Regression (#392): consecutive backspaces group into one
+        // undo node whose transactions delete at decreasing
+        // positions. Redoing that node must not underflow the
+        // pre-edit line span in `apply_step` when the deletions
+        // cross line boundaries (wrap on, so a wrap map is live).
+        let config = EditorConfig {
+            wrap_enabled: true,
+            ..EditorConfig::default()
+        };
+        let mut editor = Editor::with_config(Buffer::from_text("\n\na"), config);
+        let _ = editor.frame(&crate::Viewport::new(0, 8, 120.0));
+        for cmd in [
+            EditorCommand::InsertText("a".to_owned()),
+            EditorCommand::Move(Motion::WordEnd(crate::movement::WordKind::Word)),
+            EditorCommand::Move(Motion::GraphemeRight),
+            EditorCommand::Backspace,
+            EditorCommand::Backspace,
+            EditorCommand::Backspace,
+            EditorCommand::Backspace,
+            EditorCommand::InsertText(String::new()),
+        ] {
+            editor.handle(cmd).unwrap();
+            let _ = editor.frame(&crate::Viewport::new(0, 6, 90.0));
+        }
+        let final_text = editor.buffer().text();
+        editor.flush_undo_group();
+        while editor.can_undo() {
+            editor.handle(EditorCommand::Undo).unwrap();
+        }
+        assert_eq!(editor.buffer().text(), "\n\na");
+        while editor.can_redo() {
+            editor.handle(EditorCommand::Redo).unwrap();
+        }
+        assert_eq!(editor.buffer().text(), final_text);
     }
 
     #[test]

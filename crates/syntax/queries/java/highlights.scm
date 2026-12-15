@@ -1,4 +1,4 @@
-; Kestrel Java highlight query (hand-written for kestrel-core, issue #103).
+; Kestrel Java highlight query (hand-written for kestrel-core, issues #103/#395).
 ;
 ; Written against the node kinds of the MIT tree-sitter-java grammar
 ; (tree-sitter/tree-sitter-java); no query files were copied from any
@@ -61,11 +61,30 @@
 (constructor_declaration
   name: (identifier) @type)
 
+(record_declaration
+  name: (identifier) @type)
+
+(compact_constructor_declaration
+  name: (identifier) @type)
+
+(annotation_type_declaration
+  name: (identifier) @type)
+
+(annotation_type_element_declaration
+  name: (identifier) @function)
+
 (method_declaration
   name: (identifier) @function)
 
 (method_invocation
   name: (identifier) @function.call)
+
+; Method references (`String::valueOf`, `this::run`): the trailing
+; name is a call target whatever shape the receiver expression has.
+(method_reference
+  (_)
+  "::"
+  (identifier) @function.call)
 
 (field_access
   field: (identifier) @property)
@@ -86,6 +105,13 @@
 (lambda_expression
   parameters: (identifier) @variable.parameter)
 
+; Inferred multi-parameter lambdas (`(a, b) -> ...`): the grammar
+; wraps the bare identifiers in (inferred_parameters), unlike the
+; single-identifier and (formal_parameters) forms above.
+(lambda_expression
+  parameters: (inferred_parameters
+    (identifier) @variable.parameter))
+
 (this) @variable.parameter
 
 ; Annotations
@@ -102,6 +128,10 @@
 (marker_annotation
   name: (scoped_identifier
     name: (identifier) @attribute))
+
+; Annotation argument keys (`@Ann(value = "x")`).
+(element_value_pair
+  key: (identifier) @property)
 
 ; Packages and imports: colour every segment of the dotted name.
 (package_declaration
@@ -152,6 +182,16 @@
   "new"
   "sealed"
   "permits"
+  "record"
+  "module"
+  "requires"
+  "exports"
+  "opens"
+  "provides"
+  "uses"
+  "transitive"
+  "to"
+  "with"
 ] @keyword
 
 (super) @keyword
@@ -174,6 +214,7 @@
   "default"
   "yield"
   "assert"
+  "when"
 ] @keyword.control
 
 ; Operators
@@ -214,4 +255,5 @@
   ">>>="
   "->"
   "::"
+  "?"
 ] @operator
