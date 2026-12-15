@@ -387,6 +387,27 @@ fn watch_channel() -> (WatchSender, mpsc::Receiver<WatchEvent>, Arc<WakeHub>) {
     )
 }
 
+/// Producer half of a watch channel, handed out by [`WatchStream::pair`]
+/// and [`WatchStream::pair_with_on_drop`] for backends that live outside
+/// this crate (the remote filesystem in `kestrel-remote` is the first):
+/// the backend pushes events with [`WatchProducer::send`] and the paired
+/// [`WatchStream`] yields them to the consumer. Once every producer is
+/// dropped the stream reports closure (`next()` returns `None`), exactly
+/// as for a dropped bundled-backend watcher.
+#[derive(Clone)]
+pub struct WatchProducer {
+    sender: WatchSender,
+}
+
+impl WatchProducer {
+    /// Queues `event` for the paired [`WatchStream`] and wakes any task
+    /// parked in [`WatchStream::next`]. Sending after the stream was
+    /// dropped is a silent no-op.
+    pub fn send(&self, event: WatchEvent) {
+        self.sender.send(event);
+    }
+}
+
 /// A live watch on a path; created by [`Fs::watch`].
 ///
 /// Dropping it ends the watch: the backend stops generating events and any
@@ -404,6 +425,36 @@ impl WatchStream {
         on_drop: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
         Self { rx, hub, on_drop }
+    }
+
+    /// Creates a connected (producer, stream) pair for backends outside
+    /// this crate, e.g. [`WatchProducer::send`] feeding a remote watch
+    /// forwarded over the wire. Dropping the stream runs no teardown
+    /// (there is no backend registration to undo); see
+    /// [`WatchStream::pair_with_on_drop`] for the variant that releases
+    /// one.
+    ///
+    /// ```
+    /// use kestrel_project::fs::{WatchEvent, WatchEventKind, WatchStream};
+    /// use std::path::PathBuf;
+    ///
+    /// let (producer, mut stream) = WatchStream::pair();
+    /// producer.send(WatchEvent {
+    ///     kind: WatchEventKind::Created,
+    ///     path: PathBuf::from("src/main.rs"),
+    /// });
+    /// assert_eq!(stream.try_next().unwrap().kind, WatchEventKind::Created);
+    /// ```
+    pub fn pair() -> (WatchProducer, Self) {
+        Self::pair_with_on_drop(None)
+    }
+
+    /// Like [`WatchStream::pair`], but `on_drop` runs when the returned
+    /// stream is dropped — the remote backend uses it to send the daemon
+    /// a `Cancel` for its watch subscription instead of leaking it.
+    pub fn pair_with_on_drop(on_drop: Option<Box<dyn FnOnce() + Send>>) -> (WatchProducer, Self) {
+        let (sender, rx, hub) = watch_channel();
+        (WatchProducer { sender }, Self::new(rx, hub, on_drop))
     }
 
     /// Waits for the next event, returning `None` once the backend closes
