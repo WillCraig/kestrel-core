@@ -1,0 +1,59 @@
+//! Criterion benches for the Vim key-sequence engine
+//! (`kestrel-vim::state::VimState`, issues #51/#52).
+//!
+//! Each iteration builds a fresh state over a small code-like buffer and
+//! feeds a key sequence, so the numbers are per-gesture latencies
+//! including engine construction. Budgets live in
+//! `crates/bench/budgets.toml` (target: well under 50 µs per keystroke,
+//! #96).
+
+use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use kestrel_vim::state::VimState;
+
+const SNIPPET: &str = "fn compute_value(input: &str) -> i32 {\n    let parsed = input.trim().parse().unwrap_or(0);\n    parsed * 2 + 1\n}\n";
+
+fn fresh() -> VimState {
+    let mut vim = VimState::new(black_box(SNIPPET));
+    vim.set_cursor(black_box(3));
+    vim
+}
+
+fn vim_benches(c: &mut Criterion) {
+    c.bench_function("vim/feed_dw", |b| {
+        b.iter(|| {
+            let mut vim = fresh();
+            black_box(vim.feed("dw"));
+            black_box(vim.cursor())
+        })
+    });
+
+    c.bench_function("vim/feed_ciw_insert", |b| {
+        b.iter(|| {
+            let mut vim = fresh();
+            black_box(vim.feed("ciwcomputed<Esc>"));
+            black_box(vim.cursor())
+        })
+    });
+
+    c.bench_function("vim/feed_dot_repeat", |b| {
+        b.iter(|| {
+            let mut vim = fresh();
+            black_box(vim.feed("dw"));
+            black_box(vim.feed("."));
+            black_box(vim.cursor())
+        })
+    });
+
+    // One macro play: record `dw`, then replay it with `@a`.
+    c.bench_function("vim/feed_macro_play", |b| {
+        b.iter(|| {
+            let mut vim = fresh();
+            black_box(vim.feed("qadwq"));
+            black_box(vim.feed("@a"));
+            black_box(vim.cursor())
+        })
+    });
+}
+
+criterion_group!(benches, vim_benches);
+criterion_main!(benches);
