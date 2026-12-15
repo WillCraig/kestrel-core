@@ -866,6 +866,10 @@ line-ending conversion are applied — blobs are the exact worktree bytes, which
 editor that loads/saves files itself. Hunk splicing is line-range based and validated
 (bounds/order/overlap); discarding hunks rewrites the worktree file, never the index, and
 requires an explicit confirmation flag because the reverted edits exist nowhere in git.
+Every worktree rewrite in this crate (discard, checkout's dirty-file restore, tree
+checkout) goes through the shared `repo::write_atomic` helper — sibling temp file, fsync,
+rename, directory fsync, permissions preserved — so a crash leaves the old file or the new
+file, never a torn one (issue #453).
 
 ## Commits (`kestrel-git::commit`)
 
@@ -983,7 +987,12 @@ one key-sequence replay engine on top:
   applies the minimal common-prefix/suffix diff to the editor via
   `Editor::apply_replace_range` — one feed is one undo transaction
   (standalone), except single-char insert-mode insertions which
-  group like typed input. Selections come from
+  group like typed input. When neither side's text changed since
+  the last sync (editor buffer version + `VimState::text_version()`
+  counters, issue #410) the apply installs selections only, so
+  motion-only feeds never copy the document; the C-API
+  `feed_at`/`poll_at` paths detect changes by buffer-version delta
+  the same way (#326). Selections come from
   `VimState::visual_selections()` (blockwise = per-line
   multi-cursors; the segment containing the Vim cursor carries it as
   its head). External editor changes reconcile in
