@@ -1011,7 +1011,13 @@ one key-sequence replay engine on top:
   `ignorecase`/`smartcase`/`wrapscan`/`hlsearch`/`incsearch`,
   `n`/`N` following the last search direction (IdeaVim's LazyVim
   remap in #96 layers on top), `*`/`#`, and search history.
-- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:s///` with flags (`g i I c e n
+- `ex`: `:w`, `:q`, `:wq`/`:x`, `:e`, `:bd[elete][!] [name]`
+  (#532: the leading count/range addresses *buffer numbers*, not
+  lines, and the name argument is carried verbatim — both surface
+  as the typed `BufferDelete` effect for the shell, which owns the
+  buffer list and resolves E94/E516/E89; at the C API it encodes as
+  `command`/`buffer.close` with additive `buffer`/`range`/`name`/
+  `force` fields, plain `:bd` unchanged), `:s///` with flags (`g i I c e n
   p`, `&`/`\1`–`\9`/`\u`/`\U`… replacement), `:<line>`/`::$`/`:.`/`:+n`
   addresses and ranges — numeric, mark (`'a`, `` `a ``, `'<,'>`, `''`,
   #417), and Vim-regex pattern (`/pat/`, `?pat?`, #421) — plus `:noh`.
