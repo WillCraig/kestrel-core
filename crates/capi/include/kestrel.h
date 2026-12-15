@@ -1217,11 +1217,8 @@ enum KestrelStatus kestrel_editor_vim_set_shiftwidth(struct KestrelEditor *ed, s
 
 /**
  * Sets the commentstring used by commentary `gcc`/`gc{motion}`/
- * Visual `gc`, e.g. `"// %s"` or the C block-comment form wrapping
- * `%s` between its delimiters (never spell those delimiters
- * literally here: cbindgen copies this comment into a C block
- * comment, where a closing delimiter would end it early, #400).
- * An explicit value wins over the filename-derived one from
+ * Visual `gc`, e.g. `"// %s"` or `"<!-- %s -->"`. An explicit value
+ * wins over the filename-derived one from
  * [`kestrel_editor_vim_set_filename`]. Reports
  * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled;
  * null `value` reports [`KestrelStatus::NullString`] (#348).
