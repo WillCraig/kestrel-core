@@ -1,5 +1,8 @@
 //! Editor core: selections, multi-cursor editing, movement and the undo tree.
 
+/// Branching undo tree with transaction grouping and selection restore.
+pub mod undo;
+
 pub use kestrel_buffer::Buffer;
 
 /// A selection in char offsets. "head" is where the cursor is drawn.

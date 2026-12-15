@@ -1,0 +1,32 @@
+# Absolute criterion budgets for GitHub-hosted runners (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). The enforcement gate itself is still in the
+# backlog; until it lands, CI runs a bench smoke and these numbers document
+# the expected magnitude per benchmark.
+#
+# Format: one [[budgets]] entry per criterion benchmark.
+#   bench      - exact criterion benchmark name (as in benches/*.rs)
+#   max_micros - maximum acceptable mean time, in microseconds
+#
+# Values carry generous headroom over local medians (recorded in the PR that
+# introduced each entry) because hosted runners are slower and noisier; the
+# PR regression gate (5%) is the precise instrument once it lands.
+
+[[budgets]]
+bench = "editor/undo_record_typing_100"
+max_micros = 50
+
+[[budgets]]
+bench = "editor/undo_record_standalone_100"
+max_micros = 200
+
+[[budgets]]
+bench = "editor/undo_undo_redo_burst_100"
+max_micros = 50
+
+[[budgets]]
+bench = "editor/undo_jump_to_root_100_nodes"
+max_micros = 200
+
+[[budgets]]
+bench = "editor/undo_record_with_pruning_200"
+max_micros = 5000
