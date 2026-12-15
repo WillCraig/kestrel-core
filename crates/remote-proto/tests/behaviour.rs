@@ -212,6 +212,7 @@ fn v2_fs_mutations_are_gated_by_protocol_and_capability() {
             protocol: 1,
             version: "v1-client".into(),
             capabilities: Default::default(),
+            auth_token: None,
         }
         .minimum_protocol(),
         1
@@ -246,6 +247,7 @@ fn capability_intersection_gates_features() {
                 protocol: 1,
                 version: "x".into(),
                 capabilities: negotiated,
+                auth_token: None,
             },
             None,
         ),
@@ -306,6 +308,7 @@ fn full_session_over_framed_bytes() {
         protocol: 1,
         version: "0.1.0".into(),
         capabilities: Capabilities::all(),
+        auth_token: None,
     };
     let mut wire = encode(&hello);
     let pong = Response::Pong {

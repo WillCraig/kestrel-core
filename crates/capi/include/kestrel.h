@@ -2557,6 +2557,27 @@ enum KestrelStatus kestrel_remote_hello(struct KestrelRemoteWorkspace *ws,
                                         uint64_t *id_out);
 
 /**
+ * Builds the session-opening `Hello` frame with options: same
+ * contract and frame as [`kestrel_remote_hello`], plus an optional
+ * shared-secret `auth_token` carried in the handshake's additive
+ * `auth_token` field. Null sends no token (the frame is identical
+ * to `kestrel_remote_hello`'s); a daemon started with
+ * `--require-token` refuses a missing or wrong token with
+ * `Forbidden` before granting any capability. The token is a
+ * bearer secret, not encryption — never log it.
+ *
+ * # Safety
+ * Same contract as [`kestrel_remote_hello`]; `auth_token` must be
+ * a valid NUL-terminated UTF-8 string or null.
+ */
+enum KestrelStatus kestrel_remote_hello_with_options(struct KestrelRemoteWorkspace *ws,
+                                                     const char *version,
+                                                     const char *capabilities,
+                                                     const char *auth_token,
+                                                     struct KestrelString *frame_out,
+                                                     uint64_t *id_out);
+
+/**
  * Builds an `FsRead` frame for `path` (daemon-side). `offset` and
  * `max_bytes` are `-1` for "from start" / "to end", otherwise ≥ 0.
  *

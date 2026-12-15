@@ -172,6 +172,7 @@ impl Daemon {
             protocol: PROTOCOL_VERSION,
             version: "probe-e2e".to_string(),
             capabilities,
+            auth_token: None,
         });
         match self.recv() {
             Response::Pong {

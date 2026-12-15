@@ -77,6 +77,7 @@
 //!     protocol: kestrel_remote_proto::PROTOCOL_VERSION,
 //!     version: "0.1.0".into(),
 //!     capabilities: Default::default(),
+//!     auth_token: None,
 //! };
 //! let frame = encode(&req);
 //! let (back, used): (Request, usize) = decode(&frame).unwrap().unwrap();
@@ -284,6 +285,45 @@ mod tests {
             decode::<Request>(garbage),
             Err(DecodeError::Json(_))
         ));
+    }
+
+    #[test]
+    fn hello_auth_token_is_additive() {
+        // Absent on the wire (a pre-token peer): decodes as None, and
+        // a None token encodes without the field at all, so the
+        // byte shape of a tokenless Hello is unchanged.
+        let legacy: &[u8] = br#"{"type":"hello","id":1,"protocol":1,"version":"0.1.0","capabilities":{"exec":true,"pty":false,"lsp":false,"fs_read":false,"fs_write":false,"fs_watch":false,"search":false,"fs_mutate":false}}"#;
+        let req: Request = serde_json::from_slice(legacy).unwrap();
+        match &req {
+            Request::Hello { auth_token, .. } => assert_eq!(*auth_token, None),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        let frame = encode(&req);
+        let json = String::from_utf8_lossy(&frame[4..]).into_owned();
+        assert!(
+            !json.contains("auth_token"),
+            "tokenless hello grew a field: {json}"
+        );
+
+        // Present: round-trips, and only the token field differs.
+        let with_token = Request::Hello {
+            id: 1,
+            protocol: 1,
+            version: "0.1.0".into(),
+            capabilities: Capabilities {
+                exec: true,
+                ..Default::default()
+            },
+            auth_token: Some("test-token-0123456789".into()),
+        };
+        let frame = encode(&with_token);
+        let json = String::from_utf8_lossy(&frame[4..]).into_owned();
+        assert!(
+            json.contains(r#""auth_token":"test-token-0123456789""#),
+            "{json}"
+        );
+        let (back, _): (Request, usize) = decode(&frame).unwrap().unwrap();
+        assert_eq!(back, with_token);
     }
 
     #[test]

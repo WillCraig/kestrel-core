@@ -11,7 +11,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 /// One-line usage shown on stderr for bad invocations.
-pub const USAGE: &str = "usage: kestrel-remote --version | --stdio [--root <dir>]... | --help";
+pub const USAGE: &str =
+    "usage: kestrel-remote --version | --stdio [--root <dir>]... [--require-token] | --help";
 
 /// Full `--help` text (stdout, exit 0).
 pub const HELP: &str = "\
@@ -19,7 +20,7 @@ kestrel-remote — Kestrel remote daemon (builds, runs, terminals on this host)
 
 USAGE:
     kestrel-remote --version
-    kestrel-remote --stdio [--root <dir>]...
+    kestrel-remote --stdio [--root <dir>]... [--require-token]
     kestrel-remote --help
 
 OPTIONS:
@@ -43,6 +44,19 @@ OPTIONS:
                      the SSH user) and Fs/Search are confined to the
                      working directory; a warning says so at startup.
     --root=<dir>     Same as --root <dir>.
+    --require-token  Require the shared-secret daemon token in the
+                     client's Hello handshake before any capability
+                     is granted; a missing or wrong token is refused
+                     with `forbidden` and the session closes. The
+                     token is read from the KESTREL_REMOTE_TOKEN
+                     environment variable (never from argv, which is
+                     world-visible in `ps`). Startup fails with exit
+                     code 2 when the variable is missing, empty, or
+                     shorter than 16 characters, and warns when it is
+                     shorter than 32. The token is a bearer secret,
+                     not encryption: over a plaintext carrier it
+                     stops unauthenticated access but can be read
+                     and replayed by anyone on the path.
     -h, --help       Print this help and exit 0.
 
 EXIT CODES:
@@ -63,6 +77,9 @@ pub enum CliMode {
     Serve {
         /// `--root` directories in command-line order.
         roots: Vec<PathBuf>,
+        /// Require the `KESTREL_REMOTE_TOKEN` shared secret in the
+        /// `Hello` handshake before granting any capability.
+        require_token: bool,
     },
 }
 
@@ -94,6 +111,7 @@ fn err(message: impl Into<String>) -> CliError {
 pub fn parse_args(args: &[String]) -> Result<CliMode, CliError> {
     let mut version = false;
     let mut stdio = false;
+    let mut require_token = false;
     let mut roots: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
@@ -103,6 +121,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, CliError> {
             "--help" | "-h" => return Ok(CliMode::Help),
             "--version" | "-V" => version = true,
             "--stdio" => stdio = true,
+            "--require-token" => require_token = true,
             "--root" => {
                 let value = args.get(i + 1).filter(|v| !v.starts_with("--"));
                 match value {
@@ -131,8 +150,10 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, CliError> {
         i += 1;
     }
 
-    if version && (stdio || !roots.is_empty()) {
-        return Err(err("--version cannot be combined with --stdio/--root"));
+    if version && (stdio || !roots.is_empty() || require_token) {
+        return Err(err(
+            "--version cannot be combined with --stdio/--root/--require-token",
+        ));
     }
     if version {
         return Ok(CliMode::Version);
@@ -141,9 +162,15 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, CliError> {
         if !roots.is_empty() {
             return Err(err("--root requires --stdio"));
         }
+        if require_token {
+            return Err(err("--require-token requires --stdio"));
+        }
         return Err(err("no mode given (expected --version or --stdio)"));
     }
-    Ok(CliMode::Serve { roots })
+    Ok(CliMode::Serve {
+        roots,
+        require_token,
+    })
 }
 
 #[cfg(test)]
@@ -166,7 +193,10 @@ mod tests {
     fn parses_stdio_with_repeated_roots() {
         assert_eq!(
             parse_args(&args(&["--stdio"])),
-            Ok(CliMode::Serve { roots: vec![] })
+            Ok(CliMode::Serve {
+                roots: vec![],
+                require_token: false,
+            })
         );
         assert_eq!(
             parse_args(&args(&[
@@ -183,6 +213,7 @@ mod tests {
                     PathBuf::from("/b c"),
                     PathBuf::from("rel"),
                 ],
+                require_token: false,
             })
         );
         // Flag order does not matter.
@@ -190,8 +221,26 @@ mod tests {
             parse_args(&args(&["--root", "/a", "--stdio"])),
             Ok(CliMode::Serve {
                 roots: vec![PathBuf::from("/a")],
+                require_token: false,
             })
         );
+    }
+
+    #[test]
+    fn parses_require_token_with_stdio() {
+        let serve = |require_token: bool, roots: Vec<PathBuf>| CliMode::Serve {
+            roots,
+            require_token,
+        };
+        assert_eq!(
+            parse_args(&args(&["--stdio", "--require-token"])),
+            Ok(serve(true, vec![]))
+        );
+        assert_eq!(
+            parse_args(&args(&["--require-token", "--stdio", "--root", "/a"])),
+            Ok(serve(true, vec![PathBuf::from("/a")]))
+        );
+        assert_eq!(parse_args(&args(&["--stdio"])), Ok(serve(false, vec![])));
     }
 
     #[test]
@@ -209,7 +258,9 @@ mod tests {
             (&["--stdio", "--root="][..], "missing value for --root="),
             (&["--version", "--stdio"][..], "cannot be combined"),
             (&["--version", "--root", "/a"][..], "cannot be combined"),
+            (&["--version", "--require-token"][..], "cannot be combined"),
             (&["--root", "/a"][..], "--root requires --stdio"),
+            (&["--require-token"][..], "--require-token requires --stdio"),
             (&[][..], "no mode given"),
         ] {
             match parse_args(&args(input)) {
@@ -228,6 +279,13 @@ mod tests {
         assert!(HELP.contains("--version"));
         assert!(HELP.contains("forbidden"));
         assert!(HELP.contains(EXIT_CODE_2));
+    }
+
+    #[test]
+    fn help_documents_require_token() {
+        assert!(HELP.contains("--require-token"));
+        assert!(HELP.contains("KESTREL_REMOTE_TOKEN"));
+        assert!(USAGE.contains("--require-token"));
     }
 
     const EXIT_CODE_2: &str = "2   Usage";

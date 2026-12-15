@@ -376,6 +376,7 @@ impl DaemonChannel {
             protocol: PROTOCOL_VERSION,
             version: crate::VERSION.to_string(),
             capabilities,
+            auth_token: None,
         };
         match self.call_timeout(&req, timeout).await? {
             Response::Pong {

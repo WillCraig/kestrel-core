@@ -1,0 +1,17 @@
+{
+  "type": "hello",
+  "id": 1,
+  "protocol": 1,
+  "version": "0.1.0",
+  "capabilities": {
+    "exec": true,
+    "pty": true,
+    "lsp": true,
+    "fs_read": true,
+    "fs_write": true,
+    "fs_watch": true,
+    "search": true,
+    "fs_mutate": true
+  },
+  "auth_token": "test-token-0123456789"
+}

@@ -94,6 +94,7 @@ impl Daemon {
             protocol: PROTOCOL_VERSION,
             version: "daemon-roots-test".to_string(),
             capabilities: Capabilities::all(),
+            auth_token: None,
         });
         match daemon.recv() {
             Response::Pong {

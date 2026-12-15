@@ -93,6 +93,17 @@ pub enum Request {
         version: String,
         /// Features the client can use this session.
         capabilities: Capabilities,
+        /// Optional shared-secret daemon token, checked by a daemon
+        /// started with `--require-token` before any capability is
+        /// granted (see `kestrel-remote`'s `--help`). Additive in
+        /// protocol v1/v2: older daemons ignore the unknown field and
+        /// older clients simply never send it; a token-requiring
+        /// daemon refuses a Hello without the field (or with a wrong
+        /// token) with `Forbidden` and closes the session. The token
+        /// is a bearer secret, not encryption — over a plaintext
+        /// carrier it crosses the wire readable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
     /// Runs a command, streaming [`Response::Output`] chunks.
     ///

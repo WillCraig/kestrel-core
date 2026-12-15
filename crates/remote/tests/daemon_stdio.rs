@@ -79,6 +79,7 @@ impl Daemon {
             protocol: PROTOCOL_VERSION,
             version: "daemon-stdio-test".to_string(),
             capabilities: Capabilities::all(),
+            auth_token: None,
         });
         match daemon.recv() {
             Response::Pong {
@@ -215,6 +216,7 @@ fn hello_negotiates_protocol_and_capabilities() {
             exec: true,
             ..Default::default()
         },
+        auth_token: None,
     });
     match daemon.recv() {
         Response::Pong {
@@ -240,6 +242,7 @@ fn hello_with_unsupported_protocol_is_rejected() {
         protocol: 99,
         version: "daemon-stdio-test".to_string(),
         capabilities: Capabilities::all(),
+        auth_token: None,
     });
     match daemon.recv() {
         Response::Error {
@@ -278,6 +281,7 @@ fn unnegotiated_capabilities_are_forbidden() {
             fs_read: true,
             ..Default::default()
         },
+        auth_token: None,
     });
     match daemon.recv() {
         Response::Pong {
@@ -412,6 +416,7 @@ fn spawn_failure_is_error_without_exit_and_daemon_survives() {
         protocol: PROTOCOL_VERSION,
         version: "daemon-stdio-test".to_string(),
         capabilities: Capabilities::all(),
+        auth_token: None,
     });
     match daemon.recv() {
         Response::Pong { id: 6, .. } => {}

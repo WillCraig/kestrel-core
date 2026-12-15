@@ -145,6 +145,7 @@ impl Daemon {
                 protocol,
                 version: "fs-integration-test".to_string(),
                 capabilities,
+                auth_token: None,
             })
             .expect("hello call");
         match response {

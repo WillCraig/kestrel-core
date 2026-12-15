@@ -25,6 +25,78 @@ use kestrel_remote_proto::{
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Environment variable carrying the shared-secret daemon token for
+/// `--require-token` (window 2A interim auth floor). The secret
+/// comes from the environment, never argv: argv is world-visible
+/// in `ps`.
+pub const REMOTE_TOKEN_ENV: &str = "KESTREL_REMOTE_TOKEN";
+
+/// Shortest token `--require-token` accepts at startup; shorter
+/// values are a configuration error (exit 2).
+pub const MIN_TOKEN_LEN: usize = 16;
+
+/// Token length below which startup warns (but still serves).
+pub const RECOMMENDED_TOKEN_LEN: usize = 32;
+
+/// Reads the daemon token from [`REMOTE_TOKEN_ENV`] (`None` when the
+/// variable is unset or not valid UTF-8).
+pub fn token_from_env() -> Option<String> {
+    std::env::var(REMOTE_TOKEN_ENV).ok()
+}
+
+/// Resolves the effective required token for a `--require-token`
+/// startup: `Ok(None)` when the flag is off (the env var is then
+/// ignored entirely), `Ok(Some(token))` when required and valid,
+/// and `Err(reason)` — never echoing the token — when required but
+/// the env value is missing, empty, or shorter than
+/// [`MIN_TOKEN_LEN`]. The binary reports `Err` on stderr and exits
+/// 2 before serving anything.
+pub fn check_required_token(
+    require_token: bool,
+    env_token: Option<String>,
+) -> Result<Option<String>, String> {
+    if !require_token {
+        return Ok(None);
+    }
+    match env_token {
+        None => Err(format!(
+            "--require-token given but {REMOTE_TOKEN_ENV} is not set \
+             (set it to the shared-secret daemon token first)"
+        )),
+        Some(token) if token.is_empty() => Err(format!(
+            "--require-token given but {REMOTE_TOKEN_ENV} is empty \
+             (set it to the shared-secret daemon token)"
+        )),
+        Some(token) if token.len() < MIN_TOKEN_LEN => Err(format!(
+            "--require-token given but {REMOTE_TOKEN_ENV} is {} characters; \
+             at least {MIN_TOKEN_LEN} are required",
+            token.len()
+        )),
+        Some(token) => Ok(Some(token)),
+    }
+}
+
+/// Constant-time token comparison: true iff `provided` is `Some`
+/// and byte-identical to `expected`. The loop always runs over the
+/// longer input and folds the length difference into the
+/// accumulator, so neither a matching prefix nor the length leaks
+/// through an early exit. (Length itself is not secret here —
+/// startup enforces a floor — but the loop does not depend on it.)
+pub fn token_matches(provided: Option<&str>, expected: &str) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
 /// Handles one request without root restriction. Equivalent to
 /// `handle_with_roots(req, None)`; see it for the full contract.
 pub fn handle(req: &Request) -> Vec<Response> {
@@ -171,6 +243,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn token_matches_requires_exact_bytes() {
+        let expected = "correct-horse-battery-staple";
+        assert!(token_matches(Some(expected), expected));
+        assert!(!token_matches(None, expected));
+        assert!(!token_matches(Some(""), expected));
+        // Same length, last byte differs.
+        assert!(!token_matches(
+            Some("correct-horse-battery-staplf"),
+            expected
+        ));
+        // Shared prefix, then divergence / truncation / extension.
+        assert!(!token_matches(Some("correct-horse"), expected));
+        assert!(!token_matches(
+            Some("correct-horse-battery-staple!"),
+            expected
+        ));
+        assert!(!token_matches(
+            Some("correct-horse-battery-staple\0"),
+            expected
+        ));
+        assert!(!token_matches(
+            Some(expected),
+            "correct-horse-battery-staplf"
+        ));
+    }
+
+    #[test]
+    fn check_required_token_validates_env_value() {
+        // Flag off: the env value is ignored entirely.
+        assert_eq!(check_required_token(false, None), Ok(None));
+        assert_eq!(
+            check_required_token(false, Some("short".to_string())),
+            Ok(None)
+        );
+        // Flag on: missing/empty/short are errors naming the variable
+        // but never echoing the (too-short) secret back.
+        for (value, needle) in [
+            (None, "is not set"),
+            (Some(String::new()), "is empty"),
+            (Some("too-short".to_string()), "at least 16"),
+        ] {
+            let err = check_required_token(true, value.clone())
+                .expect_err("token-required startup must refuse this env value");
+            assert!(err.contains(REMOTE_TOKEN_ENV), "{err}");
+            assert!(err.contains(needle), "{err}");
+            if let Some(secret) = &value {
+                if !secret.is_empty() {
+                    assert!(
+                        !err.contains(secret.as_str()),
+                        "error echoes the secret: {err}"
+                    );
+                }
+            }
+        }
+        // Exactly the floor is accepted; so is a long generated token.
+        let floor = "a".repeat(MIN_TOKEN_LEN);
+        assert_eq!(
+            check_required_token(true, Some(floor.clone())),
+            Ok(Some(floor))
+        );
+        let long = "b".repeat(RECOMMENDED_TOKEN_LEN);
+        assert_eq!(
+            check_required_token(true, Some(long.clone())),
+            Ok(Some(long))
+        );
+    }
+
+    #[test]
     fn hello_returns_pong_with_negotiated_capabilities() {
         let req = Request::Hello {
             id: 3,
@@ -180,6 +320,7 @@ mod tests {
                 exec: true,
                 ..Default::default()
             },
+            auth_token: None,
         };
         assert_eq!(
             handle(&req),
@@ -202,6 +343,7 @@ mod tests {
             protocol: 99,
             version: "client-9".into(),
             capabilities: Capabilities::all(),
+            auth_token: None,
         };
         let out = handle(&req);
         assert_eq!(out.len(), 1);
@@ -439,6 +581,7 @@ mod tests {
             protocol: 1,
             version: "v1-client".into(),
             capabilities: Capabilities::all(),
+            auth_token: None,
         };
         let out = handle(&req);
         assert_eq!(out.len(), 1);
@@ -462,6 +605,7 @@ mod tests {
             protocol: 2,
             version: "v2-client".into(),
             capabilities: Capabilities::all(),
+            auth_token: None,
         };
         match &handle(&req2)[0] {
             Response::Pong {

@@ -29,6 +29,7 @@ fn sample_hello() -> Request {
         protocol: 1,
         version: "0.1.0".into(),
         capabilities: Capabilities::all(),
+        auth_token: None,
     }
 }
 

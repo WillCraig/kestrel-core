@@ -619,6 +619,60 @@ pub unsafe extern "C" fn kestrel_remote_hello(
     frame_out: *mut KestrelString,
     id_out: *mut u64,
 ) -> KestrelStatus {
+    // SAFETY: caller guarantees the string/out contract per the docs.
+    unsafe {
+        build_hello(
+            ws,
+            version,
+            capabilities,
+            std::ptr::null(),
+            frame_out,
+            id_out,
+        )
+    }
+}
+
+/// Builds the session-opening `Hello` frame with options: same
+/// contract and frame as [`kestrel_remote_hello`], plus an optional
+/// shared-secret `auth_token` carried in the handshake's additive
+/// `auth_token` field. Null sends no token (the frame is identical
+/// to `kestrel_remote_hello`'s); a daemon started with
+/// `--require-token` refuses a missing or wrong token with
+/// `Forbidden` before granting any capability. The token is a
+/// bearer secret, not encryption — never log it.
+///
+/// # Safety
+/// Same contract as [`kestrel_remote_hello`]; `auth_token` must be
+/// a valid NUL-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_remote_hello_with_options(
+    ws: *mut KestrelRemoteWorkspace,
+    version: *const c_char,
+    capabilities: *const c_char,
+    auth_token: *const c_char,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
+    // SAFETY: caller guarantees the string/out contract.
+    unsafe { build_hello(ws, version, capabilities, auth_token, frame_out, id_out) }
+}
+
+/// Shared body of [`kestrel_remote_hello`] and
+/// [`kestrel_remote_hello_with_options`].
+///
+/// # Safety
+/// `ws` must be a live handle (or null, reported); string arguments
+/// must be valid NUL-terminated UTF-8 or null (`capabilities`
+/// only); `frame_out` must be writable (or null, reported);
+/// `id_out` must be writable or null.
+unsafe fn build_hello(
+    ws: *mut KestrelRemoteWorkspace,
+    version: *const c_char,
+    capabilities: *const c_char,
+    auth_token: *const c_char,
+    frame_out: *mut KestrelString,
+    id_out: *mut u64,
+) -> KestrelStatus {
     guard_status(|| {
         // SAFETY: string/out contract per the export docs.
         let state = match unsafe { builder_prologue(ws, frame_out, id_out) } {
@@ -633,6 +687,14 @@ pub unsafe extern "C" fn kestrel_remote_hello(
             } else {
                 KestrelStatus::InvalidUtf8
             };
+        };
+        // SAFETY: caller guarantees the string contract.
+        let auth_token = match unsafe { optional_string(auth_token) } {
+            Ok(token) => token,
+            Err(_) => {
+                state.last_error = "auth_token is not UTF-8".to_string();
+                return KestrelStatus::InvalidUtf8;
+            }
         };
         // SAFETY: caller guarantees the string contract.
         let capabilities_text = match unsafe { optional_string(capabilities) } {
@@ -664,6 +726,7 @@ pub unsafe extern "C" fn kestrel_remote_hello(
             protocol: PROTOCOL_VERSION,
             version,
             capabilities: caps,
+            auth_token,
         };
         build_frame(state, request, PendingKind::Unary, frame_out, id_out)
     })
@@ -2645,6 +2708,61 @@ mod tests {
     }
 
     #[test]
+    fn hello_with_options_sends_auth_token_and_null_omits_it() {
+        let ws = new_ws();
+        // A token rides in the additive Hello field.
+        let mut frame = KestrelString::EMPTY;
+        let mut id = 0u64;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_hello_with_options(
+                    ws,
+                    c("kestrel-ios/1.0").as_ptr(),
+                    std::ptr::null(),
+                    c("test-token-0123456789").as_ptr(),
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        match decode_frame(&frame) {
+            Request::Hello {
+                id: hello_id,
+                auth_token,
+                ..
+            } => {
+                assert_eq!(hello_id, id);
+                assert_eq!(auth_token.as_deref(), Some("test-token-0123456789"));
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        free(&frame);
+
+        // Null token = the plain hello frame (no field on the wire).
+        let mut frame = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe {
+                kestrel_remote_hello_with_options(
+                    ws,
+                    c("v").as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut frame,
+                    &mut id,
+                )
+            },
+            KestrelStatus::Ok
+        );
+        match decode_frame(&frame) {
+            Request::Hello { auth_token, .. } => assert_eq!(auth_token, None),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        free(&frame);
+        close_ws(ws);
+    }
+
+    #[test]
     fn builders_encode_expected_requests_with_fresh_ids() {
         let ws = new_ws();
         let mut last_id = 0u64;
@@ -2678,12 +2796,14 @@ mod tests {
                 protocol,
                 version,
                 capabilities,
+                auth_token,
             } => {
                 assert_eq!(hello_id, id);
                 assert_eq!(protocol, PROTOCOL_VERSION);
                 assert_eq!(version, "kestrel-ios/1.0");
                 assert!(capabilities.fs_read && capabilities.search);
                 assert!(!capabilities.fs_write && !capabilities.exec);
+                assert_eq!(auth_token, None, "plain hello sends no token");
             }
             other => panic!("expected Hello, got {other:?}"),
         }

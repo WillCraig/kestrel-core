@@ -434,6 +434,7 @@ fn lsp_over_daemon_stdio_binary() {
             lsp: true,
             ..Default::default()
         },
+        auth_token: None,
     });
     match daemon.next() {
         Response::Pong {

@@ -38,6 +38,17 @@ fn requests() -> Vec<(&'static str, Request)> {
                 protocol: 1,
                 version: "0.1.0".into(),
                 capabilities: caps(),
+                auth_token: None,
+            },
+        ),
+        (
+            "hello_auth_token",
+            Request::Hello {
+                id: 1,
+                protocol: 1,
+                version: "0.1.0".into(),
+                capabilities: caps(),
+                auth_token: Some("test-token-0123456789".into()),
             },
         ),
         (

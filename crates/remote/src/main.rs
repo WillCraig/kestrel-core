@@ -77,7 +77,34 @@ fn main() {
         Ok(CliMode::Help) => {
             print!("{HELP}");
         }
-        Ok(CliMode::Serve { roots }) => {
+        Ok(CliMode::Serve {
+            roots,
+            require_token,
+        }) => {
+            // `--require-token`: resolve and validate the shared
+            // secret before serving anything. A missing/empty/short
+            // `KESTREL_REMOTE_TOKEN` is a startup configuration
+            // error (exit 2), like a bad `--root`.
+            let required_token = match kestrel_remote::check_required_token(
+                require_token,
+                kestrel_remote::token_from_env(),
+            ) {
+                Ok(token) => token,
+                Err(e) => {
+                    eprintln!("kestrel-remote: {e}");
+                    std::process::exit(2);
+                }
+            };
+            if let Some(token) = &required_token {
+                if token.len() < kestrel_remote::RECOMMENDED_TOKEN_LEN {
+                    eprintln!(
+                        "kestrel-remote: warning: {} is {} characters; \
+                         32 or more are recommended",
+                        kestrel_remote::REMOTE_TOKEN_ENV,
+                        token.len()
+                    );
+                }
+            }
             let root_set = if roots.is_empty() {
                 None
             } else {
@@ -89,7 +116,7 @@ fn main() {
                     }
                 }
             };
-            if let Err(e) = serve_stdio(root_set) {
+            if let Err(e) = serve_stdio(root_set, required_token.as_deref()) {
                 eprintln!("kestrel-remote: {e}");
                 std::process::exit(1);
             }
@@ -105,8 +132,12 @@ fn main() {
 /// a stdout write failure; then terminates every session and exits.
 /// `roots` restricts process cwds and `Fs`/`Search` paths (see the
 /// module docs); `None` leaves cwds unrestricted and confines
-/// `Fs`/`Search` to the working directory.
-fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
+/// `Fs`/`Search` to the working directory. When `required_token`
+/// is `Some`, the opening `Hello` must present it (constant-time
+/// comparison) before protocol negotiation or any capability is
+/// granted; a missing/wrong token answers terminal `Forbidden`
+/// and closes the session.
+fn serve_stdio(roots: Option<Arc<RootSet>>, required_token: Option<&str>) -> io::Result<()> {
     let fs_roots = match &roots {
         Some(set) => set.roots().to_vec(),
         None => vec![std::env::current_dir()?],
@@ -127,6 +158,9 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                 fs_roots[0].display()
             );
         }
+    }
+    if required_token.is_some() {
+        eprintln!("kestrel-remote: daemon token required (--require-token)");
     }
     let fs = Arc::new(DaemonFs::new(fs_roots)?);
     let stdout = Arc::new(Mutex::new(io::stdout()));
@@ -191,6 +225,49 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                     match decode::<Request>(&buf) {
                         Ok(Some((req, used))) => {
                             buf.drain(..used);
+                            // Auth-token gate (`--require-token`):
+                            // checked on the `Hello`, before protocol
+                            // negotiation, the capability gate, or any
+                            // manager/Fs dispatch — a missing or wrong
+                            // token is refused with the existing
+                            // `Forbidden` code and the session closes
+                            // (no further frames are served). Every
+                            // `Hello` is checked, so a token cannot be
+                            // swapped in late on a re-hello. Non-Hello
+                            // frames before a successful handshake
+                            // keep today's refusal (empty negotiated
+                            // set below); `Cancel` stays ack-only.
+                            if let Some(expected) = required_token {
+                                if let Request::Hello {
+                                    id: hello_id,
+                                    auth_token,
+                                    ..
+                                } = &req
+                                {
+                                    if !kestrel_remote::token_matches(
+                                        auth_token.as_deref(),
+                                        expected,
+                                    ) {
+                                        eprintln!(
+                                            "kestrel-remote: rejected session: \
+                                             authentication failed (missing or incorrect daemon token)"
+                                        );
+                                        let resp = Response::Error {
+                                            id: *hello_id,
+                                            code: ErrorCode::Forbidden,
+                                            message: "authentication required: \
+                                                      missing or incorrect daemon token"
+                                                .to_string(),
+                                        };
+                                        let mut out = stdout.lock().unwrap();
+                                        let _ = out.write_all(&frame_response(&resp));
+                                        let _ = out.flush();
+                                        drop(out);
+                                        broken = true;
+                                        break;
+                                    }
+                                }
+                            }
                             // Abort a PTY target first, then ack under
                             // Cancel's own id (via `handle` below).
                             if let Request::Cancel { target, .. } = &req {

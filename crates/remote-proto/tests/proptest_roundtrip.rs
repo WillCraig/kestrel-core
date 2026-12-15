@@ -123,12 +123,15 @@ fn error_code() -> impl Strategy<Value = ErrorCode> {
 
 fn arb_request() -> impl Strategy<Value = Request> {
     prop_oneof![
-        (any::<u64>(), text(), caps()).prop_map(|(id, version, capabilities)| Request::Hello {
-            id,
-            protocol: 1,
-            version,
-            capabilities,
-        }),
+        (any::<u64>(), text(), caps(), opt_text()).prop_map(
+            |(id, version, capabilities, auth_token)| Request::Hello {
+                id,
+                protocol: 1,
+                version,
+                capabilities,
+                auth_token,
+            },
+        ),
         (
             any::<u64>(),
             text(),

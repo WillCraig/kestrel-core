@@ -107,6 +107,7 @@ impl Daemon {
                 pty: true,
                 ..Default::default()
             },
+            auth_token: None,
         });
         match self.next() {
             Response::Pong {
