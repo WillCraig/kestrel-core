@@ -13,6 +13,7 @@
 
 use crate::parser::LanguageDefinition;
 
+pub mod blood;
 pub mod c;
 pub mod cpp;
 pub mod python;

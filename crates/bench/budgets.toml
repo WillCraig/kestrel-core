@@ -394,3 +394,7 @@ max_ns_per_iter = 125000000 # measured 30ms
 [[bench]]
 name = "syntax/tsx/parse_highlight_5k_lines"
 max_ns_per_iter = 200000000 # measured 49ms
+
+[[bench]]
+name = "syntax/blood/fallback_highlight_5k_lines"
+max_ns_per_iter = 3000000 # measured 0.59ms (lexer, no tree-sitter parse)
