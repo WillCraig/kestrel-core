@@ -1,0 +1,13 @@
+# Benchmark budgets for the CI perf gate (see "Benchmark gate in CI" in
+# ARCHITECTURE.md; the gate itself is tracked in the backlog, until then CI
+# runs a bench smoke and these values document the ceilings).
+#
+# Values are maximum wall-clock times in milliseconds per iteration on
+# GitHub-hosted runners. They are deliberately generous compared with the
+# on-iPad targets in ARCHITECTURE.md (e.g. a 100 MB file reaches first paint
+# in < 1 s because Buffer::load_with_progress reports the first viewport
+# after the initial sample chunk; full-load time is what is budgeted here).
+
+[budget]
+"buffer/load_streaming_10mb" = 2000.0
+"buffer/load_streaming_100mb" = 20000.0

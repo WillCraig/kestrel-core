@@ -2,6 +2,18 @@
 //!
 //! Backed by ropey today. ARCHITECTURE.md describes the plan to evaluate a
 //! custom SumTree rope with anchors and snapshots.
+//!
+//! Files are loaded through the streaming loader in [`load`]
+//! ([`Buffer::load`]), which detects encoding and line endings and
+//! classifies large files for feature degradation.
+
+pub mod load;
+
+pub use load::{
+    detect_encoding, detect_line_endings, Encoding, FeaturePolicy, HighlightScope, LargeFileMode,
+    LineEnding, LineEndingCounts, LoadError, LoadMetadata, LoadOptions, LoadProgress,
+    DEFAULT_CHUNK_SIZE, DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
+};
 
 use ropey::Rope;
 use std::ops::Range;
@@ -11,6 +23,7 @@ use std::ops::Range;
 pub struct Buffer {
     rope: Rope,
     version: u64,
+    meta: LoadMetadata,
 }
 
 impl Buffer {
@@ -24,6 +37,7 @@ impl Buffer {
         Self {
             rope: Rope::from_str(text),
             version: 0,
+            meta: LoadMetadata::for_str(text),
         }
     }
 
