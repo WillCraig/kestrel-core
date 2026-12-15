@@ -542,6 +542,12 @@ struct SearchInput {
 /// times in one feed) to the key budget, where it belongs.
 const MAX_EXPANSIONS_PER_FEED: usize = 512;
 
+/// Rounds of buffered-exact-mapping execution allowed while
+/// reprocessing one arriving key in `feed_mapped` (#675). The
+/// re-buffering ping-pong this bounds recursed without limit
+/// (depth counters reset between rounds) and overflowed the stack.
+const MAX_FEED_MAPPED_ROUNDS: usize = 50;
+
 /// The full Vim replay state over one buffer.
 pub struct VimState {
     text: String,
@@ -635,6 +641,9 @@ pub struct VimState {
     change_list: Vec<usize>,
     change_index: Option<usize>,
     insert_session: Option<InsertSession>,
+    /// Cursor offset where the last Insert/Replace session ended
+    /// (`gi` target, issue #627); `None` until the first session.
+    last_insert_pos: Option<usize>,
     last_change: Option<DotChange>,
     last_substitute: Option<String>,
     filename: Option<String>,
@@ -650,6 +659,8 @@ pub struct VimState {
     recording: Option<char>,
     macros: HashMap<char, Vec<Key>>,
     last_macro: Option<char>,
+    /// Last executed ex command, for `@:` (issue #628).
+    last_ex_command: Option<String>,
     macro_depth: usize,
     dot_depth: usize,
     /// Remaining macro/dot/mapping expansions for the current
@@ -819,6 +830,7 @@ impl VimState {
             change_list: Vec::new(),
             change_index: None,
             insert_session: None,
+            last_insert_pos: None,
             last_change: None,
             last_substitute: None,
             filename: None,
@@ -831,6 +843,7 @@ impl VimState {
             recording: None,
             macros: HashMap::new(),
             last_macro: None,
+            last_ex_command: None,
             macro_depth: 0,
             dot_depth: 0,
             expansion_budget: MAX_EXPANSIONS_PER_FEED,
@@ -2020,47 +2033,66 @@ impl VimState {
             self.dispatch(key);
             return;
         }
-        if !self.mapping_buffer.is_empty() && self.mapping_expired() {
-            self.flush_mapping_buffer();
+        // Bounded loop, not tail recursion (#675): when the buffered
+        // keys exactly match a mapping, executing it can re-buffer
+        // the same prefix (its RHS starts with those keys), so
+        // reprocessing the arriving key used to recurse once per
+        // execution — with `mapping_depth` back at 0 between rounds,
+        // the depth cap never trips and the stack overflows (found
+        // by the vimrc_parse fuzz target on a corrupted ideavimrc
+        // mapping). Each round executes at most one buffered
+        // mapping; legit chains need a handful.
+        for _round in 0..MAX_FEED_MAPPED_ROUNDS {
             if self.mapping_bypass() {
                 self.dispatch(key);
                 return;
             }
-        }
-        let scope = self.current_scope();
-        let mut candidate = self.mapping_buffer.clone();
-        candidate.push(key);
-        if self.mapping_table.has_longer(scope, &candidate) {
-            self.mapping_buffer = candidate;
-            self.mapping_since_ms = self.now_ms;
-            return;
-        }
-        if let Some(mapping) = self.mapping_table.exact(scope, &candidate).cloned() {
-            self.mapping_buffer.clear();
-            self.execute_mapping(mapping);
-            return;
-        }
-        if self.mapping_buffer.is_empty() {
+            if !self.mapping_buffer.is_empty() && self.mapping_expired() {
+                self.flush_mapping_buffer();
+                if self.mapping_bypass() {
+                    self.dispatch(key);
+                    return;
+                }
+            }
+            let scope = self.current_scope();
+            let mut candidate = self.mapping_buffer.clone();
+            candidate.push(key);
+            if self.mapping_table.has_longer(scope, &candidate) {
+                self.mapping_buffer = candidate;
+                self.mapping_since_ms = self.now_ms;
+                return;
+            }
+            if let Some(mapping) = self.mapping_table.exact(scope, &candidate).cloned() {
+                self.mapping_buffer.clear();
+                self.execute_mapping(mapping);
+                return;
+            }
+            if self.mapping_buffer.is_empty() {
+                self.dispatch(key);
+                return;
+            }
+            if let Some(mapping) = self
+                .mapping_table
+                .exact(scope, &self.mapping_buffer.clone())
+                .cloned()
+            {
+                self.mapping_buffer.clear();
+                self.execute_mapping(mapping);
+                // The arriving key is fresh input after the exact
+                // mapping fired (it may now be data for a plugin/ex
+                // state the mapping opened; the next round handles
+                // that, including the bypass check above).
+                continue;
+            }
+            let buffered = std::mem::take(&mut self.mapping_buffer);
+            for buffered_key in buffered {
+                self.dispatch(buffered_key);
+            }
             self.dispatch(key);
             return;
         }
-        if let Some(mapping) = self
-            .mapping_table
-            .exact(scope, &self.mapping_buffer.clone())
-            .cloned()
-        {
-            self.mapping_buffer.clear();
-            self.execute_mapping(mapping);
-            // The arriving key is fresh input after the exact
-            // mapping fired (it may now be data for a plugin/ex
-            // state the mapping opened; feed_mapped handles that).
-            self.feed_mapped(key);
-            return;
-        }
-        let buffered = std::mem::take(&mut self.mapping_buffer);
-        for buffered_key in buffered {
-            self.dispatch(buffered_key);
-        }
+        self.effects
+            .push(VimEffect::Message("E223: recursive mapping".into()));
         self.dispatch(key);
     }
 
@@ -2738,6 +2770,14 @@ impl VimState {
     }
 
     fn run_ex(&mut self, input: &str) {
+        // `@:` repeats the last executed ex command (issue #628);
+        // recorded even on parse failure, as in Vim's history.
+        // The `:g` loop below saves/restores this around its inner
+        // commands so `@:` repeats the whole `:g…`, not the inner.
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            self.last_ex_command = Some(trimmed.to_string());
+        }
         if self.run_ex_config_command(input) {
             return;
         }
@@ -3041,6 +3081,9 @@ impl VimState {
             }
             return;
         }
+        // Inner commands must not overwrite the recorded `@:`
+        // target (issue #628): it stays the whole `:g…` command.
+        let saved_ex_command = self.last_ex_command.clone();
         let mut delta: i64 = 0;
         for &li in &matched {
             let total = self.line_count_now();
@@ -3065,6 +3108,7 @@ impl VimState {
             self.effects.extend(tail);
             delta += self.line_count_now() as i64 - before;
         }
+        self.last_ex_command = saved_ex_command;
     }
 
     // -- config-layer commands (window keys, gs aliases) -----------------
@@ -4029,6 +4073,9 @@ impl VimState {
     }
 
     fn leave_insert(&mut self) {
+        // `gi` returns here (issue #627): remember where typing
+        // ended, before the normal-mode cursor clamp below.
+        self.last_insert_pos = Some(self.cursor);
         let Some(mut session) = self.insert_session.take() else {
             self.mode = crate::Mode::Normal;
             return;
@@ -4731,6 +4778,10 @@ impl VimState {
             'v' => {
                 self.count = None;
                 self.do_gv();
+            }
+            'i' => {
+                // `gi`: Insert at the last insert position (#627).
+                self.do_gi();
             }
             '*' => self.do_word_search(false, SearchDirection::Forward),
             '#' => self.do_word_search(false, SearchDirection::Backward),
@@ -6712,12 +6763,32 @@ impl VimState {
         self.bump_text_version();
         self.cursor = out.cursor;
         if let Some(content) = self.registers.get(register) {
-            let after = matches!(content.kind, crate::register::RegisterKind::Charwise)
-                && matches!(sel.kind, VisualKind::Char);
-            let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, 1);
-            self.assign_text(text);
-            self.bump_text_version();
-            self.cursor = cursor;
+            use crate::register::RegisterKind;
+            if self.text.is_empty() && content.kind == RegisterKind::Linewise {
+                // The selection was the whole buffer: the linewise
+                // content becomes the buffer verbatim, with no
+                // trailing empty line (#694).
+                let text = content.rows().join("\n");
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = 0;
+            } else if content.kind == RegisterKind::Charwise && matches!(sel.kind, VisualKind::Char)
+            {
+                // Replace in place at the selection start (#694):
+                // the post-delete cursor may be clamped onto the
+                // last remaining char, so splice at the selection
+                // start recorded before the delete.
+                let at = sel.ranges.first().map_or(self.cursor, |r| r.start);
+                let (text, cursor) = apply_put(&self.text, at, &content, false, 1);
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = cursor;
+            } else {
+                let (text, cursor) = apply_put(&self.text, self.cursor, &content, false, 1);
+                self.assign_text(text);
+                self.bump_text_version();
+                self.cursor = cursor;
+            }
         }
         self.registers
             .store(register, replaced, Action::Delete, action_large);
@@ -7059,6 +7130,27 @@ impl VimState {
         self.complete_motion(spec);
     }
 
+    /// `gi` (issue #627): re-enter Insert at the position where
+    /// the last Insert/Replace session ended, clamped to that
+    /// line's end so edits since then cannot strand the cursor.
+    /// Unlike `i`, `gi` mints no dot change — `.` keeps repeating
+    /// the last real change, as in Vim.
+    fn do_gi(&mut self) {
+        if self.pending_operator.is_some() {
+            self.cancel_pending();
+            return;
+        }
+        let Some(pos) = self.last_insert_pos else {
+            return;
+        };
+        self.count = None;
+        let chars = to_chars(&self.text);
+        let pos = pos.min(chars.len());
+        self.cursor = pos.min(line_end(&chars, pos.min(chars.len().saturating_sub(1))));
+        let dot = None;
+        self.start_insert_session(dot, self.cursor, 1);
+    }
+
     fn do_gv(&mut self) {
         if let Some(last) = self.last_visual {
             let anchor = offset_of_line_col(&self.text, last.anchor);
@@ -7075,6 +7167,22 @@ impl VimState {
     }
 
     fn play_macro(&mut self, reg: char) {
+        if reg == ':' {
+            // `@:` repeats the last ex command (issue #628), a
+            // counted prefix (`2@:`) repeats it that many times.
+            // It does not clobber the `@@` target.
+            let times = self.count.take().unwrap_or(1);
+            if !self.take_expansion() {
+                self.expansion_exhausted("E223: recursive macro");
+                return;
+            }
+            if let Some(cmd) = self.last_ex_command.clone() {
+                for _ in 0..times {
+                    self.run_ex(&cmd);
+                }
+            }
+            return;
+        }
         let keys = match reg {
             '@' => self
                 .last_macro
@@ -8224,6 +8332,39 @@ mod tests {
     }
 
     #[test]
+    fn replay_visual_put_replaces_selection_in_place() {
+        // #694 (probed against Vim 9.1): charwise visual `p`
+        // replaces the selection at its start, cursor on the last
+        // pasted char, and the replaced text lands in the register.
+        let mut s = st("one two");
+        s.feed("yiw");
+        s.feed("vllp");
+        assert_eq!(s.text(), "one two");
+        assert_eq!(s.cursor(), 2);
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            "one"
+        );
+        // Replacement at end of buffer splices at the old end, not
+        // after the clamped post-delete cursor char.
+        let mut s = st("one two");
+        s.feed("yiw");
+        s.feed("wvllp");
+        assert_eq!(s.text(), "one one");
+        assert_eq!(s.cursor(), 6);
+
+        // Linewise visual `p` over the whole buffer leaves no
+        // trailing empty line; a partial replace keeps neighbours.
+        let mut s = st("aaa\nbbb");
+        s.feed("yyVjp");
+        assert_eq!(s.text(), "aaa");
+        assert_eq!(s.cursor(), 0);
+        let mut s = st("aaa\nbbb\nccc");
+        s.feed("yyjVp");
+        assert_eq!(s.text(), "aaa\naaa\nccc");
+    }
+
+    #[test]
     fn replay_counts_multiply_and_dot_count() {
         let mut s = st("a b c d e f g h");
         s.feed("2d2w");
@@ -8600,6 +8741,41 @@ mod tests {
                 .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E223"))),
             "fresh feed must not inherit the capped budget: {effects:?}"
         );
+    }
+
+    #[test]
+    fn rebuffering_mapping_pingpong_is_bounded() {
+        // Fuzz-found (#675): a corrupted ideavimrc line
+        // `nmap <leader> <leader>nmap [d <Action>(…)` makes <Space>
+        // itself a recursive mapping whose RHS re-buffers <Space>.
+        // With another <leader> mapping keeping <Space> a mapping
+        // prefix, each arriving key executed the buffered mapping,
+        // re-buffered it, and reprocessed the key via unbounded
+        // feed_mapped tail recursion — mapping_depth resets between
+        // rounds so no cap trips, the stack overflows under ASan,
+        // and text grew by ~33k chars per feed. feed_mapped now
+        // loops with a bounded round count and reports E223.
+        let mut s = st("fn main() { let x = 1; }\nsecond line \"quoted\"");
+        s.load_ideavimrc(
+            "let mapleader = \" \"\n\
+             nmap <leader>x y\n\
+             nmap <leader> <leader>nmap [d <Action>(GotoPreviousError)\n",
+        );
+        let effects = s.feed(" ff");
+        let chars = s.text().chars().count();
+        assert!(
+            chars <= 4096,
+            "ping-pong mapping grew text unboundedly: {chars} chars"
+        );
+        assert!(
+            effects.len() <= 600,
+            "ping-pong mapping emitted unbounded effects: {}",
+            effects.len()
+        );
+        // The engine is still usable afterwards (no wedged buffer
+        // or stuck pending state that panics on the next feed).
+        let _ = s.feed("dw");
+        assert!(s.cursor() <= s.text().chars().count() + 1);
     }
 
     #[test]
