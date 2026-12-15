@@ -376,6 +376,14 @@ struct JavaTrace {
     /// `(file, line)` per located `at …(File.java:N)` frame, throw
     /// site first.
     frames: Vec<(String, u32)>,
+    /// Resolved frames of the immediately enclosing trace, carried
+    /// only into a `Caused by:` restart (#772): a trailing
+    /// `... N more` line omits the cause's last N frames, which
+    /// the JVM prints as identical to the enclosing trace's last
+    /// N — they are appended from here when that line arrives, so
+    /// a cause with no explicit frames still anchors at its throw
+    /// site. Empty for an outermost (non-cause) trace.
+    enclosing: Vec<(String, u32)>,
     /// Opened by a bare `printStackTrace()` header rather than
     /// `Exception in thread …` / `Caused by:` (#398): the bare
     /// shape is heuristic, so a frameless bare trace is dropped
@@ -975,6 +983,19 @@ impl ProblemParser {
 
         // --- inside a Java stack trace ---------------------------------
         if self.java.is_some() {
+            // `... N more` (#772): the JVM omits the cause's last N
+            // frames because they duplicate the enclosing trace's
+            // last N. Append them from the carried enclosing
+            // frames so a frameless cause still anchors; with
+            // explicit frames present this only completes the
+            // trace (the anchor stays the first explicit frame).
+            if let Some(more) = parse_java_more_line(trimmed) {
+                let trace = self.java.as_mut().unwrap();
+                let skip = trace.enclosing.len().saturating_sub(more);
+                let omitted: Vec<(String, u32)> = trace.enclosing[skip..].to_vec();
+                trace.frames.extend(omitted);
+                return;
+            }
             if let Some(loc) = parse_java_frame(trimmed) {
                 if let Some(loc) = loc {
                     self.java.as_mut().unwrap().frames.push(loc);
@@ -984,6 +1005,14 @@ impl ProblemParser {
             let strong_header = is_java_exception_header(line);
             let restarting = strong_header || is_bare_java_exception_header(line);
             let trace = self.java.take().unwrap();
+            // Only a `Caused by:` restart inherits the enclosing
+            // frames for a later `... N more` line (#772); a fresh
+            // outermost trace never does.
+            let enclosing = if line.trim_start().starts_with("Caused by:") {
+                trace.frames.clone()
+            } else {
+                Vec::new()
+            };
             if !trace.frames.is_empty() || (!restarting && !trace.bare) {
                 self.emit_java(trace, done);
             } else {
@@ -996,6 +1025,7 @@ impl ProblemParser {
                 self.java = Some(JavaTrace {
                     header: java_header_message(line),
                     frames: Vec::new(),
+                    enclosing,
                     bare: !strong_header,
                 });
                 return;
@@ -1050,6 +1080,7 @@ impl ProblemParser {
             self.java = Some(JavaTrace {
                 header: java_header_message(line),
                 frames: Vec::new(),
+                enclosing: Vec::new(),
                 bare: !strong_header,
             });
             return;
@@ -1719,6 +1750,18 @@ fn java_header_message(line: &str) -> String {
         .map(str::trim_start)
         .unwrap_or_else(|| line.trim_end())
         .to_string()
+}
+
+/// Parses a JVM `... N more` stack-trace line (#772): the N frames
+/// the cause shares with its enclosing trace, omitted from the
+/// printout. Returns the count; anything else is not this line.
+fn parse_java_more_line(trimmed: &str) -> Option<usize> {
+    let rest = trimmed.strip_prefix("...")?.trim();
+    let digits = rest.strip_suffix("more")?.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Parses a Java frame line `at pkg.Class.method(File.java:12)`.
@@ -2646,6 +2689,93 @@ aoc.Day01$BadInputException
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert_eq!(problems[0].line, Some(33));
         assert_eq!(problems[0].message, "aoc.Day01$BadInputException");
+    }
+
+    #[test]
+    fn caused_by_more_line_anchors_at_first_omitted_frame() {
+        // Issue #772: real OpenJDK 21 output — the cause shares its
+        // only frame with the enclosing trace, printed as
+        // `... 1 more`. The cause must anchor there instead of
+        // surfacing as a location-less problem.
+        let text = "\
+Exception in thread \"main\" java.lang.IllegalStateException: boom
+\tat Day15R.main(Day15R.java:3)
+Caused by: java.io.IOException: disk gone
+\t... 1 more
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].file.as_deref(), Some("Day15R.java"));
+        assert_eq!(problems[0].line, Some(3));
+        assert_eq!(problems[1].file.as_deref(), Some("Day15R.java"));
+        assert_eq!(problems[1].line, Some(3));
+        assert_eq!(problems[1].message, "java.io.IOException: disk gone");
+
+        // `... 2 more` after two shared frames: the cause's first
+        // (throw-site) frame is the *first* omitted frame, i.e.
+        // enclosing[len - 2], not the enclosing throw site.
+        let text = "\
+java.lang.RuntimeException: wrapper
+\tat aoc.Day15.wrap(Day15.java:10)
+\tat aoc.Day15.solve(Day15.java:20)
+\tat aoc.Day15.main(Day15.java:30)
+Caused by: java.io.IOException: disk
+\t... 2 more
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[1].file.as_deref(), Some("Day15.java"));
+        assert_eq!(problems[1].line, Some(20));
+
+        // Explicit cause frames still anchor the cause; the
+        // trailing `... more` only completes the trace.
+        let text = "\
+java.lang.RuntimeException: wrapper
+\tat aoc.Day15.wrap(Day15.java:10)
+\tat aoc.Day15.main(Day15.java:30)
+Caused by: java.io.IOException: disk
+\tat aoc.Day15.read(Day15.java:7)
+\t... 1 more
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[1].line, Some(7));
+
+        // Three-deep chain: the innermost cause resolves its
+        // omitted frames against the middle trace *including* the
+        // middle trace's own omitted frames.
+        let text = "\
+java.lang.RuntimeException: outer
+\tat aoc.Day15.a(Day15.java:10)
+\tat aoc.Day15.main(Day15.java:30)
+Caused by: java.lang.IllegalStateException: middle
+\tat aoc.Day15.b(Day15.java:11)
+\t... 1 more
+Caused by: java.io.IOException: inner
+\t... 2 more
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(problems[1].line, Some(11), "middle anchors explicitly");
+        assert_eq!(
+            problems[2].line,
+            Some(11),
+            "inner's first omitted = middle[0]"
+        );
+
+        // N larger than the enclosing trace clamps to all of it;
+        // a `... more` line with no enclosing trace (orphan) adds
+        // nothing and keeps the previous location-less behavior.
+        let text = "\
+java.lang.RuntimeException: wrapper
+\tat aoc.Day15.main(Day15.java:30)
+Caused by: java.io.IOException: disk
+\t... 99 more
+Trailing output
+";
+        let problems = parse_problems(text);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[1].line, Some(30));
     }
 
     #[test]
