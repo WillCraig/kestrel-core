@@ -71,7 +71,10 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/head-target
         run: |
-          cargo bench -p kestrel-bench --benches -- \
+          # Every file in crates/bench/benches/ is a bench target (harness = false);
+          # derive the list so new benches are gated without editing this workflow.
+          benches=$(for f in crates/bench/benches/*.rs; do printf -- '--bench %s ' "$(basename "$f" .rs)"; done)
+          cargo bench -p kestrel-bench $benches -- \
             --sample-size 20 --measurement-time 3 --warm-up-time 1 \
             --save-baseline gate-head
           rm -rf head-criterion
@@ -88,7 +91,10 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/base-target
         run: |
-          cargo bench -p kestrel-bench --benches -- \
+          # Every file in crates/bench/benches/ is a bench target (harness = false);
+          # derive the list so new benches are gated without editing this workflow.
+          benches=$(for f in crates/bench/benches/*.rs; do printf -- '--bench %s ' "$(basename "$f" .rs)"; done)
+          cargo bench -p kestrel-bench $benches -- \
             --sample-size 20 --measurement-time 3 --warm-up-time 1 \
             --save-baseline gate-base
           rm -rf "$GITHUB_WORKSPACE/base-criterion"
