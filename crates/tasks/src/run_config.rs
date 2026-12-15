@@ -151,7 +151,10 @@ impl RunContext {
 /// The AoC day a path belongs to, if any.
 ///
 /// Looks at the file stem, then the parent directory name: `day01`,
-/// `Day01`, `day1` and a bare `01` all yield `Some(1)`. Anything else —
+/// `Day01`, `day1` and a bare `01` all yield `Some(1)`, as does a
+/// test-class stem carrying a trailing `Test` (`Day15Test` → `Some(15)`,
+/// the flat `src/test/java/DayNNTest.java` layout whose parent directory
+/// has no day to fall back on; issue #591). Anything else —
 /// `solution2024`, `day`, `README` — yields `None`, so unrelated files
 /// never acquire a phantom input.
 pub fn day_number(path: &Path) -> Option<u32> {
@@ -165,6 +168,17 @@ fn parse_day_component(component: &str) -> Option<u32> {
         &component[3..]
     } else {
         component
+    };
+    // A trailing `Test` marks the day's test class (`Day15Test` in the
+    // flat `src/test/java/` layout, issue #591): strip it when what
+    // remains still parses as a day, so `Fastest`/`Contest` stay None.
+    let digits = match digits.strip_suffix("Test").or_else(|| {
+        digits
+            .strip_suffix("test")
+            .filter(|_| digits.len() > "test".len())
+    }) {
+        Some(stripped) if !stripped.is_empty() => stripped,
+        _ => digits,
     };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -555,6 +569,15 @@ mod tests {
             ("01.swift", Some(1)),
             ("src/day12/main.c", Some(12)),
             ("aoc/day01/Day01.java", Some(1)),
+            // Test-class stems keep their day (issue #591): the flat
+            // src/test/java layout has no day-bearing parent directory.
+            ("Day15Test.java", Some(15)),
+            ("src/test/java/Day15Test.java", Some(15)),
+            ("day1test.py", Some(1)),
+            ("01Test.java", Some(1)),
+            ("DayTest.java", None),
+            ("Fastest.java", None),
+            ("Contest.py", None),
             ("solution2024.py", None),
             ("day.rs", None),
             ("dayx1.rs", None),
@@ -793,6 +816,25 @@ mod tests {
             &never
         )
         .is_none());
+    }
+
+    #[test]
+    fn gradle_plan_for_flat_test_file_keeps_its_day() {
+        // Issue #591: src/test/java/Day15Test.java (flat layout, no
+        // day-bearing parent) must still plan `./gradlew run -Pday=15`,
+        // and its puzzle input must resolve to inputs/day15.txt.
+        let exists = exists_in(&["/w/gradlew", "/w/build.gradle", "/w/inputs/day15.txt"]);
+        let plan = project_plan(
+            Path::new("/w"),
+            Some(Path::new("/w/src/test/java/Day15Test.java")),
+            &exists,
+        )
+        .unwrap();
+        assert_eq!(plan.run.args, ["run", "-Pday=15"]);
+
+        let ctx = RunContext::new("/w", "/w/src/test/java/Day15Test.java");
+        let resolved = resolve_input(&ctx.root, &ctx.file, &exists);
+        assert_eq!(resolved, Some(PathBuf::from("/w/inputs/day15.txt")));
     }
 
     #[test]

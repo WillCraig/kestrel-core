@@ -2290,6 +2290,18 @@ mod tests {
         assert_eq!(plan["run"]["stdin_file"], Value::Null);
         assert_eq!(plan["run"]["cwd"], "/aoc");
 
+        // A flat-layout test file keeps its day (issue #591):
+        // src/test/java/Day15Test.java plans -Pday=15, not a bare run.
+        let (st, plan) = run_plan_json(
+            "/aoc",
+            Some("/aoc/src/test/java/Day15Test.java"),
+            -1,
+            2,
+            Some(r#"["gradlew","build.gradle"]"#),
+        );
+        assert_eq!(st, KestrelStatus::Ok);
+        assert_eq!(plan["run"]["args"], json!(["run", "-Pday=15"]));
+
         // …and absolute known paths match too (fs_stat-shaped).
         let (st, plan) = run_plan_json(
             "/aoc",
