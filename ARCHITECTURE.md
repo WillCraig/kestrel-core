@@ -524,7 +524,10 @@ advertised.
   `Output` chunks and the exit notification as `TaskOutput` events. From the
   shell, runner problems reach the queue via `kestrel_editor_push_problems_json`
   (issue #514; column measurement uses this editor's buffer when the resolved
-  path matches its Vim filename, else the char-column fallback).
+  path matches its filename, else the char-column fallback). The filename is
+  editor-owned (`kestrel_editor_set_filename`, issue #662 — the Vim export
+  shares the same store): settable with Vim off, applied to the bridge when
+  Vim is enabled, and survives Vim toggles, so open order never matters.
   File bytes cross length-prefixed (issue #342): `kestrel_editor_open_bytes` loads through
   `Buffer::load` (BOM/UTF-16/CRLF detection, interior NULs intact), `kestrel_editor_save_bytes`
   returns `Buffer::to_bytes` in the original encoding for save/save-as, and
