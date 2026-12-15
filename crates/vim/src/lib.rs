@@ -12,6 +12,7 @@
 pub mod motion;
 pub mod operator;
 pub mod register;
+pub mod state;
 pub mod text;
 pub mod visual;
 

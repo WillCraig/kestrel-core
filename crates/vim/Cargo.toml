@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+kestrel-buffer = { path = "../buffer" }
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }

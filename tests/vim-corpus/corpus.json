@@ -6328,7 +6328,7 @@
     "d",
     "b"
    ],
-   "expect_buffer": "orld foo bar",
+   "expect_buffer": "world foo bar",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -6336,7 +6336,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "hello w"
+    "\"": "hello "
    }
   },
   {
@@ -6355,7 +6355,7 @@
     "d",
     "b"
    ],
-   "expect_buffer": "hello oo bar",
+   "expect_buffer": "hello foo bar",
    "expect_cursor": 6,
    "expect_cursor_lc": [
     0,
@@ -6363,7 +6363,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "world f"
+    "\"": "world "
    }
   },
   {
@@ -6436,7 +6436,7 @@
     "d",
     "0"
    ],
-   "expect_buffer": "d foo bar",
+   "expect_buffer": "ld foo bar",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -6444,7 +6444,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "hello worl"
+    "\"": "hello wor"
    }
   },
   {
@@ -6463,7 +6463,7 @@
     "c",
     "w"
    ],
-   "expect_buffer": "world foo bar",
+   "expect_buffer": " world foo bar",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -6471,7 +6471,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "hello "
+    "\"": "hello"
    }
   },
   {
@@ -6490,7 +6490,7 @@
     "c",
     "w"
    ],
-   "expect_buffer": "helworld foo bar",
+   "expect_buffer": "hel world foo bar",
    "expect_cursor": 3,
    "expect_cursor_lc": [
     0,
@@ -6498,7 +6498,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "lo "
+    "\"": "lo"
    }
   },
   {
@@ -6517,7 +6517,7 @@
     "c",
     "w"
    ],
-   "expect_buffer": "hello foo bar",
+   "expect_buffer": "hello  foo bar",
    "expect_cursor": 6,
    "expect_cursor_lc": [
     0,
@@ -6525,7 +6525,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "world "
+    "\"": "world"
    }
   },
   {
@@ -6625,7 +6625,7 @@
     "c",
     "b"
    ],
-   "expect_buffer": "orld foo bar",
+   "expect_buffer": "world foo bar",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -6633,7 +6633,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "hello w"
+    "\"": "hello "
    }
   },
   {
@@ -6652,7 +6652,7 @@
     "c",
     "b"
    ],
-   "expect_buffer": "hello oo bar",
+   "expect_buffer": "hello foo bar",
    "expect_cursor": 6,
    "expect_cursor_lc": [
     0,
@@ -6660,7 +6660,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "world f"
+    "\"": "world "
    }
   },
   {
@@ -6733,7 +6733,7 @@
     "c",
     "0"
    ],
-   "expect_buffer": "d foo bar",
+   "expect_buffer": "ld foo bar",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -6741,7 +6741,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "hello worl"
+    "\"": "hello wor"
    }
   },
   {
@@ -6929,15 +6929,15 @@
     "b"
    ],
    "expect_buffer": "hello world foo bar",
-   "expect_cursor": 6,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    6
+    0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "hello w",
-    "0": "hello w"
+    "\"": "hello ",
+    "0": "hello "
    }
   },
   {
@@ -6957,15 +6957,15 @@
     "b"
    ],
    "expect_buffer": "hello world foo bar",
-   "expect_cursor": 12,
+   "expect_cursor": 6,
    "expect_cursor_lc": [
     0,
-    12
+    6
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "world f",
-    "0": "world f"
+    "\"": "world ",
+    "0": "world "
    }
   },
   {
@@ -7041,15 +7041,15 @@
     "0"
    ],
    "expect_buffer": "hello world foo bar",
-   "expect_cursor": 9,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    9
+    0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "hello worl",
-    "0": "hello worl"
+    "\"": "hello wor",
+    "0": "hello wor"
    }
   },
   {
@@ -7181,15 +7181,15 @@
     "d",
     "b"
    ],
-   "expect_buffer": "hello world ",
-   "expect_cursor": 11,
+   "expect_buffer": "hello world r",
+   "expect_cursor": 12,
    "expect_cursor_lc": [
     0,
-    11
+    12
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "foo bar"
+    "\"": "foo ba"
    }
   },
   {
@@ -7346,7 +7346,7 @@
     "d",
     "b"
    ],
-   "expect_buffer": "ello world foo bar",
+   "expect_buffer": "hello world foo bar",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -7354,8 +7354,9 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "h"
-   }
+    "\"": ""
+   },
+   "notes": "b at buffer start fails: operator beeps, text unchanged (probed)"
   },
   {
    "id": "op-d0-top-001",
@@ -7400,7 +7401,7 @@
     "d",
     "^"
    ],
-   "expect_buffer": "    d code here",
+   "expect_buffer": "    ed code here",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -7408,7 +7409,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "indente"
+    "\"": "indent"
    }
   },
   {
@@ -7427,7 +7428,7 @@
     "d",
     "0"
    ],
-   "expect_buffer": "d code here",
+   "expect_buffer": "ed code here",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -7435,7 +7436,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "    indente"
+    "\"": "    indent"
    }
   },
   {
@@ -7454,7 +7455,7 @@
     "c",
     "^"
    ],
-   "expect_buffer": "    d code here",
+   "expect_buffer": "    ed code here",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -7462,7 +7463,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "indente"
+    "\"": "indent"
    }
   },
   {
@@ -7481,7 +7482,7 @@
     "c",
     "0"
    ],
-   "expect_buffer": "d code here",
+   "expect_buffer": "ed code here",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -7489,7 +7490,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "    indente"
+    "\"": "    indent"
    }
   },
   {
@@ -7650,10 +7651,10 @@
     "w"
    ],
    "expect_buffer": "alpha beta,gamma delta",
-   "expect_cursor": 7,
+   "expect_cursor": 6,
    "expect_cursor_lc": [
     0,
-    7
+    6
    ],
    "expect_mode": "normal",
    "registers": {
@@ -7679,10 +7680,10 @@
     "w"
    ],
    "expect_buffer": "alpha beta,gamma delta",
-   "expect_cursor": 7,
+   "expect_cursor": 5,
    "expect_cursor_lc": [
     0,
-    7
+    5
    ],
    "expect_mode": "normal",
    "registers": {
@@ -7737,10 +7738,10 @@
     "w"
    ],
    "expect_buffer": "alpha beta,gamma delta",
-   "expect_cursor": 15,
+   "expect_cursor": 11,
    "expect_cursor_lc": [
     0,
-    15
+    11
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8018,7 +8019,7 @@
     "a",
     "\""
    ],
-   "expect_buffer": "say  loudly please",
+   "expect_buffer": "say loudly please",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -8026,7 +8027,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "\"hello world\""
+    "\"": "\"hello world\" "
    }
   },
   {
@@ -8046,7 +8047,7 @@
     "a",
     "\""
    ],
-   "expect_buffer": "say  loudly please",
+   "expect_buffer": "say loudly please",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -8054,7 +8055,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "\"hello world\""
+    "\"": "\"hello world\" "
    }
   },
   {
@@ -8074,7 +8075,7 @@
     "a",
     "\""
    ],
-   "expect_buffer": "say  loudly please",
+   "expect_buffer": "say loudly please",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -8082,7 +8083,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "\"hello world\""
+    "\"": "\"hello world\" "
    }
   },
   {
@@ -8132,10 +8133,10 @@
     "\""
    ],
    "expect_buffer": "say \"hello world\" loudly please",
-   "expect_cursor": 9,
+   "expect_cursor": 5,
    "expect_cursor_lc": [
     0,
-    9
+    5
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8161,10 +8162,10 @@
     "\""
    ],
    "expect_buffer": "say \"hello world\" loudly please",
-   "expect_cursor": 4,
+   "expect_cursor": 5,
    "expect_cursor_lc": [
     0,
-    4
+    5
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8190,15 +8191,15 @@
     "\""
    ],
    "expect_buffer": "say \"hello world\" loudly please",
-   "expect_cursor": 5,
+   "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
-    5
+    4
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "\"hello world\"",
-    "0": "\"hello world\""
+    "\"": "\"hello world\" ",
+    "0": "\"hello world\" "
    }
   },
   {
@@ -8219,15 +8220,15 @@
     "\""
    ],
    "expect_buffer": "say \"hello world\" loudly please",
-   "expect_cursor": 9,
+   "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
-    9
+    4
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "\"hello world\"",
-    "0": "\"hello world\""
+    "\"": "\"hello world\" ",
+    "0": "\"hello world\" "
    }
   },
   {
@@ -8255,8 +8256,8 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "\"hello world\"",
-    "0": "\"hello world\""
+    "\"": "\"hello world\" ",
+    "0": "\"hello world\" "
    }
   },
   {
@@ -8360,7 +8361,7 @@
     "a",
     "\""
    ],
-   "expect_buffer": "say  loudly please",
+   "expect_buffer": "say loudly please",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -8368,7 +8369,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "\"hello world\""
+    "\"": "\"hello world\" "
    }
   },
   {
@@ -8388,7 +8389,7 @@
     "a",
     "\""
    ],
-   "expect_buffer": "say  loudly please",
+   "expect_buffer": "say loudly please",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -8396,7 +8397,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "\"hello world\""
+    "\"": "\"hello world\" "
    }
   },
   {
@@ -8416,7 +8417,7 @@
     "a",
     "\""
    ],
-   "expect_buffer": "say  loudly please",
+   "expect_buffer": "say loudly please",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -8424,7 +8425,7 @@
    ],
    "expect_mode": "insert",
    "registers": {
-    "\"": "\"hello world\""
+    "\"": "\"hello world\" "
    }
   },
   {
@@ -8472,7 +8473,7 @@
     "a",
     "'"
    ],
-   "expect_buffer": "say  loudly",
+   "expect_buffer": "say loudly",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -8480,7 +8481,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "'hello world'"
+    "\"": "'hello world' "
    }
   },
   {
@@ -8501,10 +8502,10 @@
     "'"
    ],
    "expect_buffer": "say 'hello world' loudly",
-   "expect_cursor": 8,
+   "expect_cursor": 5,
    "expect_cursor_lc": [
     0,
-    8
+    5
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8530,15 +8531,15 @@
     "'"
    ],
    "expect_buffer": "say 'hello world' loudly",
-   "expect_cursor": 8,
+   "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
-    8
+    4
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "'hello world'",
-    "0": "'hello world'"
+    "\"": "'hello world' ",
+    "0": "'hello world' "
    }
   },
   {
@@ -8727,10 +8728,10 @@
     "("
    ],
    "expect_buffer": "fn compute(alpha, beta) { return alpha + beta; }",
-   "expect_cursor": 12,
+   "expect_cursor": 11,
    "expect_cursor_lc": [
     0,
-    12
+    11
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8756,10 +8757,10 @@
     "("
    ],
    "expect_buffer": "fn compute(alpha, beta) { return alpha + beta; }",
-   "expect_cursor": 12,
+   "expect_cursor": 10,
    "expect_cursor_lc": [
     0,
-    12
+    10
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8785,10 +8786,10 @@
     "("
    ],
    "expect_buffer": "fn compute(alpha, beta) { return alpha + beta; }",
-   "expect_cursor": 19,
+   "expect_cursor": 11,
    "expect_cursor_lc": [
     0,
-    19
+    11
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8814,10 +8815,10 @@
     "("
    ],
    "expect_buffer": "fn compute(alpha, beta) { return alpha + beta; }",
-   "expect_cursor": 19,
+   "expect_cursor": 10,
    "expect_cursor_lc": [
     0,
-    19
+    10
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8843,10 +8844,10 @@
     "{"
    ],
    "expect_buffer": "fn compute(alpha, beta) { return alpha + beta; }",
-   "expect_cursor": 28,
+   "expect_cursor": 25,
    "expect_cursor_lc": [
     0,
-    28
+    25
    ],
    "expect_mode": "normal",
    "registers": {
@@ -8872,10 +8873,10 @@
     "{"
    ],
    "expect_buffer": "fn compute(alpha, beta) { return alpha + beta; }",
-   "expect_cursor": 28,
+   "expect_cursor": 24,
    "expect_cursor_lc": [
     0,
-    28
+    24
    ],
    "expect_mode": "normal",
    "registers": {
@@ -9181,10 +9182,10 @@
     "["
    ],
    "expect_buffer": "arr = [10, 20, 30]; end",
-   "expect_cursor": 12,
+   "expect_cursor": 7,
    "expect_cursor_lc": [
     0,
-    12
+    7
    ],
    "expect_mode": "normal",
    "registers": {
@@ -9210,10 +9211,10 @@
     "["
    ],
    "expect_buffer": "arr = [10, 20, 30]; end",
-   "expect_cursor": 12,
+   "expect_cursor": 6,
    "expect_cursor_lc": [
     0,
-    12
+    6
    ],
    "expect_mode": "normal",
    "registers": {
@@ -9294,7 +9295,7 @@
     "i",
     "p"
    ],
-   "expect_buffer": "\n\nnext para here\nmore text",
+   "expect_buffer": "\nnext para here\nmore text",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -9302,7 +9303,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "first para line\nsecond line"
+    "\"": "first para line\nsecond line\n"
    }
   },
   {
@@ -9322,7 +9323,7 @@
     "a",
     "p"
    ],
-   "expect_buffer": "\nnext para here\nmore text",
+   "expect_buffer": "next para here\nmore text",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -9330,7 +9331,7 @@
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "first para line\nsecond line\n"
+    "\"": "first para line\nsecond line\n\n"
    }
   },
   {
@@ -9350,16 +9351,17 @@
     "i",
     "p"
    ],
-   "expect_buffer": "first para line\nsecond line\n\n",
-   "expect_cursor": 29,
+   "expect_buffer": "first para line\nsecond line\n",
+   "expect_cursor": 28,
    "expect_cursor_lc": [
-    3,
+    2,
     0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "next para here\nmore text"
-   }
+    "\"": "next para here\nmore text\n"
+   },
+   "notes": "paragraph at EOF: Vim line semantics (probed)"
   },
   {
    "id": "obj-para-004",
@@ -9378,16 +9380,17 @@
     "a",
     "p"
    ],
-   "expect_buffer": "first para line\nsecond line\n\n",
-   "expect_cursor": 29,
+   "expect_buffer": "first para line\nsecond line",
+   "expect_cursor": 16,
    "expect_cursor_lc": [
-    3,
+    1,
     0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "next para here\nmore text"
-   }
+    "\"": "\nnext para here\nmore text\n"
+   },
+   "notes": "paragraph at EOF: Vim line semantics (probed)"
   },
   {
    "id": "obj-para-005",
@@ -9407,15 +9410,15 @@
     "p"
    ],
    "expect_buffer": "first para line\nsecond line\n\nnext para here\nmore text",
-   "expect_cursor": 2,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    2
+    0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "first para line\nsecond line",
-    "0": "first para line\nsecond line"
+    "\"": "first para line\nsecond line\n",
+    "0": "first para line\nsecond line\n"
    }
   },
   {
@@ -9436,15 +9439,15 @@
     "p"
    ],
    "expect_buffer": "first para line\nsecond line\n\nnext para here\nmore text",
-   "expect_cursor": 2,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    2
+    0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "first para line\nsecond line\n",
-    "0": "first para line\nsecond line\n"
+    "\"": "first para line\nsecond line\n\n",
+    "0": "first para line\nsecond line\n\n"
    }
   },
   {
@@ -9465,16 +9468,17 @@
     "p"
    ],
    "expect_buffer": "first para line\nsecond line\n\nnext para here\nmore text",
-   "expect_cursor": 31,
+   "expect_cursor": 29,
    "expect_cursor_lc": [
     3,
-    2
+    0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "next para here\nmore text",
-    "0": "next para here\nmore text"
-   }
+    "\"": "next para here\nmore text\n",
+    "0": "next para here\nmore text\n"
+   },
+   "notes": "paragraph at EOF: Vim line semantics (probed)"
   },
   {
    "id": "obj-para-008",
@@ -9494,16 +9498,17 @@
     "p"
    ],
    "expect_buffer": "first para line\nsecond line\n\nnext para here\nmore text",
-   "expect_cursor": 31,
+   "expect_cursor": 28,
    "expect_cursor_lc": [
-    3,
-    2
+    2,
+    0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "next para here\nmore text",
-    "0": "next para here\nmore text"
-   }
+    "\"": "\nnext para here\nmore text\n",
+    "0": "\nnext para here\nmore text\n"
+   },
+   "notes": "paragraph at EOF: Vim line semantics (probed)"
   },
   {
    "id": "obj-sent-001",
@@ -9607,10 +9612,10 @@
     "s"
    ],
    "expect_buffer": "One sentence. Two sentence! Three here?",
-   "expect_cursor": 5,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    5
+    0
    ],
    "expect_mode": "normal",
    "registers": {
@@ -9636,10 +9641,10 @@
     "s"
    ],
    "expect_buffer": "One sentence. Two sentence! Three here?",
-   "expect_cursor": 16,
+   "expect_cursor": 14,
    "expect_cursor_lc": [
     0,
-    16
+    14
    ],
    "expect_mode": "normal",
    "registers": {
@@ -9665,10 +9670,10 @@
     "s"
    ],
    "expect_buffer": "One sentence. Two sentence! Three here?",
-   "expect_cursor": 30,
+   "expect_cursor": 28,
    "expect_cursor_lc": [
     0,
-    30
+    28
    ],
    "expect_mode": "normal",
    "registers": {
@@ -9806,10 +9811,10 @@
     "s"
    ],
    "expect_buffer": "One sentence. Two sentence! Three here?",
-   "expect_cursor": 5,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    5
+    0
    ],
    "expect_mode": "normal",
    "registers": {
@@ -10237,7 +10242,7 @@
     ">",
     ">"
    ],
-   "expect_buffer": "    one\ntwo\nthree\nfour\nfive",
+   "expect_buffer": "    one\n    two\nthree\nfour\nfive",
    "expect_cursor": 4,
    "expect_cursor_lc": [
     0,
@@ -10388,15 +10393,15 @@
     "3",
     "j"
    ],
-   "expect_buffer": "one\nfour\nfive",
-   "expect_cursor": 4,
+   "expect_buffer": "five",
+   "expect_cursor": 0,
    "expect_cursor_lc": [
-    1,
+    0,
     0
    ],
    "expect_mode": "normal",
    "registers": {
-    "\"": "two\nthree\n"
+    "\"": "one\ntwo\nthree\nfour\n"
    }
   },
   {
@@ -10571,7 +10576,7 @@
     "U",
     "0"
    ],
-   "expect_buffer": "HELLO WORLd foo",
+   "expect_buffer": "HELLO WORld foo",
    "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
@@ -10723,10 +10728,10 @@
     "~",
     "~"
    ],
-   "expect_buffer": "one\nTWO\nthree\nfour\nfive",
-   "expect_cursor": 4,
+   "expect_buffer": "ONE\ntwo\nthree\nfour\nfive",
+   "expect_cursor": 0,
    "expect_cursor_lc": [
-    1,
+    0,
     0
    ],
    "expect_mode": "normal"
@@ -11004,7 +11009,7 @@
     "3",
     "~"
    ],
-   "expect_buffer": "HEllo",
+   "expect_buffer": "HELlo",
    "expect_cursor": 3,
    "expect_cursor_lc": [
     0,
@@ -11203,8 +11208,9 @@
    "registers": {
     "a": "alpha\n",
     "\"": "alpha\n",
-    "0": "alpha\n"
-   }
+    "0": null
+   },
+   "notes": "explicit-register yank leaves \"0 untouched (change.txt; probed)"
   },
   {
    "id": "reg-named-del-001",
@@ -11420,9 +11426,10 @@
    "expect_mode": "normal",
    "registers": {
     "a": "alpha\nbeta\n",
-    "\"": "beta\n",
-    "0": "beta\n"
-   }
+    "\"": "alpha\nbeta\n",
+    "0": null
+   },
+   "notes": "append: unnamed holds the full appended text; \"0 untouched (change.txt; probed)"
   },
   {
    "id": "reg-blackhole-002",
@@ -12287,7 +12294,7 @@
    "expect_mode": "visual",
    "sel_anchor": 2,
    "expect_sel_anchor": 0,
-   "notes": "verify: visual head sits on last selected char"
+   "notes": "visual head sits on last selected char (Vim ip head is on the last content char, not the break)"
   },
   {
    "id": "vis-search-001",
@@ -13498,13 +13505,13 @@
     "<Esc>"
    ],
    "expect_buffer": "hello world",
-   "expect_cursor": 6,
+   "expect_cursor": 5,
    "expect_cursor_lc": [
     0,
-    6
+    5
    ],
    "expect_mode": "normal",
-   "notes": "verify: i then <Esc> with no typing leaves the cursor in place"
+   "notes": "<Esc> steps the cursor back one even with no typing (probed against Vim 9.1)"
   },
   {
    "id": "ins-cr-001",
@@ -13608,13 +13615,13 @@
     "<Esc>"
    ],
    "expect_buffer": "hello",
-   "expect_cursor": 2,
+   "expect_cursor": 1,
    "expect_cursor_lc": [
     0,
-    2
+    1
    ],
    "expect_mode": "normal",
-   "notes": "verify: R then <Esc> with no typing leaves the cursor in place"
+   "notes": "<Esc> steps the cursor back one even with no typing (probed against Vim 9.1)"
   },
   {
    "id": "ins-split-001",
