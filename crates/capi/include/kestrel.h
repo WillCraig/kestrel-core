@@ -770,6 +770,25 @@ enum KestrelStatus kestrel_editor_vim_feed(struct KestrelEditor *ed, const char 
 enum KestrelStatus kestrel_editor_vim_mode(const struct KestrelEditor *ed, int32_t *out);
 
 /**
+ * Loads an `.ideavimrc` text into the editor's Vim engine (options,
+ * mappings, plugin gates), replacing the shipped default loaded by
+ * [`kestrel_editor_set_vim_enabled`], and writes the loader
+ * diagnostics as a JSON array (`[{"line", "message"}]`, empty for a
+ * clean file) to `out`. `*out` is zeroed first, so on error it holds
+ * [`KestrelString::EMPTY`]. Reports
+ * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled or
+ * `out` is null.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), `text` must be a
+ * valid NUL-terminated string (or null, reported), and `out` must be
+ * writable for one [`KestrelString`] (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_vim_load_ideavimrc(struct KestrelEditor *ed,
+                                                     const char *text,
+                                                     struct KestrelString *out);
+
+/**
  * Opens the repository at `path` (a worktree root or `.git`
  * directory; no parent walking — see [`kestrel_git_discover`] for
  * that). Returns a handle on success (and `Ok` in `status_out` when
