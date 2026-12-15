@@ -3413,7 +3413,19 @@ impl VimState {
             }
             'J' => self.do_join(false),
             ':' => {
-                self.pending_ex = Some(String::new());
+                // A count typed before `:` becomes the range
+                // `.,.+N-1` (#420, probed against Vim 9.1): the
+                // count is consumed here so it neither applies to
+                // the cursor line only nor leaks into the next key
+                // after the ex command. Any register prefix is
+                // cleared with it.
+                let count = self.count.take();
+                self.register_prefix = None;
+                self.pending_ex_from_visual = false;
+                self.pending_ex = Some(match count {
+                    Some(n) if n > 1 => format!(".,.+{}", n - 1),
+                    _ => String::new(),
+                });
             }
             '/' => self.begin_search(SearchDirection::Forward),
             '?' => self.begin_search(SearchDirection::Backward),
@@ -4022,7 +4034,11 @@ impl VimState {
                 if let Some(v) = self.visual {
                     self.note_last_visual(&v);
                 }
+                // #420: a count/register typed before `:` is spent
+                // on the visual range, never leaked past the ex
+                // command (the `'<,'>` prefill itself is #434's).
                 self.count = None;
+                self.register_prefix = None;
                 self.pending_ex = Some("'<,'>".to_string());
                 self.pending_ex_from_visual = true;
             }
@@ -6323,6 +6339,105 @@ mod tests {
         s.feed(":noh<CR>");
         assert!(!s.search().highlight_active());
         assert_eq!(s.search().pattern(), "one");
+    }
+
+    #[test]
+    fn count_before_colon_becomes_range() {
+        // The cmdline itself shows the constructed range (#420).
+        let mut s = st("one\ntwo\nthree");
+        s.feed("2:");
+        assert_eq!(s.ex_input(), Some(".,.+1"));
+        assert_eq!(s.typed_count(), None);
+        s.feed("<Esc>");
+        assert_eq!(s.ex_input(), None);
+        // No count (or count 1): empty prefill, cursor-line default.
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":");
+        assert_eq!(s.ex_input(), Some(""));
+        s.feed("<Esc>1:");
+        assert_eq!(s.ex_input(), Some(""));
+    }
+
+    #[test]
+    fn count_before_colon_applies_to_ex_commands() {
+        // `2:s///` substitutes lines 1-2, not just the cursor line.
+        let mut s = st("bb one\nbb two\nbb three");
+        s.feed("2:s/bb/XX/<CR>");
+        assert_eq!(s.text(), "XX one\nXX two\nbb three");
+
+        // `2:d` deletes lines 1-2; a `2` typed *inside* the cmdline
+        // still means absolute line 2 only.
+        let mut s = st("one\ntwo\nthree");
+        s.feed("2:d<CR>");
+        assert_eq!(s.text(), "three");
+        let mut s = st("one\ntwo\nthree");
+        s.feed(":2d<CR>");
+        assert_eq!(s.text(), "one\nthree");
+
+        // `2:normal` and `2:g` scan lines 1-2 only.
+        let mut s = st("one\ntwo\nthree");
+        s.feed("2:normal A!<CR>");
+        assert_eq!(s.text(), "one!\ntwo!\nthree");
+        let mut s = st("foo a\nfoo b\nfoo c");
+        s.feed("2:g/foo/d<CR>");
+        assert_eq!(s.text(), "foo c");
+
+        // `2:<CR>` goes to line 2; an address typed after the
+        // prefill extends it (`2:+1<CR>` -> line 3).
+        let mut s = st("one\ntwo\nthree");
+        s.feed("2:<CR>");
+        assert_eq!(s.cursor(), 4);
+        let mut s = st("one\ntwo\nthree\nfour");
+        s.feed("2:+1<CR>");
+        assert_eq!(s.cursor(), 8);
+    }
+
+    #[test]
+    fn count_before_colon_does_not_leak() {
+        // After the ex command the spent count must not multiply
+        // the next motion.
+        let mut s = st("bb one\nbb two\nbb three");
+        s.feed("2:s/bb/XX/<CR>");
+        s.feed("j");
+        assert_eq!(s.cursor(), 7);
+
+        // Cancelling the cmdline with <Esc> spends the count too.
+        let mut s = st("one\ntwo\nthree");
+        s.feed("2:<Esc>j");
+        assert_eq!(s.cursor(), 4);
+
+        // A register prefix typed before `:` is cleared with the
+        // count: the `:d` stores unnamed/numbered, not into `a`.
+        let mut s = st("one\ntwo\nthree");
+        s.feed("\"a2:d<CR>");
+        assert_eq!(s.text(), "three");
+        assert!(s.registers().get(RegisterName::Named('a')).is_none());
+        assert_eq!(
+            s.registers().get(RegisterName::Numbered(1)).unwrap().text,
+            "one\ntwo"
+        );
+    }
+
+    #[test]
+    fn visual_colon_clears_count_and_register() {
+        // The `'<,'>` prefill (#434) stays; a count typed before
+        // `:` in Visual is spent there, not leaked past <CR>.
+        let mut s = st("a one\nb two\nc three\nd four");
+        s.feed("Vj2:s/one/ONE/<CR>");
+        assert_eq!(s.text(), "a ONE\nb two\nc three\nd four");
+        s.feed("j");
+        assert_eq!(s.cursor(), 6);
+
+        // Register prefix typed in Visual before `:` does not
+        // survive the ex command into the next yank.
+        let mut s = st("hello world\nsecond line");
+        s.feed("v\"a:s/hello/HI/<CR>");
+        s.feed("yy");
+        assert!(s.registers().get(RegisterName::Named('a')).is_none());
+        assert_eq!(
+            s.registers().get(RegisterName::Yank0).unwrap().text,
+            "HI world"
+        );
     }
 
     #[test]
