@@ -1501,6 +1501,49 @@ mod tests {
     }
 
     #[test]
+    fn bracket_text_object_count_clamps_to_outermost_pair() {
+        // Regression (#251): a count beyond the nesting depth clamped
+        // to the outermost pair instead of cancelling the operator.
+        // `f(a, b) g`: the only pair is at 1..=6, so every count >= 1
+        // selects it (the outermost pair is not at offset 0, which
+        // previously masked the bug via the `lo == 0` break).
+        for count in [1, 2, 5] {
+            assert_eq!(
+                obj_range("f(a, b) g", 3, "i(", count),
+                Some((2, 6)),
+                "i( count {count}"
+            );
+            assert_eq!(
+                obj_range("f(a, b) g", 3, "a(", count),
+                Some((1, 7)),
+                "a( count {count}"
+            );
+        }
+        let out = apply_operator_text_object(
+            "f(a, b) g",
+            3,
+            Operator::Delete,
+            TextObjectSpec {
+                kind: TextObjectKind::Bracket('('),
+                outer: false,
+            },
+            5,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "f() g");
+        // Nested pairs clamp at the outermost pair, not the innermost.
+        assert_eq!(obj_range("f(g(a))", 4, "i(", 5), Some((2, 6)));
+        assert_eq!(obj_range("f(g(a))", 4, "a(", 5), Some((1, 7)));
+        // Other bracket types clamp the same way.
+        assert_eq!(obj_range("x = [1, 2];", 5, "i[", 4), Some((5, 9)));
+        // A pair at offset 0 keeps working (the old masking case).
+        assert_eq!(obj_range("(a) b", 1, "i(", 3), Some((1, 2)));
+        // No pair at all is still no object (the operator no-ops).
+        assert_eq!(obj_range("plain text", 2, "i(", 3), None);
+    }
+
+    #[test]
     fn text_object_paragraph() {
         let spec = TextObjectSpec {
             kind: TextObjectKind::Paragraph,

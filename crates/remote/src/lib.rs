@@ -104,9 +104,9 @@ pub fn handle_with_roots(req: &Request, roots: Option<&RootSet>) -> Vec<Response
 /// The terminal [`ErrorCode::Forbidden`] response for `req` when the
 /// path it would touch resolves outside `roots` (see
 /// [`handle_with_roots`]), or `None` when the request may proceed.
-/// The daemon binary uses this to gate `LspSpawn` cwds, which no
-/// manager constructor takes roots for; `Exec`/`PtyOpen` cwds are
-/// gated by their managers and `Fs`/`Search` by `DaemonFs` itself.
+/// `Exec`/`PtyOpen`/`LspSpawn` cwds are gated by their managers
+/// (which spawn in the resolved path); `Fs`/`Search` by `DaemonFs`
+/// itself. This helper backs the `handle_with_roots` fallback.
 #[must_use]
 pub fn forbidden_response(req: &Request, roots: &RootSet) -> Option<Response> {
     gated_path_forbidden(req, roots).map(|forbidden| Response::Error {
