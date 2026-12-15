@@ -238,6 +238,19 @@ pub enum SyntaxError {
     /// folding falls back to lexical bracket pairs, see
     /// `crate::fold::fold_ranges_best_effort`).
     NoFoldQuery(Language),
+    /// An outline query failed to compile against its grammar
+    /// (issue #194).
+    OutlineQuery {
+        /// Zero-based query row containing the error.
+        row: usize,
+        /// Zero-based query column containing the error.
+        column: usize,
+        /// tree-sitter's error kind (`NodeType`, `Field`, `Capture`, ...).
+        kind: String,
+    },
+    /// No outline query is registered for this language (every
+    /// language but Java today; see `crate::outline`).
+    NoOutlineQuery(Language),
 }
 
 impl fmt::Display for SyntaxError {
@@ -258,6 +271,12 @@ impl fmt::Display for SyntaxError {
             }
             SyntaxError::NoFoldQuery(language) => {
                 write!(f, "no fold query for {}", language.name())
+            }
+            SyntaxError::OutlineQuery { row, column, kind } => {
+                write!(f, "outline query error ({kind}) at {row}:{column}")
+            }
+            SyntaxError::NoOutlineQuery(language) => {
+                write!(f, "no outline query for {}", language.name())
             }
         }
     }
