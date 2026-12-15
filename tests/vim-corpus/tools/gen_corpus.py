@@ -635,8 +635,9 @@ BUF_PARA = "one\ntwo\n\nthree\nfour\n\nfive"
 for (pos, tok, exp) in ((0, "}", 8), (9, "}", 20), (24, "}", 24), (24, "{", 20), (9, "{", 8), (0, "{", 0)):
     add("motions", "22", BUF_PARA, pos, [tok], BUF_PARA, exp, id_prefix="motion-para",
         notes="paragraph motions land on the empty line (Vim motion semantics)")
-for (pos, keys, exp) in ((0, ["5", "|"], 5), (0, ["1", "|"], 0), (3, ["4", "0", "|"], 14)):
-    add("motions", "22", BUF_M, pos, keys, BUF_M, exp, id_prefix="motion-column")
+for (pos, keys, exp) in ((0, ["5", "|"], 4), (0, ["1", "|"], 0), (3, ["4", "0", "|"], 14)):
+    add("motions", "22", BUF_M, pos, keys, BUF_M, exp, id_prefix="motion-column",
+        notes="| goes to 1-based column {count} (Vim motion.txt), clamped to the last char; corrected 2026-12-15 parity audit: 5| is offset 4, not 5")
 
 
 # =========================================================================

@@ -953,6 +953,148 @@ fn zz_zq_write_quit_effects() {
 }
 
 #[test]
+fn column_motion_through_state() {
+    // Issue #622: `{count}|` was a silent no-op. Vim: go to column
+    // {count} (1-based, default 1), inclusive, clamped to the line.
+    let mut s = shipped("abcdefghij\nxy\n\nlonger line here");
+    s.feed("5|");
+    assert_eq!(s.cursor(), 4, "5| is the fifth character");
+    s.feed("1|");
+    assert_eq!(s.cursor(), 0);
+    s.feed("|");
+    assert_eq!(s.cursor(), 0, "bare | goes to column 1");
+    s.feed("40|");
+    assert_eq!(s.cursor(), 9, "clamped to the last char of the line");
+
+    // Operator form is inclusive; the operator count is the column
+    // when no motion count is typed (`2d|`), the motion count wins
+    // when both are present (`d3|`).
+    let mut s = shipped("abcdefghij");
+    s.feed("d3|");
+    assert_eq!(s.text(), "defghij", "d3| deletes through column 3");
+    let mut s = shipped("abcdefghij");
+    s.feed("2d|");
+    assert_eq!(s.text(), "cdefghij", "2d| deletes through column 2");
+
+    // Dot-repeat reapplies the same column on the next line.
+    let mut s = shipped("abcdefghij\nklmnopqrst");
+    s.feed("d3|");
+    s.feed("j.");
+    assert_eq!(s.text(), "defghij\nnopqrst");
+
+    // Visual extends to the column; empty lines clamp to line start.
+    let mut s = shipped("abcdefghij");
+    s.feed("v5|");
+    assert_eq!(s.visual_selections(), vec![0..5]);
+    let mut s = shipped("ab\n\ncd");
+    s.set_cursor(3);
+    s.feed("9|");
+    assert_eq!(s.cursor(), 3, "empty line: stays at its start");
+}
+
+#[test]
+fn gn_gn_select_next_and_previous_matches() {
+    // Issue #620: `gn`/`gN` were silent no-ops. Vim: select the
+    // next/previous match of the last search (Visual), or operate
+    // on it with a pending operator (`dgn`/`cgn`).
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    assert_eq!(s.cursor(), 4);
+    let fx = s.feed("gn");
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(s.mode(), Mode::Visual);
+    assert_eq!(
+        s.visual_selections(),
+        vec![4..7],
+        "cursor on match selects it"
+    );
+    assert_eq!(s.cursor(), 6, "head on the match's last char");
+
+    // Repeat walks to the following match, gN back.
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![12..15]);
+    s.feed("gN");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Corpus shape (smartcase-insensitive `foo`): after `/foo<CR>`
+    // the cursor sits on `Foo`; gn selects it, gn again the next.
+    let mut s = shipped("start Foo middle foo FOO end foo");
+    s.feed("/foo<CR>");
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![6..9]);
+    assert_eq!(s.cursor(), 8);
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![17..20]);
+    assert_eq!(s.cursor(), 19);
+
+    // Cursor inside a match selects the enclosing match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.set_cursor(5);
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Counts step multiple matches; wrapscan wraps to the first.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("2gn");
+    assert_eq!(s.visual_selections(), vec![12..15]);
+
+    let mut s = shipped("one two one two three");
+    s.feed("/two<CR>n");
+    assert_eq!(s.cursor(), 12);
+    s.set_cursor(16); // past the last match
+    s.feed("gn");
+    assert_eq!(
+        s.visual_selections(),
+        vec![4..7],
+        "gn wraps to the first match"
+    );
+
+    // gN from Normal selects the enclosing/previous match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>n");
+    s.feed("gN");
+    assert_eq!(
+        s.visual_selections(),
+        vec![12..15],
+        "cursor on match: gN selects it"
+    );
+    s.feed("gN");
+    assert_eq!(s.visual_selections(), vec![4..7]);
+
+    // Operators over the match.
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("dgn");
+    assert_eq!(s.text(), "one  one two");
+    assert_eq!(s.cursor(), 4);
+    assert_eq!(
+        s.registers()
+            .get(kestrel_vim::register::RegisterName::Unnamed)
+            .unwrap()
+            .text,
+        "two"
+    );
+
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    s.feed("cgn");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("2<Esc>");
+    assert_eq!(s.text(), "one 2 one two", "cgn changes the match");
+
+    // No pattern: no-op, and a pending operator cancels (the `w`
+    // after `dgn` is a motion, not a delete).
+    let mut s = shipped("one two three");
+    s.feed("dgn");
+    assert_eq!(s.text(), "one two three");
+    s.feed("w");
+    assert_eq!(s.cursor(), 4, "operator was cancelled, w moved");
+    assert_eq!(s.text(), "one two three");
+}
+
+#[test]
 fn highlightedyank_emits_yank_ranges_when_set() {
     // Issue #459: operator, visual, and line yanks emit
     // YankHighlight char ranges only under `set highlightedyank`.
