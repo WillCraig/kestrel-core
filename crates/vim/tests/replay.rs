@@ -707,3 +707,35 @@ fn insert_mapped_ctrl_keys_are_consumed_by_mapping_layer() {
     let fx = s.feed("n");
     assert_eq!(fx, vec![VimEffect::Command("completion.next".to_string())]);
 }
+
+#[test]
+fn backwards_ex_range_is_e493_and_untouched_via_feed() {
+    // Regression (#727): Vim 9.1 probed directly — backwards
+    // ranges error E493 and never run, in every flavour. The
+    // engine used to swap the ends (:3,1d deleted everything).
+    let mut s = st("one\ntwo\nthree");
+    let fx = s.feed(":3,1d<CR>");
+    assert_eq!(s.text(), "one\ntwo\nthree");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E493"))),
+        "{fx:?}"
+    );
+    // Yank/substitute/global flavours take the same guard, and
+    // the legal line-0 forms keep working.
+    let fx = s.feed(":3,1y<CR>p");
+    assert_eq!(s.text(), "one\ntwo\nthree", "{fx:?}");
+    let fx = s.feed(":3,1g/o/d<CR>");
+    assert_eq!(s.text(), "one\ntwo\nthree", "{fx:?}");
+    s.feed(":0,2d<CR>");
+    assert_eq!(s.text(), "three");
+    // Bare goto overflow is E16 and the cursor stays put.
+    let mut s = st("one\ntwo\nthree");
+    let fx = s.feed(":99<CR>");
+    assert_eq!(s.cursor(), 0);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E16"))),
+        "{fx:?}"
+    );
+}

@@ -149,7 +149,10 @@ pub struct AddressRange {
 impl AddressRange {
     /// Resolves to inclusive 0-based `(first, last)` line indices.
     /// Errs with Vim's `E20: Mark not set` when either end names a
-    /// mark absent from `mark_lines`.
+    /// mark absent from `mark_lines`, and with
+    /// `E493: Backwards range given` when the first address
+    /// resolves below the second (Vim 9.1 probed, issue #727 —
+    /// ranges are never swapped).
     pub fn resolve(
         &self,
         cursor_line: usize,
@@ -161,9 +164,31 @@ impl AddressRange {
         {
             return Err("E20: Mark not set".into());
         }
+        // Backwards detection on signed values (line 0 is the
+        // virtual line before the first): the clamped resolver
+        // maps both `:1,0` ends onto line 0 and would hide it.
+        let signed = |expr: &LineExpr| -> i64 {
+            let last = line_count.saturating_sub(1) as i64;
+            let base: i64 = match expr.base {
+                LineBase::Absolute(n) => n as i64 - 1,
+                LineBase::Dollar => last,
+                LineBase::Dot => (cursor_line as i64).min(last),
+                LineBase::Mark(ch) => mark_lines
+                    .iter()
+                    .find(|(name, _)| *name == ch)
+                    .map_or((cursor_line as i64).min(last), |(_, line)| {
+                        (*line as i64).clamp(0, last)
+                    }),
+                LineBase::Pattern { .. } => (cursor_line as i64).min(last),
+            };
+            base.saturating_add(expr.offset).clamp(-1, last.max(0))
+        };
+        if signed(&self.start) > signed(&self.end) {
+            return Err("E493: Backwards range given".into());
+        }
         let a = self.start.resolve(cursor_line, line_count, mark_lines);
         let b = self.end.resolve(cursor_line, line_count, mark_lines);
-        Ok((a.min(b), a.max(b)))
+        Ok((a, b))
     }
 }
 
@@ -308,8 +333,9 @@ fn pattern_address_line(
 /// bases are checked instead of clamped (issue #598): a result
 /// below line 0 — 1-based line 0 itself is legal and means the
 /// first line — is always `E16`, and overflow above the last
-/// line is `E16` too unless `clamp_overflow` (bare goto, where
-/// Vim clamps).
+/// line is `E16` too unless `clamp_overflow` (no production
+/// caller clamps any more: bare goto overflow is E16 in Vim,
+/// issue #727).
 fn resolve_expr_aware(
     expr: &LineExpr,
     cursor_line: usize,
@@ -319,6 +345,34 @@ fn resolve_expr_aware(
     search: &mut SearchState,
     clamp_overflow: bool,
 ) -> Result<usize, String> {
+    Ok(resolve_expr_signed(
+        expr,
+        cursor_line,
+        text,
+        lines,
+        mark_lines,
+        search,
+        clamp_overflow,
+    )?
+    .max(0) as usize)
+}
+
+/// Signed flavour of [`resolve_expr_aware`]: `-1` is Vim's
+/// virtual line 0 (before the first line), preserved so range
+/// resolution can tell `:1,0` (backwards, E493) from `:0,0`
+/// (legal, the first line) instead of clamping both ends to 0
+/// first (issue #727). Pattern bases clamp into the buffer as
+/// before, so they never produce `-1`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_expr_signed(
+    expr: &LineExpr,
+    cursor_line: usize,
+    text: &str,
+    lines: &[String],
+    mark_lines: &[(char, usize)],
+    search: &mut SearchState,
+    clamp_overflow: bool,
+) -> Result<i64, String> {
     match &expr.base {
         LineBase::Pattern { pattern, backward } => {
             let line =
@@ -326,7 +380,7 @@ fn resolve_expr_aware(
             let last = lines.len().saturating_sub(1);
             Ok((line as i64)
                 .saturating_add(expr.offset)
-                .clamp(0, last as i64) as usize)
+                .clamp(0, last as i64))
         }
         _ => {
             if expr.missing_mark(mark_lines).is_some() {
@@ -351,7 +405,7 @@ fn resolve_nonpattern_checked(
     line_count: usize,
     mark_lines: &[(char, usize)],
     clamp_overflow: bool,
-) -> Result<usize, String> {
+) -> Result<i64, String> {
     let last = line_count.saturating_sub(1) as i64;
     let base: i64 = match expr.base {
         LineBase::Absolute(n) => n as i64 - 1,
@@ -372,19 +426,22 @@ fn resolve_nonpattern_checked(
     }
     if value > last {
         return if clamp_overflow {
-            Ok(last.max(0) as usize)
+            Ok(last.max(0))
         } else {
             Err("E16: Invalid range".into())
         };
     }
-    Ok(value.max(0) as usize)
+    Ok(value)
 }
 
 /// Resolves a range pattern-aware. Both ends search independently
 /// from the cursor line (Vim-probed: in `:/aa/,/bb/` the second
-/// address does not start from the first address's line). Vim
-/// auto-swaps backwards ranges of every flavour, pattern
-/// addresses included, so the pair is unordered (issue #599).
+/// address does not start from the first address's line). A
+/// backwards pair (`first > last` after resolution, whatever the
+/// address flavour) is `E493: Backwards range given` and the
+/// command does not run — Vim 9.1 probed directly (issue #727;
+/// the earlier auto-swap claim of #599 does not survive a real
+/// Vim probe: `:6,2d` and `:/ff/,/bb/d` both E493 untouched).
 /// Ranges always resolve in command context: out-of-buffer
 /// non-pattern addresses are E16 (issue #598), never clamped.
 fn resolve_range_aware(
@@ -395,7 +452,10 @@ fn resolve_range_aware(
     mark_lines: &[(char, usize)],
     search: &mut SearchState,
 ) -> Result<(usize, usize), String> {
-    let a = resolve_expr_aware(
+    // Signed comparison: line 0 is the virtual line before the
+    // first, so `:1,0` is backwards while `:0,0` / `:0,2` are
+    // legal first-line ranges (Vim-probed, issue #727).
+    let a = resolve_expr_signed(
         &range.start,
         cursor_line,
         text,
@@ -404,7 +464,7 @@ fn resolve_range_aware(
         search,
         false,
     )?;
-    let b = resolve_expr_aware(
+    let b = resolve_expr_signed(
         &range.end,
         cursor_line,
         text,
@@ -413,7 +473,10 @@ fn resolve_range_aware(
         search,
         false,
     )?;
-    Ok((a.min(b), a.max(b)))
+    if a > b {
+        return Err("E493: Backwards range given".into());
+    }
+    Ok((a.max(0) as usize, b.max(0) as usize))
 }
 
 /// Resolves `range` against `text`/`cursor` (the marks- and
@@ -434,9 +497,12 @@ pub(crate) fn resolve_range_lines(
 
 /// Resolves a single address (standalone pattern goto `:/pat/`)
 /// against `text`/`cursor`; see [`resolve_range_lines`].
-/// `clamp_overflow` selects goto semantics (Vim clamps a bare
-/// goto address to the last line) over command semantics
-/// (`E16`, issue #598); underflow is `E16` either way.
+/// `clamp_overflow` selects clamping over command semantics
+/// (`E16`, issue #598) for non-pattern bases; pattern bases
+/// always clamp their offsets (Vim-probed). Production callers
+/// pass `false`: Vim 9.1 reports E16 for an overflowing bare
+/// goto and does not move (issue #727); underflow is `E16`
+/// either way.
 pub(crate) fn resolve_line_lines(
     expr: &LineExpr,
     text: &str,
@@ -1354,9 +1420,11 @@ pub fn execute_ex(
                 }
             } else {
                 // Pattern-aware (also sets @/ for pattern
-                // addresses); non-pattern bases resolve exactly
-                // as before.
-                match resolve_line_lines(expr, text, cursor, ctx.marks, search, true) {
+                // addresses, whose offsets Vim clamps). Bare goto
+                // overflow is E16 with no move, exactly like a
+                // command address (Vim 9.1 probed, issue #727:
+                // `:99` does not clamp to the last line).
+                match resolve_line_lines(expr, text, cursor, ctx.marks, search, false) {
                     Ok(li) => {
                         let ranges = line_ranges(&chars_all);
                         ExOutcome {
@@ -2868,13 +2936,36 @@ mod tests {
     }
 
     #[test]
-    fn pattern_backwards_range_swaps() {
-        // Regression (#599): Vim auto-swaps backwards pattern
-        // ranges exactly like numeric ones; there is no E493.
+    fn backwards_ranges_error_e493() {
+        // Regression (#727, correcting #599): Vim 9.1 probed
+        // directly — backwards ranges of every flavour are
+        // `E493: Backwards range given` with the buffer
+        // untouched, never swapped. (`:6,2d` and `:/ff/,/bb/d`
+        // from line 1 both error; the swap expectation this
+        // test previously encoded was wrong.) Line 0 is the
+        // virtual line before 1, so `:1,0` is backwards while
+        // `:0,2` stays legal.
         let text = "aa\nbb\ncc\ndd\nee\nff";
         let (out, _) = run_search(text, ":/ff/,/bb/d", 0, SearchOptions::default(), None);
-        assert_eq!(out.message, None);
-        assert_eq!(out.text, "aa");
+        assert_eq!(out.message.as_deref(), Some("E493: Backwards range given"));
+        assert_eq!(out.text, text);
+        for cmd in [
+            ":6,2d",
+            ":3,1d",
+            ":3,1y",
+            ":3,1s/o/O/g",
+            ":3,1g/o/d",
+            ":1,0d",
+        ] {
+            let out = run(text, cmd);
+            assert_eq!(out.text, text, "{cmd}");
+            assert_eq!(
+                out.message.as_deref(),
+                Some("E493: Backwards range given"),
+                "{cmd}"
+            );
+        }
+        assert_eq!(run(text, ":0,2d").text, "cc\ndd\nee\nff");
     }
 
     #[test]
@@ -2954,19 +3045,23 @@ mod tests {
     }
 
     #[test]
-    fn goto_overflow_clamps_but_underflow_errors() {
-        // Bare goto: overflow clamps to the last line in Vim, but
-        // underflow below line 0 is E16 (no move).
+    fn goto_overflow_and_underflow_error_e16() {
+        // Regression (#727): bare goto overflow is E16 with no
+        // move in Vim 9.1 (`:99`, `:1+99`, `:$+1` all error and
+        // the cursor stays) — it does not clamp to the last
+        // line. Underflow below line 0 is E16 too. (Pattern-base
+        // offsets still clamp; see
+        // `pattern_address_offsets_still_clamp`.)
         let five = "l1\nl2\nl3\nl4\nl5";
-        let out = run(five, ":999");
-        assert_eq!(out.message, None);
-        assert_eq!(out.cursor, 12);
-        for cmd in [":1-2", ":-5"] {
+        for cmd in [":999", ":1+99", ":$+1", ":1-2", ":-5"] {
             let out = run(five, cmd);
             assert_eq!(out.text, five, "{cmd}");
             assert_eq!(out.cursor, 0, "{cmd}");
             assert_eq!(out.message.as_deref(), Some("E16: Invalid range"), "{cmd}");
         }
+        // In-range gotos still land: `:5` last line, `:0` line 1.
+        assert_eq!(run(five, ":5").cursor, 12);
+        assert_eq!(run(five, ":0").cursor, 0);
     }
 
     #[test]
@@ -3213,10 +3308,13 @@ mod tests {
                 ..
             }
         ));
-        // Cursor on line 3 (char 4): `,2d` deletes lines 2..3,
-        // `1,d` deletes lines 1..3.
+        // Cursor on line 3 (char 4): `,2d` is backwards
+        // (. = line 3 > 2) — E493 untouched in Vim (issue #727;
+        // this used to pin the swap behaviour); `1,d` is
+        // forward and deletes lines 1..3.
         let (out, _) = run_search("a\nb\nc\nd", ":,2d", 4, SearchOptions::default(), None);
-        assert_eq!(out.text, "a\nd");
+        assert_eq!(out.text, "a\nb\nc\nd");
+        assert_eq!(out.message.as_deref(), Some("E493: Backwards range given"));
         let (out, _) = run_search("a\nb\nc\nd", ":1,d", 4, SearchOptions::default(), None);
         assert_eq!(out.text, "d");
 
