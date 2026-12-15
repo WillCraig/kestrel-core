@@ -166,7 +166,15 @@ def quote_pairs(t, pos, q):
 def quote_range(t, pos, q, inclusive):
     for o, c in quote_pairs(t, pos, q):
         if o < pos <= c or pos <= o:
-            return (o, c + 1) if inclusive else (o + 1, c)
+            if not inclusive:
+                return (o + 1, c)
+            # a" includes the quotes plus trailing blanks on the line
+            # (probed against Vim 9.1: da" removed the following space).
+            e = c + 1
+            _, _, le = line_bounds(t, pos)
+            while e < le and t[e] in " \t":
+                e += 1
+            return (o, e)
     return iw_range(t, pos)
 
 
@@ -199,13 +207,21 @@ def para_range(t, pos, inclusive):
     while b + 1 < len(ls_lines) and (t[ls_lines[b + 1][0]:ls_lines[b + 1][1]].strip(" \t") == "") == blank:
         b += 1
     start = ls_lines[a][0]
-    end = ls_lines[b][1]
+    # Linewise objects include the last line's break (when present), so
+    # registers end with "\n" and deletes remove whole lines (Vim ip/ap).
+    end = ls_lines[b][1] + (1 if b + 1 < len(ls_lines) else 0)
     if inclusive and not blank:
         # ap: include following blank lines (each with its line break)
         j = b
         while j + 1 < len(ls_lines) and t[ls_lines[j + 1][0]:ls_lines[j + 1][1]].strip(" \t") == "":
             j += 1
-            end = ls_lines[j][1]
+            end = ls_lines[j][1] + (1 if j + 1 < len(ls_lines) else 0)
+        if j == b and b + 1 >= len(ls_lines):
+            # Vim quirk (probed): ap reaching EOF takes the preceding
+            # blank lines instead of following ones.
+            while a > 0 and t[ls_lines[a - 1][0]:ls_lines[a - 1][1]].strip(" \t") == "":
+                a -= 1
+            start = ls_lines[a][0]
     return (start, end)
 
 
@@ -323,9 +339,26 @@ def del_range(t, rng):
     return t[:rng[0]] + t[rng[1]:]
 
 
-def op_charwise(op, t, rng, pos):
+def op_charwise(op, t, rng, pos, linewise=False):
     """Returns (new_text, cursor, mode, register_text)."""
     s, e = rng
+    if linewise:
+        # Linewise registers always end with a break (Vim marks
+        # linewise-ness partly by that trailing newline).
+        reg = t[s:e]
+        if reg and not reg.endswith("\n"):
+            reg += "\n"
+        if op == "y":
+            return t, clamp_normal(t, s), "normal", reg
+        if op == "d":
+            # Deleting through EOF also takes the preceding break
+            # (Vim line model: "one\ntwo" dd on two -> "one").
+            ds = s - 1 if (e >= len(t) and s > 0 and t[s - 1] == "\n") else s
+            nt = t[:ds] + t[e:]
+            if not nt:
+                return nt, 0, "normal", reg
+            _, dls, _ = line_bounds(nt, min(ds, len(nt)))
+            return nt, first_nonblank(nt, dls), "normal", reg
     if op == "d":
         nt = del_range(t, rng)
         return nt, clamp_normal(nt, s) if nt else 0, "normal", t[s:e]
@@ -335,7 +368,9 @@ def op_charwise(op, t, rng, pos):
         cur = min(s, le) if nt else 0
         return nt, cur, "insert", t[s:e]
     if op == "y":
-        return t, pos, "normal", t[s:e]
+        # Vim leaves the cursor on the first yanked character closest
+        # to the start of the buffer (change.txt, probed with yiw/yb).
+        return t, clamp_normal(t, s), "normal", t[s:e]
     if op == "gu":
         nt = t[:s] + t[s:e].lower() + t[e:]
         return nt, clamp_normal(nt, s), "normal", None
@@ -366,17 +401,19 @@ def motion_range(op, t, pos, motion, count=1, big=False):
         return (pos, min(p + 1, len(t)))
     if motion == "b":
         p = b_pos(t, pos, big, count)
-        return (p, pos + 1)
+        # Backward exclusive motions stop before the cursor character
+        # (probed against Vim 9.1: db at a word start leaves it intact).
+        return (p, pos)
     if motion == "$":
         li = line_of(t, pos)
         ls_lines = lines_of(t)
         li2 = min(li + count - 1, len(ls_lines) - 1)
         return (pos, ls_lines[li2][1])
     if motion == "0":
-        return (ls, pos + 1) if ls < pos else (pos, pos)
+        return (ls, pos) if ls < pos else (pos, pos)
     if motion == "^":
         fn = first_nonblank(t, ls)
-        return (fn, pos + 1) if fn < pos else (pos, pos)
+        return (fn, pos) if fn < pos else (pos, pos)
     raise ValueError(motion)
 
 
@@ -605,8 +642,8 @@ for (pos, keys, exp) in ((0, ["5", "|"], 5), (0, ["1", "|"], 0), (3, ["4", "0", 
 # =========================================================================
 # Operators x motions / text objects (needs #51).
 # =========================================================================
-def add_op(cat, op, keys, t, pos, rng, needs="51", notes=None, id_prefix=None):
-    nt, cur, mode, reg = op_charwise(op, t, rng, pos)
+def add_op(cat, op, keys, t, pos, rng, needs="51", notes=None, id_prefix=None, linewise=False):
+    nt, cur, mode, reg = op_charwise(op, t, rng, pos, linewise=linewise)
     regs = {'"': reg} if reg is not None else None
     if op == "y" and reg is not None:
         regs["0"] = reg
@@ -618,7 +655,9 @@ T1 = "hello world foo bar"
 for op in ("d", "c", "y"):
     for motion in ("w", "e"):
         for pos in (0, 3, 6):
-            add_op("operators", op, [op, motion], T1, pos, motion_range(op, T1, pos, motion), id_prefix="op-%s%s" % (op, motion))
+            # cw/cW behave like ce/cE in Vim (no trailing whitespace).
+            eff = "e" if (op == "c" and motion == "w") else motion
+            add_op("operators", op, [op, motion], T1, pos, motion_range(op, T1, pos, eff), id_prefix="op-%s%s" % (op, motion))
     for pos in (6, 12):
         add_op("operators", op, [op, "b"], T1, pos, motion_range(op, T1, pos, "b"), id_prefix="op-%sb" % op)
     for pos in (0, 6):
@@ -635,9 +674,12 @@ add_op("operators", "d", ["d", "w"], TE, 6, motion_range("d", TE, 6, "w"), id_pr
        notes="dw deletes to end of line, not across the break")
 add_op("operators", "d", ["d", "w"], TE, 17, motion_range("d", TE, 17, "w"), id_prefix="op-dw-eol")
 add_op("operators", "y", ["y", "w"], TE, 6, motion_range("y", TE, 6, "w"), id_prefix="op-yw-eol")
-add_op("operators", "c", ["c", "w"], TE, 6, motion_range("c", TE, 6, "w"), id_prefix="op-cw-eol")
-# No-op operator motions at boundaries.
-add_op("operators", "d", ["d", "b"], T1, 0, motion_range("d", T1, 0, "b"), id_prefix="op-db-top")
+add_op("operators", "c", ["c", "w"], TE, 6, motion_range("c", TE, 6, "e"), id_prefix="op-cw-eol")
+# No-op operator motions at boundaries. db at the buffer start fails
+# in Vim (b cannot move): nothing is deleted and the register is empty.
+add("operators", "51", T1, 0, ["d", "b"], T1, 0, live_mode=True,
+    registers={'"': ""}, notes="b at buffer start fails: operator beeps, text unchanged (probed)",
+    id_prefix="op-db-top")
 add_op("operators", "d", ["d", "0"], T1, 0, motion_range("d", T1, 0, "0"), id_prefix="op-d0-top")
 BUFI = "    indented code here"
 for op in ("d", "c"):
@@ -680,8 +722,11 @@ for op in ("d", "y", "c"):
 T6 = "first para line\nsecond line\n\nnext para here\nmore text"
 for op in ("d", "y"):
     for pos in (2, T6.index("next") + 2):
-        add_op("text-objects", op, [op, "i", "p"], T6, pos, para_range(T6, pos, False), id_prefix="obj-para")
-        add_op("text-objects", op, [op, "a", "p"], T6, pos, para_range(T6, pos, True), id_prefix="obj-para")
+        eof_notes = "paragraph at EOF: Vim line semantics (probed)" if pos > 2 else None
+        add_op("text-objects", op, [op, "i", "p"], T6, pos, para_range(T6, pos, False),
+               id_prefix="obj-para", linewise=True, notes=eof_notes)
+        add_op("text-objects", op, [op, "a", "p"], T6, pos, para_range(T6, pos, True),
+               id_prefix="obj-para", linewise=True, notes=eof_notes)
 T7 = "One sentence. Two sentence! Three here?"
 for op in ("d", "y", "c"):
     for pos in (5, 16, 30):
@@ -719,7 +764,7 @@ for (pos, keys, regline) in ((10, ["y", "y"], "three"), (9, ["2", "y", "y"], "th
     add("operators", "51", BUF_L, pos, keys, BUF_L, pos, live_mode=True,
         registers={'"': regline + "\n", "0": regline + "\n"}, id_prefix="op-yy")
 SW = "    "
-for (first, last, pos, keys) in ((1, 1, 6, [">", ">"]), (0, 2, 1, ["3", ">", ">"]), (2, 2, 12, [">", ">"]), (0, 0, 2, ["2", ">", ">"])):
+for (first, last, pos, keys) in ((1, 1, 6, [">", ">"]), (0, 2, 1, ["3", ">", ">"]), (2, 2, 12, [">", ">"]), (0, 1, 2, ["2", ">", ">"])):
     ls = split_lines(BUF_L)
     for i in range(first, last + 1):
         ls[i] = SW + ls[i]
@@ -733,7 +778,7 @@ for (t, li, pos, exp_line) in ((BUF_I3, 1, 13, "indented"), (BUF_I3, 2, 26, "mor
     ls[li2] = ls[li2][removed:]
     nt = join_lines(ls)
     add("operators", "51", t, pos, ["<", "<"], nt, fnb_cursor(nt, li2), live_mode=True, id_prefix="op-shift-left")
-for (first, last, pos, keys) in ((1, 2, 4, ["d", "j"]), (1, 2, 10, ["d", "k"]), (1, 2, 0, ["d", "3", "j"]), (1, 4, 4, ["d", "G"]), (0, 2, 10, ["d", "g", "g"])):
+for (first, last, pos, keys) in ((1, 2, 4, ["d", "j"]), (1, 2, 10, ["d", "k"]), (0, 3, 0, ["d", "3", "j"]), (1, 4, 4, ["d", "G"]), (0, 2, 10, ["d", "g", "g"])):
     nt, cur = linewise_del(BUF_L, first, last)
     reg = join_lines(split_lines(BUF_L)[first:last + 1]) + "\n"
     add("operators", "51", BUF_L, pos, keys, nt, cur, live_mode=True, registers={'"': reg}, id_prefix="op-linewise")
@@ -748,7 +793,8 @@ for (op, motion, pos, rng) in (
     keys = ([op[0], op[1]] if op.startswith("g") else [op]) + ([motion] if len(motion) == 1 else ["i" if motion == "iw" else "a", motion[1]])
     add_op("operators", op, keys, TC, pos, rng, id_prefix="op-case")
 for (op, pos) in (("gu", 6), ("gU", 6), ("g~", 0)):
-    nt, cur, mode, _ = op_charwise(op, BUF_L, (lines_of(BUF_L)[1][0], lines_of(BUF_L)[1][1]), pos)
+    li = line_of(BUF_L, pos)
+    nt, cur, mode, _ = op_charwise(op, BUF_L, (lines_of(BUF_L)[li][0], lines_of(BUF_L)[li][1]), pos)
     add("operators", "51", BUF_L, pos, ["g", op[1], op[1]], nt, cur, live_mode=True, id_prefix="op-case-line")
 # Character-wise misc operators (needs #51).
 for (t, pos, keys, nt, cur, mode, reg) in (
@@ -757,7 +803,7 @@ for (t, pos, keys, nt, cur, mode, reg) in (
         ("abcd", 3, ["2", "X"], "ad", 1, "normal", "bc"),
         ("abc", 1, ["r", "X"], "aXc", 1, "normal", None), ("abcd", 0, ["3", "r", "x"], "xxxd", 2, "normal", None),
         ("abc", 0, ["s"], "bc", 0, "insert", "a"), ("abcd", 1, ["2", "s"], "ad", 1, "insert", "bc"),
-        ("hello", 1, ["~"], "hEllo", 2, "normal", None), ("hello", 0, ["3", "~"], "HEllo", 3, "normal", None),
+        ("hello", 1, ["~"], "hEllo", 2, "normal", None), ("hello", 0, ["3", "~"], "HELlo", 3, "normal", None),
         ("one\ntwo\nthree", 2, ["J"], "one two\nthree", 3, "normal", None),
         ("one\ntwo\nthree", 8, ["J"], "one\ntwo\nthree", 8, "normal", None)):
     regs = {'"': reg} if reg else None
@@ -781,7 +827,8 @@ add("registers", "51", R1, 0, ["j", "y", "y", "p"], "alpha\nbeta\nbeta\ngamma", 
 add("registers", "51", R1, 0, ["d", "d", "p"], "beta\nalpha\ngamma", 5,
     registers={'"': "alpha\n"}, id_prefix="reg-ddp")
 add("registers", "51", R1, 0, ['"', "a", "y", "y", '"', "a", "p"], "alpha\nalpha\nbeta\ngamma", 6,
-    registers={"a": "alpha\n", '"': "alpha\n", "0": "alpha\n"}, id_prefix="reg-named")
+    registers={"a": "alpha\n", '"': "alpha\n", "0": None},
+    notes="explicit-register yank leaves \"0 untouched (change.txt; probed)", id_prefix="reg-named")
 add("registers", "51", R1, 6, ['"', "a", "d", "d"], "alpha\ngamma", 6,
     registers={"a": "beta\n", '"': "beta\n"}, id_prefix="reg-named-del")
 add("registers", "51", R1, 6, ['"', "_", "d", "d"], "alpha\ngamma", 6,
@@ -797,7 +844,9 @@ add("registers", "51", "hello world", 0, ["y", "w", "3", "p"], _nt, 1 + len(_reg
 add("registers", "51", R1, 0, ["y", "y", "j", "d", "d", '"', "0", "p"], "alpha\ngamma\nalpha", 12,
     registers={"0": "alpha\n", '"': "beta\n"}, id_prefix="reg-yank0")
 add("registers", "51", R1, 0, ['"', "a", "y", "y", "j", '"', "A", "y", "y"], R1, 6,
-    registers={"a": "alpha\nbeta\n", '"': "beta\n", "0": "beta\n"}, id_prefix="reg-append")
+    registers={"a": "alpha\nbeta\n", '"': "alpha\nbeta\n", "0": None},
+    notes="append: unnamed holds the full appended text; \"0 untouched (change.txt; probed)",
+    id_prefix="reg-append")
 add("registers", "51", "hello world", 0, ['"', "_", "d", "w"], "world", 0,
     registers={'"': None}, notes="black-hole delete keeps unnamed register", id_prefix="reg-blackhole")
 
@@ -871,8 +920,8 @@ _sr, _er = bracket_range(T4, p_alpha, "(", ")", True)
 add("visual", "52", T4, p_alpha, ["v", "a", "("], T4, _er - 1, exp_mode="visual", live_mode=None,
     sel_anchor=p_alpha, exp_sel_anchor=_sr, id_prefix="vis-va-paren")
 _sr, _er = para_range(T6, 2, False)
-add("visual", "52", T6, 2, ["v", "i", "p"], T6, _er - 1, exp_mode="visual", live_mode=None,
-    sel_anchor=2, exp_sel_anchor=_sr, notes="verify: visual head sits on last selected char", id_prefix="vis-vip")
+add("visual", "52", T6, 2, ["v", "i", "p"], T6, _er - 2 if T6[_er - 1] == "\n" else _er - 1, exp_mode="visual", live_mode=None,
+    sel_anchor=2, exp_sel_anchor=_sr, notes="visual head sits on last selected char (Vim ip head is on the last content char, not the break)", id_prefix="vis-vip")
 add("visual", "52", "x foo y foo z", 0, ["v", "/", "f", "o", "o", "<CR>"], "x foo y foo z", 2,
     exp_mode="visual", live_mode=None, sel_anchor=0, exp_sel_anchor=0, id_prefix="vis-search")
 add("visual", "52", "x foo y foo z", 0, ["v", "/", "f", "o", "o", "<CR>", "n"], "x foo y foo z", 8,
@@ -999,14 +1048,14 @@ _ins_case("one\ntwo", 0, ["o", "X", "X", "<Esc>"], "one\nXX\ntwo", 5, "ins-o")
 _ins_case("one\ntwo", 4, ["O", "X", "X", "<Esc>"], "one\nXX\ntwo", 5, "ins-O")
 _ins_case("if x:\n    pass", 9, ["o", "y", "<Esc>"], "if x:\n    pass\n    y", 19, "ins-o-indent",
           notes="o copies the current line's indent (autoindent)")
-_ins_case("hello world", 6, ["i", "<Esc>"], "hello world", 6, "ins-i-empty",
-          notes="verify: i then <Esc> with no typing leaves the cursor in place")
+_ins_case("hello world", 6, ["i", "<Esc>"], "hello world", 5, "ins-i-empty",
+          notes="<Esc> steps the cursor back one even with no typing (probed against Vim 9.1)")
 _ins_case("hello world", 6, ["i", "y", "o", "u", "<CR>", "n", "o", "w", "<Esc>"], "hello you\nnowworld", 12, "ins-cr")
 _ins_case("hello", 1, ["R", "X", "Y", "<Esc>"], "hXYlo", 2, "ins-R")
 _ins_case("ab", 1, ["R", "X", "Y", "Z", "<Esc>"], "aXYZ", 3, "ins-R-eol",
           notes="typing past EOL in Replace appends")
-_ins_case("hello", 2, ["R", "<Esc>"], "hello", 2, "ins-R-empty",
-          notes="verify: R then <Esc> with no typing leaves the cursor in place")
+_ins_case("hello", 2, ["R", "<Esc>"], "hello", 1, "ins-R-empty",
+          notes="<Esc> steps the cursor back one even with no typing (probed against Vim 9.1)")
 _ins_case("abcd", 2, ["i", "<CR>"], "ab\ncd", 3, "ins-split")
 _ins_case("hello world", 6, ["c", "w", "b", "y", "e"], "hello bye", 9, "ins-cw-type",
           notes="change operator + typed replacement, still in Insert")
