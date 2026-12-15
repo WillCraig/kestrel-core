@@ -1,29 +1,27 @@
-use criterion::{
-    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
-};
-use kestrel_bench::{
-    generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_rust,
-    sample_text,
-};
+use criterion::{BatchSize, BenchmarkId, black_box, Criterion, criterion_group, criterion_main, Throughput};
+use kestrel_bench::{generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_rust, sample_text};
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
-use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
+use kestrel_capi::{kestrel_buffer_free, kestrel_buffer_insert, kestrel_buffer_len_chars, kestrel_buffer_new, kestrel_buffer_text, kestrel_string_free, KestrelStatus, KestrelString};
 use kestrel_editor::{insert_text, Selection, SelectionSet};
+use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
 use kestrel_lsp::{encode_message, FrameDecoder};
 use kestrel_project::{FileTree, ScanOptions};
-use kestrel_render::encode::{
-    decode, encode, DamageRect, EncodedFrame, EncodedGlyph, EncodedPrimitive,
-};
-use kestrel_search::project::{
-    collect_matches, search_streaming, CancellationToken, CaseSensitivity, SearchOptions,
-};
+use kestrel_render::encode::{DamageRect, decode, encode, EncodedFrame, EncodedGlyph, EncodedPrimitive};
 use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
+use kestrel_search::finder::{FinderConfig, FinderIndex};
+use kestrel_search::project::{CancellationToken, CaseSensitivity, collect_matches, search_streaming, SearchOptions};
 use kestrel_settings::{jsonc, Settings, SettingsStack};
 use kestrel_syntax::{Language, LanguageRegistry, Parser};
+use kestrel_tasks::defaults::detect_kinds;
+use kestrel_tasks::spec::{parse_tasks_file, TaskContext, TaskGroup, TasksFile, TaskSpec};
 use kestrel_terminal::Terminal;
-use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
-use kestrel_theme::{Theme, MIN_CONTRAST_AA};
+use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
+use kestrel_theme::{MIN_CONTRAST_AA, Theme};
 use kestrel_vim::motion::{apply_motion, GoalColumn, Motion, MotionContext, MotionSpec};
+use kestrel_vim::operator::{apply_operator_motion, Operator};
+use kestrel_vim::visual::{apply_visual_operator, VisualKind, VisualState};
+use std::ffi::CString;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -183,6 +181,31 @@ fn search_benches(c: &mut Criterion) {
     c.bench_function("search/fuzzy_top_k_100k_k100", |b| {
         b.iter(|| fuzzy_top_k(black_box("modfile"), &paths_100k, black_box(100)))
     });
+
+    // Incremental file finder (issue #56) over the same 100k paths: a
+    // few paths carry recency/open state, as in a live session. The
+    // per-keystroke query budget is 16 ms (ARCHITECTURE.md).
+    let mut finder = FinderIndex::from_paths(&paths_100k_refs, FinderConfig::default());
+    finder.record_access_at(Path::new("src/main.rs"), 1_000_000);
+    finder.set_open_at(Path::new("src/models.rs"), true, 1_000_500);
+    c.bench_function("search/finder_query_100k", |b| {
+        b.iter(|| finder.query_at(black_box("mrs"), black_box(10), black_box(1_000_000)))
+    });
+    c.bench_function("search/finder_query_empty_100k", |b| {
+        b.iter(|| finder.query_at(black_box(""), black_box(10), black_box(1_000_000)))
+    });
+    // One add + rename + remove cycle (net-zero, so the index is back
+    // to its initial state for the next iteration): the fs-event cost
+    // the index must absorb off the keystroke path.
+    c.bench_function("search/finder_update_100k", |b| {
+        let scratch = Path::new("src/__bench_scratch__.rs");
+        let renamed = Path::new("src/__bench_scratch_renamed__.rs");
+        b.iter(|| {
+            black_box(finder.add(black_box(scratch)));
+            black_box(finder.rename(black_box(scratch), black_box(renamed)));
+            black_box(finder.remove(black_box(renamed)));
+        })
+    });
 }
 
 fn load_benches(c: &mut Criterion) {
@@ -287,6 +310,17 @@ fn text_benches(c: &mut Criterion) {
         b.iter(|| {
             let col = char_offset_to_column(black_box(&long_line), probe_char, 4);
             column_to_char_offset(black_box(&long_line), col, 4)
+        })
+    });
+
+    // Same probe on a long ASCII line (~2k chars of code-like text):
+    // the overwhelmingly common caret-mapping case.
+    let ascii_line = sample_text(40).replace('\n', " ");
+    let ascii_probe = ascii_line.chars().count() * 9 / 10;
+    c.bench_function("text/column_mapping_ascii_line", |b| {
+        b.iter(|| {
+            let col = char_offset_to_column(black_box(&ascii_line), ascii_probe, 4);
+            column_to_char_offset(black_box(&ascii_line), col, 4)
         })
     });
 }
@@ -857,11 +891,163 @@ fn vim_benches(c: &mut Criterion) {
     c.bench_function("vim/percent_count_100k_lines", |b| {
         b.iter(|| apply_motion(black_box(&text), 0, spec(Motion::Percent, 50), &mut ctx))
     });
+    // Operator/visual layers (issue #52) on short, realistic lines.
+    let small = "hello world\nfoo bar baz\nthe quick brown fox\njumps over\n".repeat(4);
+    c.bench_function("vim/operator_delete_word", |b| {
+        b.iter(|| {
+            let mut op_ctx = MotionContext::default();
+            apply_operator_motion(
+                black_box(&small),
+                0,
+                Operator::Delete,
+                spec(Motion::WordForward, 0),
+                &mut op_ctx,
+                4,
+            )
+        })
+    });
+    c.bench_function("vim/visual_block_delete", |b| {
+        b.iter(|| {
+            let state = VisualState::new(VisualKind::Block, 0);
+            let sel = state.selection(black_box(&small), 30);
+            apply_visual_operator(&small, &sel, Operator::Delete, 4)
+        })
+    });
 }
 
-/// Builds ~10 MB of realistic `cargo build` output: coloured compile
-/// lines, warnings with `file:line:col` references, and CR-overwritten
-/// progress lines. This is the terminal ingest hot path.
+fn commands_benches(c: &mut Criterion) {
+    use kestrel_commands::{Binding, Context, Dispatcher, KeySequence, Keymap, Keystroke};
+    // A realistic keymap: 256 single-stroke bindings plus a chord.
+    let mut keymap = Keymap::new();
+    for i in 0..256 {
+        keymap.bind(Binding::new(
+            KeySequence::parse(&format!("cmd-f{i}")).unwrap(),
+            format!("bench.cmd{i}"),
+        ));
+    }
+    keymap.bind(Binding::new(
+        KeySequence::parse("cmd-k cmd-s").unwrap(),
+        "bench.chord",
+    ));
+    let ctx = Context::with("editor");
+    let bound = Keystroke::parse("cmd-f42").unwrap();
+    let first = Keystroke::parse("cmd-k").unwrap();
+    let second = Keystroke::parse("cmd-s").unwrap();
+
+    let mut dispatcher = Dispatcher::new(&keymap);
+    c.bench_function("commands/dispatch_bound", |b| {
+        b.iter(|| {
+            let out = dispatcher.dispatch(black_box(&bound), black_box(&ctx));
+            black_box(out);
+        })
+    });
+
+    let mut second_turn = false;
+    c.bench_function("commands/dispatch_chord", |b| {
+        b.iter(|| {
+            let stroke = if second_turn {
+                black_box(&second)
+            } else {
+                black_box(&first)
+            };
+            second_turn = !second_turn;
+            let out = dispatcher.dispatch(stroke, black_box(&ctx));
+            black_box(out);
+        })
+    });
+
+    c.bench_function("commands/parse_sequence", |b| {
+        b.iter(|| black_box(KeySequence::parse(black_box("cmd-k cmd-s"))))
+    });
+}
+
+fn capi_benches(c: &mut Criterion) {
+    let text = sample_text(100_000);
+    let whole = CString::new(text.clone()).unwrap();
+    let one = CString::new("x").unwrap();
+
+    // One handle per bench closure; the setup insert is outside the timing.
+    let buf = kestrel_buffer_new();
+    assert!(!buf.is_null());
+    assert_eq!(
+        unsafe { kestrel_buffer_insert(buf, 0, whole.as_ptr()) },
+        KestrelStatus::Ok
+    );
+    let mid = unsafe { kestrel_buffer_len_chars(buf) } / 2;
+
+    c.bench_function("capi/insert_1char_100k_lines", |b| {
+        b.iter(|| {
+            assert_eq!(
+                unsafe { kestrel_buffer_insert(black_box(buf), black_box(mid), one.as_ptr()) },
+                KestrelStatus::Ok
+            )
+        });
+    });
+    c.bench_function("capi/len_chars_100k_lines", |b| {
+        b.iter(|| black_box(unsafe { kestrel_buffer_len_chars(black_box(buf)) }));
+    });
+    c.bench_function("capi/text_out_100k_lines", |b| {
+        b.iter(|| {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                unsafe { kestrel_buffer_text(black_box(buf), &mut out) },
+                KestrelStatus::Ok
+            );
+            let len = black_box(out.len);
+            assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
+            len
+        });
+    });
+
+    assert_eq!(unsafe { kestrel_buffer_free(buf) }, KestrelStatus::Ok);
+}
+
+fn tasks_benches(c: &mut Criterion) {
+    // A hand-grown project tasks file: 50 tasks carrying $FILE/$ROOT/$LINE
+    // variables, like a real .kestrel/tasks.json.
+    let groups = [TaskGroup::Build, TaskGroup::Run, TaskGroup::Test];
+    let tasks: Vec<TaskSpec> = (0..50)
+        .map(|i| {
+            let mut t = TaskSpec::new(format!("Task {i}"), "cargo");
+            t.args = vec![
+                "build".to_string(),
+                "--file=$FILE".to_string(),
+                "${ROOT}/out:$LINE".to_string(),
+            ];
+            t.cwd = Some("$ROOT".to_string());
+            t.env.insert("TARGET".to_string(), "$FILE".to_string());
+            t.group = Some(groups[i % groups.len()]);
+            t
+        })
+        .collect();
+    let file = TasksFile::new(tasks);
+    let json = file.to_json();
+    let ctx = TaskContext::new("/workspaces/demo")
+        .with_file("src/main.rs")
+        .with_line(128);
+
+    c.bench_function("tasks/parse_50_tasks", |b| {
+        b.iter(|| parse_tasks_file(black_box(&json)))
+    });
+    c.bench_function("tasks/expand_50_tasks", |b| {
+        b.iter(|| {
+            file.tasks.iter().for_each(|t| {
+                black_box(t.expand(&ctx));
+            });
+        })
+    });
+
+    // Detection over a large directory listing, markers buried at the end.
+    let mut paths: Vec<PathBuf> = (0..10_000)
+        .map(|i| PathBuf::from(format!("src/module_{i}/file_{i}.rs")))
+        .collect();
+    paths.push(PathBuf::from("Cargo.toml"));
+    paths.push(PathBuf::from("package.json"));
+    c.bench_function("tasks/detect_10k_paths", |b| {
+        b.iter(|| black_box(detect_kinds(paths.iter().map(PathBuf::as_path))))
+    });
+}
+
 fn cargo_build_output_10mb() -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(10_500_000);
     let mut i = 0u32;
@@ -922,25 +1108,5 @@ fn terminal_benches(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    buffer_benches,
-    load_benches,
-    index_benches,
-    search_benches,
-    anchor_benches,
-    text_benches,
-    layout_benches,
-    editor_benches,
-    undo_benches,
-    render_benches,
-    project_benches,
-    theme_benches,
-    settings_benches,
-    project_search_benches,
-    syntax_benches,
-    lsp_benches,
-    vim_benches,
-    terminal_benches
-);
+criterion_group!(benches, buffer_benches, load_benches, index_benches, search_benches, anchor_benches, text_benches, layout_benches, editor_benches, undo_benches, render_benches, project_benches, theme_benches, settings_benches, project_search_benches, syntax_benches, lsp_benches, vim_benches, commands_benches, capi_benches, tasks_benches, terminal_benches);
 criterion_main!(benches);

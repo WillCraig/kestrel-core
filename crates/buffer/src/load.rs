@@ -415,15 +415,20 @@ struct LineCounter {
 
 impl LineCounter {
     fn observe(&mut self, text: &str) {
-        for c in text.chars() {
-            match c {
-                '\r' => {
+        // Byte loop, not a char loop: text here is always valid UTF-8
+        // (it comes from the decoder, or from a &str), and CR/LF bytes
+        // can never appear inside a multi-byte sequence, so counting
+        // bytes is equivalent — and much cheaper than decoding every
+        // char a second time. This runs over the whole file on load.
+        for b in text.as_bytes() {
+            match b {
+                b'\r' => {
                     if self.pending_cr {
                         self.counts.cr += 1;
                     }
                     self.pending_cr = true;
                 }
-                '\n' => {
+                b'\n' => {
                     if self.pending_cr {
                         self.counts.crlf += 1;
                         self.pending_cr = false;
@@ -465,6 +470,52 @@ struct Utf8Decoder {
 
 impl Utf8Decoder {
     fn decode(&mut self, bytes: &[u8], out: &mut String, replacements: &mut usize, eof: bool) {
+        // Fast path (the overwhelmingly common case: a full chunk of
+        // valid UTF-8 and nothing carried over): validate and append
+        // in place instead of copying the chunk into a scratch Vec
+        // first. Only an incomplete sequence at the very end (or a
+        // carried prefix) needs the copying path below.
+        if self.carry.is_empty() {
+            let mut input = bytes;
+            loop {
+                match std::str::from_utf8(input) {
+                    Ok(valid) => {
+                        out.push_str(valid);
+                        return;
+                    }
+                    Err(err) => {
+                        let valid_up_to = err.valid_up_to();
+                        if valid_up_to > 0 {
+                            if let Ok(valid) = std::str::from_utf8(&input[..valid_up_to]) {
+                                out.push_str(valid);
+                            }
+                        }
+                        match err.error_len() {
+                            Some(len) => {
+                                out.push(REPLACEMENT);
+                                *replacements += 1;
+                                input = &input[valid_up_to + len..];
+                                if input.is_empty() {
+                                    return;
+                                }
+                            }
+                            None => {
+                                // Incomplete sequence at the end.
+                                if eof {
+                                    if valid_up_to < input.len() {
+                                        out.push(REPLACEMENT);
+                                        *replacements += 1;
+                                    }
+                                } else {
+                                    self.carry.extend_from_slice(&input[valid_up_to..]);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut buf = Vec::with_capacity(self.carry.len() + bytes.len());
         buf.extend_from_slice(&self.carry);
         buf.extend_from_slice(bytes);

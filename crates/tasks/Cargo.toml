@@ -8,7 +8,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 
+[dev-dependencies]
+# Pinned: proptest 1.12+ needs Rust 1.88 (edition 2024); 1.5 is the newest
+# series compatible with the 1.83 toolchain used here and in CI images.
+proptest = { workspace = true }
 
 [lints]
 workspace = true
