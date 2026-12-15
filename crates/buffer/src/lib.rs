@@ -6,6 +6,9 @@
 //! Every edit is recorded in an edit log (see the [`anchor`] module) so that
 //! [`Anchor`] positions captured earlier keep resolving to the right place
 //! after any sequence of insertions and deletions.
+//! [`mod@index`] provides the offset conversions every other crate builds
+//! on: char <-> byte <-> UTF-16 <-> [`Point`], all O(log n) and clamping
+//! instead of panicking.
 
 pub mod anchor;
 
@@ -14,6 +17,8 @@ use ropey::Rope;
 use std::ops::Range;
 
 pub use anchor::{Anchor, Bias};
+pub mod index;
+pub use index::Point;
 
 /// A mutable text buffer.
 #[derive(Debug, Clone, Default)]

@@ -1,17 +1,44 @@
-# Benchmark budgets for GitHub-hosted runners (see ARCHITECTURE.md,
-# "Benchmark gate in CI"). Each `[[bench]]` entry names a criterion
-# benchmark by its full `group/function` id and caps its median wall time.
+# Absolute per-benchmark budgets for the CI bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
+# the backlog; until it lands in CI, this file is the declarative record
+# of the cap each bench must stay under on GitHub-hosted runners. PRs
+# that add a hot-path bench add an entry here and quote measured numbers
+# in the PR.
 #
-# The enforcement gate (regression comparison on PRs) is still landing;
-# until then this file records the budgets CI will enforce. Values carry
-# generous headroom over local M-series-class results because shared
-# runners are slower and noisier — they exist to catch order-of-magnitude
-# regressions, not jitter. Tighten as the gate matures.
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
+#
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Tighten as
+# runner numbers accumulate; overriding a budget needs a written
+# justification in the PR and Will's approval (ARCHITECTURE.md).
+
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 3_000_000_000 # measured 718ms (~718 ns/conversion)
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 3_200_000_000 # measured 767ms (~767 ns/conversion)
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
 
 [[bench]]
 name = "buffer/anchor_resolve_10k_after_1k_edits"
-max_ms = 100.0
+max_ns_per_iter = 100000000
 
 [[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
-max_ms = 5.0
+max_ns_per_iter = 5000000
