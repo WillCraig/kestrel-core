@@ -346,3 +346,23 @@ max_ns_per_iter = 2000000
 [[bench]]
 name = "vim/percent_count_100k_lines"
 max_ns_per_iter = 25000000
+
+[[bench]]
+name = "find/find_all_literal_compute_10mb"
+max_ns_per_iter = 80_000_000
+
+[[bench]]
+name = "find/find_all_case_insensitive_10mb"
+max_ns_per_iter = 220_000_000
+
+[[bench]]
+name = "find/find_all_regex_10mb"
+max_ns_per_iter = 160_000_000
+
+[[bench]]
+name = "find/find_all_literal_compute_100mb"
+max_ns_per_iter = 800_000_000
+
+[[bench]]
+name = "find/replace_all_literal_compute_10mb"
+max_ns_per_iter = 1_000_000_000

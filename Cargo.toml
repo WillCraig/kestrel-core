@@ -23,6 +23,10 @@ grep-regex = "0.1.13"
 grep-searcher = "0.1.13"
 ignore = "0.4.22"
 globset = "0.4.15"
+# Editor find/replace (issue #55): linear-time regex over buffer windows.
+# Same regex-automata lineage as the grep crates above (MIT/Apache-2.0);
+# already transitive in the lockfile, now a direct workspace dependency.
+regex = "1"
 unicode-width = "0.2"
 unicode-segmentation = "1"
 

@@ -200,6 +200,26 @@ settings file.
   their terminators. Bidi/RTL visual reordering is out of scope for the
   monospace fallback; clusters are stored in increasing-x order.
 
+### Find/replace contract (`kestrel-editor::find`)
+
+- Search scans the rope in bounded windows (32K chars pulled via
+  `Buffer::slice`), never copying the whole buffer, so find-all memory is
+  one window plus the matches on files of any size (100 MB find-all
+  budgets ~184 ms locally; see `crates/bench/budgets.toml`). Windows
+  overlap — exactly needle-length for literals (provably equivalent to a
+  whole-buffer scan), a fixed 4K-char bound for regex, whose matches
+  touching a window end rescan with a doubled window.
+- All offsets are char offsets. Case-insensitive literal search folds
+  with Unicode lowercase and maps folded offsets back to exact original
+  ranges. Regex uses the linear-time `regex` crate (`^`/`$` are line
+  anchors); zero-length matches mirror `Regex::find_iter`, including
+  suppression of an empty match right after a non-empty one.
+- Replace-one/replace-all build a single multi-cursor `Transaction`
+  (one undo step); select-all/add-next occurrences produce
+  `SelectionSet`s for the same multi-cursor edit path. Regex replacement
+  expansion (`$1`, `${name}`, `$$`) re-matches with one char of context
+  per side so boundary-sensitive patterns expand correctly.
+
 ## Threading model
 
 - **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.
