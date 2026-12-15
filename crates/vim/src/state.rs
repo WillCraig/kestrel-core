@@ -2659,6 +2659,7 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::Bracket(o) => o,
         crate::operator::TextObjectKind::AnyQuote => 'q',
         crate::operator::TextObjectKind::AnyBracket => 'b',
+        crate::operator::TextObjectKind::Argument => 'a',
     };
     format!("{inner}{c}")
 }
@@ -2940,6 +2941,38 @@ mod tests {
         assert_eq!(s.visual_selections(), vec![5..15]);
         s.feed("d");
         assert_eq!(s.text(), "run `` now");
+    }
+
+    #[test]
+    fn replay_argtextobj() {
+        // `ia` deletes the trimmed current argument only.
+        let mut s = st("result = compute(alpha, beta, gamma)");
+        s.set_cursor(25);
+        s.feed("dia");
+        assert_eq!(s.text(), "result = compute(alpha, , gamma)");
+        assert_eq!(s.cursor(), 24);
+        // `aa` on the last argument leaves the preceding comma behind.
+        let mut s = st("result = compute(alpha, beta, gamma)");
+        s.set_cursor(31);
+        s.feed("daa");
+        assert_eq!(s.text(), "result = compute(alpha, beta,)");
+        assert_eq!(
+            s.registers().get(RegisterName::Unnamed).unwrap().text,
+            " gamma"
+        );
+        // Quote-aware splitting: the quoted comma does not split.
+        let mut s = st("log(\"value, with comma\", other)");
+        s.set_cursor(26);
+        s.feed("dia");
+        assert_eq!(s.text(), "log(\"value, with comma\", )");
+        // Visual `ia` selects the argument.
+        let mut s = st("vals = [one, two, three]");
+        s.set_cursor(14);
+        s.feed("via");
+        assert_eq!(s.visual_selections(), vec![13..16]);
+        s.feed("c");
+        assert_eq!(s.text(), "vals = [one, , three]");
+        assert_eq!(s.mode(), crate::Mode::Insert);
     }
 
     #[test]

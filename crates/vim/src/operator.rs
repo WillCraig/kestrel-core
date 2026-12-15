@@ -132,6 +132,11 @@ pub enum TextObjectKind {
     /// `ib` means any bracket, and `i(`/`a(` remain available for the
     /// paren-specific object.
     AnyBracket,
+    /// `ia`/`aa` (argtextobj, #98) — the current argument inside the
+    /// innermost enclosing `()`/`[]`/`{}` pair. The inner form is the
+    /// argument trimmed of surrounding blanks; the outer form also
+    /// takes one separator (see [`argument_range`]).
+    Argument,
     /// `ip`/`ap` — a paragraph (run of non-blank lines).
     Paragraph,
     /// `is`/`as` — a sentence (up to `.`/`!`/`?` plus following blanks
@@ -173,6 +178,7 @@ impl TextObjectSpec {
             '<' | '>' => TextObjectKind::Bracket('<'),
             'q' => TextObjectKind::AnyQuote,
             'b' => TextObjectKind::AnyBracket,
+            'a' => TextObjectKind::Argument,
             _ => return None,
         };
         Some((TextObjectSpec { kind, outer }, 2))
@@ -352,6 +358,7 @@ pub fn range_for_text_object(
         TextObjectKind::Bracket(open) => bracket_range(&chars, cursor, open, spec.outer, count)?,
         TextObjectKind::AnyQuote => any_quote_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::AnyBracket => any_bracket_range(&chars, cursor, spec.outer, count)?,
+        TextObjectKind::Argument => argument_range(&chars, cursor, spec.outer)?,
         TextObjectKind::Paragraph => paragraph_range(&chars, cursor, spec.outer, count)?,
         TextObjectKind::Sentence => sentence_range(&chars, cursor, spec.outer, count)?,
     };
@@ -650,6 +657,103 @@ fn any_bracket_range(
     containing.sort_by_key(|&(o, c)| (c - o, o));
     let (o, c) = containing[(count.max(1) - 1).min(containing.len() - 1)];
     Some(if outer { (o, c + 1) } else { (o + 1, c) })
+}
+
+/// Splits `chars[start..end]` (a bracket pair's interior) into raw
+/// argument segments at top-level commas, returned as absolute
+/// `(start, end)` spans (end is the comma position, or `end` for the
+/// last segment). Nested `()`/`[]`/`{}` raise the depth; commas
+/// inside `'...'`/`"..."`/`` `...` `` quotes (with backslash escapes)
+/// do not split — the argtextobj quote rule. Angle brackets do not
+/// nest, so a comparison inside an argument cannot hide a comma.
+fn argument_segments(chars: &[char], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut segs = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut seg_start = start;
+    let mut i = start;
+    while i < end {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                segs.push((seg_start, i));
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    segs.push((seg_start, end));
+    segs
+}
+
+/// Trims spaces/tabs (only those, matching the corpus generator's
+/// reference behaviour) from both ends of a span.
+fn trim_blanks(chars: &[char], mut s: usize, mut e: usize) -> (usize, usize) {
+    while s < e && (chars[s] == ' ' || chars[s] == '\t') {
+        s += 1;
+    }
+    while e > s && (chars[e - 1] == ' ' || chars[e - 1] == '\t') {
+        e -= 1;
+    }
+    (s, e)
+}
+
+/// argtextobj `ia`/`aa` (#98): the argument at the cursor inside the
+/// innermost enclosing `()`/`[]`/`{}` pair (the cursor must be
+/// strictly inside the pair). The segment is the first raw segment
+/// with `start <= cursor <= end`, so a cursor on a comma selects the
+/// preceding argument. `ia` returns the argument trimmed of
+/// surrounding spaces/tabs. `aa` also takes one separator:
+///
+/// * not the last argument: the following `,` plus the blanks up to
+///   the next argument (`beta, ` in `f(alpha, beta, gamma)`),
+/// * the last argument (with a predecessor): the blanks after the
+///   preceding comma plus the argument (` gamma`) — the comma itself
+///   stays, matching the plugin,
+/// * a sole argument: just the argument.
+///
+/// Counts are not expanded (argtextobj has no count semantics).
+/// Returns `None` outside every pair (the plugin then does nothing).
+fn argument_range(chars: &[char], cursor: usize, outer: bool) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        for (o, c) in bracket_pairs_for(chars, open, close) {
+            if o < cursor && cursor < c && best.is_none_or(|(bo, bc)| (c - o, o) < (bc - bo, bo)) {
+                best = Some((o, c));
+            }
+        }
+    }
+    let (o, c) = best?;
+    let segs = argument_segments(chars, o + 1, c);
+    let idx = segs.iter().position(|&(s, e)| s <= cursor && cursor <= e)?;
+    let (cs, ce) = trim_blanks(chars, segs[idx].0, segs[idx].1);
+    if !outer {
+        return Some((cs, ce));
+    }
+    if idx + 1 < segs.len() {
+        let next_start = trim_blanks(chars, segs[idx + 1].0, segs[idx + 1].1).0;
+        Some((cs, next_start))
+    } else if idx > 0 {
+        let prev_end = trim_blanks(chars, segs[idx - 1].0, segs[idx - 1].1).1;
+        Some((prev_end + 1, ce))
+    } else {
+        Some((cs, ce))
+    }
 }
 
 fn find_bracket_open(chars: &[char], cursor: usize, open: char, close: char) -> Option<usize> {
@@ -1454,5 +1558,48 @@ mod tests {
         assert_eq!(obj_range(d, 8, "ab", 1), Some((6, 29)));
         // Outside every pair: no object.
         assert_eq!(obj_range(t, 0, "ib", 1), None);
+    }
+
+    #[test]
+    fn argtextobj_ranges() {
+        assert_eq!(
+            TextObjectSpec::parse("ia").unwrap().0.kind,
+            TextObjectKind::Argument
+        );
+        assert!(TextObjectSpec::parse("aa").unwrap().0.outer);
+        let t = "result = compute(alpha, beta, gamma)";
+        // Inner trims surrounding blanks; indexes per the corpus cases.
+        assert_eq!(obj_range(t, 25, "ia", 1), Some((24, 28)));
+        assert_eq!(obj_range(t, 18, "ia", 1), Some((17, 22)));
+        // Outer on a middle arg takes the following separator.
+        assert_eq!(obj_range(t, 25, "aa", 1), Some((24, 30)));
+        assert_eq!(&t[24..30], "beta, ");
+        // Outer on the first arg takes the following separator.
+        assert_eq!(obj_range(t, 18, "aa", 1), Some((17, 24)));
+        // Outer on the last arg takes the preceding blanks but not the
+        // comma (plugin rule pinned by the corpus).
+        assert_eq!(obj_range(t, 31, "aa", 1), Some((29, 35)));
+        assert_eq!(&t[29..35], " gamma");
+        // Cursor on a comma selects the preceding argument.
+        assert_eq!(obj_range(t, 22, "ia", 1), Some((17, 22)));
+        // Innermost call wins.
+        assert_eq!(
+            obj_range("outer(inner(x, y), z)", 15, "ia", 1),
+            Some((15, 16))
+        );
+        // Commas inside quotes do not split.
+        let q = "log(\"value, with comma\", other)";
+        assert_eq!(obj_range(q, 26, "ia", 1), Some((25, 30)));
+        assert_eq!(obj_range(q, 6, "ia", 1), Some((4, 23)));
+        // Brace interiors split too.
+        assert_eq!(
+            obj_range("point = {x: 10, y: 20}", 11, "ia", 1),
+            Some((9, 14))
+        );
+        // A sole argument's outer form is the argument itself.
+        assert_eq!(obj_range("f(alpha)", 3, "aa", 1), Some((2, 7)));
+        // Outside every pair: no object.
+        assert_eq!(obj_range("alpha beta", 2, "ia", 1), None);
+        assert_eq!(obj_range(t, 0, "ia", 1), None);
     }
 }

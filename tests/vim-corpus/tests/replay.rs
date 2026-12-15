@@ -748,6 +748,15 @@ fn replay_plugin_category(category: &str) -> usize {
 }
 
 #[test]
+fn argtextobj_live() {
+    let checked = replay_plugin_category("argtextobj");
+    assert!(
+        checked >= 10,
+        "expected the argtextobj cases to replay live, checked {checked}"
+    );
+}
+
+#[test]
 fn mini_ai_live() {
     let checked = replay_plugin_category("mini-ai");
     assert!(

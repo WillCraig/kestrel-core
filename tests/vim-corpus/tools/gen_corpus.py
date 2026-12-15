@@ -1214,43 +1214,57 @@ add("mini-ai", None, MQ, _ph, ["v", "i", "q"], MQ, _er - 1, exp_mode="visual",
 AB = "result = compute(alpha, beta, gamma)"
 _pa, _pb2, _pg = AB.index("alpha") + 1, AB.index("beta") + 1, AB.index("gamma") + 1
 _sr, _er = arg_range(AB, _pb2, False)
-add("argtextobj", "98", AB, _pb2, ["c", "i", "a"], AB[:_sr] + AB[_er:], _sr, exp_mode="insert",
+add("argtextobj", None, AB, _pb2, ["c", "i", "a"], AB[:_sr] + AB[_er:], _sr, exp_mode="insert",
     live_mode=None, registers={'"': AB[_sr:_er]}, id_prefix="arg-cia")
-add("argtextobj", "98", AB, _pb2, ["d", "i", "a"], AB[:_sr] + AB[_er:], _sr, live_mode=None,
+add("argtextobj", None, AB, _pb2, ["d", "i", "a"], AB[:_sr] + AB[_er:], _sr, live_mode=None,
     registers={'"': AB[_sr:_er]}, id_prefix="arg-dia")
 _sr, _er = arg_range(AB, _pb2, True)
-add("argtextobj", "98", AB, _pb2, ["d", "a", "a"], AB[:_sr] + AB[_er:], _sr, live_mode=None,
+add("argtextobj", None, AB, _pb2, ["d", "a", "a"], AB[:_sr] + AB[_er:], _sr, live_mode=None,
     registers={'"': AB[_sr:_er]}, notes="aa on a middle arg takes the following separator", id_prefix="arg-daa-mid")
 _sr, _er = arg_range(AB, _pa, True)
-add("argtextobj", "98", AB, _pa, ["d", "a", "a"], AB[:_sr] + AB[_er:], _sr, live_mode=None,
+add("argtextobj", None, AB, _pa, ["d", "a", "a"], AB[:_sr] + AB[_er:], _sr, live_mode=None,
     registers={'"': AB[_sr:_er]}, id_prefix="arg-daa-first")
 _sr, _er = arg_range(AB, _pg, True)
-add("argtextobj", "98", AB, _pg, ["d", "a", "a"], AB[:_sr] + AB[_er:], _sr, live_mode=None,
+add("argtextobj", None, AB, _pg, ["d", "a", "a"], AB[:_sr] + AB[_er:], _sr, live_mode=None,
     registers={'"': AB[_sr:_er]}, notes="aa on the last arg takes the preceding separator", id_prefix="arg-daa-last")
 _sr, _er = arg_range(AB, _pb2, False)
-add("argtextobj", "98", AB, _pb2, ["y", "i", "a"], AB, _pb2, live_mode=None,
-    registers={'"': AB[_sr:_er], "0": AB[_sr:_er]}, id_prefix="arg-yia")
+add("argtextobj", None, AB, _pb2, ["y", "i", "a"], AB, _sr, live_mode=None,
+    registers={'"': AB[_sr:_er], "0": AB[_sr:_er]},
+    notes="yank leaves the cursor at the start of the yanked region (Vim change.txt; probed yiw/yi\" on Vim 9.1)",
+    id_prefix="arg-yia")
 AB2 = "outer(inner(x, y), z)"
 _py = AB2.index("y")
 _sr, _er = arg_range(AB2, _py, False)
-add("argtextobj", "98", AB2, _py, ["d", "i", "a"], AB2[:_sr] + AB2[_er:], _sr, live_mode=None,
+add("argtextobj", None, AB2, _py, ["d", "i", "a"], AB2[:_sr] + AB2[_er:], _sr, live_mode=None,
     registers={'"': AB2[_sr:_er]}, notes="ia selects the innermost call's argument", id_prefix="arg-dia-nested")
 AB3 = "vals = [one, two, three]"
 _pt = AB3.index("two") + 1
 _sr, _er = arg_range(AB3, _pt, False)
-add("argtextobj", "98", AB3, _pt, ["c", "i", "a"], AB3[:_sr] + AB3[_er:], _sr, exp_mode="insert",
+add("argtextobj", None, AB3, _pt, ["c", "i", "a"], AB3[:_sr] + AB3[_er:], _sr, exp_mode="insert",
     live_mode=None, registers={'"': AB3[_sr:_er]}, id_prefix="arg-cia-list")
 AB4 = "point = {x: 10, y: 20}"
 _px = AB4.index("x:") + 2
 _sr, _er = arg_range(AB4, _px, False)
-add("argtextobj", "98", AB4, _px, ["d", "i", "a"], AB4[:_sr] + AB4[_er:], _sr, live_mode=None,
+add("argtextobj", None, AB4, _px, ["d", "i", "a"], AB4[:_sr] + AB4[_er:], _sr, live_mode=None,
     registers={'"': AB4[_sr:_er]}, notes="verify: argtextobj treats {} contents as arguments", id_prefix="arg-dia-brace")
 AB5 = 'log("value, with comma", other)'
 _po = AB5.index("other") + 1
 _sr, _er = arg_range(AB5, _po, False)
-add("argtextobj", "98", AB5, _po, ["d", "i", "a"], AB5[:_sr] + AB5[_er:], _sr, live_mode=None,
+add("argtextobj", None, AB5, _po, ["d", "i", "a"], AB5[:_sr] + AB5[_er:], _sr, live_mode=None,
     registers={'"': AB5[_sr:_er]},
     notes="verify: commas inside quotes must not split arguments (implementation must be quote-aware)", id_prefix="arg-dia-quote")
+AB6 = "f(alpha)"
+_p6 = AB6.index("alpha") + 1
+_sr, _er = arg_range(AB6, _p6, True)
+add("argtextobj", None, AB6, _p6, ["d", "a", "a"], AB6[:_sr] + AB6[_er:], _sr, live_mode=None,
+    registers={'"': AB6[_sr:_er]},
+    notes="aa on a sole argument takes just the argument (no separator exists)",
+    id_prefix="arg-daa-single")
+_sr, _er = arg_range(AB, _pb2, False)
+add("argtextobj", None, AB, _pb2, ["v", "i", "a"], AB, _er - 1, exp_mode="visual",
+    live_mode=None, exp_sel_anchor=_sr,
+    notes="visual ia selects the current argument without an operator",
+    id_prefix="arg-via")
 
 # =========================================================================
 # Will-config mapping layer (needs #21): jj escape, <Space> Nop, expr maps.

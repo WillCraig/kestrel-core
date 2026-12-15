@@ -632,5 +632,10 @@ max_ns_per_iter = 50000
 frame_path = true
 
 [[bench]]
+name = "vim/feed_dia"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
 name = "remote/stream_output_1mib"
 max_ns_per_iter = 6000000
