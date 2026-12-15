@@ -2136,6 +2136,17 @@ impl VimState {
     /// pendings (search/ex input, register/macro/find/text-object
     /// target chars, plugin operators, `<C-w>`/`z`/`gs` second chars)
     /// consume keys literally.
+    ///
+    /// `pending_sneak` is included for the same reason (#734):
+    /// sneak target chars are data, like find chars. Omitting it
+    /// let Will's shipped `nmap cs <Plug>CSurround` buffer the
+    /// third sneak key (`s…c…`) as a mapping prefix, so sneak
+    /// never landed under the shipped config. The other
+    /// one-literal-char pendings (bracket second char, mark names,
+    /// `ZZ`/`ZQ` second char) are also literal in Vim (probed
+    /// against Vim 9.1) but are tracked separately: bypassing them
+    /// perturbs the fuzz-calibrated mapping ping-pong bound
+    /// (#675 test) and needs its own recalibration pass.
     fn mapping_bypass(&self) -> bool {
         self.pending_search.is_some()
             || self.pending_ex.is_some()
@@ -2160,6 +2171,7 @@ impl VimState {
             || self.pending_z
             || self.pending_gs
             || self.pending_insert_register
+            || self.pending_sneak.is_some()
             || self
                 .insert_session
                 .as_ref()

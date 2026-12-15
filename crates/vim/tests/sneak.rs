@@ -141,6 +141,35 @@ fn set_sneak_option_gates_engine() {
 }
 
 #[test]
+fn sneak_jumps_under_shipped_ideavimrc_mappings() {
+    // Regression (#734): with Will's shipped ideavimrc loaded, the
+    // third sneak key (`c` in `sXc`) was buffered as a mapping
+    // prefix for `nmap cs <Plug>CSurround` because `pending_sneak`
+    // was missing from `mapping_bypass` — sneak never landed,
+    // whichever path enabled it (API, config load, runtime :set).
+    let mut s = st("aXbXcXdXe\n");
+    assert!(s.load_shipped_ideavimrc().is_empty());
+    s.set_sneak(true);
+    s.feed("sXc");
+    assert_eq!(s.cursor(), 3);
+
+    // Runtime `:set sneak` under the shipped table (the reported
+    // path: options and sneak_enabled both read true, yet no jump).
+    let mut s = st("aXbXcXdXc\n");
+    assert!(s.load_shipped_ideavimrc().is_empty());
+    s.feed(":set sneak<CR>");
+    assert!(s.sneak_enabled());
+    s.feed("sXc");
+    assert_eq!(s.cursor(), 3);
+    s.feed(";");
+    assert_eq!(
+        s.cursor(),
+        7,
+        "sneak repeat still works under shipped mappings"
+    );
+}
+
+#[test]
 fn disabling_sneak_restores_substitute() {
     let mut s = sneak("hello world");
     s.feed("slo");
