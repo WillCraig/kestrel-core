@@ -919,3 +919,45 @@ fn user_config_overrides_shipped_leader() {
     assert_eq!(commands(&fx), vec!["vim.clearSearchHighlight"]);
     assert_eq!(s.mappings().leader(), &[Key::Char(',')][..]);
 }
+
+#[test]
+fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
+    // Issue #516: with `set mini-ai` shipped, `ib`/`ab` mean any
+    // bracket, but the classic `iB`/`aB` must remain the brace
+    // objects (they silently cancelled before).
+    let mut s = shipped("a { b c } d");
+    s.set_cursor(5);
+    s.feed("ciB");
+    assert_eq!(s.text(), "a {} d", "ciB clears the brace interior");
+    s.feed("x<Esc>");
+    assert_eq!(s.text(), "a {x} d");
+
+    let mut s = shipped("a { b c } d");
+    s.set_cursor(5);
+    s.feed("daB");
+    assert_eq!(s.text(), "a  d", "daB removes braces too");
+
+    let mut s = shipped("f(a, {b, c}) g");
+    s.set_cursor(8);
+    s.feed("diB");
+    assert_eq!(s.text(), "f(a, {}) g", "iB is braces, not any-bracket");
+
+    // Visual form selects the brace interior, in both mini-ai modes.
+    let mut s = shipped("a { b c } d");
+    s.set_cursor(5);
+    s.feed("viB");
+    assert_eq!(s.visual_selections(), vec![3..8]);
+
+    let mut s = VimState::new("a { b c } d");
+    s.set_cursor(5);
+    s.feed("diB");
+    assert_eq!(s.text(), "a {} d", "iB works with mini-ai off too");
+
+    // Dot-repeat of a brace-object change replays as i{.
+    let mut s = shipped("{a} {b} {c}");
+    s.set_cursor(1);
+    s.feed("ciBX<Esc>");
+    s.set_cursor(5);
+    s.feed(".");
+    assert_eq!(s.text(), "{X} {X} {c}");
+}

@@ -782,8 +782,8 @@ fn aoc_day15_dress_rehearsal() {
         );
         assert_eq!(
             kestrel_editor_set_language(input_ed, cs("inputs/day15.txt").as_ptr()),
-            KestrelStatus::InvalidArgument,
-            "plain-text input has no grammar (pinned; see #448 notes)"
+            KestrelStatus::Ok,
+            "plain-text input clears to no language (#469; was pinned InvalidArgument in #448)"
         );
         let top = timings.timed("interactive frame input top", true, || {
             ed_frame(input_ed, 0, 40)
