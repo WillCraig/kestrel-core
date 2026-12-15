@@ -488,6 +488,39 @@ pub(crate) fn bytes_to_path(bytes: &[u8]) -> PathBuf {
     }
 }
 
+/// Refuses when any ancestor of `work_dir.join(rel)` strictly
+/// between the worktree root and the final component is a symlink
+/// (issue #774; the stage/discard analogue is #718). Joining and
+/// then creating/reading/removing would follow the link out of
+/// the worktree. The final component is not checked (it has its
+/// own per-operation semantics) and neither is `work_dir` itself,
+/// which may legitimately be a symlink (macOS `/tmp`). A missing
+/// ancestor is not a symlink and passes.
+pub(crate) fn refuse_symlinked_parent_path(work_dir: &Path, rel: &Path) -> Result<(), GitError> {
+    let components: Vec<_> = rel.components().collect();
+    let mut current = work_dir.to_path_buf();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        let std::path::Component::Normal(name) = component else {
+            return Err(GitError::InvalidPath(format!(
+                "refusing to follow non-normal path component in {}",
+                rel.display()
+            )));
+        };
+        current.push(name);
+        if current
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(GitError::InvalidPath(format!(
+                "refusing to follow symlinked parent directory in {}",
+                rel.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Counter making [`write_atomic`]'s sibling temp names unique within
 /// the process (the pid component covers cross-process collisions).
 static WRITE_ATOMIC_COUNTER: AtomicU64 = AtomicU64::new(0);

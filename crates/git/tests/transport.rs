@@ -550,3 +550,35 @@ async fn ssh_fetch_and_push_roundtrip() {
     assert!(reference.accepted, "ssh push rejected: {reference:?}");
     assert_eq!(git(&fixture.bare, &["rev-parse", "refs/heads/main"]), tip);
 }
+
+/// Regression (issue #774): a pull fast-forward must not write
+/// through a symlinked parent directory out of the worktree.
+/// The origin advances `linkdir/file.txt`; locally `linkdir` is a
+/// symlink to an outside directory holding a same-named file.
+#[cfg(unix)]
+#[test]
+fn pull_fast_forward_refuses_symlinked_parent() {
+    let (fixture, first) = make_fixture("pull-symlink-parent");
+    let _second = advance_origin(&fixture, "linkdir/file.txt", "from origin\n", "second");
+
+    let outside = temp_dir("pull-outside");
+    write_file(&outside.join("file.txt"), "outside secret\n");
+    std::os::unix::fs::symlink(&outside, fixture.local_path.join("linkdir")).unwrap();
+
+    let repo = Repository::open(&fixture.local_path).unwrap();
+    let cancel = CancelToken::new();
+    let options = RemoteOptions::new(&cancel);
+    let result = repo.pull(url_ref(&fixture.bare), &options);
+    assert!(result.is_err(), "pull through symlinked parent: {result:?}");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("file.txt")).unwrap(),
+        "outside secret\n",
+        "outside file must not be overwritten"
+    );
+    assert_eq!(
+        git(&fixture.local_path, &["rev-parse", "HEAD"]),
+        first,
+        "HEAD must not move when the checkout is refused"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+}

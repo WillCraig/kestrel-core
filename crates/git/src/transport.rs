@@ -53,7 +53,9 @@ use gix::protocol::transport::Protocol;
 use gix::remote::Direction;
 use gix_transport::client::blocking_io::Transport as _;
 
-use crate::repo::{bytes_to_path, write_atomic, GitError, Repository};
+use crate::repo::{
+    bytes_to_path, refuse_symlinked_parent_path, write_atomic, GitError, Repository,
+};
 use crate::status::CancelToken;
 use crate::{transport_for_url, Transport};
 
@@ -744,6 +746,12 @@ impl Repository {
                         .join(", ")
                 )));
             }
+        }
+        // Refuse before mutating anything (issue #774): a
+        // symlinked parent would let the removal/write loops below
+        // delete or overwrite files outside the worktree.
+        for path in &affected {
+            refuse_symlinked_parent_path(&work_dir, path)?;
         }
         for path in old_entries.keys() {
             if !new_entries.contains_key(path) {
