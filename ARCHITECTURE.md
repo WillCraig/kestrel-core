@@ -136,7 +136,9 @@ One rooted async `Fs` trait fronts local storage, security-scoped folders and
 remote hosts: `read`, `write_atomic`, `metadata`, `read_dir`, `create_dir_all`,
 `rename`, `remove`, `watch`. Paths resolve under the backend root; `..` or
 symlink escapes fail with `FsErrorKind::OutsideRoot`. Saves are atomic and
-byte-exact (line endings never normalised; existing permissions preserved).
+byte-exact (line endings never normalised; existing permissions preserved;
+a read-only file refuses the save with `PermissionDenied` and is left
+untouched, issue #504).
 `LocalFs` is the on-device backend (temp-file + fsync + rename; watching polls
 snapshots every 25 ms until an FSEvents/inotify backend lands behind the same
 API). `FakeFs` is a deterministic in-memory backend (logical clock, synchronous
