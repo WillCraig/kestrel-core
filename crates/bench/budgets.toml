@@ -76,7 +76,7 @@ max_ns_per_iter = 5000000 # measured 107µs
 
 [[bench]]
 name = "workloads/scroll_sweep_100k_lines"
-max_ns_per_iter = 500000000 # measured 57.3ms
+max_ns_per_iter = 120000000 # measured ~12.6ms after streaming line API (issue #126; was ~52.3ms)
 
 [[bench]]
 name = "workloads/open_100mb_log_chunked"
@@ -608,3 +608,7 @@ frame_path = true
 name = "vim/feed_macro_play"
 max_ns_per_iter = 50000
 frame_path = true
+
+[[bench]]
+name = "remote/stream_output_1mib"
+max_ns_per_iter = 6000000

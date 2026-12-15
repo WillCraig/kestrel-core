@@ -460,6 +460,12 @@ a host running **`kestrel-remote`** (macOS or Linux).
   `LspData`, watch/search events) reference the opening request's id and end with exactly one terminal
   `Exit` or `Error` for that id. Cancellation via `Cancel { id, target }` (acked under its own id; the
   target stream ends `Error { code: cancelled }`).
+- **Exec semantics:** `Exec` carries `program`, `args`, optional `cwd`, and `env` entries layered
+  over the daemon's inherited environment. Output streams as tagged `Output` frames (byte order
+  preserved per stream), ending with `Exit { code }` — a child killed by a signal reports
+  `128 + signo` — or `Error` (`io` when the program cannot be started, `cancelled` when aborted via
+  `Cancel`). Execs run concurrently and never block each other; when the client's pipe closes (EOF)
+  the daemon kills all running children before exiting.
 - **Capabilities:** `Exec` (run/build/test), `Pty` (interactive terminal), `Lsp` (spawn and pipe a
   language server; LSP JSON flows inside frames), `Fs` (read/write/list/stat/watch for remote projects),
   `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures

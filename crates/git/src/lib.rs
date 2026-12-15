@@ -7,11 +7,15 @@
 //! staged/unstaged status. The line-diff engine for the gutter lives in
 //! [`diff`]; the rest of this module holds pure types.
 
+pub mod branch;
 pub mod diff;
+pub mod log;
 pub mod repo;
 pub mod status;
 
+pub use branch::BranchInfo;
 pub use diff::{diff_lines, diff_texts, diff_window, EditWindow, Hunk, LineDiffer};
+pub use log::{CommitInfo, LogOptions};
 pub use repo::{AheadBehind, GitError, Repository};
 pub use status::{
     CancelToken, FileIndexStatus, FileStatusEntry, FileWorktreeStatus, StatusOptions, StatusTask,

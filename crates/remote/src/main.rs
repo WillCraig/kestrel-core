@@ -1,8 +1,9 @@
 //! kestrel-remote binary. Usage:
 //! `kestrel-remote --version | --stdio [--root <path>]...`
 //!
-//! `--stdio` serves framed requests on stdin/stdout until EOF. PTY
-//! requests are handed to a [`PtyManager`], whose output frames arrive on
+//! `--stdio` serves framed requests on stdin/stdout until EOF. PTY and
+//! `Exec` requests are handed to a [`PtyManager`] / [`ExecManager`], whose
+//! output frames arrive on
 //! a bounded channel drained by a forwarder thread — the only other
 //! writer to stdout, under the same lock as the synchronous replies — so
 //! interactive output streams as it happens and a slow client exercises
@@ -24,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use kestrel_remote::exec::ExecManager;
 use kestrel_remote::pty::PtyManager;
 use kestrel_remote::{handle, DaemonFs, VERSION};
 use kestrel_remote_proto::{
@@ -113,6 +115,7 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
         }
         let _ = done_tx.send(());
     });
+    let exec = ExecManager::new(pty_tx.clone());
     let manager = PtyManager::new(pty_tx.clone());
     // Capabilities the Hello handshake negotiated for this session;
     // empty until a Pong is sent, so pre-Hello Fs/Search is refused.
@@ -135,8 +138,9 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
                             // Cancel's own id (via `handle` below).
                             if let Request::Cancel { target, .. } = &req {
                                 manager.cancel(*target);
+                                exec.kill(*target);
                             }
-                            if manager.handle(&req) {
+                            if manager.handle(&req) || exec.handle(&req) {
                                 continue;
                             }
                             // Fs/Search requests need their capability
@@ -207,7 +211,9 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
     // manager's (dropped here) and each session thread's — is gone.
     fs.shutdown(&pty_tx);
     manager.shutdown();
+    exec.shutdown();
     drop(manager);
+    drop(exec);
     drop(fs);
     let _ = done_rx.recv_timeout(SHUTDOWN_GRACE);
     Ok(())

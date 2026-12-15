@@ -52,6 +52,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::exec::ExecManager;
 use kestrel_project::fs::{
     DirEntry as ProjectDirEntry, Fs, FsError, FsErrorKind, FsFuture, Metadata as ProjectMetadata,
     WatchEvent as ProjectWatchEvent, WatchEventKind, WatchStream,
@@ -1208,7 +1209,17 @@ pub fn in_process_link(fs: Arc<DaemonFs>) -> PipeLink {
         }
     });
     thread::spawn(move || {
+        // Mirror the binary's dispatch order for the stateless-to-
+        // stateful handoffs this link covers: Exec first, then Fs,
+        // then the crate-root fallback (Hello/Cancel acks).
+        let exec = ExecManager::new(out_tx.clone());
         while let Ok(req) = request_rx.recv() {
+            if let Request::Cancel { target, .. } = &req {
+                exec.kill(*target);
+            }
+            if exec.handle(&req) {
+                continue;
+            }
             if !fs.handle(&req, &out_tx) {
                 for response in crate::handle(&req) {
                     if !send_response(&out_tx, response) {
