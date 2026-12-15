@@ -1424,19 +1424,11 @@ fn refuse_if_readonly(resolved: &Path) -> io::Result<()> {
 }
 
 /// How many candidate temp names one daemon atomic write tries
-<<<<<<< ours
-/// before giving up (issue #637, parity with `LocalFs`/git #586): a
-/// stale temp from a crashed daemon process with a reused pid
-/// collides with the replayed counter sequence, and the write skips
-/// to the next free name instead of failing — and never deletes the
-/// stale file it collided with.
-=======
 /// before giving up (issue #653, mirroring `LocalFs` issue #586):
 /// a stale temp from a previous daemon process with the same pid —
 /// left behind when the daemon was killed mid-save — collides with
 /// the replayed counter sequence; the write skips to the next free
 /// name instead of failing, and never deletes the stale file.
->>>>>>> theirs
 const MAX_TEMP_ATTEMPTS: usize = 4096;
 
 /// Writes `data` to `resolved` through a sibling temp file + rename,
@@ -1462,11 +1454,6 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     let file_name = resolved
         .file_name()
         .map_or_else(|| OsString::from("file"), ToOwned::to_owned);
-<<<<<<< ours
-    // Create the temp file, skipping names a crashed earlier daemon
-    // left behind (issue #637).
-=======
->>>>>>> theirs
     let mut created: Option<(PathBuf, std::fs::File)> = None;
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let candidate = parent.join(atomic_temp_name(&file_name));
@@ -1479,23 +1466,14 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
                 created = Some((candidate, file));
                 break;
             }
-<<<<<<< ours
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-=======
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
->>>>>>> theirs
         }
     }
     let Some((temp, mut file)) = created else {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-<<<<<<< ours
-            "no free atomic-save temp name",
-=======
             "no free atomic temp name",
->>>>>>> theirs
         ));
     };
     let write_result: io::Result<()> = (|| {
@@ -3533,34 +3511,6 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
-    }
-
-    #[test]
-    fn remote_atomic_write_skips_stale_temp_from_crashed_daemon() {
-        // Regression (issue #637, parity with LocalFs/git #586): a
-        // temp left by a daemon that died mid-write blocks the write
-        // whose replayed counter reaches the same name after pid
-        // reuse. The write must skip to a free name instead of
-        // failing AlreadyExists (and deleting the stale file).
-        let root = TempRoot::new();
-        let fs = remote(&root);
-        root.write("f.txt", b"old");
-        let next = TEMP_COUNTER.load(Ordering::Relaxed);
-        let mut planted = Vec::new();
-        for c in next..next + 64 {
-            let name = format!("{ATOMIC_TEMP_PREFIX}{}-{c}-f.txt", std::process::id());
-            std::fs::write(root.0.join(&name), b"stale").unwrap();
-            planted.push(name);
-        }
-        block_on(fs.write_atomic(Path::new("f.txt"), b"new content")).unwrap();
-        assert_eq!(std::fs::read(root.0.join("f.txt")).unwrap(), b"new content");
-        for name in &planted {
-            assert_eq!(
-                std::fs::read(root.0.join(name)).unwrap(),
-                b"stale",
-                "stale temp {name} must be left untouched"
-            );
-        }
     }
 
     #[test]
