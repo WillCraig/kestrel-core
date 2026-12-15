@@ -495,9 +495,12 @@ advertised.
   `kestrel_editor_set_language(ed, language)` accepts a path, extension, or
   display name for any builtin-registry grammar (Java first; JSON/Markdown/
   Blood have no grammar and report `InvalidArgument` with prior highlights
-  untouched), parses + highlights in core against Kestrel Night on install
-  and after buffer-changing edits, and enables language-aware newline
-  indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
+  untouched); highlighting is lazy and incremental against Kestrel Night
+  (issue #407): the first frame after install (or after a reseed) parses
+  once and colours the viewport ± margin, edits byte-diff against the
+  last synced source for one incremental reparse, and scrolls
+  re-highlight from the cached tree — no frame re-highlights the whole
+  document. It also enables language-aware newline indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
   byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
   chars in core; empty/reversed/stale spans dropped). Either install
   replaces the other; `kestrel_frame` glyph runs then carry the colours.

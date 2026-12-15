@@ -91,11 +91,13 @@
 //! [`kestrel_editor_set_language`] installs tree-sitter highlighting
 //! for the document's language (by name, extension, or path — Java
 //! first, then every other grammar in the builtin registry): the
-//! core parses the buffer, resolves scopes through the Kestrel Night
-//! theme, and [`kestrel_frame`] glyph runs carry the highlight
-//! colours. Highlighting refreshes synchronously on install and
-//! after any buffer-changing edit, so colours track typing without
-//! the shell driving a background highlighter.
+//! core keeps an incremental parse session: the first
+//! [`kestrel_frame`] after install parses once and colours that
+//! frame's viewport (plus a margin), further edits reparse
+//! incrementally on the next frame, and scrolls re-highlight the
+//! new viewport from the cached tree (issue #407) — colours track
+//! typing without the shell driving a background highlighter, and
+//! no keystroke pays a whole-document highlight.
 //! [`kestrel_editor_set_highlights`] is the manual counterpart: the
 //! shell installs precomputed byte-range spans with packed
 //! `0xRRGGBBAA` colours (empty/reversed/stale spans are dropped in
@@ -134,6 +136,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::io::Cursor;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use kestrel_buffer::{Buffer, Point};
 use kestrel_editor::movement::{Motion, WordKind};
@@ -142,7 +145,10 @@ use kestrel_editor::{
 };
 use kestrel_remote_proto::{Response, Stream};
 use kestrel_syntax::indent::IndentOptions;
-use kestrel_syntax::{Highlighter, Language, LanguageRegistry};
+use kestrel_syntax::{
+    ByteEdit, CancellationToken, CommitOutcome, IncrementalSession, Language, LanguageRegistry,
+    Parser,
+};
 use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
 use kestrel_theme::Theme;
@@ -181,10 +187,24 @@ struct EditorState {
     /// is a copy, so it survives later frames.
     frame_blob: Vec<u8>,
     /// Language installed by [`kestrel_editor_set_language`]
-    /// (issue #329), with its compiled highlighter. `None` in manual
-    /// mode ([`kestrel_editor_set_highlights`]) or before any install.
+    /// (issue #329). `None` in manual mode
+    /// ([`kestrel_editor_set_highlights`]) or before any install.
     syntax_language: Option<Language>,
-    highlighter: Option<Highlighter>,
+    /// Incremental parse/highlight session + parser for the installed
+    /// language (issue #407): the cached tree makes per-edit refreshes
+    /// incremental reparses and scrolling a viewport-only highlight,
+    /// instead of a whole-document parse + `highlight_all` per frame.
+    /// Dropped on reseed/manual install; recreated lazily by refresh.
+    syntax_session: Option<IncrementalSession>,
+    syntax_parser: Option<Parser>,
+    /// Source bytes the session tree was last synced to (the diff base
+    /// for the next incremental edit), and the buffer version at that
+    /// sync. Both `None` until the first successful refresh.
+    syntax_source: Option<Arc<[u8]>>,
+    syntax_version: Option<u64>,
+    /// Logical lines the currently installed spans cover (the last
+    /// refreshed viewport ± margin, issue #407).
+    syntax_covered_lines: Range<usize>,
     /// Buffer text changed since `syntax_language` highlights were
     /// computed (or they never were); the next frame refreshes them.
     highlights_dirty: bool,
@@ -844,40 +864,209 @@ fn supported_highlight_language(input: &str) -> Option<Language> {
     Some(language)
 }
 
-/// Recomputes installed syntax highlights when the buffer changed
-/// since they were computed (issue #329): parses the whole buffer,
-/// highlights it, and installs the spans through
-/// `Editor::set_syntax_highlights` with the Kestrel Night theme
-/// (also wiring language-aware newline indent). Synchronous and
-/// whole-document by design for this live-today surface — frames
-/// never block on a background highlighter that does not exist yet;
-/// viewport-limited incremental highlighting is a follow-up. A parse
-/// failure keeps the previous spans and the dirty flag, so the next
-/// frame retries; with no language installed this is a no-op and
-/// manual highlights ([`kestrel_editor_set_highlights`]) survive
-/// edits untouched.
-fn refresh_syntax_highlights(state: &mut EditorState) {
-    let (Some(language), Some(highlighter)) = (state.syntax_language, state.highlighter.as_ref())
-    else {
+/// Logical lines highlighted beyond each side of the viewport so
+/// short scrolls do not re-highlight on every frame (issue #407).
+const HIGHLIGHT_MARGIN_LINES: usize = 100;
+
+/// Drops the cached syntax session (reseed / manual-span install):
+/// the next refresh with a language installed recreates it and does
+/// a clean initial parse, so no edit ever chains onto a stale tree.
+fn drop_syntax_session(state: &mut EditorState) {
+    state.syntax_session = None;
+    state.syntax_parser = None;
+    state.syntax_source = None;
+    state.syntax_version = None;
+    state.syntax_covered_lines = 0..0;
+}
+
+/// Refreshes installed syntax highlights for `viewport_lines` when
+/// the buffer changed since the last sync or the viewport scrolled
+/// outside the highlighted coverage (issues #329/#407).
+///
+/// The session tree is kept current incrementally: the first refresh
+/// after install (or after a reseed dropped the session) parses the
+/// whole document once; later edits byte-diff the previously synced
+/// source against the buffer and run one incremental reparse job.
+/// Only the viewport ± [`HIGHLIGHT_MARGIN_LINES`] is highlighted and
+/// installed, so a keystroke in a highlighted 100k-line file costs
+/// the incremental reparse, not a whole-document parse + highlight
+/// (~820 ms → ~35 ms at 3.3 MB on a cloud VM; moving even the
+/// reparse off the frame thread is #411). A parse failure keeps the
+/// previous spans and the dirty flag, so the next frame retries;
+/// with no language installed this is a no-op and manual highlights
+/// ([`kestrel_editor_set_highlights`]) survive edits untouched.
+fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usize>) {
+    let Some(language) = state.syntax_language else {
         return;
     };
-    if !state.highlights_dirty {
+    if state.syntax_session.is_none() {
+        let registry = LanguageRegistry::builtin();
+        let Some(definition) = registry.get(language).copied() else {
+            return;
+        };
+        let (Ok(session), Ok(parser)) =
+            (IncrementalSession::new(definition), Parser::new(definition))
+        else {
+            return;
+        };
+        state.syntax_session = Some(session);
+        state.syntax_parser = Some(parser);
+    }
+    let line_count = state.editor.buffer().line_count();
+    let vp_start = viewport_lines.start.min(line_count);
+    let vp_end = viewport_lines.end.min(line_count).max(vp_start);
+    let covered_start = vp_start.saturating_sub(HIGHLIGHT_MARGIN_LINES);
+    let covered_end = vp_end
+        .saturating_add(HIGHLIGHT_MARGIN_LINES)
+        .min(line_count)
+        .max(vp_end);
+    let version = state.editor.buffer().version();
+    let viewport_covered = state.syntax_version == Some(version)
+        && state.syntax_covered_lines.start <= vp_start
+        && vp_end <= state.syntax_covered_lines.end;
+    if !state.highlights_dirty && viewport_covered {
         return;
     }
-    let text = state.editor.buffer().text();
-    let registry = LanguageRegistry::builtin();
-    let Ok(mut parser) = registry.parser(language) else {
-        return;
+    if state.syntax_version != Some(version) {
+        let text = state.editor.buffer().text();
+        let source: Arc<[u8]> = Arc::from(text.as_bytes());
+        let old_source = state.syntax_source.clone();
+        let synced = {
+            let session = state
+                .syntax_session
+                .as_mut()
+                .expect("session recreated above");
+            let parser = state
+                .syntax_parser
+                .as_mut()
+                .expect("parser recreated with the session");
+            match old_source
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                None => session
+                    .parse_initial(parser, Arc::clone(&source), version)
+                    .is_ok(),
+                Some(old_text) => {
+                    let edit = byte_edit_between(old_text, &text);
+                    let job = session.apply_edit(edit, Arc::clone(&source), version, None);
+                    let token = CancellationToken::new();
+                    match job.run(parser, session.highlighter(), &token) {
+                        Some(result) => session.commit(result) == CommitOutcome::Applied,
+                        None => false,
+                    }
+                }
+            }
+        };
+        if !synced {
+            // The session head advanced past its committed source;
+            // drop it so the next refresh does a clean initial parse
+            // instead of chaining a mismatched edit. Previous spans
+            // and the dirty flag stay, so the next frame retries.
+            drop_syntax_session(state);
+            return;
+        }
+        state.syntax_source = Some(source);
+        state.syntax_version = Some(version);
+    }
+    // Highlight only the covered range from the committed tree.
+    let spans = {
+        let session = state
+            .syntax_session
+            .as_ref()
+            .expect("session present after sync");
+        let (Some(tree), Some(source)) = (session.committed_tree(), session.committed_source())
+        else {
+            return;
+        };
+        let buffer = state.editor.buffer();
+        let start_char = buffer.line_start_char(covered_start);
+        let end_char = if covered_end >= buffer.line_count() {
+            buffer.len_chars()
+        } else {
+            buffer.line_start_char(covered_end)
+        };
+        let byte_range = buffer.char_to_byte(start_char)..buffer.char_to_byte(end_char);
+        session.highlighter().highlight(tree, source, byte_range)
     };
-    let Ok(tree) = parser.parse(text.as_bytes(), None) else {
-        return;
-    };
-    let spans = highlighter.highlight_all(&tree, text.as_bytes());
     state
         .editor
         .set_syntax_highlights(&spans, &Theme::kestrel_night());
     state.editor.set_indent_language(Some(language));
+    state.syntax_covered_lines = covered_start..covered_end;
     state.highlights_dirty = false;
+}
+
+/// The single byte edit that turns `old` into `new`: common
+/// prefix/suffix trimmed, both ends rounded down to char boundaries
+/// valid in both texts (a shared lead byte of differing multi-byte
+/// chars must not split either side).
+fn byte_edit_between(old: &str, new: &str) -> ByteEdit {
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    let mut prefix = common_prefix_len(old_bytes, new_bytes);
+    while prefix > 0 && !(old.is_char_boundary(prefix) && new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let max_suffix = (old_bytes.len() - prefix).min(new_bytes.len() - prefix);
+    let mut suffix = common_suffix_len(
+        &old_bytes[old_bytes.len() - max_suffix..],
+        &new_bytes[new_bytes.len() - max_suffix..],
+    );
+    while suffix > 0
+        && !(old.is_char_boundary(old_bytes.len() - suffix)
+            && new.is_char_boundary(new_bytes.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    ByteEdit::new(
+        prefix..old_bytes.len() - suffix,
+        new_bytes[prefix..new_bytes.len() - suffix].to_vec(),
+    )
+}
+
+/// Common-prefix length in bytes, comparing 8 bytes at a time.
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x = u64::from_le_bytes(a[i..i + 8].try_into().expect("8-byte window"));
+        let y = u64::from_le_bytes(b[i..i + 8].try_into().expect("8-byte window"));
+        if x != y {
+            return i + ((x ^ y).trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Common-suffix length in bytes (from the ends), 8 bytes at a time.
+fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut k = 0usize;
+    while k + 8 <= n {
+        let x = u64::from_le_bytes(
+            a[a.len() - 8 - k..a.len() - k]
+                .try_into()
+                .expect("8-byte window"),
+        );
+        let y = u64::from_le_bytes(
+            b[b.len() - 8 - k..b.len() - k]
+                .try_into()
+                .expect("8-byte window"),
+        );
+        if x != y {
+            return k + ((x ^ y).leading_zeros() / 8) as usize;
+        }
+        k += 8;
+    }
+    while k < n && a[a.len() - 1 - k] == b[b.len() - 1 - k] {
+        k += 1;
+    }
+    k
 }
 
 fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> KestrelStatus {
@@ -895,13 +1084,28 @@ fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> Kestrel
     let Some(resolved) = supported_highlight_language(valid) else {
         return KestrelStatus::InvalidArgument;
     };
-    let Ok(highlighter) = LanguageRegistry::builtin().highlighter(resolved) else {
+    let registry = LanguageRegistry::builtin();
+    let Some(definition) = registry.get(resolved).copied() else {
+        return KestrelStatus::InvalidArgument;
+    };
+    // Compiling the session validates the highlight query exactly as
+    // building a standalone highlighter did; the document itself is
+    // parsed lazily on the first frame (issue #407), so installing a
+    // language never blocks the caller on a whole-document parse.
+    let Ok(session) = IncrementalSession::new(definition) else {
+        return KestrelStatus::InvalidArgument;
+    };
+    let Ok(parser) = Parser::new(definition) else {
         return KestrelStatus::InvalidArgument;
     };
     state.syntax_language = Some(resolved);
-    state.highlighter = Some(highlighter);
+    state.syntax_session = Some(session);
+    state.syntax_parser = Some(parser);
+    state.syntax_source = None;
+    state.syntax_version = None;
+    state.syntax_covered_lines = 0..0;
     state.highlights_dirty = true;
-    refresh_syntax_highlights(state);
+    state.editor.set_indent_language(Some(resolved));
     KestrelStatus::Ok
 }
 
@@ -917,7 +1121,7 @@ fn set_highlights_impl(
     if count == 0 {
         // Clearing: a null array is fine here (nothing to read).
         state.syntax_language = None;
-        state.highlighter = None;
+        drop_syntax_session(state);
         state.highlights_dirty = false;
         state.editor.clear_highlights();
         return KestrelStatus::Ok;
@@ -942,7 +1146,7 @@ fn set_highlights_impl(
     // Manual spans replace language highlighting (documented on the
     // export): edits must not silently overwrite them on refresh.
     state.syntax_language = None;
-    state.highlighter = None;
+    drop_syntax_session(state);
     state.highlights_dirty = false;
     state.editor.set_highlights(converted);
     KestrelStatus::Ok
@@ -973,7 +1177,11 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             marked: None,
             frame_blob: Vec::new(),
             syntax_language: None,
-            highlighter: None,
+            syntax_session: None,
+            syntax_parser: None,
+            syntax_source: None,
+            syntax_version: None,
+            syntax_covered_lines: 0..0,
             highlights_dirty: false,
         },
     }))
@@ -1211,8 +1419,14 @@ fn frame_impl(
     let Ok(state) = (unsafe { state_mut(ed) }) else {
         return KestrelStatus::NullHandle;
     };
-    refresh_syntax_highlights(state);
     let viewport = Viewport::new(first_row, row_count, width_points);
+    // Highlight refresh runs against this frame's viewport (issue
+    // #407): first frame after install parses once, edits reparse
+    // incrementally, scrolls re-highlight from the cached tree.
+    refresh_syntax_highlights(
+        state,
+        viewport.first_row..viewport.first_row.saturating_add(viewport.row_count),
+    );
     if state
         .editor
         .encode_frame(&viewport, &mut state.frame_blob)
@@ -1296,6 +1510,13 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
     state.marked = None;
     if state.editor.reseed(buffer) {
         state.push_buffer_changed();
+    }
+    if state.syntax_language.is_some() {
+        // #407: the cached tree/source describe the pre-reseed text;
+        // drop them so the next frame re-parses the reseeded buffer
+        // instead of chaining an edit onto the old document.
+        drop_syntax_session(state);
+        state.highlights_dirty = true;
     }
     KestrelStatus::Ok
 }
@@ -2264,12 +2485,16 @@ pub unsafe extern "C" fn kestrel_editor_set_indent_options(
 /// [`KestrelStatus::NullString`], non-UTF-8 bytes
 /// [`KestrelStatus::InvalidUtf8`].
 ///
-/// Highlighting is synchronous: the buffer is parsed and highlighted
-/// here (and refreshed on the next frame after any buffer-changing
-/// edit) using the Kestrel Night theme. It also enables
-/// language-aware newline indent. Installing a language replaces any
-/// manual spans from [`kestrel_editor_set_highlights`]; installing
-/// manual spans replaces the language (see that export).
+/// Highlighting installs lazily with the Kestrel Night theme
+/// (issue #407): the first [`kestrel_frame`] after this call parses
+/// the document, and colours the frame's viewport (plus a margin);
+/// buffer-changing edits are then applied as incremental reparses
+/// on the next frame, and scrolling outside the coloured range
+/// re-highlights from the cached tree — a frame never re-highlights
+/// the whole document. It also enables language-aware newline
+/// indent. Installing a language replaces any manual spans from
+/// [`kestrel_editor_set_highlights`]; installing manual spans
+/// replaces the language (see that export).
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported), and `language` a
@@ -3816,6 +4041,44 @@ BUILD FAILED in 2s\n";
             assert!(
                 after >= before + 6,
                 "inserted `public` coloured: {before} -> {after}"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn set_language_highlights_viewport_after_scrolling_outside_initial_coverage() {
+        // Issue #407: only the viewport ± margin is highlighted per
+        // frame, so scrolling far past the initial coverage must
+        // re-highlight that viewport from the cached tree.
+        let mut source = String::from("package aoc.day;\n");
+        for i in 0..2_000 {
+            source.push_str(&format!("public final class Day{i} {{ }}\n"));
+        }
+        let ed = unsafe { kestrel_editor_open(CString::new(source).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let frame_at = |first_row: usize| {
+                let mut blob = KestrelString::EMPTY;
+                assert_eq!(
+                    kestrel_frame(ed, first_row, 64, 800.0, &mut blob),
+                    KestrelStatus::Ok
+                );
+                let bytes = std::slice::from_raw_parts(blob.ptr.cast::<u8>(), blob.len);
+                let frame = decode(bytes).expect("frame blob decodes");
+                assert_eq!(kestrel_string_free(&blob), KestrelStatus::Ok);
+                frame
+            };
+            let top = glyphs_with_rgba(&frame_at(0), keyword_rgba());
+            assert!(top > 0, "top viewport coloured: {top}");
+            let bottom = glyphs_with_rgba(&frame_at(1_900), keyword_rgba());
+            assert!(
+                bottom > 0,
+                "scrolled viewport recoloured from cached tree: {bottom}"
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }

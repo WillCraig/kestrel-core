@@ -100,6 +100,14 @@ pub enum Motion {
     ParagraphForward,
     /// `{` — to the previous empty line (paragraph backward).
     ParagraphBackward,
+    /// `'a` — to the first non-blank of the mark's line (linewise
+    /// for operators). The mark name travels with the motion;
+    /// `''` is the context mark (previous jump position).
+    MarkToLine(char),
+    /// `` `a `` — to the exact mark position (exclusive, like a
+    /// find motion: the target character is excluded forward and
+    /// included backward, as probed against Vim 9.1).
+    MarkToExact(char),
 }
 
 /// A motion together with its optional count.
@@ -151,10 +159,13 @@ impl MotionSpec {
             | Motion::LineStart
             | Motion::FirstNonBlank
             | Motion::ParagraphForward
-            | Motion::ParagraphBackward => MotionEffect::Exclusive,
-            Motion::Down | Motion::Up | Motion::FirstLine | Motion::LastLine => {
-                MotionEffect::Linewise
-            }
+            | Motion::ParagraphBackward
+            | Motion::MarkToExact(_) => MotionEffect::Exclusive,
+            Motion::Down
+            | Motion::Up
+            | Motion::FirstLine
+            | Motion::LastLine
+            | Motion::MarkToLine(_) => MotionEffect::Linewise,
             Motion::WordEndForward
             | Motion::WordEndForwardBig
             | Motion::WordEndBackward
@@ -228,27 +239,34 @@ pub struct LastFind {
     pub backward: bool,
 }
 
-/// Cross-invocation motion state: goal column and last find.
+/// Cross-invocation motion state: goal column, last find and marks.
 ///
 /// Initialise [`MotionContext::goal_column`] from the cursor column when a
 /// buffer is opened mid-line (see [`MotionContext::new`]); the default
 /// context assumes column 0, which is wrong for a first `j`/`k` from
 /// elsewhere in the line.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MotionContext {
     /// Column `j`/`k` preserves.
     pub goal_column: GoalColumn,
     /// The latest find for `;`/`,`, or `None` after a failed find.
     pub last_find: Option<LastFind>,
+    /// Named marks by name (`a`–`z`, `A`–`Z`, `0`–`9`, `<`, `>`,
+    /// and `'`/`` ` `` for the context mark), as `(line, col)` char
+    /// positions — snapshots, like VimState's `LastVisual`, not
+    /// adjusted as the text edits; motions clamp them into the
+    /// buffer. Two entries share the context mark: `'` and `` ` ``.
+    pub marks: std::collections::BTreeMap<char, (usize, usize)>,
 }
 
 impl MotionContext {
     /// Creates a context whose goal column is `goal_column`, with no
-    /// remembered find.
+    /// remembered find and no marks.
     pub fn new(goal_column: GoalColumn) -> Self {
         Self {
             goal_column,
             last_find: None,
+            marks: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -352,6 +370,8 @@ fn parse_find_body(rest: &str) -> Option<Motion> {
         'F' => Some(Motion::FindCharBackward(target)),
         't' => Some(Motion::TillChar(target)),
         'T' => Some(Motion::TillCharBackward(target)),
+        '\'' => Some(Motion::MarkToLine(target)),
+        '`' => Some(Motion::MarkToExact(target)),
         _ => None,
     }
 }
@@ -1257,6 +1277,16 @@ impl<'a> Engine<'a> {
             },
             Motion::ParagraphForward => self.counted_paragraph(count, true),
             Motion::ParagraphBackward => self.counted_paragraph(count, false),
+            Motion::MarkToLine(ch) => {
+                let (line, _) = ctx.marks.get(&ch)?;
+                let start = self.move_down(0, *line);
+                Some(self.first_nonblank_of_line(start))
+            }
+            Motion::MarkToExact(ch) => {
+                let (line, col) = ctx.marks.get(&ch)?;
+                let start = self.move_down(0, *line);
+                Some(self.byte_at_col(start, *col))
+            }
         }
     }
 }
@@ -1760,11 +1790,42 @@ mod tests {
             Just(Motion::Percent),
             Just(Motion::ParagraphForward),
             Just(Motion::ParagraphBackward),
+            Just(Motion::MarkToLine('a')),
+            Just(Motion::MarkToExact('b')),
             any::<char>().prop_map(Motion::FindChar),
             any::<char>().prop_map(Motion::FindCharBackward),
             any::<char>().prop_map(Motion::TillChar),
             any::<char>().prop_map(Motion::TillCharBackward),
         ]
+    }
+
+    #[test]
+    fn mark_motions_parse_and_apply() {
+        // `'a` → first non-blank of the mark line (linewise);
+        // `` `a `` → the exact mark column (exclusive).
+        assert_eq!(parse_motion("'a").unwrap().motion, Motion::MarkToLine('a'));
+        assert_eq!(parse_motion("`a").unwrap().motion, Motion::MarkToExact('a'));
+        assert_eq!(parse_motion("''").unwrap().motion, Motion::MarkToLine('\''));
+        let text = "l1\n  l2\nl3";
+        let mut ctx = MotionContext::default();
+        ctx.marks.insert('a', (1, 0));
+        let to_line = parse_motion("'a").unwrap();
+        assert_eq!(to_line.effect(&ctx), MotionEffect::Linewise);
+        assert_eq!(apply_motion(text, 0, to_line, &mut ctx), Some(5));
+        let exact = parse_motion("`a").unwrap();
+        assert_eq!(exact.effect(&ctx), MotionEffect::Exclusive);
+        assert_eq!(apply_motion(text, 0, exact, &mut ctx), Some(3));
+        // Unset mark fails without moving (Vim beeps silently).
+        assert_eq!(
+            apply_motion(text, 0, parse_motion("'z").unwrap(), &mut ctx),
+            None
+        );
+        // Stale mark lines clamp into the buffer instead of failing.
+        ctx.marks.insert('b', (99, 3));
+        assert_eq!(
+            apply_motion(text, 0, parse_motion("`b").unwrap(), &mut ctx),
+            Some(9)
+        );
     }
 
     fn line_of(text: &str, char_pos: usize) -> usize {
