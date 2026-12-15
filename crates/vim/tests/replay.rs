@@ -369,6 +369,86 @@ fn search_sequences() {
 }
 
 #[test]
+fn incsearch_accept_lands_like_plain_search() {
+    // Regression (#732, Vim 9.1 oracle via pty): accepting an
+    // incsearch from on top of a match steps to the *next* match,
+    // exactly like plain `/pat<CR>` — the inclusive preview match
+    // at the origin must not become the landing spot.
+    let opts = SearchOptions {
+        incsearch: true,
+        wrapscan: true,
+        ..SearchOptions::default()
+    };
+    let mut s = VimState::with_options("x x x x x\n", opts);
+    s.feed("/x<CR>");
+    assert_eq!(s.cursor(), 2, "excludes the at-cursor match");
+    s.feed("3n");
+    assert_eq!(s.cursor(), 8);
+
+    // Backward: `?x<CR>` from on a match steps to the previous one.
+    let mut s = VimState::with_options("x x x x x\n", opts);
+    s.set_cursor(4);
+    s.feed("?x<CR>");
+    assert_eq!(s.cursor(), 2);
+
+    // The only match in the buffer sits at the origin: wrapscan
+    // still lands on it.
+    let mut s = VimState::with_options("x\n", opts);
+    s.feed("/x<CR>");
+    assert_eq!(s.cursor(), 0);
+
+    // wrapscan off: the only match at the origin is *not* landed
+    // on via the preview — accept agrees with plain search (E486,
+    // cursor stays at the origin), while a later match still lands.
+    let nowrap = SearchOptions {
+        wrapscan: false,
+        ..opts
+    };
+    let mut s = VimState::with_options("x\n", nowrap);
+    let fx = s.feed("/x<CR>");
+    assert_eq!(s.cursor(), 0);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, VimEffect::Message(m) if m.contains("E486"))),
+        "nowrap accept must not land on the at-origin match: {fx:?}"
+    );
+    let mut s = VimState::with_options("x x\n", nowrap);
+    s.feed("/x<CR>");
+    assert_eq!(s.cursor(), 2);
+
+    // Cancelling restores the origin even though the typing
+    // preview moved the cursor onto a match.
+    let mut s = VimState::with_options("x x x\n", opts);
+    s.set_cursor(1);
+    s.feed("/x");
+    assert_eq!(s.cursor(), 2, "inclusive preview while typing");
+    s.feed("<Esc>");
+    assert_eq!(s.cursor(), 1, "cancel restores the origin");
+    assert_eq!(s.search_input(), None);
+
+    // CRLF (#786): `$` anchors before CRLF pairs, and the accept
+    // landing is the char offset in the original CRLF text —
+    // identical with incsearch on or off, forward and backward.
+    // Text offsets: x=0, \r=1, \n=2, x=3, \r=4, \n=5, x=6.
+    for incsearch in [true, false] {
+        let o = SearchOptions {
+            incsearch,
+            ..SearchOptions::default()
+        };
+        let mut s = VimState::with_options("x\r\nx\r\nx\r\n", o);
+        s.feed("/x$<CR>");
+        assert_eq!(s.cursor(), 3, "CRLF forward, incsearch={incsearch}");
+        s.feed("n");
+        assert_eq!(s.cursor(), 6, "CRLF forward n, incsearch={incsearch}");
+
+        let mut s = VimState::with_options("x\r\nx\r\nx\r\n", o);
+        s.set_cursor(6);
+        s.feed("?x$<CR>");
+        assert_eq!(s.cursor(), 3, "CRLF backward, incsearch={incsearch}");
+    }
+}
+
+#[test]
 fn operator_search_dn_wraps() {
     // Corpus `search-dn-001` under `VimState` defaults
     // (case-sensitive): `?foo` from 29 lands on 17, then `dn`

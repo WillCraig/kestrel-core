@@ -320,42 +320,45 @@ fn leader_wj_wk_wl_focus_windows() {
 fn operator_pending_n_expr_inverts_after_forward_and_backward_search() {
     // Shipped: onoremap <expr> n/N following v:searchforward (the
     // LazyVim rule: n always forward, N always backward). With
-    // matches at 0/6/12/18 the two directions delete different
+    // matches at 2/8/14/20 the two directions delete different
     // spans, so a dropped expr mapping (built-in n/N following the
     // last search direction instead) fails these assertions.
-    const TEXT: &str = "two a two b two c two";
+    // NOTE: expectations follow the corrected incsearch landing
+    // (#732): /two from a non-match cursor lands on the first match
+    // either way, so this test is independent of that fix.
+    const TEXT: &str = "x two a two b two c two";
 
-    // After /two the cursor sits on the first match (0):
-    // dn deletes forward to the next match (0..6), while the
+    // After /two the cursor sits on the first match (2):
+    // dn deletes forward to the next match (2..8), while the
     // expr-backed dN deletes backward, wrapping to the last
-    // match and leaving only it (0..18).
+    // match and leaving only it (2..20).
     let vim = Vim::with_shipped(TEXT);
     vim.feed("/two<CR>");
-    assert_eq!(vim.cursor(), 0);
+    assert_eq!(vim.cursor(), 2);
     vim.feed("dn");
-    assert_eq!(vim.text(), "two b two c two");
+    assert_eq!(vim.text(), "x two b two c two");
     assert_eq!(vim.register_text("\""), "two a ");
 
     let vim = Vim::with_shipped(TEXT);
     vim.feed("/two<CR>");
     vim.feed("dN");
-    assert_eq!(vim.text(), "two");
+    assert_eq!(vim.text(), "x two");
     assert_eq!(vim.register_text("\""), "two a two b two c ");
 
-    // After ?two (wrapping to the first match at 0 here) the
-    // directions swap: dn deletes backward-wrap, dN forward.
+    // After ?two the directions swap: dn deletes backward, dN
+    // forward (wrapping). ?two from G lands on the last match (20).
     let vim = Vim::with_shipped(TEXT);
     vim.feed("G?two<CR>");
-    assert_eq!(vim.cursor(), 0);
+    assert_eq!(vim.cursor(), 20);
     vim.feed("dN");
-    assert_eq!(vim.text(), "two b two c two");
-    assert_eq!(vim.register_text("\""), "two a ");
+    assert_eq!(vim.text(), "x two");
+    assert_eq!(vim.register_text("\""), "two a two b two c ");
 
     let vim = Vim::with_shipped(TEXT);
     vim.feed("G?two<CR>");
     vim.feed("dn");
-    assert_eq!(vim.text(), "two");
-    assert_eq!(vim.register_text("\""), "two a two b two c ");
+    assert_eq!(vim.text(), "x two a two b two");
+    assert_eq!(vim.register_text("\""), "two c ");
 
     // yN yanks the expr direction without touching the text.
     let vim = Vim::with_shipped(TEXT);
@@ -363,7 +366,7 @@ fn operator_pending_n_expr_inverts_after_forward_and_backward_search() {
     vim.feed("yN");
     assert_eq!(vim.text(), TEXT);
     assert_eq!(vim.register_text("\""), "two a two b two c ");
-    assert_eq!(vim.cursor(), 0);
+    assert_eq!(vim.cursor(), 2);
 }
 
 #[test]

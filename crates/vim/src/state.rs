@@ -3109,15 +3109,18 @@ impl VimState {
                     match self.search.set_pattern(&pat, dir) {
                         Ok(()) => {
                             self.registers.set_search_text(pat.clone());
-                            let preview = if self.search.options().incsearch && count == 1 {
-                                self.search
-                                    .incsearch_match(&self.text, input.origin, &pat, dir)
-                            } else {
-                                None
-                            };
-                            let found = preview.or_else(|| {
-                                self.search.next_dir(&self.text, input.origin, dir, count)
-                            });
+                            // Accept lands exactly like a plain
+                            // search (#732): the strict step from the
+                            // origin, excluding a match starting at
+                            // the origin. Preferring the inclusive
+                            // incsearch preview here shifted every
+                            // search by one match whenever the cursor
+                            // started on a match (the shipped config
+                            // enables incsearch). The preview still
+                            // shows at-or-after while typing; with
+                            // wrapscan the only-match-at-origin case
+                            // still lands on it via the wrap.
+                            let found = self.search.next_dir(&self.text, input.origin, dir, count);
                             match found {
                                 Some((start, _)) => {
                                     self.record_jump(input.origin);

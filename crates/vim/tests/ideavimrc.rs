@@ -2692,3 +2692,15 @@ fn gn_motion_count_survives_dot_repeat() {
     s.feed(".");
     assert_eq!(s.text(), "two two two\n");
 }
+
+#[test]
+fn shipped_incsearch_accept_lands_like_plain_search() {
+    // Regression (#732): the shipped config sets incsearch, and
+    // accepting `/x<CR>` from on top of a match used to land on that
+    // same match (inclusive preview), shifting `n`/`3n` by one.
+    let mut s = shipped("x x x x x\n");
+    s.feed("/x<CR>");
+    assert_eq!(s.cursor(), 2);
+    s.feed("3n");
+    assert_eq!(s.cursor(), 8);
+}
