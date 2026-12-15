@@ -12,10 +12,15 @@ kestrel-buffer = { path = "../buffer" }
 
 [dev-dependencies]
 criterion = { workspace = true }
+kestrel-editor = { path = "../editor" }
 kestrel-search = { path = "../search" }
 
 [[bench]]
 name = "core"
+harness = false
+
+[[bench]]
+name = "movement"
 harness = false
 
 [lints]

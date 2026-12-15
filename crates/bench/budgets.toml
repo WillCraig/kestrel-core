@@ -1,0 +1,31 @@
+# Absolute perf budgets for criterion benches (see ARCHITECTURE.md,
+# "Benchmark gate in CI"). The regression gate does not exist yet, so
+# this file is declarative: each entry names a criterion bench id and
+# the maximum median time CI should tolerate on a GitHub-hosted runner.
+# Values are set with generous headroom over the numbers measured on a
+# dev VM when the bench landed (2026-12, --quick mode); tighten them
+# once the gate runs in CI and per-runner variance is known.
+
+[[bench]]
+name = "movement/next_grapheme_line_sweep"
+max_ns = 20_000 # measured 2.51 µs for a full 51-grapheme line sweep (~49 ns/step)
+
+[[bench]]
+name = "movement/prev_grapheme_line_sweep"
+max_ns = 20_000 # measured 2.56 µs
+
+[[bench]]
+name = "movement/next_word_start_subword_line"
+max_ns = 30_000 # measured 3.75 µs for a full subword sweep of one line
+
+[[bench]]
+name = "movement/smart_line_start_line"
+max_ns = 2_000 # measured 127 ns for one smart-home call
+
+[[bench]]
+name = "movement/move_down_10k_lines_mid"
+max_ns = 1_500_000 # measured 157 µs; dominated by &str char<->byte conversion to the cursor
+
+[[bench]]
+name = "movement/prev_grapheme_100k_doc_end"
+max_ns = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see movement.rs module docs)

@@ -9,6 +9,12 @@ publish = false
 
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
+# Extended grapheme clusters (UAX #29) for cursor movement. MIT OR Apache-2.0.
+unicode-segmentation = "1"
+
+[dev-dependencies]
+# Property tests for movement invariants. MIT OR Apache-2.0.
+proptest = "1"
 
 [lints]
 workspace = true
