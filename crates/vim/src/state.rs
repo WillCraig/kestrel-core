@@ -4783,11 +4783,17 @@ impl VimState {
             self.dispatch_g_normal(key);
             return;
         }
-        // Pending replace char.
+        // Pending replace char. This must stay ahead of the
+        // operator-pending dispatch and the plain `<CR>` motion
+        // arm below (#724/#785): while awaiting the replacement
+        // char, `<CR>` is data (`r<CR>`), not a motion.
         if self.pending_replace {
             self.pending_replace = false;
-            if let Key::Char(c) = key {
-                self.do_replace_char(c);
+            match key {
+                Key::Char(c) => self.do_replace_char(c),
+                // `r<CR>` replaces with a newline (#726).
+                Key::Enter => self.do_replace_enter(),
+                _ => {}
             }
             return;
         }
@@ -7249,6 +7255,47 @@ impl VimState {
             insert: String::new(),
             enter_insert: false,
         });
+    }
+
+    /// `r<CR>` (#726, Vim 9.1 oracle): replace `count` characters
+    /// (default 1) with a single newline, splitting the line; the
+    /// whole replace fails when the count runs past end-of-line,
+    /// mirroring `do_replace_char`. The cursor lands on the first
+    /// character after the inserted newline. On a CRLF line the
+    /// split uses that line's own `"\r\n"` terminator (#639, as
+    /// `insert_newline`/`o` do) and the count is bounded by the
+    /// content end, so it can never eat the `'\r'` half.
+    fn do_replace_enter(&mut self) {
+        let count = self.count.take().unwrap_or(1);
+        let le = line_end_char_content(&self.text, self.cursor);
+        if self.cursor >= le || self.cursor.saturating_add(count) > le {
+            return;
+        }
+        let term: &str = if le < line_end_char(&self.text, self.cursor) {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let term_len = term.chars().count();
+        let end = self.cursor.saturating_add(count);
+        self.push_undo();
+        let bs = byte_of_char(&self.text, self.cursor);
+        let be = byte_of_char(&self.text, end);
+        let mapped = self.mapped_marks_for_edit(self.cursor, count, term_len);
+        self.text.replace_range(bs..be, term);
+        self.bump_text_version();
+        self.install_marks_for_edit(mapped);
+        self.modified = true;
+        self.cursor += term_len;
+        self.last_change = Some(DotChange {
+            prefix: String::new(),
+            count: Some(count),
+            body: "r<CR>".into(),
+            insert: String::new(),
+            enter_insert: false,
+        });
+        self.sync_goal();
+        self.clamp_cursor();
     }
 
     /// `<A-j>`/`<A-k>` move-line (#210): Normal moves the current

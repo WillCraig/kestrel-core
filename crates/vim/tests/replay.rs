@@ -869,3 +869,77 @@ fn backwards_ex_range_is_e493_and_untouched_via_feed() {
         "{fx:?}"
     );
 }
+
+#[test]
+fn replace_enter_splits_line() {
+    // Regression (#726, Vim 9.1 oracle): `r<CR>` replaces the
+    // character (or `count` characters) with a single newline.
+    let mut s = st("abcd\n");
+    s.feed("lr<CR>");
+    assert_eq!(s.text(), "a\ncd\n");
+    assert_eq!(s.cursor(), 2, "cursor on the char after the newline");
+
+    let mut s = st("abcd\n");
+    s.feed("l2r<CR>");
+    assert_eq!(s.text(), "a\nd\n", "count chars become one newline");
+    assert_eq!(s.cursor(), 2);
+
+    // Dot-repeat replays `r<CR>` at the new cursor.
+    let mut s = st("abcd\nefgh\n");
+    s.feed("lr<CR>.");
+    assert_eq!(s.text(), "a\n\nd\nefgh\n");
+
+    // A count running past end-of-line fails the whole replace,
+    // mirroring `r{char}`.
+    let mut s = st("ab\n");
+    s.feed("l2r<CR>");
+    assert_eq!(s.text(), "ab\n");
+
+    // One undo restores the split.
+    let mut s = st("abcd\n");
+    s.feed("lr<CR>u");
+    assert_eq!(s.text(), "abcd\n");
+
+    // `3r<CR>`: three chars become one newline (Vim oracle shape).
+    let mut s = st("abcde\n");
+    s.feed("l3r<CR>");
+    assert_eq!(s.text(), "a\ne\n", "count chars become one newline");
+    assert_eq!(s.cursor(), 2);
+
+    // Dot-repeat carries the recorded count: `2r<CR>` then `.`
+    // replaces the next two chars with one newline.
+    let mut s = st("abcdef\n");
+    s.feed("2r<CR>.");
+    assert_eq!(s.text(), "\n\nef\n");
+    assert_eq!(s.cursor(), 2, "cursor on the char after the 2nd newline");
+
+    // CRLF (#639): the split takes the line's own terminator, the
+    // cursor lands after the pair, and a count bounded by the
+    // content end can never eat the '\r'.
+    let mut s = st("abcd\r\n");
+    s.feed("lr<CR>");
+    assert_eq!(s.text(), "a\r\ncd\r\n");
+    assert_eq!(s.cursor(), 3, "cursor on 'c', after the CRLF pair");
+
+    let mut s = st("abcd\r\n");
+    s.feed("l2r<CR>");
+    assert_eq!(s.text(), "a\r\nd\r\n");
+    assert_eq!(s.cursor(), 3);
+
+    let mut s = st("ab\r\n");
+    s.feed("l2r<CR>");
+    assert_eq!(s.text(), "ab\r\n", "count past content EOL fails whole");
+
+    // CRLF dot-repeat keeps the CRLF split.
+    let mut s = st("abcd\r\nefgh\r\n");
+    s.feed("lr<CR>.");
+    assert_eq!(s.text(), "a\r\n\r\nd\r\nefgh\r\n");
+
+    // Not swallowed by the plain `<CR>` motion (#724/#785): without
+    // the pending `r`, `<CR>` still moves to the next line; with
+    // it, the text splits (asserted above) instead of moving.
+    let mut s = st("abcd\nefgh\n");
+    s.feed("<CR>");
+    assert_eq!(s.text(), "abcd\nefgh\n", "plain <CR> is a motion");
+    assert_eq!(s.cursor(), 5);
+}
