@@ -29,10 +29,14 @@
 //!    byte-range tabstops for the shell to navigate.
 //!
 //! Server capabilities enter through the small
-//! [`CompletionOptionsProvider`] trait so the language-server registry
-//! (issue #41) can supply them without this module depending on it:
-//! `ServerCapabilities` and `NegotiatedCapabilities` already implement
-//! the trait, and the registry can implement it for its own config type.
+//! [`CompletionOptionsProvider`] trait: `ServerCapabilities` and
+//! `NegotiatedCapabilities` implement it, so the policy is derived from
+//! the negotiated `initialize` result. The language-server registry
+//! (issue #41, [`crate::registry`]) owns launch configuration; trigger
+//! characters and the resolve provider are only known from the server's
+//! advertised capabilities after `initialize`, so they deliberately do
+//! not come from registry definitions (which would mean inventing
+//! per-server defaults the server never promised).
 //!
 //! ## Example
 //!

@@ -63,6 +63,8 @@ pub enum Stream {
 ///     args: vec!["build".into()],
 ///     cwd: None,
 ///     env: vec![],
+///     stdin: None,
+///     timeout_ms: None,
 /// };
 /// assert_eq!(req.id(), 7);
 /// ```
@@ -87,7 +89,9 @@ pub enum Request {
     /// Runs a command, streaming [`Response::Output`] chunks.
     ///
     /// Terminated by [`Response::Exit`] with the process exit code, or
-    /// [`Response::Error`] if the process could not be started/finished.
+    /// [`Response::Error`] if the process could not be started/finished,
+    /// was cancelled, or exceeded `timeout_ms`
+    /// ([`ErrorCode::Timeout`]).
     Exec {
         /// Request id; echoed by every response for this execution.
         id: u64,
@@ -100,6 +104,19 @@ pub enum Request {
         /// Extra environment assignments layered on the daemon's environment.
         #[serde(default)]
         env: Vec<EnvEntry>,
+        /// Complete stdin payload: the daemon writes it to the child's
+        /// stdin and then closes the pipe (EOF). `None` leaves stdin at
+        /// EOF immediately. This is how puzzle input reaches a remote
+        /// Advent of Code solution. Additive in protocol v1: older
+        /// daemons ignore unknown fields (input then reads as EOF).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdin: Option<String>,
+        /// Wall-clock deadline in milliseconds from spawn. On expiry
+        /// the daemon terminates the child and ends the stream with
+        /// `Error { code: timeout }`. `None` means no deadline (the
+        /// client can still `Cancel`). Additive in protocol v1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// Aborts an in-flight operation.
     ///
