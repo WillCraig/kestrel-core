@@ -76,11 +76,11 @@ impl ExprSpec {
     /// Returns a message for conditions/branches outside the supported
     /// subset.
     pub fn parse(text: &str, leader: &str, localleader: &str) -> Result<Self, String> {
-        let (cond_text, rest) = split_ternary(text.trim())
-            .ok_or_else(|| format!("unsupported <expr>: {text:?}"))?;
+        let (cond_text, rest) =
+            split_ternary(text.trim()).ok_or_else(|| format!("unsupported <expr>: {text:?}"))?;
         let cond = parse_cond(cond_text.trim())?;
-        let (then_text, else_text) = split_branches(rest)
-            .ok_or_else(|| format!("unsupported <expr> branches: {text:?}"))?;
+        let (then_text, else_text) =
+            split_branches(rest).ok_or_else(|| format!("unsupported <expr> branches: {text:?}"))?;
         Ok(Self {
             cond,
             then_tokens: tokenize_rhs(&unquote(&then_text)?, leader, localleader)?,
@@ -345,7 +345,9 @@ pub fn tokenize_rhs(text: &str, leader: &str, localleader: &str) -> Result<Vec<R
         if lower == "plug" {
             let mut j = next;
             let mut name = String::new();
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '-') {
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '-')
+            {
                 name.push(chars[j]);
                 j += 1;
             }
@@ -512,9 +514,7 @@ impl MappingTable {
     /// Whether any mapping in `scope` strictly extends `prefix`.
     pub fn has_longer(&self, scope: u8, prefix: &[Key]) -> bool {
         self.mappings.iter().any(|m| {
-            m.scopes & scope != 0
-                && m.lhs.len() > prefix.len()
-                && m.lhs.starts_with(prefix)
+            m.scopes & scope != 0 && m.lhs.len() > prefix.len() && m.lhs.starts_with(prefix)
         })
     }
 
@@ -566,7 +566,11 @@ pub struct ActionMap {
     pub stub: bool,
 }
 
-const fn mapped(command_id: &'static str, title: &'static str, category: &'static str) -> ActionMap {
+const fn mapped(
+    command_id: &'static str,
+    title: &'static str,
+    category: &'static str,
+) -> ActionMap {
     ActionMap {
         command_id,
         title,
@@ -575,7 +579,11 @@ const fn mapped(command_id: &'static str, title: &'static str, category: &'stati
     }
 }
 
-const fn stubbed(command_id: &'static str, title: &'static str, category: &'static str) -> ActionMap {
+const fn stubbed(
+    command_id: &'static str,
+    title: &'static str,
+    category: &'static str,
+) -> ActionMap {
     ActionMap {
         command_id,
         title,
@@ -600,9 +608,15 @@ pub fn action_to_command(action: &str) -> Option<ActionMap> {
         }
         "CloseAllEditorsButActive" => mapped("buffer.closeOthers", "Close Other Buffers", "buffer"),
         "PinActiveTab" => mapped("buffer.togglePin", "Pin Buffer", "buffer"),
-        "CloseAllUnpinnedEditors" => mapped("buffer.closeUnpinned", "Close Unpinned Buffers", "buffer"),
+        "CloseAllUnpinnedEditors" => {
+            mapped("buffer.closeUnpinned", "Close Unpinned Buffers", "buffer")
+        }
         "CloseAllToTheLeft" => mapped("buffer.closeToLeft", "Close Buffers to the Left", "buffer"),
-        "CloseAllToTheRight" => mapped("buffer.closeToRight", "Close Buffers to the Right", "buffer"),
+        "CloseAllToTheRight" => mapped(
+            "buffer.closeToRight",
+            "Close Buffers to the Right",
+            "buffer",
+        ),
         "FindInPath" => mapped("search.project", "Search in Project", "search"),
         "Find" => mapped("editor.find", "Find", "editor"),
         "ReplaceInPath" => mapped("search.replaceProject", "Replace in Project", "search"),
@@ -620,13 +634,17 @@ pub fn action_to_command(action: &str) -> Option<ActionMap> {
         "ReformatCode" => mapped("lsp.format", "Format", "lsp"),
         "OptimizeImports" => mapped("lsp.organizeImports", "Organize Imports", "lsp"),
         "ActivateStructureToolWindow" => mapped("outline.toggle", "Toggle Outline", "symbol"),
-        "ShowErrorDescription" => mapped("diagnostics.showDetail", "Show Diagnostic", "diagnostics"),
+        "ShowErrorDescription" => {
+            mapped("diagnostics.showDetail", "Show Diagnostic", "diagnostics")
+        }
         "GotoNextError" => mapped("diagnostics.next", "Next Diagnostic", "diagnostics"),
         "GotoPreviousError" => mapped("diagnostics.previous", "Previous Diagnostic", "diagnostics"),
         "ActivateProblemsViewToolWindow" => {
             mapped("diagnostics.togglePanel", "Toggle Problems", "diagnostics")
         }
-        "ActivateFindToolWindow" => mapped("search.toggleResults", "Toggle Search Results", "search"),
+        "ActivateFindToolWindow" => {
+            mapped("search.toggleResults", "Toggle Search Results", "search")
+        }
         "SplitHorizontally" => mapped("window.splitBelow", "Split Below", "window"),
         "SplitVertically" => mapped("window.splitRight", "Split Right", "window"),
         "MaximizeEditorInSplit" => mapped("window.toggleMaximize", "Maximize Split", "window"),
@@ -661,12 +679,16 @@ pub fn action_to_command(action: &str) -> Option<ActionMap> {
         "InsertInlineCompletionAction" => {
             mapped("completion.accept", "Accept Completion", "completion")
         }
-        "InsertInlineCompletionWordAction" => {
-            mapped("completion.acceptWord", "Accept Completion Word", "completion")
-        }
-        "InsertInlineCompletionLineAction" => {
-            mapped("completion.acceptLine", "Accept Completion Line", "completion")
-        }
+        "InsertInlineCompletionWordAction" => mapped(
+            "completion.acceptWord",
+            "Accept Completion Word",
+            "completion",
+        ),
+        "InsertInlineCompletionLineAction" => mapped(
+            "completion.acceptLine",
+            "Accept Completion Line",
+            "completion",
+        ),
         "CallInlineCompletionAction" => {
             mapped("completion.trigger", "Trigger Completion", "completion")
         }
@@ -687,28 +709,80 @@ pub fn action_to_command(action: &str) -> Option<ActionMap> {
 /// tests against the shipped file).
 pub fn known_actions() -> Vec<&'static str> {
     [
-        "SaveAll", "GotoFile", "Switcher", "RecentFiles", "NewScratchFile",
-        "ActivateProjectToolWindow", "SelectInProjectView", "ActivateTerminalToolWindow",
-        "CloseAllEditorsButActive", "PinActiveTab", "CloseAllUnpinnedEditors",
-        "CloseAllToTheLeft", "CloseAllToTheRight", "FindInPath", "Find", "ReplaceInPath",
-        "FileStructurePopup", "GotoSymbol", "GotoAction", "GotoDeclaration",
-        "GotoImplementation", "GotoTypeDeclaration", "FindUsages", "ShowHoverInfo",
-        "ParameterInfo", "ShowIntentionActions", "RenameElement", "ReformatCode",
-        "OptimizeImports", "ActivateStructureToolWindow", "ShowErrorDescription",
-        "GotoNextError", "GotoPreviousError", "ActivateProblemsViewToolWindow",
-        "ActivateFindToolWindow", "SplitHorizontally", "SplitVertically",
-        "MaximizeEditorInSplit", "ActivateVersionControlToolWindow",
-        "ActivateCommitToolWindow", "Vcs.Show.Log", "Vcs.ShowTabbedFileHistory",
-        "Annotate", "Compare.SameVersion", "VcsShowNextChangeMarker",
-        "VcsShowPrevChangeMarker", "Debug", "ChooseDebugConfiguration", "Resume",
-        "ToggleLineBreakpoint", "EditBreakpoint", "RunToCursor", "StepInto",
-        "StepOut", "StepOver", "Pause", "Stop", "ActivateDebugToolWindow",
-        "EvaluateExpression", "Run", "RunClass", "ChooseRunConfiguration",
-        "copilot.chat.show", "copilot.chat.inline", "copilot.openStatus",
-        "copilot.settings", "InsertInlineCompletionAction",
-        "InsertInlineCompletionWordAction", "InsertInlineCompletionLineAction",
-        "CallInlineCompletionAction", "NextInlineCompletionSuggestionAction",
-        "PrevInlineCompletionSuggestionAction", "ToggleZenMode", "MoveLineDown",
+        "SaveAll",
+        "GotoFile",
+        "Switcher",
+        "RecentFiles",
+        "NewScratchFile",
+        "ActivateProjectToolWindow",
+        "SelectInProjectView",
+        "ActivateTerminalToolWindow",
+        "CloseAllEditorsButActive",
+        "PinActiveTab",
+        "CloseAllUnpinnedEditors",
+        "CloseAllToTheLeft",
+        "CloseAllToTheRight",
+        "FindInPath",
+        "Find",
+        "ReplaceInPath",
+        "FileStructurePopup",
+        "GotoSymbol",
+        "GotoAction",
+        "GotoDeclaration",
+        "GotoImplementation",
+        "GotoTypeDeclaration",
+        "FindUsages",
+        "ShowHoverInfo",
+        "ParameterInfo",
+        "ShowIntentionActions",
+        "RenameElement",
+        "ReformatCode",
+        "OptimizeImports",
+        "ActivateStructureToolWindow",
+        "ShowErrorDescription",
+        "GotoNextError",
+        "GotoPreviousError",
+        "ActivateProblemsViewToolWindow",
+        "ActivateFindToolWindow",
+        "SplitHorizontally",
+        "SplitVertically",
+        "MaximizeEditorInSplit",
+        "ActivateVersionControlToolWindow",
+        "ActivateCommitToolWindow",
+        "Vcs.Show.Log",
+        "Vcs.ShowTabbedFileHistory",
+        "Annotate",
+        "Compare.SameVersion",
+        "VcsShowNextChangeMarker",
+        "VcsShowPrevChangeMarker",
+        "Debug",
+        "ChooseDebugConfiguration",
+        "Resume",
+        "ToggleLineBreakpoint",
+        "EditBreakpoint",
+        "RunToCursor",
+        "StepInto",
+        "StepOut",
+        "StepOver",
+        "Pause",
+        "Stop",
+        "ActivateDebugToolWindow",
+        "EvaluateExpression",
+        "Run",
+        "RunClass",
+        "ChooseRunConfiguration",
+        "copilot.chat.show",
+        "copilot.chat.inline",
+        "copilot.openStatus",
+        "copilot.settings",
+        "InsertInlineCompletionAction",
+        "InsertInlineCompletionWordAction",
+        "InsertInlineCompletionLineAction",
+        "CallInlineCompletionAction",
+        "NextInlineCompletionSuggestionAction",
+        "PrevInlineCompletionSuggestionAction",
+        "ToggleZenMode",
+        "MoveLineDown",
         "MoveLineUp",
     ]
     .to_vec()
@@ -772,7 +846,11 @@ pub fn ideavim_command_specs() -> Vec<CommandSpec> {
         ("vim.listLeaderMappings", "List Leader Mappings", "vim"),
         ("vim.clearSearchHighlight", "Clear Search Highlight", "vim"),
         ("editor.toggleLineNumbers", "Toggle Line Numbers", "editor"),
-        ("editor.toggleRelativeLineNumbers", "Toggle Relative Line Numbers", "editor"),
+        (
+            "editor.toggleRelativeLineNumbers",
+            "Toggle Relative Line Numbers",
+            "editor",
+        ),
         ("editor.toggleWrap", "Toggle Wrap", "editor"),
     ] {
         push(id, title, category, false);
@@ -793,10 +871,7 @@ mod tests {
         let keys = tokenize_lhs("<C-h>", " ", "\\").unwrap();
         assert_eq!(keys, vec![Key::Ctrl('h')]);
         let keys = tokenize_lhs("<leader>s\"", " ", "\\").unwrap();
-        assert_eq!(
-            keys,
-            vec![Key::Char(' '), Key::Char('s'), Key::Char('"')]
-        );
+        assert_eq!(keys, vec![Key::Char(' '), Key::Char('s'), Key::Char('"')]);
         let keys = tokenize_lhs("[b", " ", "\\").unwrap();
         assert_eq!(keys, vec![Key::Char('['), Key::Char('b')]);
         let keys = tokenize_lhs("<A-j>", " ", "\\").unwrap();
@@ -828,10 +903,7 @@ mod tests {
         assert_eq!(e.evaluate(0, true), e.then_tokens.as_slice());
         assert_eq!(e.evaluate(5, true), e.else_tokens.as_slice());
         let e = ExprSpec::parse("v:searchforward ? 'nzv' : 'Nzv'", " ", "\\").unwrap();
-        assert_eq!(
-            e.then_tokens,
-            tokenize_rhs("nzv", " ", "\\").unwrap()
-        );
+        assert_eq!(e.then_tokens, tokenize_rhs("nzv", " ", "\\").unwrap());
         assert_eq!(e.evaluate(0, false), e.else_tokens.as_slice());
         assert!(ExprSpec::parse("v:count == 0 ? gj : j", " ", "\\").is_err());
         assert!(ExprSpec::parse("mode() == 'n' ? 'x' : 'y'", " ", "\\").is_err());

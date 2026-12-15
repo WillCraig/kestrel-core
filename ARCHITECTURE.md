@@ -622,3 +622,32 @@ one key-sequence replay engine on top:
   tree; the mapping layer (#96) consumes `feed`/`feed_key` plus
   `visual_selections()`, `search_input()`, `incsearch_preview()` and
   the pending-operator/count status accessors.
+- `config`/`options`/`keymap_vim`/`plugins`/`whichkey` (#96):
+  Will's `.ideavimrc` subset, parsed by `VimConfig::load` (never
+  fails wholesale; bad lines become per-line `Diagnostic`s). `set`
+  options (incl. `number!`-style toggles, `clipboard=unnamedplus`,
+  abbreviations) land in `VimOptions` and sync into search/register/
+  indent state; `let mapleader`/`maplocalleader`/`g:*`, every
+  `*map`/`*noremap` variant, `<expr>` ternaries over `v:count` /
+  `v:searchforward`, `if`/`try`/`augroup` shells, `sethandler`
+  (recorded, otherwise ignored — Kestrel owns no IDE keymap) and
+  the `WhichKeyDesc_*` globals are understood. Mappings are stored
+  per-mode-scope in `MappingTable` and consulted by `VimState`
+  before raw dispatch (with `timeoutlen` expiry honoured through
+  the `feed_at`/`poll_at` fake clock). `<Action>(…)` ids map to
+  Kestrel command ids via `keymap_vim::action_to_command`
+  (`<Plug>` surround/commentary aliases resolve to engine
+  behaviours); debugger/Copilot/blame actions are explicit stubs
+  that surface `Not available yet: …`. Commands the shell must
+  register are exported as specs by `ideavim_command_specs()`.
+  The shipped default config is `assets/ideavimrc` (Will's file
+  verbatim, loaded by `VimState::load_shipped_ideavimrc`).
+  Behavioural plugins are reimplemented from their documented
+  gestures only (MIT-clean-room): commentary (`gcc`/`gc{motion}`/
+  Visual `gc`), surround (`ys`/`yss`/`cs`/`ds`/`S`, `gsa`/`gsd`/`gsr`
+  aliases, bracket padding, tags) and the `iq/aq`/`ib/ab`/`ia/aa`
+  text objects, each gated by its `set` option. Known limits:
+  `smap` is parsed but there is no Select mode yet; `set sneak`
+  parses but has no engine; wrapped-display `gj`/`gk` uses naive
+  char-column segments (the shell supplies the viewport width via
+  `set_wrap_width`).

@@ -9,7 +9,7 @@
 //! aborting. IDEA-only options (`ideajoin`, `ideaput`, …) are accepted
 //! and ignored, matching the issue checklist.
 
-use crate::search::{SearchOptions};
+use crate::search::SearchOptions;
 
 /// Editor options settable from `:set` lines (see module docs).
 #[derive(Debug, Clone, PartialEq)]
@@ -250,9 +250,11 @@ impl VimOptions {
         match canon {
             "scrolloff" => self.scrolloff = num(value)?,
             "sidescrolloff" => self.sidescrolloff = num(value)?,
-            "timeoutlen" => self.timeoutlen = value.parse::<u64>().map_err(|_| {
-                format!("Invalid number for option {name}: {value:?}")
-            })?,
+            "timeoutlen" => {
+                self.timeoutlen = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid number for option {name}: {value:?}"))?
+            }
             "shiftwidth" => self.shiftwidth = num(value)?.max(1),
             "tabstop" => self.tabstop = num(value)?.max(1),
             "clipboard" => self.apply_clipboard(op, value),
@@ -353,7 +355,13 @@ mod tests {
     #[test]
     fn plugin_and_which_key_toggles() {
         let mut o = VimOptions::default();
-        for token in ["commentary", "surround", "mini-ai", "argtextobj", "NERDTree"] {
+        for token in [
+            "commentary",
+            "surround",
+            "mini-ai",
+            "argtextobj",
+            "NERDTree",
+        ] {
             o.apply_token(token).unwrap();
         }
         assert!(o.commentary && o.surround && o.mini_ai && o.argtextobj);

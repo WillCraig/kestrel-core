@@ -53,7 +53,13 @@ impl VimValue {
         match self {
             VimValue::Str(s) => s.clone(),
             VimValue::Int(n) => n.to_string(),
-            VimValue::Bool(b) => if *b { "1".into() } else { "0".into() },
+            VimValue::Bool(b) => {
+                if *b {
+                    "1".into()
+                } else {
+                    "0".into()
+                }
+            }
         }
     }
 
@@ -167,12 +173,8 @@ impl VimConfig {
             loader.line(idx + 1, raw_line);
         }
         let mut table = MappingTable::new();
-        table.set_leader(
-            tokenize_lhs(&loader.leader, "\\", "\\").unwrap_or_default(),
-        );
-        table.set_localleader(
-            tokenize_lhs(&loader.localleader, "\\", "\\").unwrap_or_default(),
-        );
+        table.set_leader(tokenize_lhs(&loader.leader, "\\", "\\").unwrap_or_default());
+        table.set_localleader(tokenize_lhs(&loader.localleader, "\\", "\\").unwrap_or_default());
         for mapping in loader.mappings.clone() {
             table.insert(mapping);
         }
@@ -441,15 +443,15 @@ impl Loader {
 
     fn handle_map(&mut self, lineno: usize, keyword: &str, line: &str) {
         let recursive = !keyword.contains("nore");
-        let prefix: String = keyword.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        let prefix: String = keyword
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
         let scopes = scopes_for_prefix(&prefix);
         let mut rest = line[keyword.len()..].trim_start();
         let mut is_expr = false;
         // Flags before the lhs.
-        loop {
-            let Some(token) = rest.split_whitespace().next() else {
-                break;
-            };
+        while let Some(token) = rest.split_whitespace().next() {
             let lower = token.to_ascii_lowercase();
             match lower.as_str() {
                 "<expr>" => is_expr = true,
@@ -501,11 +503,7 @@ impl Loader {
                 }
             }
         };
-        if !recursive
-            && rhs_tokens
-                .iter()
-                .any(|t| matches!(t, RhsToken::Action(_)))
-        {
+        if !recursive && rhs_tokens.iter().any(|t| matches!(t, RhsToken::Action(_))) {
             self.diag(
                 lineno,
                 "<Action> mappings require a recursive map (nmap/xmap/…), not noremap",
@@ -532,7 +530,10 @@ impl Loader {
     }
 
     fn handle_unmap(&mut self, lineno: usize, keyword: &str, line: &str) {
-        let prefix: String = keyword.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        let prefix: String = keyword
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
         let scopes = scopes_for_prefix(&prefix);
         let rest = line[keyword.len()..].trim();
         let Some(lhs_text) = rest.split_whitespace().next() else {
@@ -574,7 +575,13 @@ fn parse_timeout_command(command: &str) -> Option<bool> {
 }
 
 fn scopes_for_prefix(prefix: &str) -> u8 {
-    match prefix {
+    // Strip the `nore`/`map` suffix: `nnoremap` -> `n`, `xmap` -> `x`,
+    // bare `map`/`noremap` -> ``.
+    let base = prefix
+        .strip_suffix("noremap")
+        .or_else(|| prefix.strip_suffix("map"))
+        .unwrap_or(prefix);
+    match base {
         "" => SCOPE_NORMAL | SCOPE_VISUAL | SCOPE_SELECT | SCOPE_OPERATOR,
         "n" => SCOPE_NORMAL,
         "x" => SCOPE_VISUAL,
@@ -612,14 +619,7 @@ fn is_map_command(keyword: &str) -> bool {
 fn is_unmap_command(keyword: &str) -> bool {
     matches!(
         keyword,
-        "unmap"
-            | "nunmap"
-            | "vunmap"
-            | "xunmap"
-            | "sunmap"
-            | "ounmap"
-            | "iunmap"
-            | "cunmap"
+        "unmap" | "nunmap" | "vunmap" | "xunmap" | "sunmap" | "ounmap" | "iunmap" | "cunmap"
     )
 }
 
@@ -797,7 +797,10 @@ mod tests {
         assert_eq!(cfg.diagnostics[0].line, 2);
         assert!(cfg.options.number);
         assert_eq!(cfg.mappings.leader(), &[Key::Char(',')][..]);
-        assert!(cfg.mappings.exact(1, &[Key::Char(','), Key::Char('x')]).is_some());
+        assert!(cfg
+            .mappings
+            .exact(1, &[Key::Char(','), Key::Char('x')])
+            .is_some());
     }
 
     #[test]
@@ -815,9 +818,8 @@ mod tests {
         assert!(cfg.options.which_key);
         assert!(!cfg.globals.contains_key("lazyvim_which_key"));
 
-        let cfg = VimConfig::load(
-            "try\n  set nosuchoption\ncatch /E518/\n  let g:caught = 1\nendtry\n",
-        );
+        let cfg =
+            VimConfig::load("try\n  set nosuchoption\ncatch /E518/\n  let g:caught = 1\nendtry\n");
         assert!(cfg.diagnostics.is_empty(), "caught E518 is silent");
         assert_eq!(cfg.globals.get("caught"), Some(&VimValue::Int(1)));
     }
@@ -853,7 +855,7 @@ mod tests {
             "let",
             "let mapleader =",
             "nnoremap <leader",
-            "<Action>(\nnmap " ,
+            "<Action>(\nnmap ",
             "if\nelse\nendif\nendif\ntry\ncatch\nendtry\nendtry\n",
             "set =\nset !\nlet g:x = \"unterminated\n",
             "\u{0}\u{fffd} set number",

@@ -278,3 +278,10 @@ name = "remote_output_decode"
 path = "fuzz_targets/remote_output_decode.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "vimrc_parse"
+path = "fuzz_targets/vimrc_parse.rs"
+test = false
+doc = false
+bench = false

@@ -644,8 +644,7 @@ fn any_quote_range(
     let idx = pairs
         .iter()
         .position(|&(a, b)| cursor >= a && cursor <= b)
-        .or_else(|| pairs.iter().position(|&(a, _)| a > cursor))?
-        ;
+        .or_else(|| pairs.iter().position(|&(a, _)| a > cursor))?;
     let first = idx.saturating_sub(count - 1).min(idx);
     let last = (idx + count - 1).min(pairs.len() - 1);
     let (start, mut end) = if outer {
@@ -697,7 +696,10 @@ fn any_bracket_range(
         .filter(|&(lo, hi)| cursor >= lo && cursor <= hi)
         .collect();
     containing.sort_by_key(|&(lo, hi)| hi - lo);
-    let (lo, hi) = containing.get(count - 1).copied().or_else(|| containing.last().copied())?;
+    let (lo, hi) = containing
+        .get(count - 1)
+        .copied()
+        .or_else(|| containing.last().copied())?;
     Some(if outer { (lo, hi + 1) } else { (lo + 1, hi) })
 }
 

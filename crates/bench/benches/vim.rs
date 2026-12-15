@@ -7,7 +7,7 @@
 //! `crates/bench/budgets.toml` (target: well under 50 µs per keystroke,
 //! #96).
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use kestrel_vim::state::VimState;
 
 const SNIPPET: &str = "fn compute_value(input: &str) -> i32 {\n    let parsed = input.trim().parse().unwrap_or(0);\n    parsed * 2 + 1\n}\n";
@@ -42,6 +42,41 @@ fn vim_benches(c: &mut Criterion) {
             black_box(vim.feed("."));
             black_box(vim.cursor())
         })
+    });
+
+    // Issue #96 acceptance: one keystroke that edits a buffer, with
+    // Will's shipped ideavimrc applied (setup is untimed; the budget
+    // is < 50 µs per keystroke, entry `vim/keystroke_to_edit`).
+    c.bench_function("vim/keystroke_to_edit", |b| {
+        b.iter_batched(
+            || {
+                let mut vim = fresh();
+                vim.load_shipped_ideavimrc();
+                vim
+            },
+            |mut vim| {
+                black_box(vim.feed("x"));
+                black_box(vim.cursor())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    // Leader mapping resolution (`<leader>ff` -> finder) with the
+    // shipped ideavimrc applied (issue #96).
+    c.bench_function("vim/feed_leader_ff", |b| {
+        b.iter_batched(
+            || {
+                let mut vim = fresh();
+                vim.load_shipped_ideavimrc();
+                vim
+            },
+            |mut vim| {
+                black_box(vim.feed(" ff"));
+                black_box(vim.cursor())
+            },
+            BatchSize::SmallInput,
+        )
     });
 
     // One macro play: record `dw`, then replay it with `@a`.

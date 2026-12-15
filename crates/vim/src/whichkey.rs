@@ -74,9 +74,8 @@ impl WhichKeyModel {
                 Some((keys, rest)) => (keys.trim().to_string(), rest.trim().to_string()),
                 None => (text.trim().to_string(), String::new()),
             };
-            let keys = tokenize_lhs(&keys_display, leader, "\\").unwrap_or_else(|_| {
-                keys_display.chars().map(Key::Char).collect()
-            });
+            let keys = tokenize_lhs(&keys_display, leader, "\\")
+                .unwrap_or_else(|_| keys_display.chars().map(Key::Char).collect());
             entries.push(WhichKeyEntry {
                 name: desc_key.to_string(),
                 keys_display,
@@ -89,9 +88,10 @@ impl WhichKeyModel {
         // Group = keys are a proper prefix of another entry's keys.
         for i in 0..entries.len() {
             let keys_i = entries[i].keys.clone();
-            entries[i].is_group = entries.iter().enumerate().any(|(j, e)| {
-                j != i && e.keys.len() > keys_i.len() && e.keys.starts_with(&keys_i)
-            });
+            entries[i].is_group = entries
+                .iter()
+                .enumerate()
+                .any(|(j, e)| j != i && e.keys.len() > keys_i.len() && e.keys.starts_with(&keys_i));
         }
         let mut model = Self {
             entries,
@@ -149,11 +149,7 @@ impl WhichKeyModel {
         let mut out: Vec<WhichKeyEntry> = self
             .entries
             .iter()
-            .filter(|e| {
-                !e.hidden
-                    && e.keys.len() == prefix.len() + 1
-                    && e.keys.starts_with(prefix)
-            })
+            .filter(|e| !e.hidden && e.keys.len() == prefix.len() + 1 && e.keys.starts_with(prefix))
             .cloned()
             .collect();
         if self.sort_order == "by_key_prefix_first" {
@@ -219,7 +215,10 @@ mod tests {
         let f = model.describe(&[Key::Char(' '), Key::Char('f')]).unwrap();
         assert!(f.is_group);
         assert_eq!(f.description, "Files");
-        assert_eq!(model.hidden_keys(), vec![vec![Key::Char('j'), Key::Char('j')]]);
+        assert_eq!(
+            model.hidden_keys(),
+            vec![vec![Key::Char('j'), Key::Char('j')]]
+        );
         let pending = model.pending(&[Key::Char(' ')]);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].description, "Files");

@@ -1,0 +1,750 @@
+//! Issue #96 acceptance replay tests: Will's shipped `.ideavimrc`
+//! applied to [`VimState`], feeding key sequences and asserting
+//! text, cursor, mode, registers and emitted command ids.
+
+use kestrel_vim::config::VimConfig;
+use kestrel_vim::state::{Key, VimEffect, VimState};
+use kestrel_vim::Mode;
+
+fn shipped(text: &str) -> VimState {
+    let mut state = VimState::new(text);
+    let diagnostics = state.load_shipped_ideavimrc();
+    assert!(
+        diagnostics.is_empty(),
+        "shipped ideavimrc must load clean: {diagnostics:?}"
+    );
+    state
+}
+
+fn commands(effects: &[VimEffect]) -> Vec<&str> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            VimEffect::Command(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn messages(effects: &[VimEffect]) -> Vec<&str> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            VimEffect::Message(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    text[..offset.min(text.len())].matches('\n').count()
+}
+
+#[test]
+fn shipped_options_applied() {
+    let s = shipped("hello");
+    let o = s.options();
+    assert!(o.number && o.relativenumber);
+    assert_eq!((o.scrolloff, o.sidescrolloff), (4, 8));
+    assert!(!o.wrap, "nowrap");
+    assert!(o.incsearch && o.hlsearch && o.ignorecase && o.smartcase);
+    assert!(o.showmode && o.showcmd);
+    assert_eq!(o.timeoutlen, 500);
+    assert!(o.unnamedplus && o.ideaput && o.ideajoin);
+    assert_eq!(o.idearefactormode, "select");
+    assert!(o.commentary && o.surround && o.mini_ai && o.argtextobj && o.nerdtree);
+    assert!(o.which_key);
+    assert!(!o.timeout, "which-key block: set notimeout");
+    let search = s.search().options();
+    assert!(search.ignorecase && search.smartcase && search.hlsearch && search.incsearch);
+    assert!(s.registers().unnamedplus(), "clipboard=unnamedplus,ideaput");
+    assert!(s.show_mode() && s.show_cmd());
+}
+
+#[test]
+fn leader_space_is_nop_and_ff_opens_finder() {
+    let mut s = shipped("hello world");
+    s.feed(" ");
+    assert_eq!(s.cursor(), 0, "the leader itself never moves the cursor");
+    assert_eq!(s.pending_mapping(), &[Key::Char(' ')][..]);
+    let fx = s.feed("ff");
+    assert_eq!(commands(&fx), vec!["finder.show"]);
+}
+
+#[test]
+fn ctrl_s_saves_all_in_every_mode_and_keeps_mode() {
+    let mut s = shipped("hello");
+    let fx = s.feed("<C-s>");
+    assert_eq!(commands(&fx), vec!["editor.saveAll"]);
+    assert_eq!(s.mode(), Mode::Normal);
+
+    let mut s = shipped("hello");
+    s.feed("i");
+    let fx = s.feed("<C-s>");
+    assert_eq!(commands(&fx), vec!["editor.saveAll"]);
+    assert_eq!(s.mode(), Mode::Insert, "SaveAll retains Insert mode");
+
+    let mut s = shipped("hello");
+    s.feed("v");
+    let fx = s.feed("<C-s>");
+    assert_eq!(commands(&fx), vec!["editor.saveAll"]);
+    assert_eq!(s.mode(), Mode::Visual);
+}
+
+#[test]
+fn esc_clears_highlight_in_normal_only() {
+    let mut s = shipped("one two one");
+    s.feed("/one<CR>");
+    assert!(s.search().highlight_active());
+    let fx = s.feed("<Esc>");
+    assert!(!s.search().highlight_active());
+    assert_eq!(commands(&fx), vec!["vim.clearSearchHighlight"]);
+    assert_eq!(s.search().pattern(), "one", "pattern kept, highlight gone");
+
+    let fx = s.feed(" ur");
+    assert_eq!(commands(&fx), vec!["vim.clearSearchHighlight"]);
+
+    // Insert-mode Esc keeps plain Vim behaviour.
+    let mut s = shipped("ab");
+    s.feed("ix<Esc>");
+    assert_eq!(s.text(), "xab");
+    assert_eq!(s.mode(), Mode::Normal);
+}
+
+#[test]
+fn jj_escapes_insert_within_timeoutlen() {
+    let mut s = shipped("ab");
+    s.feed("i");
+    s.feed_at("j", 0);
+    assert_eq!(s.text(), "ab", "first j is buffered, not inserted yet");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed_at("j", 200);
+    assert_eq!(s.text(), "ab");
+    assert_eq!(s.mode(), Mode::Normal);
+}
+
+#[test]
+fn single_j_in_insert_inserts_literally() {
+    let mut s = shipped("ab");
+    s.feed("i");
+    s.feed_at("j", 0);
+    s.feed_at("x", 100);
+    assert_eq!(s.text(), "jxab");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed("<Esc>");
+
+    // And after the timeout the buffered j lands as text.
+    let mut s = shipped("ab");
+    s.feed("i");
+    s.feed_at("j", 0);
+    s.poll_at(501);
+    assert_eq!(s.text(), "jab");
+    assert_eq!(s.mode(), Mode::Insert);
+    s.feed_at("j", 600);
+    s.poll_at(1200);
+    assert_eq!(s.text(), "jjab");
+}
+
+#[test]
+fn normal_leader_prefix_waits_with_notimeout() {
+    // Will's which-key autocmds: no timeout in Normal/Visual.
+    let mut s = shipped("hello");
+    s.feed_at(" ", 0);
+    s.poll_at(60_000);
+    assert_eq!(s.pending_mapping(), &[Key::Char(' ')][..]);
+    let fx = s.feed_at("ff", 60_100);
+    assert_eq!(commands(&fx), vec!["finder.show"]);
+}
+
+#[test]
+fn timeout_expires_pending_mapping_when_enabled() {
+    let mut s = VimState::new("hello");
+    let diags = s.load_ideavimrc(
+        "set timeout\nset timeoutlen=500\nlet mapleader = \" \"\nnnoremap <Space> <Nop>\nnnoremap <leader>ff :nohlsearch<CR>\n",
+    );
+    assert!(diags.is_empty());
+    s.feed_at(" ", 0);
+    s.feed_at("f", 100);
+    assert!(!s.pending_mapping().is_empty(), "waiting for the second f");
+    s.poll_at(1000);
+    assert!(
+        s.pending_mapping().is_empty(),
+        "exact mapping fired on expiry"
+    );
+}
+
+#[test]
+fn count_j_k_and_display_line_motion() {
+    // nowrap (shipped): gj behaves like j; counts are real lines.
+    let text = "l1\nl2\nl3\nl4\nl5\nl6";
+    let mut s = shipped(text);
+    s.feed("j");
+    assert_eq!(line_of(s.text(), s.cursor()), 1);
+    s.feed("2j");
+    assert_eq!(line_of(s.text(), s.cursor()), 3);
+    s.feed("k");
+    assert_eq!(line_of(s.text(), s.cursor()), 2);
+
+    // Wrapped: no count moves by display line, a count by real lines.
+    let mut s = VimState::new("abcdefghij\nsecond line here\nthird");
+    let diags = s.load_ideavimrc(
+        "set wrap\nnnoremap <expr> j v:count == 0 ? 'gj' : 'j'\nnnoremap <expr> k v:count == 0 ? 'gk' : 'k'\n",
+    );
+    assert!(diags.is_empty());
+    s.set_wrap_width(5);
+    s.feed("j");
+    assert_eq!(s.cursor(), 5, "second display segment of the first line");
+    s.feed("j");
+    // Two 5-wide segments fill the line, so gj wraps to the next line.
+    assert_eq!(s.cursor(), 11);
+    s.feed("2j");
+    assert_eq!(line_of(s.text(), s.cursor()), 2, "count = real lines");
+    // Direct gj/gk built-ins:
+    let mut s2 = VimState::new("abcdefghij\nsecond");
+    s2.load_ideavimrc("set wrap\n");
+    s2.set_wrap_width(5);
+    s2.feed("gj");
+    assert_eq!(s2.cursor(), 5);
+    s2.feed("gk");
+    assert_eq!(s2.cursor(), 0);
+}
+
+#[test]
+fn lazyvim_n_and_n_after_reverse_search() {
+    let text = "one two one two one";
+    let mut s = shipped(text);
+    s.feed("?two<CR>");
+    assert_eq!(s.cursor(), 12);
+    s.feed("n");
+    assert_eq!(s.cursor(), 4, "n always goes forward after ? (wraps)");
+    s.feed("N");
+    assert_eq!(s.cursor(), 12, "N always goes backward");
+    assert_eq!(s.mode(), Mode::Normal, "nzv must not leave Visual mode");
+
+    let mut s = shipped(text);
+    s.feed("/two<CR>");
+    assert_eq!(s.cursor(), 4);
+    s.feed("n");
+    assert_eq!(s.cursor(), 12);
+    s.feed("n");
+    assert_eq!(s.cursor(), 4, "forward search wraps to the first match");
+
+    // Visual n/N are plain (no zv).
+    let mut s = shipped(text);
+    s.feed("/two<CR>");
+    s.feed("v");
+    s.feed("n");
+    assert_eq!(s.cursor(), 12);
+}
+
+#[test]
+fn visual_indent_reselects() {
+    let mut s = shipped("a\nb");
+    s.set_shiftwidth(4);
+    s.feed("Vj");
+    s.feed(">");
+    assert_eq!(s.text(), "    a\n    b");
+    assert_eq!(s.mode(), Mode::VisualLine, "gv reselects after indent");
+    assert_eq!(s.visual_selections().len(), 1);
+    s.feed("<");
+    s.feed("<");
+    // The second `<` above: after reselect, <gv again.
+    assert_eq!(s.text(), "a\nb");
+    assert_eq!(s.mode(), Mode::VisualLine);
+}
+
+#[test]
+fn ctrl_window_and_tab_keys() {
+    let mut s = shipped("hello");
+    assert_eq!(commands(&s.feed("<C-h>")), vec!["window.focusLeft"]);
+    assert_eq!(commands(&s.feed("<C-j>")), vec!["window.focusDown"]);
+    assert_eq!(commands(&s.feed("<C-k>")), vec!["window.focusUp"]);
+    assert_eq!(commands(&s.feed("<C-l>")), vec!["window.focusRight"]);
+    assert_eq!(commands(&s.feed(" wh")), vec!["window.focusLeft"]);
+    assert_eq!(commands(&s.feed(" wd")), vec!["window.close"]);
+    assert_eq!(commands(&s.feed("<C-w>c")), vec!["window.close"]);
+    assert_eq!(commands(&s.feed("H")), vec!["buffer.previousTab"]);
+    assert_eq!(commands(&s.feed("L")), vec!["buffer.nextTab"]);
+    assert_eq!(commands(&s.feed("[b")), vec!["buffer.previousTab"]);
+    assert_eq!(commands(&s.feed("]b")), vec!["buffer.nextTab"]);
+    assert_eq!(commands(&s.feed("gt")), vec!["buffer.nextTab"]);
+    assert_eq!(commands(&s.feed("gT")), vec!["buffer.previousTab"]);
+    assert_eq!(commands(&s.feed(" bb")), vec!["buffer.alternate"]);
+    assert_eq!(commands(&s.feed(" `")), vec!["buffer.alternate"]);
+    assert_eq!(commands(&s.feed(" bd")), vec!["buffer.close"]);
+    assert_eq!(commands(&s.feed(" bD")), vec!["buffer.close"]);
+    assert_eq!(commands(&s.feed(":bd<CR>")), vec!["buffer.close"]);
+    assert_eq!(commands(&s.feed(":bdelete<CR>")), vec!["buffer.close"]);
+}
+
+#[test]
+fn page_scroll_keys_stay_vim() {
+    let text: Vec<String> = (0..30).map(|i| format!("line{i}")).collect();
+    let mut s = shipped(&text.join("\n"));
+    s.feed("<C-d>");
+    assert_eq!(line_of(s.text(), s.cursor()), 5, "half page down");
+    s.feed("<C-u>");
+    assert_eq!(line_of(s.text(), s.cursor()), 0);
+    s.feed("<C-f>");
+    assert_eq!(line_of(s.text(), s.cursor()), 10, "full page down");
+    s.feed("<C-b>");
+    assert_eq!(line_of(s.text(), s.cursor()), 0);
+}
+
+#[test]
+fn commentary_gcc_gc_motion_visual_and_counts() {
+    let mut s = shipped("let x = 1;\nlet y = 2;\nlet z = 3;");
+    s.set_filename("main.rs");
+    s.feed("gcc");
+    assert_eq!(s.text(), "// let x = 1;\nlet y = 2;\nlet z = 3;");
+    s.feed("gcc");
+    assert_eq!(
+        s.text(),
+        "let x = 1;\nlet y = 2;\nlet z = 3;",
+        "toggles back"
+    );
+
+    let mut s = shipped("let x = 1;\nlet y = 2;\nlet z = 3;");
+    s.set_filename("main.rs");
+    s.feed("2gcc");
+    assert_eq!(s.text(), "// let x = 1;\n// let y = 2;\nlet z = 3;");
+
+    let mut s = shipped("let x = 1;\nlet y = 2;");
+    s.set_filename("main.rs");
+    s.feed("gcw");
+    assert_eq!(
+        s.text(),
+        "// let x = 1;\nlet y = 2;",
+        "gc-motion comments the line"
+    );
+
+    let mut s = shipped("one\ntwo\n\nthree four");
+    s.set_filename("main.rs");
+    s.feed("gcip");
+    assert_eq!(s.text(), "// one\n// two\n\nthree four");
+
+    let mut s = shipped("alpha\nbeta\ngamma");
+    s.set_filename("main.rs");
+    s.feed("Vjgc");
+    assert_eq!(s.text(), "// alpha\n// beta\ngamma", "Visual gc");
+
+    // Python comment syntax.
+    let mut s = shipped("x = 1");
+    s.set_filename("script.py");
+    s.feed("gcc");
+    assert_eq!(s.text(), "# x = 1");
+
+    // Dot-repeat comments the next line too.
+    let mut s = shipped("one\ntwo\nthree");
+    s.set_filename("main.rs");
+    s.feed("gcc");
+    s.feed("j.");
+    assert_eq!(s.text(), "// one\n// two\nthree");
+}
+
+#[test]
+fn surround_ys_cs_ds_visual_and_aliases() {
+    let mut s = shipped("hello world");
+    s.feed("ysiw\"");
+    assert_eq!(s.text(), "\"hello\" world");
+
+    let mut s = shipped("hello world");
+    s.feed("ysiw(");
+    assert_eq!(s.text(), "( hello ) world", "opening bracket pads");
+
+    let mut s = shipped("hello world");
+    s.feed("ysiw)");
+    assert_eq!(s.text(), "(hello) world", "closing bracket does not pad");
+
+    let mut s = shipped("hello");
+    s.feed("yss\"");
+    assert_eq!(s.text(), "\"hello\"");
+
+    let mut s = shipped("\"hi\" ok");
+    s.feed("cs\"'");
+    assert_eq!(s.text(), "'hi' ok");
+
+    let mut s = shipped("(hi) there");
+    s.feed("ds)");
+    assert_eq!(s.text(), "hi there");
+
+    let mut s = shipped("( hi ) there");
+    s.feed("ds(");
+    assert_eq!(s.text(), "hi there", "ds( also drops the padding");
+
+    let mut s = shipped("hello world");
+    s.feed("viwS\"");
+    assert_eq!(s.text(), "\"hello\" world", "Visual S");
+
+    // mini.surround aliases, originals keep working.
+    let mut s = shipped("hello world");
+    s.feed("gsaiw\"");
+    assert_eq!(s.text(), "\"hello\" world");
+    let mut s = shipped("\"hi\" ok");
+    s.feed("gsd\"");
+    assert_eq!(s.text(), "hi ok");
+    let mut s = shipped("\"hi\" ok");
+    s.feed("gsr\"'");
+    assert_eq!(s.text(), "'hi' ok");
+
+    // Tags.
+    let mut s = shipped("hello world");
+    s.feed("ysiw");
+    s.feed("tspan>");
+    assert_eq!(s.text(), "<span>hello</span> world");
+
+    let mut s = shipped("<div>hi</div> ok");
+    s.set_cursor(6);
+    s.feed("cstspan>");
+    assert_eq!(s.text(), "<span>hi</span> ok");
+
+    let mut s = shipped("<div>hi</div> ok");
+    s.set_cursor(6);
+    s.feed("dst");
+    assert_eq!(s.text(), "hi ok");
+}
+
+#[test]
+fn surround_plugin_without_mappings_fallback() {
+    // `set surround` alone (no ys/cs/ds mappings): the built-in
+    // operator+S handling still provides the gestures.
+    let mut s = VimState::new("hello world");
+    s.load_ideavimrc("set surround\n");
+    s.feed("ysiw\"");
+    assert_eq!(s.text(), "\"hello\" world");
+    let mut s = VimState::new("hello world");
+    s.load_ideavimrc("set surround\n");
+    s.feed("viwS\"");
+    assert_eq!(s.text(), "\"hello\" world");
+}
+
+#[test]
+fn mini_ai_and_arg_text_objects() {
+    let mut s = shipped("say \"hi there\" ok");
+    s.set_cursor(6);
+    s.feed("ciqbye<Esc>");
+    assert_eq!(s.text(), "say \"bye\" ok");
+
+    let mut s = shipped("say 'hi there' ok");
+    s.set_cursor(6);
+    s.feed("diq");
+    assert_eq!(s.text(), "say '' ok", "iq is any quote");
+
+    let mut s = shipped("f[a, b] g");
+    s.set_cursor(4);
+    s.feed("dab");
+    assert_eq!(s.text(), "f g", "ab is any bracket");
+
+    let mut s = shipped("f(a, b, c)");
+    s.set_cursor(4);
+    s.feed("viq");
+    // iq with no quotes on the line: no selection change; use ib.
+    let mut s = shipped("f(a, b, c)");
+    s.set_cursor(4);
+    s.feed("vib");
+    assert_eq!(s.visual_selections(), vec![2..9]);
+
+    let mut s = shipped("f(a, b, c) g");
+    s.set_cursor(4);
+    s.feed("ciaX<Esc>");
+    assert_eq!(s.text(), "f(a, X, c) g");
+
+    let mut s = shipped("f(a, b, c) g");
+    s.set_cursor(4);
+    s.feed("daa");
+    assert_eq!(s.text(), "f(a, c) g", "aa includes the trailing comma");
+}
+
+#[test]
+fn text_objects_gated_by_plugin_options() {
+    // Without mini-ai/argtextobj, iq/ia do nothing (ib falls back
+    // to the plain-Vim paren alias).
+    let mut s = VimState::new("f(a, b)");
+    s.set_cursor(3);
+    s.feed("dia");
+    assert_eq!(s.text(), "f(a, b)");
+}
+
+#[test]
+fn leader_action_table_replay() {
+    // (keys, expected command id) for every mapped row of the
+    // issue table that is reachable without a stub.
+    let cases: &[(&str, &str)] = &[
+        (" ff", "finder.show"),
+        ("  ", "finder.show"), // <leader><Space>
+        (" ,", "buffer.switcher"),
+        (" fb", "buffer.switcher"),
+        (" bj", "buffer.switcher"),
+        (" fr", "buffer.recent"),
+        (" fn", "buffer.newScratch"),
+        (" e", "explorer.toggle"),
+        (" fe", "explorer.toggle"),
+        (" fP", "explorer.revealCurrent"),
+        (" ft", "workbench.toggleTerminal"),
+        (" bo", "buffer.closeOthers"),
+        (" bp", "buffer.togglePin"),
+        (" bP", "buffer.closeUnpinned"),
+        (" bl", "buffer.closeToLeft"),
+        (" br", "buffer.closeToRight"),
+        (" /", "search.project"),
+        (" sg", "search.project"),
+        (" sb", "editor.find"),
+        (" sr", "search.replaceProject"),
+        (" ss", "symbol.documentSymbols"),
+        (" sS", "symbol.workspaceSymbols"),
+        (" sC", "workbench.showCommands"),
+        (" sc", "vim.commandHistory"),
+        (" :", "vim.commandHistory"),
+        (" s/", "vim.searchHistory"),
+        (" s\"", "vim.showRegisters"),
+        (" sj", "vim.showJumps"),
+        (" sm", "vim.showMarks"),
+        (" sk", "vim.listMappings"),
+        (" ?", "vim.listLeaderMappings"),
+        ("gd", "lsp.gotoDefinition"),
+        ("gD", "lsp.gotoDefinition"),
+        ("gI", "lsp.gotoImplementation"),
+        ("gy", "lsp.gotoTypeDefinition"),
+        ("gr", "lsp.references"),
+        ("K", "lsp.hover"),
+        ("gK", "lsp.signatureHelp"),
+        (" ca", "lsp.codeActions"),
+        (" cr", "lsp.rename"),
+        (" cf", "lsp.format"),
+        (" co", "lsp.organizeImports"),
+        (" cs", "outline.toggle"),
+        (" cd", "diagnostics.showDetail"),
+        ("]d", "diagnostics.next"),
+        ("[d", "diagnostics.previous"),
+        (" xx", "diagnostics.togglePanel"),
+        (" sd", "diagnostics.togglePanel"),
+        (" xq", "search.toggleResults"),
+        (" -", "window.splitBelow"),
+        (" |", "window.splitRight"), // <leader><Bar>
+        (" ws", "window.splitBelow"),
+        (" wv", "window.splitRight"),
+        (" wm", "window.toggleMaximize"),
+        (" gg", "git.togglePanel"),
+        (" gs", "git.commitPanel"),
+        (" gl", "git.log"),
+        (" gf", "git.fileHistory"),
+        (" gd", "git.diffFile"),
+        (" ghd", "git.diffFile"),
+        ("]h", "git.nextHunk"),
+        ("[h", "git.previousHunk"),
+        (" rr", "task.run"),
+        (" rc", "task.runContext"),
+        (" rs", "task.choose"),
+        (" dd", "task.run"),
+        (" dS", "task.choose"),
+        (" dt", "task.cancel"),
+        (" du", "task.toggleOutput"),
+        (" uz", "workbench.toggleZen"),
+        (" uZ", "window.toggleMaximize"),
+    ];
+    for (keys, expected) in cases {
+        let mut s = shipped("fn main() { let x = 1; }");
+        let fx = s.feed(keys);
+        assert_eq!(
+            commands(&fx),
+            vec![*expected],
+            "keys {keys:?} should emit {expected}, got effects {fx:?}"
+        );
+    }
+    // Visual variants of the dual-mode mappings.
+    for (keys, expected) in [
+        (" sr", "search.replaceProject"),
+        (" ca", "lsp.codeActions"),
+        (" cf", "lsp.format"),
+    ] {
+        let mut s = shipped("fn main() { let x = 1; }");
+        s.feed("v");
+        let fx = s.feed(keys);
+        assert_eq!(commands(&fx), vec![expected], "visual keys {keys:?}");
+    }
+}
+
+#[test]
+fn stub_actions_show_not_available_yet() {
+    let cases: &[(&str, &str)] = &[
+        (" gb", "Toggle Blame"),
+        (" dc", "Resume Debugger"),
+        (" db", "Toggle Breakpoint"),
+        (" dB", "Edit Breakpoint"),
+        (" dC", "Run to Cursor"),
+        (" di", "Step Into"),
+        (" do", "Step Out"),
+        (" dO", "Step Over"),
+        (" dP", "Pause Debugger"),
+        (" de", "Evaluate Expression"),
+        (" aa", "Copilot Chat"),
+        (" aq", "Copilot Inline Chat"),
+        (" as", "Copilot Status"),
+        (" aS", "Copilot Settings"),
+    ];
+    for (keys, fragment) in cases {
+        let mut s = shipped("hello");
+        let fx = s.feed(keys);
+        assert!(
+            commands(&fx).is_empty(),
+            "stub {keys:?} must not emit a command"
+        );
+        assert!(
+            messages(&fx)
+                .iter()
+                .any(|m| m.contains("Not available yet:") && m.contains(fragment)),
+            "stub {keys:?} should say Not available yet ({fragment}), got {fx:?}"
+        );
+    }
+}
+
+#[test]
+fn inline_completion_mappings_in_insert() {
+    let cases: &[(&str, &str)] = &[
+        ("<C-g>a", "completion.accept"),
+        ("<C-g>w", "completion.acceptWord"),
+        ("<C-g>l", "completion.acceptLine"),
+        ("<C-g>s", "completion.trigger"),
+        ("<C-g>n", "completion.next"),
+        ("<C-g>p", "completion.previous"),
+    ];
+    for (keys, expected) in cases {
+        let mut s = shipped("hello");
+        s.feed("i");
+        let fx = s.feed(keys);
+        assert_eq!(commands(&fx), vec![*expected], "keys {keys:?}");
+        assert_eq!(s.mode(), Mode::Insert);
+        assert_eq!(s.text(), "hello", "completion keys insert nothing");
+    }
+}
+
+#[test]
+fn display_toggles_via_leader_and_ex() {
+    let mut s = shipped("one\ntwo");
+    assert!(s.options().number && s.options().relativenumber && !s.options().wrap);
+    let fx = s.feed(" ul");
+    assert_eq!(commands(&fx), vec!["editor.toggleLineNumbers"]);
+    assert!(!s.options().number);
+    let fx = s.feed(" uL");
+    assert_eq!(commands(&fx), vec!["editor.toggleRelativeLineNumbers"]);
+    assert!(!s.options().relativenumber);
+    let fx = s.feed(" uw");
+    assert_eq!(commands(&fx), vec!["editor.toggleWrap"]);
+    assert!(s.options().wrap);
+    // Typed :set toggles behave the same.
+    let fx = s.feed(":set number!<CR>");
+    assert_eq!(commands(&fx), vec!["editor.toggleLineNumbers"]);
+    assert!(s.options().number);
+}
+
+#[test]
+fn which_key_model_from_shipped_file() {
+    let cfg = VimConfig::shipped();
+    let model = &cfg.which_key;
+    assert_eq!(model.entries().len(), 100);
+    assert_eq!(model.default_delay_ms, 200);
+    assert!(!model.process_unknown_mappings);
+    assert!(!model.show_vim_actions);
+    assert_eq!(model.sort_order, "by_key_prefix_first");
+    assert_eq!(
+        model.hidden_keys(),
+        vec![vec![Key::Char('j'), Key::Char('j')]],
+        "jj hint hidden"
+    );
+    for (keys, desc) in [
+        ("<leader>f", "Files"),
+        ("<leader>b", "Buffers"),
+        ("<leader>s", "Search"),
+        ("<leader>c", "Code"),
+        ("<leader>x", "Diagnostics and results"),
+        ("<leader>w", "Windows"),
+        ("<leader>g", "Git"),
+        ("<leader>d", "Debug"),
+        ("<leader>r", "Run"),
+        ("<leader>a", "Copilot"),
+        ("<leader>u", "Display"),
+    ] {
+        let parsed = kestrel_vim::keymap_vim::tokenize_lhs(keys, " ", "\\").unwrap();
+        let entry = model
+            .describe(&parsed)
+            .unwrap_or_else(|| panic!("no entry for {keys}"));
+        assert_eq!(entry.description, desc);
+        assert!(entry.is_group, "{keys} is a group label");
+    }
+    let gh = kestrel_vim::keymap_vim::tokenize_lhs("<leader>gh", " ", "\\").unwrap();
+    assert!(model.describe(&gh).unwrap().is_group);
+
+    // Pending popup data after the leader: groups first.
+    let mut s = shipped("hello");
+    s.feed(" ");
+    let hints = s.which_key_hints();
+    assert!(!hints.is_empty());
+    let groups = hints.iter().filter(|h| h.is_group).count();
+    assert!(groups >= 10, "group labels shown after leader: {hints:?}");
+    assert!(hints[..groups].iter().all(|h| h.is_group));
+    assert!(hints.iter().any(|h| h.description == "Files"));
+}
+
+#[test]
+fn optional_commented_lines_parse_when_uncommented() {
+    let cfg = VimConfig::load(
+        "nmap <A-j> <Action>(MoveLineDown)\nxmap <A-k> <Action>(MoveLineUp)\nimap <A-j> <Action>(MoveLineDown)\nset sneak\n",
+    );
+    assert!(cfg.diagnostics.is_empty(), "{:?}", cfg.diagnostics);
+    assert!(cfg.options.sneak);
+    assert!(cfg
+        .mappings
+        .exact(kestrel_vim::keymap_vim::SCOPE_NORMAL, &[Key::Alt('j')])
+        .is_some());
+    // ...but stay disabled in the shipped file.
+    let shipped_cfg = VimConfig::shipped();
+    assert!(!shipped_cfg.options.sneak);
+    assert!(shipped_cfg
+        .mappings
+        .exact(kestrel_vim::keymap_vim::SCOPE_NORMAL, &[Key::Alt('j')])
+        .is_none());
+}
+
+#[test]
+fn unknown_option_warns_with_line_and_load_continues() {
+    let mut s = VimState::new("hello");
+    let diags = s.load_ideavimrc("set frobnicate=3\nset number\n");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].line, 1);
+    assert!(diags[0].message.contains("E518"));
+    assert!(s.options().number, "later lines still apply");
+}
+
+#[test]
+fn unnamedplus_yank_reaches_clipboard() {
+    let mut s = shipped("hello world");
+    s.feed("yw");
+    assert_eq!(
+        s.registers()
+            .get(kestrel_vim::register::RegisterName::Plus)
+            .unwrap()
+            .text,
+        "hello "
+    );
+}
+
+#[test]
+fn operator_search_motion() {
+    let mut s = shipped("one two one two");
+    s.feed("/two<CR>");
+    assert_eq!(s.cursor(), 4);
+    s.feed("dn");
+    assert_eq!(s.text(), "one wo");
+}
+
+#[test]
+fn user_config_overrides_shipped_leader() {
+    // A user file with a different leader falls back to itself, not
+    // to the shipped defaults (the shell decides which to load).
+    let mut s = VimState::new("hello");
+    let diags = s.load_ideavimrc("let mapleader = \",\"\nnnoremap <leader>ff :nohlsearch<CR>\n");
+    assert!(diags.is_empty());
+    let fx = s.feed(",ff");
+    assert_eq!(commands(&fx), vec!["vim.clearSearchHighlight"]);
+    assert_eq!(s.mappings().leader(), &[Key::Char(',')][..]);
+}

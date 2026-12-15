@@ -64,12 +64,10 @@ pub fn comment_syntax_for_extension(ext: &str) -> CommentSyntax {
 /// Comment syntax by language *name* (`"python"`, `"rust"`, …).
 pub fn comment_syntax_for_language(language: &str) -> CommentSyntax {
     match language.to_ascii_lowercase().as_str() {
-        "python" | "ruby" | "perl" | "shell" | "bash" | "zsh" | "yaml" | "toml" => {
-            CommentSyntax {
-                prefix: "#",
-                suffix: "",
-            }
-        }
+        "python" | "ruby" | "perl" | "shell" | "bash" | "zsh" | "yaml" | "toml" => CommentSyntax {
+            prefix: "#",
+            suffix: "",
+        },
         "html" | "xml" | "vue" | "svelte" => CommentSyntax {
             prefix: "<!--",
             suffix: "-->",
@@ -162,10 +160,9 @@ pub fn toggle_comment_lines(
                 }
             };
             let mut end = e - suffix_len;
-            while end > indent_end && is_blank(out[end - 1]) && suffix_len > 0 {
+            if end > indent_end && is_blank(out[end - 1]) && suffix_len > 0 {
+                // One separating space before `-->` goes with the suffix.
                 end -= 1;
-                // One separating space before --> goes with suffix.
-                break;
             }
             let prefix_len = syntax.prefix.chars().count();
             let mut remove_end = indent_end + prefix_len;
@@ -256,12 +253,7 @@ pub fn valid_tag_name(name: &str) -> bool {
 
 /// Wraps `text[start..end]` (char offsets) with `target` delimiters.
 /// Returns `None` for an unknown target char or invalid tag.
-pub fn wrap_range(
-    text: &str,
-    start: usize,
-    end: usize,
-    target: &SurroundTarget,
-) -> Option<String> {
+pub fn wrap_range(text: &str, start: usize, end: usize, target: &SurroundTarget) -> Option<String> {
     let (open, close, pad) = target_delimiters(target)?;
     let chars = to_chars(text);
     let start = start.min(chars.len());
@@ -388,8 +380,7 @@ fn find_tag_pairs(chars: &[char]) -> Vec<TagPair> {
         }
         let name_start = j;
         while j < chars.len()
-            && (chars[j].is_ascii_alphanumeric()
-                || matches!(chars[j], '-' | '_' | ':' | '.'))
+            && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '-' | '_' | ':' | '.'))
         {
             j += 1;
         }
@@ -441,11 +432,7 @@ fn find_tag_surrounding(chars: &[char], cursor: usize) -> Option<TagPair> {
 }
 
 /// Locates the pair `target` around `cursor`, if any.
-pub fn find_surrounding(
-    text: &str,
-    cursor: usize,
-    target: &SurroundTarget,
-) -> Option<Surrounding> {
+pub fn find_surrounding(text: &str, cursor: usize, target: &SurroundTarget) -> Option<Surrounding> {
     let chars = to_chars(text);
     if chars.is_empty() {
         return None;
@@ -468,11 +455,7 @@ pub fn find_surrounding(
                 '"' | '\'' | '`' => find_quote_pair(&chars, cursor, *c)?,
                 _ => find_bracket_pair(&chars, cursor, *c)?,
             };
-            let open_len = if matches!(c, '"' | '\'' | '`') {
-                1
-            } else {
-                1
-            };
+            let open_len = 1;
             Some(Surrounding {
                 open_start: open_pos,
                 inner_start: open_pos + open_len,
@@ -499,11 +482,7 @@ fn stripped_inner(chars: &[char], pair: &Surrounding) -> Vec<char> {
 
 /// Deletes the surrounding `target` pair at `cursor` (including the
 /// padding spaces an opening bracket added). `None` if not found.
-pub fn delete_surrounding(
-    text: &str,
-    cursor: usize,
-    target: &SurroundTarget,
-) -> Option<String> {
+pub fn delete_surrounding(text: &str, cursor: usize, target: &SurroundTarget) -> Option<String> {
     let pair = find_surrounding(text, cursor, target)?;
     let chars = to_chars(text);
     let inner = stripped_inner(&chars, &pair);
