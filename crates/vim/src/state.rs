@@ -2348,7 +2348,16 @@ impl VimState {
     fn note_insert_key(&mut self, key: Key) {
         if let Some(session) = &mut self.insert_session {
             if let Some(d) = &mut session.dot {
-                d.insert.push_str(&key.notation());
+                // Escape a literal `<`: dot-repeat reparses the
+                // recorded notation, where a bare `<` would start
+                // an angle-bracket key name (`<Esc>`, `<CR>`, …)
+                // instead of the typed character.
+                let notation = key.notation();
+                if notation == "<" {
+                    d.insert.push_str("<lt>");
+                } else {
+                    d.insert.push_str(&notation);
+                }
             }
         }
     }
@@ -5214,6 +5223,17 @@ fn effective_spec(raw: MotionSpec, op_count: Option<usize>) -> MotionSpec {
     }
 }
 
+/// Escapes a literal char for dot-repeat body recording: a bare
+/// `<` would be reparsed as the start of an angle-bracket key
+/// name (see `note_insert_key`).
+fn notation_char(c: char) -> String {
+    if c == '<' {
+        "<lt>".to_string()
+    } else {
+        c.to_string()
+    }
+}
+
 fn motion_body_keys(motion: Motion) -> String {
     match motion {
         Motion::Left => "h".into(),
@@ -5233,10 +5253,10 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::LineEnd => "$".into(),
         Motion::FirstLine => "gg".into(),
         Motion::LastLine => "G".into(),
-        Motion::FindChar(c) => format!("f{c}"),
-        Motion::FindCharBackward(c) => format!("F{c}"),
-        Motion::TillChar(c) => format!("t{c}"),
-        Motion::TillCharBackward(c) => format!("T{c}"),
+        Motion::FindChar(c) => format!("f{}", notation_char(c)),
+        Motion::FindCharBackward(c) => format!("F{}", notation_char(c)),
+        Motion::TillChar(c) => format!("t{}", notation_char(c)),
+        Motion::TillCharBackward(c) => format!("T{}", notation_char(c)),
         Motion::RepeatFind => ";".into(),
         Motion::RepeatFindReverse => ",".into(),
         Motion::Percent => "%".into(),
@@ -5699,6 +5719,19 @@ mod tests {
         assert_eq!(s.search().pattern(), r"\<world\>");
         s.feed("#");
         assert_eq!(s.cursor(), 6);
+    }
+
+    #[test]
+    fn dot_replays_literal_angle_bracket_insert_text() {
+        // Typed literally in Insert: `<` must not become `<Esc>`
+        // on dot-replay (the recorded notation is reparsed).
+        let mut s = st("hello world\nfoo bar baz");
+        s.feed("ciw");
+        s.feed("<lt>Esc>xx");
+        s.feed("<Esc>");
+        assert_eq!(s.text(), "<Esc>xx world\nfoo bar baz");
+        s.feed("j.");
+        assert_eq!(s.text(), "<Esc>xx world\nfoo <Esc>xx baz");
     }
 
     #[test]
