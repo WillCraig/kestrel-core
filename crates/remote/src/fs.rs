@@ -1304,6 +1304,13 @@ struct WalkedPath {
     /// analogue of `LocalFs` #587/#608). A path that merely ends
     /// at the link leaves this false.
     through_dangling_symlink: bool,
+    /// A further component was consumed through a symlink to a
+    /// *file*: the OS refuses such traversal outright (ENOTDIR),
+    /// so resolution refuses with NotFound instead of keeping a
+    /// lexical spelling that names a different (sibling) file
+    /// once a `..` follows (issue #704). A path that merely ends
+    /// at the link leaves this false.
+    through_file_symlink: bool,
 }
 
 impl WalkedPath {
@@ -1322,16 +1329,15 @@ impl WalkedPath {
 
 /// Walks `raw`'s components from `start` (a root, or `/` for
 /// absolute paths), tracking lexical and real paths in parallel.
-/// A symlinked *directory* prefix canonicalises the real path (and
-/// arms divergence for a following `..`); a symlinked file prefix
-/// does not — the OS would refuse to traverse through it at all,
-/// and the lexical candidate keeps the pre-existing behaviour for
-/// that corner. A *dangling* symlink prefix (canonicalise fails
-/// precisely because its target is missing) arms
-/// `through_dangling_symlink` for any further component instead:
-/// keeping the lexical path would let a following `..` pop the
-/// link name and serve/write the lexical sibling (issue #670,
-/// mirroring `LocalFs` #608).
+/// Every existing symlink prefix — directory *or* file — canonicalises
+/// the real path (and arms divergence for a following `..`), like
+/// `LocalFs` (#511): `sub/link.txt/../secret` pops the target's
+/// parent, not the lexical one (issue #704). A *dangling* symlink
+/// prefix (canonicalise fails precisely because its target is
+/// missing) arms `through_dangling_symlink` for any further
+/// component instead: keeping the lexical path would let a
+/// following `..` pop the link name and serve/write the lexical
+/// sibling (issue #670, mirroring `LocalFs` #608).
 fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
     use std::path::Component;
     let mut walked = WalkedPath {
@@ -1339,8 +1345,15 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
         real: start.canonicalize().unwrap_or_else(|_| start.to_path_buf()),
         diverged: false,
         through_dangling_symlink: false,
+        through_file_symlink: false,
     };
-    let mut last_was_dir_symlink = false;
+    // The previous component was a symlink whose canonical form
+    // replaced `real`: a following `..` must diverge to `real`
+    // (it pops the target's parent, not the lexical one). `.` does
+    // not clear this — `link/./../x` pops exactly like `link/../x`.
+    // A following *name* through a file symlink is refused (#704).
+    let mut last_was_symlink = false;
+    let mut last_was_file_symlink = false;
     let mut through_dangling_symlink = false;
     for component in raw.components() {
         if through_dangling_symlink {
@@ -1348,29 +1361,42 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
             break;
         }
         match component {
-            Component::RootDir | Component::Prefix(_) | Component::CurDir => {
-                last_was_dir_symlink = false;
+            Component::RootDir | Component::Prefix(_) => {
+                last_was_symlink = false;
+                last_was_file_symlink = false;
             }
+            Component::CurDir => {}
             Component::ParentDir => {
-                if last_was_dir_symlink {
+                if last_was_symlink {
                     walked.diverged = true;
                 }
-                last_was_dir_symlink = false;
+                last_was_symlink = false;
+                last_was_file_symlink = false;
                 walked.lexical.pop();
                 walked.real.pop();
             }
             Component::Normal(name) => {
+                if last_was_file_symlink {
+                    walked.through_file_symlink = true;
+                    break;
+                }
                 walked.lexical.push(name);
                 walked.real.push(name);
-                last_was_dir_symlink = false;
+                last_was_symlink = false;
+                last_was_file_symlink = false;
                 if let Ok(md) = std::fs::symlink_metadata(&walked.real) {
                     if md.file_type().is_symlink() {
                         match walked.real.canonicalize() {
                             Ok(canonical) => {
-                                if canonical.is_dir() {
-                                    walked.real = canonical;
-                                    last_was_dir_symlink = true;
-                                }
+                                // File or directory (#704): the real
+                                // path takes the target so a later
+                                // `..` pops the target's parent.
+                                // Ending at the link is unaffected —
+                                // `diverged` stays false and the
+                                // lexical path is returned.
+                                last_was_file_symlink = !canonical.is_dir();
+                                walked.real = canonical;
+                                last_was_symlink = true;
                             }
                             Err(_) => through_dangling_symlink = true,
                         }
@@ -1411,19 +1437,33 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
             format!("path traverses a dangling symlink: {raw_path}"),
         )
     };
+    let file_symlink_error = || {
+        (
+            ErrorCode::NotFound,
+            format!("path traverses a symlinked file: {raw_path}"),
+        )
+    };
     if raw.is_absolute() {
         let walked = walk_components(Path::new("/"), raw);
         if walked.through_dangling_symlink {
             return Err(dangling_error());
         }
+        if walked.through_file_symlink {
+            return Err(file_symlink_error());
+        }
         lexically_inside = roots.iter().any(|root| walked.lexical.starts_with(root));
         candidates.push(walked.return_path());
     } else {
         let mut traversed_dangling = false;
+        let mut traversed_file_symlink = false;
         for root in roots {
             let walked = walk_components(root, raw);
             if walked.through_dangling_symlink {
                 traversed_dangling = true;
+                continue;
+            }
+            if walked.through_file_symlink {
+                traversed_file_symlink = true;
                 continue;
             }
             if walked.lexical.starts_with(root) {
@@ -1437,6 +1477,9 @@ fn resolve_in_roots(roots: &[PathBuf], raw_path: &str) -> DaemonResult<PathBuf> 
         if candidates.is_empty() {
             if traversed_dangling {
                 return Err(dangling_error());
+            }
+            if traversed_file_symlink {
+                return Err(file_symlink_error());
             }
             return Err((
                 ErrorCode::Forbidden,
@@ -3059,6 +3102,74 @@ mod tests {
         );
         assert!(!root.0.join("written.txt").exists());
         assert!(!root.0.join("missing-target").exists());
+        assert_eq!(
+            std::fs::read(root.0.join("secret.txt")).unwrap(),
+            b"ROOT-SECRET"
+        );
+    }
+
+    /// Regression (issue #704; `LocalFs` parity with #511): `..`
+    /// after a symlinked *file* prefix must pop the symlink
+    /// target's parent, like the OS and like `LocalFs`, instead of
+    /// popping the lexical path and serving/writing the lexical
+    /// sibling. Layout: `sub/link.txt -> sub/real.txt`, decoy
+    /// `secret.txt` in both `sub/` and the root. A path through
+    /// the link to a child (`link.txt/child`) errors rather than
+    /// resolving to a lexical sibling; a path ending at the link
+    /// still resolves to the link.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dotdot_after_file_symlink_uses_os_semantics() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempRoot::new();
+        root.write("sub/real.txt", b"REAL");
+        root.write("sub/secret.txt", b"SUB-SECRET");
+        root.write("secret.txt", b"ROOT-SECRET");
+        symlink("real.txt", root.0.join("sub/link.txt")).unwrap();
+
+        let fs = daemon(&root);
+        let base = root.path_string();
+
+        // Daemon resolve: `sub/link.txt/../secret.txt` pops the
+        // target's parent (== sub/), landing on sub/secret.txt —
+        // the pre-fix lexical pop served root/secret.txt instead.
+        for raw in [
+            format!("{base}/sub/link.txt/../secret.txt"),
+            format!("{base}/sub/link.txt/./../secret.txt"),
+        ] {
+            assert_eq!(
+                fs.resolve(&raw).unwrap(),
+                root.0.join("sub/secret.txt"),
+                "{raw:?}"
+            );
+        }
+        // Ending at the link still resolves to the link itself.
+        assert_eq!(
+            fs.resolve(&format!("{base}/sub/link.txt")).unwrap(),
+            root.0.join("sub/link.txt")
+        );
+        // Through the link to a child: an error, never a lexical
+        // sibling under root.
+        let (code, _) = fs
+            .resolve(&format!("{base}/sub/link.txt/child"))
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::NotFound);
+
+        // Client parity: reads hit the target-parent sibling and
+        // writes create there, never at the root decoy.
+        let remote_fs = remote(&root);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("sub/link.txt/../secret.txt"))).unwrap(),
+            b"SUB-SECRET"
+        );
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("sub/link.txt/./../secret.txt"))).unwrap(),
+            b"SUB-SECRET"
+        );
+        block_on(remote_fs.write_atomic(Path::new("sub/link.txt/../made.txt"), b"made")).unwrap();
+        assert_eq!(std::fs::read(root.0.join("sub/made.txt")).unwrap(), b"made");
+        assert!(!root.0.join("made.txt").exists());
         assert_eq!(
             std::fs::read(root.0.join("secret.txt")).unwrap(),
             b"ROOT-SECRET"
