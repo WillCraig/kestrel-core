@@ -286,8 +286,8 @@ max_ns_per_iter = 3_000_000_000
 # viewport in a 100k-line file. The keystroke budgets are the issue's
 # CI acceptance bar (< 2 ms, leaving headroom inside the 8 ms
 # keystroke-to-pixel budget for Metal). Measured 2026-12-15 with
-# criterion --quick on a cloud VM (rustc 1.100): keystroke ~72µs,
-# wrapped ~74µs, cold ~380µs, multi-cursor undo ~71µs.
+# criterion --quick on a cloud VM (rustc 1.100): keystroke ~71µs,
+# wrapped ~67µs, cold ~464µs, multi-cursor undo ~83µs.
 [[bench]]
 name = "editor/frame_keystroke_60line_100k"
 max_ns_per_iter = 2_000_000

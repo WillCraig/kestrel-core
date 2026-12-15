@@ -1217,6 +1217,7 @@ version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
  "kestrel-render",
+ "kestrel-syntax",
  "kestrel-text",
  "kestrel-theme",
  "proptest",

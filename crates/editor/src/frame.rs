@@ -21,9 +21,13 @@
 //! [`Editor::set_highlights`](crate::view::Editor::set_highlights)
 //! installs spans computed elsewhere (syntax highlighting on a
 //! snapshot, on a background thread) and [`Editor::frame`] colours
-//! glyphs by them. With no spans installed — or before the highlighter
-//! catches up — glyphs render in the theme foreground. Frame
-//! production never blocks on, or triggers, highlighting.
+//! glyphs by them. Spans straight from `kestrel-syntax` need no
+//! hand conversion: [`Editor::set_syntax_highlights`] maps their byte
+//! ranges to buffer chars and resolves each `Scope` through a
+//! `kestrel-theme` [`Theme`](kestrel_theme::Theme). With no spans
+//! installed — or before the highlighter catches up — glyphs render
+//! in the theme foreground. Frame production never blocks on, or
+//! triggers, highlighting.
 //!
 //! # Example
 //!
@@ -43,9 +47,10 @@ use std::sync::Arc;
 use kestrel_render::encode::{
     DamageRect, EncodeError, EncodedFrame, EncodedGlyph, EncodedPrimitive,
 };
+use kestrel_syntax::HighlightSpan as SyntaxHighlightSpan;
 use kestrel_text::layout::{FontKey, LaidOutLine, Shaper};
 use kestrel_text::wrap::Segment;
-use kestrel_theme::{parse_hex, Rgba, KESTREL_NIGHT};
+use kestrel_theme::{parse_hex, Rgba, Theme, KESTREL_NIGHT};
 
 use crate::view::Editor;
 
@@ -84,7 +89,9 @@ impl Viewport {
 
 /// One syntax-highlight span in buffer char offsets, coloured `rgba`
 /// (`0xRRGGBBAA`). Installed via
-/// [`Editor::set_highlights`](crate::view::Editor::set_highlights);
+/// [`Editor::set_highlights`](crate::view::Editor::set_highlights)
+/// (or, for spans straight from `kestrel-syntax`,
+/// [`Editor::set_syntax_highlights`](crate::view::Editor::set_syntax_highlights));
 /// see the module docs. Spans are sorted by start on install; ranges
 /// are clamped to the buffer at paint time, and empty or out-of-range
 /// spans simply never match a glyph.
@@ -264,6 +271,52 @@ impl Editor {
     pub fn set_highlights(&mut self, mut spans: Vec<HighlightSpan>) {
         spans.sort_by_key(|s| (s.range.start, s.range.end));
         self.highlights = spans;
+    }
+
+    /// Installs spans straight from `kestrel-syntax`:
+    /// [`SyntaxHighlightSpan`] byte ranges are converted to buffer
+    /// char offsets against the current buffer, and each
+    /// [`Scope`](kestrel_syntax::Scope) is resolved to a colour
+    /// through `theme` (`style_for(scope.capture_name())`).
+    ///
+    /// Plain (`Scope::None`), empty, and already-stale spans are
+    /// dropped; spans reaching past the buffer end clamp to it.
+    /// Pass only the spans the highlighter produced for the visible
+    /// region — conversion is O(spans × theme rules), and frames
+    /// only ever paint the viewport. Like [`Self::set_highlights`],
+    /// this never blocks on or triggers highlighting: install
+    /// whatever the background highlighter has finished so far.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kestrel_editor::{Editor, Viewport};
+    /// use kestrel_syntax::{HighlightSpan as SyntaxSpan, Scope};
+    /// use kestrel_theme::Theme;
+    ///
+    /// let mut editor = Editor::from_text("fn main() {}\n");
+    /// editor.set_syntax_highlights(
+    ///     &[SyntaxSpan::new(0, 2, Scope::Keyword)],
+    ///     &Theme::kestrel_night(),
+    /// );
+    /// assert_eq!(editor.highlights().len(), 1);
+    /// assert_eq!(editor.highlights()[0].range, 0..2);
+    /// let _ = editor.frame(&Viewport::new(0, 1, 400.0));
+    /// ```
+    pub fn set_syntax_highlights(&mut self, spans: &[SyntaxHighlightSpan], theme: &Theme) {
+        let buffer = self.buffer();
+        let paint = spans
+            .iter()
+            .filter(|s| !s.scope.is_plain() && !s.is_empty())
+            .map(|s| {
+                HighlightSpan::new(
+                    buffer.byte_to_char(s.start_byte)..buffer.byte_to_char(s.end_byte),
+                    pack(theme.style_for(s.scope.capture_name()).foreground),
+                )
+            })
+            .filter(|s| !s.range.is_empty())
+            .collect();
+        self.set_highlights(paint);
     }
 
     /// Drops all installed highlights; subsequent frames paint in the
@@ -821,6 +874,46 @@ mod tests {
             })
             .sum();
         assert_eq!(blue, 3);
+    }
+
+    #[test]
+    fn syntax_spans_convert_bytes_scopes_and_stale_ranges() {
+        use kestrel_syntax::{HighlightSpan as SyntaxSpan, Scope};
+        use kestrel_theme::Theme;
+
+        // "héllo fn x": 'é' is two bytes, so "fn" is bytes 7..9 but
+        // chars 6..8 — byte->char conversion, not identity.
+        let mut editor = Editor::from_text("héllo fn x");
+        let theme = Theme::kestrel_night();
+        editor.set_syntax_highlights(
+            &[
+                SyntaxSpan::new(7, 9, Scope::Keyword),
+                SyntaxSpan::new(0, 6, Scope::None),
+                SyntaxSpan::new(3, 3, Scope::String),
+                SyntaxSpan::new(9_000, 9_100, Scope::String),
+            ],
+            &theme,
+        );
+        let expected = pack(theme.style_for("keyword").foreground);
+        assert_eq!(
+            editor.highlights(),
+            &[HighlightSpan::new(6..8, expected)],
+            "plain/empty/stale syntax spans drop; keyword converts"
+        );
+
+        let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+        let coloured: usize = frame
+            .primitives
+            .iter()
+            .map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. } if *rgba == expected => {
+                    glyphs.len()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(coloured, 2, "\"fn\" paints in the keyword colour");
+        assert!(encode(&frame).is_ok());
     }
 
     #[test]

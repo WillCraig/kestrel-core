@@ -15,6 +15,9 @@ kestrel-text = { path = "../text" }
 kestrel-render = { path = "../render" }
 # Frame pipeline: default palette for backgrounds, selections and carets.
 kestrel-theme = { path = "../theme" }
+# Frame pipeline: consume syntax highlight spans (byte ranges + Scope)
+# without the shell hand-converting them (see Editor::set_syntax_highlights).
+kestrel-syntax = { path = "../syntax" }
 # Extended grapheme clusters (UAX #29) for cursor movement. MIT OR Apache-2.0.
 unicode-segmentation = { workspace = true }
 

@@ -93,7 +93,7 @@ Until the gate lands (tracked in the backlog), CI runs a bench smoke proving eve
 | Crate | Role | Depends on |
 |---|---|---|
 | `kestrel-buffer` | Rope storage, edits, anchors, snapshots, line/UTF-16 indexing | ropey |
-| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions, frame pipeline (`view`/`frame`) | buffer, text, render, theme |
+| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions, frame pipeline (`view`/`frame`) | buffer, syntax, text, render, theme |
 | `kestrel-text` | Display columns, shaping interface, soft wrap, line layout cache | — |
 | `kestrel-syntax` | Language registry, tree-sitter parse/highlight/fold/indent | buffer |
 | `kestrel-lsp` | LSP client: framing, lifecycle, completion, diagnostics, navigation | lsp-types |
@@ -193,7 +193,10 @@ selection rects, glyph runs, carets. Shaping is bridged here
 (`text::layout::Glyph` → `render::encode::EncodedGlyph`, runs split at
 highlight boundaries) so `kestrel-render` stays free of `kestrel-text`.
 Highlights installed via `set_highlights` (computed on a `Buffer::snapshot`
-in the background) colour glyphs when present and never block a frame.
+in the background) colour glyphs when present and never block a frame;
+spans straight from `kestrel-syntax` go through `set_syntax_highlights`,
+which converts byte ranges to buffer chars and resolves scopes through
+`kestrel-theme`.
 Soft wrap, when enabled, is built once per viewport width and spliced
 incrementally per edit. Damage in v1 is always the full viewport rect.
 Measured keystroke → encoded frame for a 60-row viewport mid-100k-line
