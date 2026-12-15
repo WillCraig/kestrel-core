@@ -1068,54 +1068,62 @@ _ins_case("hello world", 6, ["c", "w", "b", "y", "e"], "hello bye", 9, "ins-cw-t
 # every case whose cursor rule should be re-checked in #98.
 # =========================================================================
 SB = "say hello there friend"
-add("surround", "98", SB, 4, ["y", "s", "i", "w", '"'], 'say "hello" there friend', 5,
+add("surround", None, SB, 4, ["y", "s", "i", "w", '"'], 'say "hello" there friend', 5,
     live_mode=None, notes="verify cursor placement after ys in #98", id_prefix="surround-yiw")
-add("surround", "98", SB, 4, ["y", "s", "i", "w", "'"], "say 'hello' there friend", 5,
+add("surround", None, SB, 4, ["y", "s", "i", "w", "'"], "say 'hello' there friend", 5,
     live_mode=None, id_prefix="surround-yiw")
-add("surround", "98", SB, 4, ["y", "s", "i", "w", ")"], "say (hello) there friend", 5,
+add("surround", None, SB, 4, ["y", "s", "i", "w", ")"], "say (hello) there friend", 5,
     live_mode=None, id_prefix="surround-yiw")
-add("surround", "98", SB, 4, ["y", "s", "i", "w", "("], "say ( hello ) there friend", 6,
+add("surround", None, SB, 4, ["y", "s", "i", "w", "("], "say ( hello ) there friend", 6,
     live_mode=None, notes="opening-bracket target pads with spaces (vim-surround rule)", id_prefix="surround-yiw")
-add("surround", "98", SB, 4, ["y", "s", "2", "w", '"'], 'say "hello there" friend', 5,
+add("surround", None, SB, 4, ["y", "s", "2", "w", '"'], 'say "hello there" friend', 5,
     live_mode=None, id_prefix="surround-y2w")
-add("surround", "98", SB, 4, ["y", "s", "a", "w", '"'], 'say "hello " there friend', 5,
+add("surround", None, SB, 4, ["y", "s", "a", "w", '"'], 'say "hello "there friend', 5,
     live_mode=None, notes="aw includes the trailing space inside the quotes", id_prefix="surround-yaw")
-add("surround", "98", SB, 4, ["2", "y", "s", "w", '"'], 'say "hello there" friend', 5,
+add("surround", None, SB, 4, ["2", "y", "s", "w", '"'], 'say "hello there" friend', 5,
     live_mode=None, id_prefix="surround-y-count")
-add("surround", "98", SB, 0, ["y", "s", "s", '"'], '"say hello there friend"', 1,
+add("surround", None, SB, 0, ["y", "s", "s", '"'], '"say hello there friend"', 1,
     live_mode=None, id_prefix="surround-yss")
 TQ = 'say "hello" there'
-add("surround", "98", TQ, 5, ["d", "s", '"'], "say hello there", 4, live_mode=None, id_prefix="surround-ds")
-add("surround", "98", TQ, 5, ["c", "s", '"', "'"], "say 'hello' there", 5, live_mode=None, id_prefix="surround-cs")
-add("surround", "98", TQ, 5, ["c", "s", '"', ")"], "say (hello) there", 5, live_mode=None, id_prefix="surround-cs")
-add("surround", "98", TQ, 5, ["c", "s", '"', "("], "say ( hello ) there", 6,
+add("surround", None, TQ, 5, ["d", "s", '"'], "say hello there", 4, live_mode=None, id_prefix="surround-ds")
+add("surround", None, TQ, 5, ["c", "s", '"', "'"], "say 'hello' there", 5, live_mode=None, id_prefix="surround-cs")
+add("surround", None, TQ, 5, ["c", "s", '"', ")"], "say (hello) there", 5, live_mode=None, id_prefix="surround-cs")
+add("surround", None, TQ, 5, ["c", "s", '"', "("], "say ( hello ) there", 6,
     live_mode=None, notes="change to opening bracket pads with spaces", id_prefix="surround-cs")
 TSQ = "say 'hello' there"
-add("surround", "98", TSQ, 5, ["d", "s", "'"], "say hello there", 4, live_mode=None, id_prefix="surround-ds")
-add("surround", "98", TSQ, 5, ["c", "s", "'", "("], "say ( hello ) there", 6, live_mode=None, id_prefix="surround-cs")
+add("surround", None, TSQ, 5, ["d", "s", "'"], "say hello there", 4, live_mode=None, id_prefix="surround-ds")
+add("surround", None, TSQ, 5, ["c", "s", "'", "("], "say ( hello ) there", 6, live_mode=None, id_prefix="surround-cs")
 TB2 = "f(a, (b, c), d)"
-add("surround", "98", TB2, 6, ["d", "s", "("], "f(a, b, c, d)", 6, live_mode=None,
-    notes="ds( removes the innermost enclosing pair", id_prefix="surround-ds-inner")
-add("surround", "98", TB2, 2, ["d", "s", ")"], "fa, (b, c), d", 2, live_mode=None,
-    notes="verify: ds) from inside nested parens removes the enclosing pair", id_prefix="surround-ds-outer")
-add("surround", "98", "say hello there", 4, ["v", "l", "l", "S", '"'], 'say "hel"lo there', 5,
+add("surround", None, TB2, 6, ["d", "s", "("], "f(a, b, c, d)", 5, live_mode=None,
+    notes="ds( removes the innermost enclosing pair; cursor tracks its character (shifted left by the removed '(')",
+    id_prefix="surround-ds-inner")
+add("surround", None, TB2, 2, ["d", "s", ")"], "fa, (b, c), d", 1, live_mode=None,
+    notes="ds) from inside nested parens removes the enclosing pair; cursor tracks its character (shifted left by the removed '(')",
+    id_prefix="surround-ds-outer")
+add("surround", None, "say hello there", 4, ["v", "l", "l", "S", '"'], 'say "hel"lo there', 5,
     exp_mode="normal", live_mode=None, sel_anchor=4, notes="visual S wraps the selection", id_prefix="surround-visS")
-add("surround", "98", "one\ntwo", 0, ["V", "S", '"'], '"one"\n"two"', 0,
+add("surround", None, "one\ntwo", 0, ["V", "j", "S", '"'], '"one"\n"two"', 0,
     exp_mode="normal", live_mode=None, sel_anchor=0,
-    notes="verify: visual-line S surrounds each affected line", id_prefix="surround-vislineS")
-add("surround", "98", SB, 4, ["g", "s", "a", "i", "w", '"'], 'say "hello" there friend', 5,
+    notes="visual-line S surrounds each affected line (V then j selects both lines)",
+    id_prefix="surround-vislineS")
+add("surround", None, SB, 4, ["g", "s", "a", "i", "w", '"'], 'say "hello" there friend', 5,
     live_mode=None, notes="gsa alias == ys (Will's config)", id_prefix="surround-gsa")
-add("surround", "98", TQ, 5, ["g", "s", "d", '"'], "say hello there", 4,
+add("surround", None, TQ, 5, ["g", "s", "d", '"'], "say hello there", 4,
     live_mode=None, notes="gsd alias == ds (Will's config)", id_prefix="surround-gsd")
-add("surround", "98", TQ, 5, ["g", "s", "r", '"', ")"], "say (hello) there", 5,
+add("surround", None, TQ, 5, ["g", "s", "r", '"', ")"], "say (hello) there", 5,
     live_mode=None, notes="gsr alias == cs (Will's config)", id_prefix="surround-gsr")
-add("surround", "98", "say hello there", 4, ["v", "l", "l", "g", "s", "a", '"'], 'say "hel"lo there', 5,
+add("surround", None, "say hello there", 4, ["v", "l", "l", "g", "s", "a", '"'], 'say "hel"lo there', 5,
     exp_mode="normal", live_mode=None, sel_anchor=4, notes="visual gsa alias == visual S", id_prefix="surround-visgsa")
 TM2 = "if (x) {\n  doThing();\n}"
 _o, _c = TM2.index("{"), TM2.index("}")
-add("surround", "98", TM2, TM2.index("doThing") + 2, ["d", "s", "{"],
+add("surround", None, TM2, TM2.index("doThing") + 2, ["d", "s", "{"],
     TM2[:_o] + TM2[_o + 1:_c] + TM2[_c + 1:], TM2.index("doThing") + 1, live_mode=None,
-    notes="multiline ds{: verify cursor shift by removed delimiter", id_prefix="surround-ds-brace")
+    notes="multiline ds{: cursor tracks its character, shifted by the removed '{'",
+    id_prefix="surround-ds-brace")
+add("surround", None, 'say "hello" there\nsay "hi" there', 5, ["d", "s", '"', "j", "."],
+    "say hello there\nsay hi there", 20, live_mode=None,
+    notes="dot-repeat replays ds on the next line; cursor tracks its character",
+    id_prefix="surround-dot")
 
 # =========================================================================
 # Commentary: gcc / gc{motion} / visual gc (needs #98).

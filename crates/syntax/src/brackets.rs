@@ -819,7 +819,8 @@ impl<'a> Scanner<'a> {
                     .cpp_raw_string_end()
                     .or_else(|| self.c_style_string_end(true)),
                 Language::Swift => self.swift_string_end(),
-                Language::C | Language::Blood | Language::Java => self.c_style_string_end(true),
+                Language::Java => self.java_string_end(),
+                Language::C | Language::Blood => self.c_style_string_end(true),
                 Language::TypeScript | Language::Tsx => self.c_style_string_end(false),
                 Language::Rust | Language::Python => unreachable!("family dispatched above"),
             },
@@ -1054,6 +1055,31 @@ impl<'a> Scanner<'a> {
         }
         None
     }
+
+    /// Java strings: `"""…"""` text blocks span lines and may
+    /// contain lone `"`/`""` and bracket characters (AoC puzzle
+    /// text does); scan to the closing triple quote, honouring
+    /// `\` escapes. Anything else is an ordinary C-style string or
+    /// char literal.
+    fn java_string_end(&self) -> Option<usize> {
+        let at = |off: usize| self.source.get(self.pos + off).copied();
+        if at(0) == Some(b'"') && at(1) == Some(b'"') && at(2) == Some(b'"') {
+            let mut j = self.pos + 3;
+            while j < self.source.len() {
+                match self.source[j] {
+                    b'\\' => j += 2,
+                    b'"' if self.source.get(j + 1) == Some(&b'"')
+                        && self.source.get(j + 2) == Some(&b'"') =>
+                    {
+                        return Some((j + 3).min(self.source.len()));
+                    }
+                    _ => j += 1,
+                }
+            }
+            return Some(self.source.len());
+        }
+        self.c_style_string_end(true)
+    }
 }
 
 #[cfg(test)]
@@ -1243,6 +1269,28 @@ x = (1)
             idx.pairs()
         );
         let _ = index("let x = a / b / c;", Language::TypeScript);
+    }
+
+    #[test]
+    fn java_text_blocks_skip_brackets_and_quotes() {
+        // AoC-style: puzzle text in a text block contains braces
+        // and lone quotes; only the method body may pair.
+        let source = "class Day01 {\n    String grid() {\n        return \"\"\"\n            {[(\")}\n            say \"hi\" {\n            \"\"\";\n    }\n}\n";
+        let idx = index(source, Language::Java);
+        assert_invariants(source.as_bytes(), Language::Java, &idx);
+        assert_eq!(
+            idx.pairs().len(),
+            3,
+            "class body, method params, method body: {:?}",
+            idx.pairs()
+        );
+        let klass = source.find('{').unwrap();
+        assert_eq!(idx.matching(klass), Some(source.len() - 2));
+        assert_eq!(
+            idx.depth_before(source.find("say").unwrap()),
+            2,
+            "inside class + method, text-block braces ignored"
+        );
     }
 
     #[test]
