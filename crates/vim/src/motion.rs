@@ -697,6 +697,31 @@ impl<'a> Engine<'a> {
             .map_or(self.len(), |i| byte + i)
     }
 
+    /// Content end of the line containing `byte`: [`line_end_of`]
+    /// excluding a CRLF `'\r'` (issue #639), so `$`, goal-column
+    /// clamps and first-nonblank fallbacks land on content, never
+    /// on the `'\r'` half of a `"\r\n"` terminator.
+    fn content_end_of(&self, byte: usize) -> usize {
+        let end = self.line_end_of(byte);
+        if end > 0 && end < self.len() && self.text.as_bytes()[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        }
+    }
+
+    /// Word [`CharClass`] of the char at `byte`, with a `'\r'`
+    /// immediately before a `'\n'` counting as blank (it is half
+    /// the line terminator, not a punctuation word — issue #639).
+    fn class_at(&self, byte: usize) -> Option<CharClass> {
+        let ch = self.char_at(byte)?;
+        if ch == '\r' && self.char_at(byte + 1) == Some('\n') {
+            Some(CharClass::Blank)
+        } else {
+            Some(class_of(ch))
+        }
+    }
+
     fn col_of_byte(&self, byte: usize) -> usize {
         let start = self.line_start_of(byte);
         if self.ascii {
@@ -744,7 +769,11 @@ impl<'a> Engine<'a> {
     }
 
     fn is_empty_line_start(&self, byte: usize) -> bool {
+        // A CRLF empty line starts at its `'\r'` (issue #639).
         byte == self.line_start_of(byte) && matches!(self.char_at(byte), None | Some('\n'))
+            || (byte == self.line_start_of(byte)
+                && self.char_at(byte) == Some('\r')
+                && self.char_at(byte + 1) == Some('\n'))
     }
 
     /// Last cursorable byte position: the last character, or the start of
@@ -758,7 +787,7 @@ impl<'a> Engine<'a> {
     }
 
     fn first_nonblank_of_line(&self, line_start: usize) -> usize {
-        let end = self.line_end_of(line_start);
+        let end = self.content_end_of(line_start);
         for (offset, ch) in self.text[line_start..end].char_indices() {
             if ch != ' ' && ch != '\t' {
                 return line_start + offset;
@@ -773,7 +802,7 @@ impl<'a> Engine<'a> {
     }
 
     fn last_char_of_line(&self, line_start: usize) -> usize {
-        let end = self.line_end_of(line_start);
+        let end = self.content_end_of(line_start);
         if end == line_start {
             line_start
         } else {
@@ -782,7 +811,7 @@ impl<'a> Engine<'a> {
     }
 
     fn byte_at_col(&self, line_start: usize, col: usize) -> usize {
-        let end = self.line_end_of(line_start);
+        let end = self.content_end_of(line_start);
         match self.text[line_start..end].char_indices().nth(col) {
             Some((offset, _)) => line_start + offset,
             None => {
@@ -798,19 +827,18 @@ impl<'a> Engine<'a> {
     // -- word motions -----------------------------------------------------
 
     fn is_word_start(&self, byte: usize, big: bool) -> bool {
-        let Some(ch) = self.char_at(byte) else {
+        let Some(class) = self.class_at(byte) else {
             return false;
         };
-        let class = class_of(ch);
         if class == CharClass::Blank {
             return false;
         }
-        let Some((_, prev)) = self.prev_char(byte) else {
+        let Some((prev_byte, _)) = self.prev_char(byte) else {
             return true;
         };
-        match class_of(prev) {
-            CharClass::Blank => true,
-            prev_class => !big && prev_class != class,
+        match self.class_at(prev_byte) {
+            Some(CharClass::Blank) | None => true,
+            Some(prev_class) => !big && prev_class != class,
         }
     }
 
@@ -818,15 +846,17 @@ impl<'a> Engine<'a> {
         let Some(ch) = self.char_at(byte) else {
             return false;
         };
-        let class = class_of(ch);
+        let Some(class) = self.class_at(byte) else {
+            return false;
+        };
         if class == CharClass::Blank {
             return false;
         }
         let next_byte = byte + ch.len_utf8();
-        let Some(next) = self.char_at(next_byte) else {
+        let Some(next_class) = self.class_at(next_byte) else {
             return true;
         };
-        match class_of(next) {
+        match next_class {
             CharClass::Blank => true,
             next_class => !big && next_class != class,
         }
@@ -1393,7 +1423,8 @@ impl<'a> Engine<'a> {
                 Some(pos)
             }
             Motion::Right => {
-                let end = self.line_end_of(cursor);
+                // Content end: `l` must not step onto a CRLF `'\r'`.
+                let end = self.content_end_of(cursor);
                 if cursor >= end {
                     return None;
                 }
@@ -1426,7 +1457,7 @@ impl<'a> Engine<'a> {
                 }
                 let col = match ctx.goal_column {
                     GoalColumn::Column(c) => {
-                        let end = self.line_end_of(target_start);
+                        let end = self.content_end_of(target_start);
                         let line_len = self.text[target_start..end].chars().count();
                         if line_len == 0 {
                             0
@@ -1435,7 +1466,7 @@ impl<'a> Engine<'a> {
                         }
                     }
                     GoalColumn::EndOfLine => {
-                        let end = self.line_end_of(target_start);
+                        let end = self.content_end_of(target_start);
                         if end == target_start {
                             0
                         } else {

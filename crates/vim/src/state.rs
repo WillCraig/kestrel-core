@@ -4089,7 +4089,7 @@ impl VimState {
             Key::Left => self.cursor.saturating_sub(1),
             Key::Right => (self.cursor + 1).min(char_len(&self.text)),
             Key::Home => line_start_char(&self.text, self.cursor),
-            Key::End => line_end_char(&self.text, self.cursor),
+            Key::End => line_end_char_content(&self.text, self.cursor),
             Key::Up | Key::Down => {
                 let line = line_of_char(&self.text, self.cursor);
                 let col = col_of_char(&self.text, self.cursor);
@@ -4276,7 +4276,10 @@ impl VimState {
             if li > line_of_char(&self.text, char_len(&self.text)) {
                 continue;
             }
-            let (ls, le) = line_range_by_index_char(&self.text, li);
+            let (ls, le_raw) = line_range_by_index_char(&self.text, li);
+            // Content end: block inserts pad/insert before a CRLF
+            // `'\r'`, never after it (issue #639).
+            let le = line_end_char_content(&self.text, ls).min(le_raw);
             let mut at = (ls + block.column).min(le);
             if block.column > le - ls {
                 // Pad short lines with spaces up to the block column.
@@ -6318,7 +6321,7 @@ impl VimState {
                 kind: RangeKind::Charwise,
             }
         } else {
-            let le = line_end_char(&self.text, self.cursor);
+            let le = line_end_char_content(&self.text, self.cursor);
             let end = self.cursor.saturating_add(count).min(le);
             if end == self.cursor {
                 return;
@@ -6349,7 +6352,7 @@ impl VimState {
     fn do_substitute_char(&mut self) {
         // `s` = delete count chars (like x) then insert.
         let count = self.count.take().unwrap_or(1);
-        let le = line_end_char(&self.text, self.cursor);
+        let le = line_end_char_content(&self.text, self.cursor);
         if self.cursor >= le && !self.text.is_empty() {
             return;
         }
@@ -6439,7 +6442,7 @@ impl VimState {
 
     fn do_toggle_chars(&mut self) {
         let count = self.count.take().unwrap_or(1);
-        let le = line_end_char(&self.text, self.cursor);
+        let le = line_end_char_content(&self.text, self.cursor);
         let end = self
             .cursor
             .saturating_add(count)
@@ -6491,7 +6494,7 @@ impl VimState {
 
     fn do_replace_char(&mut self, c: char) {
         let count = self.count.take().unwrap_or(1);
-        let le = line_end_char(&self.text, self.cursor);
+        let le = line_end_char_content(&self.text, self.cursor);
         if self.cursor >= le {
             return;
         }
@@ -6681,7 +6684,10 @@ impl VimState {
         let mut joined_cursor = 0usize;
         for (i, li) in (first..=last).enumerate() {
             let (ls, le) = ranges[li];
-            let seg = &chars[ls..le];
+            // Join content ends exclude a CRLF CR (#639): the
+            // joined line keeps only the final line's terminator, so
+            // an interior CR would strand a lone CR mid-line.
+            let seg = &chars[ls..content_end(&chars, le)];
             if i == 0 {
                 joined.extend_from_slice(seg);
             } else {
@@ -6721,7 +6727,9 @@ impl VimState {
             }
         }
         let (start, _end) = ranges[first];
-        let delete_end = ranges[last].1;
+        // Delete through the last joined line's content end so its
+        // terminator (CRLF included) survives after the join (#639).
+        let delete_end = content_end(&chars, ranges[last].1);
         let mut out: Vec<char> = chars[..start].to_vec();
         out.extend_from_slice(&joined);
         out.extend_from_slice(&chars[delete_end..]);
@@ -7611,7 +7619,9 @@ impl VimState {
                         rs[line_of(&chars, r.start)]
                     };
                     let _ = ls;
-                    le - line_start(&chars, r.start)
+                    // Content end: block-A inserts before a CRLF
+                    // `'\r'`, not after it (issue #639).
+                    content_end(&chars, le) - line_start(&chars, r.start)
                 })
                 .max()
                 .unwrap_or(sel.block_left)
@@ -7620,7 +7630,7 @@ impl VimState {
         };
         // Park cursor at the insertion point (first line, column).
         let first_ls = line_start(&chars, sel.ranges[0].start);
-        self.cursor = (first_ls + column).min(line_end(&chars, sel.ranges[0].start));
+        self.cursor = (first_ls + column).min(line_end_content(&chars, sel.ranges[0].start));
         self.visual = None;
         self.note_last_visual(&v);
         let mut session = InsertSession {
@@ -7656,18 +7666,19 @@ impl VimState {
         let (insert_start, _) = match entry {
             InsertEntry::BeforeCursor => (self.cursor, ()),
             InsertEntry::AfterCursor => {
-                let le = line_end(&chars, self.cursor);
+                let le = line_end_content(&chars, self.cursor);
                 self.cursor = (self.cursor + 1).min(le);
                 (self.cursor, ())
             }
             InsertEntry::FirstNonBlank => {
                 let ranges = line_ranges(&chars);
                 let li = line_of(&chars, self.cursor).min(ranges.len() - 1);
-                self.cursor = first_nonblank(&chars, ranges[li]);
+                let (ls, le) = ranges[li];
+                self.cursor = first_nonblank(&chars, (ls, content_end(&chars, le)));
                 (self.cursor, ())
             }
             InsertEntry::EndOfLine => {
-                self.cursor = line_end(&chars, self.cursor);
+                self.cursor = line_end_content(&chars, self.cursor);
                 (self.cursor, ())
             }
             InsertEntry::NewLineBelow => {
@@ -7678,18 +7689,29 @@ impl VimState {
                     .copied()
                     .collect();
                 let mut out = chars.clone();
-                out.insert(le, '\n');
+                // CRLF line: the new line opens after the existing
+                // "\r\n" with its own "\r\n", never split between
+                // the '\r' and '\n' (issue #639).
+                let (at, term): (usize, &[char]) = if content_end(&chars, le) < le {
+                    (le + 1, &['\r', '\n'])
+                } else {
+                    (le, &['\n'])
+                };
+                for (i, ch) in term.iter().enumerate() {
+                    out.insert(at + i, *ch);
+                }
                 for (i, ch) in indent.iter().enumerate() {
-                    out.insert(le + 1 + i, *ch);
+                    out.insert(at + term.len() + i, *ch);
                 }
                 self.assign_text(out.iter().collect());
                 self.bump_text_version();
-                self.cursor = le + 1 + indent.len();
+                self.cursor = at + term.len() + indent.len();
                 (self.cursor, ())
             }
             InsertEntry::NewLineAbove => {
                 let ls = line_start(&chars, self.cursor);
-                let indent: Vec<char> = chars[ls..line_end(&chars, self.cursor)]
+                let le = line_end(&chars, self.cursor);
+                let indent: Vec<char> = chars[ls..le]
                     .iter()
                     .take_while(|&&c| is_blank(c))
                     .copied()
@@ -7698,7 +7720,16 @@ impl VimState {
                 for (i, ch) in indent.iter().enumerate() {
                     out.insert(ls + i, *ch);
                 }
-                out.insert(ls + indent.len(), '\n');
+                // The new line takes the current line's terminator
+                // style (CRLF lines open a CRLF line, issue #639).
+                let term: &[char] = if content_end(&chars, le) < le {
+                    &['\r', '\n']
+                } else {
+                    &['\n']
+                };
+                for (i, ch) in term.iter().enumerate() {
+                    out.insert(ls + indent.len() + i, *ch);
+                }
                 self.assign_text(out.iter().collect());
                 self.bump_text_version();
                 self.cursor = ls + indent.len();

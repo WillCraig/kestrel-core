@@ -337,7 +337,7 @@ pub fn range_for_motion(
             // of aborting the operator (probed: `dw` on the last word,
             // and on a one-char buffer, deletes to EOL).
             if matches!(spec.motion, Motion::WordForward | Motion::WordForwardBig) {
-                let le = line_end_char(text, cursor);
+                let le = line_end_char_content(text, cursor);
                 if cursor < le {
                     return Some(OpRange {
                         start: cursor,
@@ -350,7 +350,7 @@ pub fn range_for_motion(
             // `apply_motion` returns None — but Vim still operates
             // on that char (`yl` yanks it, `dl` deletes it; #693).
             if spec.motion == Motion::Right {
-                let le = line_end_char(text, cursor);
+                let le = line_end_char_content(text, cursor);
                 if cursor < le {
                     return Some(OpRange {
                         start: cursor,
@@ -382,8 +382,14 @@ pub fn range_for_motion(
         MotionEffect::Exclusive => {
             if target > cursor {
                 // dw-style: never eat the newline into the next line.
+                // On a CRLF line the exclusive end stops before the
+                // `'\r'` too, so the terminator survives intact.
                 let mut end = if target > 0 && char_at(text, target - 1) == Some('\n') {
-                    target - 1
+                    if target >= 2 && char_at(text, target - 2) == Some('\r') {
+                        target - 2
+                    } else {
+                        target - 1
+                    }
                 } else {
                     target
                 };
@@ -402,7 +408,7 @@ pub fn range_for_motion(
                 // exclusive end, so distinguish via the requested
                 // count overshooting the line end.
                 if spec.motion == Motion::Right {
-                    let le = line_end_char(text, cursor);
+                    let le = line_end_char_content(text, cursor);
                     let last = le.saturating_sub(1);
                     if cursor < le && target == last && cursor + spec.repeat_count() > last {
                         end = target + 1;
@@ -552,7 +558,8 @@ fn word_range(
     // Outer: word plus trailing blanks on the line; with none, the
     // leading blanks instead. On blanks: the blank run plus the
     // following word (or the preceding word at end of line).
-    let le = line_end(chars, end);
+    // Content end: a CRLF `'\r'` is terminator, never word/blanks.
+    let le = line_end_content(chars, end);
     if cls == CharClass::Blank {
         let mut e = end;
         while e < le && class_of(chars[e], big) != CharClass::Blank {
@@ -580,7 +587,7 @@ fn word_range(
     }
     // Extra counts extend by word+blank pairs.
     for _ in 1..count.min(100_000) {
-        let le = line_end(chars, end);
+        let le = line_end_content(chars, end);
         let mut e = end;
         while e < le && class_of(chars[e], big) != CharClass::Blank {
             e += 1;

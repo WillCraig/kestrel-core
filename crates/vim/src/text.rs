@@ -3,9 +3,13 @@
 //! Everything in this crate addresses text by Unicode scalar (char)
 //! offset, matching [`crate::motion`]. These helpers operate on a
 //! `&[char]` view so indexed access stays O(1); callers convert once per
-//! operation. Line breaks are exactly `'\n'` (a preceding `'\r'` is part
-//! of the line content, matching how the replay engine treats CRLF input
-//! as ordinary characters before the `'\n'`).
+//! operation. Line breaks are exactly `'\n'`; a `'\r'` immediately
+//! before a `'\n'` is part of the terminator, not the line content
+//! (issue #639): [`line_end`] still reports the raw end (before the
+//! `'\n'`, after any `'\r'`) for rebuilds that must round-trip CRLF
+//! bytes, while cursor placement and to-end-of-line deletions use
+//! [`line_end_content`] / [`content_end`], which exclude that `'\r'`.
+//! A lone `'\r'` (not before `'\n'`) stays ordinary content.
 
 /// Converts a string slice to an owned char vector.
 pub(crate) fn to_chars(text: &str) -> Vec<char> {
@@ -72,6 +76,36 @@ pub(crate) fn line_end(chars: &[char], pos: usize) -> usize {
         .map_or(chars.len(), |i| pos + i)
 }
 
+/// The content end for a raw line end `le` (see [`line_end`]):
+/// excludes a `'\r'` immediately before the `'\n'` at `le`, so a
+/// CRLF line's content ends before its `'\r'`. A trailing `'\r'` at
+/// EOF (`le == chars.len()`, no `'\n'` follows) is content and kept.
+pub(crate) fn content_end(chars: &[char], le: usize) -> usize {
+    if le > 0 && le < chars.len() && chars[le - 1] == '\r' && chars[le] == '\n' {
+        le - 1
+    } else {
+        le
+    }
+}
+
+/// End offset (exclusive) of the line containing `pos` excluding a
+/// CRLF `'\r'`: the offset cursor placement and to-end-of-line
+/// deletions must use so they never land on, insert before, or eat
+/// the `'\r'` half of a `"\r\n"` terminator (issue #639).
+pub(crate) fn line_end_content(chars: &[char], pos: usize) -> usize {
+    content_end(chars, line_end(chars, pos))
+}
+
+/// [`line_end_content`] computed directly on the string.
+pub(crate) fn line_end_char_content(text: &str, pos: usize) -> usize {
+    let le = line_end_char(text, pos);
+    if le > 0 && char_at(text, le - 1) == Some('\r') && char_at(text, le) == Some('\n') {
+        le - 1
+    } else {
+        le
+    }
+}
+
 /// `(start, end_excluding_newline)` for every line. A trailing `'\n'`
 /// yields a final empty line, mirroring Vim's extra empty line.
 pub(crate) fn line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
@@ -126,7 +160,10 @@ pub(crate) fn clamp_normal_cursor(chars: &[char], pos: usize) -> usize {
     }
     let pos = pos.min(chars.len());
     let ls = line_start(chars, pos);
-    let le = line_end(chars, pos);
+    // Content end, not raw line end: on a CRLF line the cursor must
+    // rest on the last content char, never the `'\r'` (issue #639).
+    // An empty CRLF line has content end == start and rests there.
+    let le = line_end_content(chars, pos);
     if le == ls {
         ls
     } else {
@@ -250,11 +287,19 @@ pub(crate) fn clamp_normal_cursor_str(text: &str, pos: usize) -> usize {
     let byte = byte_of_char(text, pos);
     let ls_byte = text[..byte].rfind('\n').map_or(0, |i| i + 1);
     let le_byte = text[byte..].find('\n').map_or(text.len(), |i| byte + i);
-    if le_byte == ls_byte {
+    // Exclude a CRLF `'\r'` (one ASCII byte right before the `'\n'`)
+    // from the clampable content, mirroring `clamp_normal_cursor`.
+    let content_end_byte =
+        if le_byte > ls_byte && le_byte < text.len() && text.as_bytes()[le_byte - 1] == b'\r' {
+            le_byte - 1
+        } else {
+            le_byte
+        };
+    if content_end_byte == ls_byte {
         return char_of_byte(text, ls_byte);
     }
     let col = text[ls_byte..byte].chars().count();
-    let line_chars = text[ls_byte..le_byte].chars().count();
+    let line_chars = text[ls_byte..content_end_byte].chars().count();
     char_of_byte(text, ls_byte) + col.min(line_chars - 1)
 }
 
@@ -313,6 +358,27 @@ mod tests {
         let t = to_chars("  a\n \n");
         assert_eq!(first_nonblank(&t, (0, 3)), 2);
         assert_eq!(first_nonblank(&t, (4, 5)), 4);
+    }
+
+    #[test]
+    fn crlf_content_end_and_clamp() {
+        // #639: a CRLF pair is one line ending; content ends exclude
+        // the CR, and the normal-mode clamp never parks on CR or LF.
+        let t = to_chars("ab\r\ncd\r\n");
+        let ranges = line_ranges(&t);
+        // Content ends are exclusive: "ab" occupies [0, 2).
+        assert_eq!(content_end(&t, ranges[0].1), 2);
+        assert_eq!(content_end(&t, ranges[1].1), 6);
+        // Empty CRLF line: the content end is the CR itself.
+        let e = to_chars("\r\nx");
+        assert_eq!(content_end(&e, line_ranges(&e)[0].1), 0);
+        // A lone trailing CR at EOF is content, not half of a pair.
+        let lone = to_chars("ab\r");
+        assert_eq!(content_end(&lone, 3), 3);
+        assert_eq!(clamp_normal_cursor(&t, 2), 1);
+        assert_eq!(clamp_normal_cursor(&t, 3), 1);
+        assert_eq!(clamp_normal_cursor_str("ab\r\ncd\r\n", 2), 1);
+        assert_eq!(line_end_char_content("ab\r\ncd", 0), 2);
     }
 
     #[test]

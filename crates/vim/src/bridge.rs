@@ -573,6 +573,46 @@ mod tests {
     }
 
     #[test]
+    fn crlf_horizontal_motions_preserve_pairs() {
+        // #639: `$` must land on the last content char, not the CR,
+        // and `A` must not split the pair; the buffer round-trips
+        // CRLF byte-for-byte outside the edited text.
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "$");
+        assert_eq!(heads(&editor), vec![1]);
+        bridge.feed(&mut editor, "A!<Esc>");
+        assert_eq!(editor.buffer().text(), "ab!\r\ncd\r\n");
+        assert_eq!(heads(&editor), vec![2]);
+    }
+
+    #[test]
+    fn crlf_operators_preserve_pairs() {
+        // #639: `D`/`dw` delete content only (the CRLF survives),
+        // `dd` deletes the whole line including its CRLF, and `x`
+        // on an empty CRLF line is a no-op rather than eating CR.
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "D");
+        assert_eq!(editor.buffer().text(), "\r\ncd\r\n");
+
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "dw");
+        assert_eq!(editor.buffer().text(), "\r\ncd\r\n");
+
+        let mut editor = Editor::from_text("ab\r\ncd\r\n");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "dd");
+        assert_eq!(editor.buffer().text(), "cd\r\n");
+
+        let mut editor = Editor::from_text("\r\nab\r\n");
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "x");
+        assert_eq!(editor.buffer().text(), "\r\nab\r\n");
+    }
+
+    #[test]
     fn dot_repeat_is_its_own_undo_step() {
         let mut editor = Editor::from_text("one two three");
         let mut bridge = VimBridge::new(&editor);
