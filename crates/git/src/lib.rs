@@ -1,6 +1,11 @@
 //! Git: status, diff gutter, staging, commits, branches and push/pull.
 //!
-//! Will be implemented on gitoxide (gix). This scaffold holds the pure types.
+//! Will be implemented on gitoxide (gix). The line-diff engine for the
+//! gutter lives in [`diff`]; the rest of this module holds pure types.
+
+pub mod diff;
+
+pub use diff::{diff_lines, diff_texts, diff_window, EditWindow, Hunk, LineDiffer};
 
 /// Gutter marker for a diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

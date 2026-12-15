@@ -9,6 +9,14 @@ publish = false
 
 [dependencies]
 kestrel-buffer = { path = "../buffer" }
+# Extended grapheme clusters (UAX #29) for cursor movement. MIT OR Apache-2.0.
+unicode-segmentation = { workspace = true }
+# Regex find/replace in `find` (issue #55). MIT OR Apache-2.0.
+regex = { workspace = true }
+
+[dev-dependencies]
+# Property tests for edit and movement invariants (MIT/Apache-2.0).
+proptest = { workspace = true }
 
 [lints]
 workspace = true

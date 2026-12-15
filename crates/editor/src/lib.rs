@@ -1,5 +1,25 @@
 //! Editor core: selections, multi-cursor editing, movement and the undo tree.
 
+pub mod movement;
+
+/// Branching undo tree with transaction grouping and selection restore.
+pub mod undo;
+
+pub mod edit;
+
+pub use edit::{
+    backspace, delete_forward, insert_newline, insert_newline_with_hook, insert_text, paste, Edit,
+    EditError, EditOutcome, NewlineContext, Transaction,
+};
+
+/// In-buffer find/replace over the rope (issue #55).
+pub mod find;
+
+pub use find::{
+    add_next_occurrence, add_previous_occurrence, find_all, find_iter, find_next, find_prev,
+    replace_all, replace_next, select_all_occurrences, FindError, FindIterator, FindMatch,
+    FindOptions, ReplaceOutcome,
+};
 pub use kestrel_buffer::Buffer;
 
 /// A selection in char offsets. "head" is where the cursor is drawn.

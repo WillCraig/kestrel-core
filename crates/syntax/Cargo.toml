@@ -8,7 +8,17 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# MIT (tree-sitter core) and MIT (tree-sitter-rust grammar): see LICENSING.md.
+# Core 0.25 pairs with tree-sitter-rust 0.24 (grammar ABI 15; core 0.24
+# tops out at ABI 14 and refuses the grammar).
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+# MIT OR Apache-2.0: tree-sitter 0.25's QueryMatches iterator trait.
+streaming-iterator = "0.1"
 
+[dev-dependencies]
+# MIT OR Apache-2.0; property tests for parse/highlight invariants.
+proptest = { workspace = true }
 
 [lints]
 workspace = true
