@@ -2909,6 +2909,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         // Cursor on the 'bar' line (char 4); /foo/ lands strictly
         // after it, on line 3.
@@ -2933,6 +2934,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         let mut search = SearchState::default();
         let cmd = parse_ex(":s/zzz/BAZ/").unwrap();
@@ -2960,6 +2962,7 @@ mod tests {
             modified: false,
             last_substitute: None,
             marks: &[],
+            shiftwidth: 8,
         };
         let mut answers = vec![true, false, false].into_iter();
         let seen = std::cell::RefCell::new(Vec::new());
@@ -3774,6 +3777,7 @@ mod tests {
                 modified: true,
                 last_substitute: None,
                 marks: &[],
+                shiftwidth: 8,
             };
             execute_ex("code\n", 0, &mut search, &cmd, &ctx, &mut |_, _, _| true).effects
         };
@@ -3967,12 +3971,11 @@ mod tests {
         let out = run(text, ":2join");
         assert_eq!(out.text, "one two\n  three four\n  five six.");
         assert_eq!(out.cursor, 10, "first non-blank of line 2");
-        // Whole buffer, and a reversed range (auto-swapped).
+        // Whole buffer; a reversed range is E493 (#727), untouched.
         assert_eq!(run(text, ":%join").text, "one two three four five six.");
-        assert_eq!(
-            run(text, ":3,1join").text,
-            "one two three four\n  five six."
-        );
+        let out = run(text, ":3,1join");
+        assert_eq!(out.text, text);
+        assert_eq!(out.message.as_deref(), Some("E493: Backwards range given"));
         // Cursor lands on the first non-blank of the joined line,
         // wherever it started in the range.
         let out = run_at("  aaa\nbbb\nccc", ":1,3join", 5, 8);
@@ -4096,9 +4099,10 @@ mod tests {
         assert_eq!(run_at("        foo", ":<<", 0, 4).text, "foo");
         assert_eq!(run_at("   \n  x", ":%<", 0, 4).text, "\nx");
         assert_eq!(run_at("foo", ":<", 0, 4).text, "foo");
-        // Reversed ranges swap; out-of-buffer ranges are E16.
+        // Reversed ranges are E493 (#727); out-of-buffer are E16.
         let out = run_at("a\nb\nc", ":3,1>", 0, 4);
-        assert_eq!(out.text, "    a\n    b\n    c");
+        assert_eq!(out.text, "a\nb\nc");
+        assert_eq!(out.message.as_deref(), Some("E493: Backwards range given"));
         let out = run_at("a\nb", ":1,999>", 0, 4);
         assert_eq!(out.text, "a\nb");
         assert_eq!(out.message.as_deref(), Some("E16: Invalid range"));
@@ -4169,9 +4173,9 @@ mod tests {
             Some("one two\n  three\nfour\n  five six.")
         );
         assert_eq!(out.cursor, 21);
-        // Reversed ranges swap.
+        // Reversed ranges are E493 (#727).
         let out = run(text, ":3,1print");
-        assert_eq!(out.message.as_deref(), Some("one two\n  three\nfour"));
+        assert_eq!(out.message.as_deref(), Some("E493: Backwards range given"));
         // Count form: N lines starting at the range's last line.
         let out = run_at(text, ":print 2", 0, 8);
         assert_eq!(out.message.as_deref(), Some("one two\n  three"));
