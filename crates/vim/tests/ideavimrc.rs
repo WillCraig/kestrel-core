@@ -1159,3 +1159,29 @@ fn brace_text_objects_big_b_stays_braces_under_shipped_mini_ai() {
     s.feed(".");
     assert_eq!(s.text(), "{X} {X} {c}");
 }
+
+#[test]
+fn ideajoin_strips_trailing_blanks_on_join() {
+    // Issue #527: the shipped config sets `ideajoin`, so J must
+    // strip trailing blanks like IDEA instead of keeping them
+    // Vim-style.
+    let mut s = shipped("hello   \n   world");
+    s.feed("J");
+    assert_eq!(s.text(), "hello world");
+    assert_eq!(s.cursor(), 5);
+
+    // Counted join strips at every join point (3J = three lines).
+    let mut s = shipped("a  \nb \n c");
+    s.feed("3J");
+    assert_eq!(s.text(), "a b c");
+
+    // gJ keeps no-space behaviour but still strips trailing blanks.
+    let mut s = shipped("hello   \nworld");
+    s.feed("gJ");
+    assert_eq!(s.text(), "helloworld");
+
+    // Without `set ideajoin`, plain Vim behaviour is retained.
+    let mut s = VimState::new("hello   \n   world");
+    s.feed("J");
+    assert_eq!(s.text(), "hello   world");
+}
