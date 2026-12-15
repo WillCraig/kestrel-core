@@ -156,7 +156,9 @@ synchronous callers.
 dead battery from losing unsaved edits: one atomic file per buffer under a
 recovery directory (`<id>.kestrel-recovery`, written via `Fs::write_atomic`),
 holding a JSON header line (version, key, target path, saved-at time, payload
-length + FNV-1a hash, caller fingerprint of the target file) followed by the
+length + FNV-1a hash, caller fingerprint of the target file, and a digest over
+all header fields — format 2, issue #646; format 1 entries lacking the digest
+still restore when the id/key binding holds) followed by the
 raw payload bytes — typically `Buffer::to_bytes()` output, so a restore is a
 plain `Buffer::load`. Ids derive from the caller's key (`id_for_key`), so
 re-saving a buffer overwrites its entry in place. `list()` reports each
@@ -543,7 +545,8 @@ advertised.
   `save_bytes` output itself. Atomic save + load info (issue #452):
   `kestrel_editor_save_to_path(ed, path)` serializes via `Buffer::to_bytes` and writes
   through `LocalFs::write_atomic` rooted at the parent directory (temp + fsync + rename,
-  permissions preserved, symlink replaced not followed), then marks saved; failures are
+  permissions preserved; a live final-component symlink is written through to its target,
+  issue #652), then marks saved; failures are
   the append-only `KestrelStatus::IoError` (12, after recovery's `Corrupt` 11) and leave
   the dirty state unchanged.
   `kestrel_editor_load_info(ed, out_json)` exports `LoadMetadata` as JSON (`encoding`
