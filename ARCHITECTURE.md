@@ -617,8 +617,10 @@ a host running **`kestrel-remote`** (macOS or Linux).
   the daemon kills all running children before exiting.
 - **Capabilities:** `Exec` (run/build/test), `Pty` (interactive terminal), `Lsp` (spawn and pipe a
   language server; LSP JSON flows inside frames), `Fs` (read/write/list/stat/watch for remote projects),
-  `Search` (ripgrep-style search executed on the host). Protocol v1 message set, golden JSON fixtures
-  and the `decode()` fuzz targets live in `kestrel-remote-proto` / `fuzz/`.
+  `Search` (ripgrep-style search executed on the host), and — protocol v2 (issue #515) — `FsMutate`
+  (server-side copy/rename/create-dir/remove; requires negotiated protocol ≥ 2 as well, so v1
+  sessions carry exactly the v1 message set). Golden JSON fixtures and the `decode()` fuzz targets
+  live in `kestrel-remote-proto` / `fuzz/`.
 - **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
   `--root` restricts `Exec`/`PtyOpen`/`LspSpawn` cwd and `Fs`/`Search` paths to configured roots (issue #102;
   see the runner runbook below).
@@ -733,9 +735,11 @@ there is no systemd/launchd unit and no listening port to manage.
 2. **Check version pairing.** `kestrel-remote --version` prints `kestrel-remote <version>`
    (the workspace `CARGO_PKG_VERSION`). It must equal the engine version inside the app's
    XCFramework — that string is also the `Pong.version`. The protocol major is negotiated
-   separately in `Hello`/`Pong` (`PROTOCOL_VERSION = 1`); a mismatch on either aborts the
-   handshake with `unsupported_protocol`, never a silent downgrade — rebuild/re-upload the
-   daemon so both match the app build.
+   separately in `Hello`/`Pong` (`PROTOCOL_VERSION = 2` since issue #515; supported range
+   `1..=2`): a v1 app build negotiates protocol 1 against a v2 daemon and keeps working
+   with the v1 message set, while a major outside the range aborts the handshake with
+   `unsupported_protocol`, never a silent downgrade — rebuild/re-upload the daemon so both
+   match the app build (the bootstrap already re-uploads on version-string mismatch).
 
 3. **Launch it the way the client does.** Over SSH the bootstrap execs exactly:
 
@@ -746,8 +750,9 @@ there is no systemd/launchd unit and no listening port to manage.
    i.e. `<bin> --stdio` plus one shell-quoted `--root <dir>` per configured root
    (`client::bootstrap::daemon_start_command`, from `BootstrapConfig.roots`). By hand, the
    equivalent smoke tests are `ssh you@mac '~/.kestrel/bin/kestrel-remote --version'` and
-   `... --help`; a bare `--stdio` session speaks framed protocol v1 on stdout (stderr stays
-   free for diagnostics) until the SSH session closes, then exits.
+   `... --help`; a bare `--stdio` session speaks the framed negotiated protocol (v2 when
+   the client asks for it, v1 otherwise) on stdout (stderr stays free for diagnostics)
+   until the SSH session closes, then exits.
 
 4. **Configure roots.** `--root <dir>` is repeatable; this is the containment boundary:
 
@@ -773,7 +778,10 @@ there is no systemd/launchd unit and no listening port to manage.
 ### Remote filesystem, watch and search (`kestrel-remote::fs`, issue #49)
 
 - **Daemon (`DaemonFs`):** answers `FsRead`/`FsWrite`/`FsList`/`FsStat`, watches and
-  `Search` over protocol v1. The binary takes repeatable `--root <path>` flags (default:
+  `Search` (protocol v1), plus — since protocol v2 (issue #515) — the server-side
+  mutations `FsCopy`/`FsRename`/`FsCreateDir`/`FsRemove` (`Ack` on success; precise
+  `already_exists`/`permission_denied` codes, which only v2 sessions can receive). The
+  binary takes repeatable `--root <path>` flags (default:
   the current directory). Every client path is resolved against those canonical roots —
   containment is decided on the canonical form of the longest existing ancestor, so
   symlink escapes are refused (`Forbidden`) while alias prefixes (`/var` → `/private/var`)
@@ -797,10 +805,19 @@ there is no systemd/launchd unit and no listening port to manage.
   bridge its async channel accordingly). `in_process_link` wires a `DaemonFs` to a
   `PipeLink` over in-memory pipes for embedding/tests; the binary test
   (`daemon_stdio_fs.rs`) drives the same client over real stdio pipes.
-- **Protocol-v1 limits (gaps):** contents are text (non-UTF-8 fails with `InvalidData`);
-  there are no `create_dir_all`/`rename`/`remove` messages, so those `Fs` methods return
-  `Other` rather than pretending — they need a future protocol major (new variants are
-  not additive within a major). `FsStat` does not follow symlinks; `RemoteFs::metadata`
+- **Protocol-v2 mutations (issue #515):** `create_dir_all`/`rename`/`remove` on
+  `RemoteFs` now ride `FsCreateDir` (`all` = `mkdir -p`), `FsRename` and `FsRemove`, and
+  `RemoteFs::copy` (not in the `Fs` trait) rides `FsCopy` — a byte-exact, binary-safe,
+  server-side file copy so the AoC "new day" template duplication never ships the file to
+  the iPad and back. The four operations are double-gated: negotiated protocol ≥ 2 *and*
+  the `FsMutate` capability (the daemon never advertises `FsMutate` on a protocol-1
+  negotiation, and its dispatch loop refuses v2 frames on a v1-negotiated session with
+  `unsupported_protocol` before any handler runs; the C-API builders mirror the gate from
+  the fed `Pong`). Copy is files-only (directory sources refused); rename/copy refuse an
+  existing destination with `already_exists` unless `overwrite` is set, then follow the
+  usual kind rules (file over file, directory over an *empty* directory). Both paths of
+  copy/rename are root-confined. Remaining v1 limit: file *contents* are still text
+  (non-UTF-8 fails with `InvalidData`); `FsStat` does not follow symlinks; `RemoteFs::metadata`
   bridges that with one list probe to honour the trait's followed-symlinks contract.
 
 ### Language servers over the remote protocol (`kestrel-remote::lsp`, `kestrel-lsp::remote`)

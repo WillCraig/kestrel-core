@@ -5,8 +5,13 @@
 //!
 //! Covered end to end: handshake capability negotiation, atomic
 //! write/read/list/stat, host-side search streaming, `notify`-backed
-//! watching, root confinement on the daemon, and the capability gate
-//! for unnegotiated `Fs`/`Search` requests.
+//! watching, root confinement on the daemon, the capability gate
+//! for unnegotiated `Fs`/`Search` requests, and (issue #515) the
+//! protocol-v2 filesystem mutations with their version/capability
+//! gates: a v1-negotiated session is refused `unsupported_protocol`
+//! while its v1 operations keep working, a v2 session without
+//! `fs_mutate` is refused `forbidden`, and a v2 session with it can
+//! copy/rename/mkdir/remove server-side.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -122,17 +127,32 @@ impl Daemon {
     }
 
     fn hello(&self, id: u64, capabilities: Capabilities) -> Capabilities {
+        self.hello_protocol(id, 1, capabilities).1
+    }
+
+    /// Hello at an explicit protocol major; returns the negotiated
+    /// `(protocol, capabilities)` from the Pong.
+    fn hello_protocol(
+        &self,
+        id: u64,
+        protocol: u32,
+        capabilities: Capabilities,
+    ) -> (u32, Capabilities) {
         let response = self
             .link()
             .call(&Request::Hello {
                 id,
-                protocol: 1,
+                protocol,
                 version: "fs-integration-test".to_string(),
                 capabilities,
             })
             .expect("hello call");
         match response {
-            Response::Pong { capabilities, .. } => capabilities,
+            Response::Pong {
+                protocol,
+                capabilities,
+                ..
+            } => (protocol, capabilities),
             other => panic!("expected Pong, got {other:?}"),
         }
     }
@@ -319,6 +339,152 @@ fn unnegotiated_capabilities_are_forbidden_and_daemon_survives() {
     assert!(caps.fs_read && caps.search);
     let fs = RemoteFs::new(daemon.link(), root.0.clone());
     assert_eq!(block_on(fs.read(Path::new("a.txt"))).unwrap(), b"needle\n");
+
+    let status = daemon.close_and_wait(Duration::from_secs(10));
+    assert!(status.success(), "daemon exit status: {status}");
+}
+
+#[test]
+fn v2_fs_mutations_over_stdio_with_version_and_capability_gates() {
+    // Issue #515 end to end over the real binary's pipes, in three
+    // sessions against one daemon (each Hello re-negotiates):
+    //   1. protocol 1: mutations refused unsupported_protocol, v1 ops fine;
+    //   2. protocol 2 without fs_mutate: mutations refused forbidden;
+    //   3. protocol 2 with fs_mutate: copy/rename/mkdir/remove succeed.
+    let root = TempRoot::new();
+    root.write("src/Day14.java", b"class Day14 {}\n");
+    let mut daemon = Daemon::spawn(&root.0);
+    let link = daemon.link();
+    let abs = |rel: &str| root.0.join(rel).to_string_lossy().into_owned();
+
+    // Session 1: a protocol-v1 client (advertising everything).
+    let (protocol, caps) = daemon.hello_protocol(9301, 1, Capabilities::all());
+    assert_eq!(protocol, 1);
+    assert!(caps.fs_read && caps.fs_write);
+    assert!(!caps.fs_mutate, "v1 negotiation must not promise FsMutate");
+
+    let refused = link
+        .call(&Request::FsCreateDir {
+            id: 9302,
+            path: abs("inputs"),
+            all: true,
+        })
+        .expect("create-dir call");
+    assert!(
+        matches!(
+            refused,
+            Response::Error {
+                code: ErrorCode::UnsupportedProtocol,
+                ..
+            }
+        ),
+        "expected UnsupportedProtocol on a v1 session, got {refused:?}"
+    );
+    assert!(!root.0.join("inputs").exists(), "nothing may be created");
+
+    // The v1 message set still works on that same session.
+    let fs = RemoteFs::new(daemon.link(), root.0.clone());
+    assert_eq!(
+        block_on(fs.read(Path::new("src/Day14.java"))).unwrap(),
+        b"class Day14 {}\n"
+    );
+
+    // Session 2: protocol 2, but fs_mutate not advertised.
+    let (protocol, caps) = daemon.hello_protocol(
+        9303,
+        2,
+        Capabilities {
+            fs_read: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(protocol, 2);
+    assert!(!caps.fs_mutate);
+    let refused = link
+        .call(&Request::FsCopy {
+            id: 9304,
+            path: abs("src/Day14.java"),
+            to: abs("src/Day15.java"),
+            overwrite: false,
+        })
+        .expect("copy call");
+    assert!(
+        matches!(
+            refused,
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ),
+        "expected Forbidden without fs_mutate, got {refused:?}"
+    );
+    assert!(!root.0.join("src/Day15.java").exists());
+
+    // Session 3: protocol 2 with fs_mutate — the full new-day flow.
+    let (protocol, caps) = daemon.hello_protocol(9305, 2, Capabilities::all());
+    assert_eq!(protocol, 2);
+    assert!(caps.fs_mutate);
+
+    let resp = link
+        .call(&Request::FsCopy {
+            id: 9306,
+            path: abs("src/Day14.java"),
+            to: abs("src/Day15.java"),
+            overwrite: false,
+        })
+        .expect("copy call");
+    assert_eq!(resp, Response::Ack { id: 9306 });
+    assert_eq!(
+        std::fs::read(root.0.join("src/Day15.java")).unwrap(),
+        b"class Day14 {}\n"
+    );
+
+    let resp = link
+        .call(&Request::FsCreateDir {
+            id: 9307,
+            path: abs("inputs/day15"),
+            all: true,
+        })
+        .expect("create-dir call");
+    assert_eq!(resp, Response::Ack { id: 9307 });
+    assert!(root.0.join("inputs/day15").is_dir());
+
+    let resp = link
+        .call(&Request::FsRename {
+            id: 9308,
+            path: abs("src/Day15.java"),
+            to: abs("inputs/day15/Day15.java"),
+            overwrite: false,
+        })
+        .expect("rename call");
+    assert_eq!(resp, Response::Ack { id: 9308 });
+    assert!(root.0.join("inputs/day15/Day15.java").exists());
+
+    // Existing destination without overwrite: AlreadyExists, untouched.
+    let resp = link
+        .call(&Request::FsCopy {
+            id: 9309,
+            path: abs("src/Day14.java"),
+            to: abs("inputs/day15/Day15.java"),
+            overwrite: false,
+        })
+        .expect("copy call");
+    assert!(matches!(
+        resp,
+        Response::Error {
+            code: ErrorCode::AlreadyExists,
+            ..
+        }
+    ));
+
+    let resp = link
+        .call(&Request::FsRemove {
+            id: 9310,
+            path: abs("inputs/day15/Day15.java"),
+        })
+        .expect("remove call");
+    assert_eq!(resp, Response::Ack { id: 9310 });
+    assert!(!root.0.join("inputs/day15/Day15.java").exists());
 
     let status = daemon.close_and_wait(Duration::from_secs(10));
     assert!(status.success(), "daemon exit status: {status}");

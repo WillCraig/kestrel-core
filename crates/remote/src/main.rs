@@ -171,6 +171,12 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
     // Capabilities the Hello handshake negotiated for this session;
     // empty until a Pong is sent, so pre-Hello requests are refused.
     let mut negotiated = Capabilities::empty();
+    // Protocol major the handshake negotiated (0 until a Pong is sent).
+    // Requests needing a higher major (the protocol-v2 filesystem
+    // mutations) are refused below, so a v1-negotiated session never
+    // carries a frame its peer cannot decode — and a v2 client against
+    // this daemon simply negotiates 2 and uses them.
+    let mut negotiated_protocol: u32 = 0;
 
     let mut stdin = io::stdin().lock();
     let mut buf = Vec::new();
@@ -191,6 +197,48 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                                 manager.cancel(*target);
                                 exec.kill(*target);
                                 lsp_manager.cancel(*target);
+                            }
+                            // Protocol-major gate: a request whose
+                            // minimum protocol exceeds the negotiated
+                            // major (the v2 Fs mutations on a
+                            // v1-negotiated session) is refused before
+                            // anything sees it — the peer could not
+                            // decode the variant, and this daemon must
+                            // not serve operations outside the
+                            // negotiated major.
+                            // Hello/Cancel are exempt: Hello is what
+                            // establishes the negotiated major (its own
+                            // minimum of 1 would otherwise race the
+                            // not-yet-negotiated 0), and Cancel must
+                            // always be able to drain a session.
+                            // Only once a major HAS been negotiated
+                            // does it bind: pre-Hello requests keep
+                            // their existing capability-gate refusal
+                            // (Forbidden, naming the capability) below.
+                            let minimum = req.minimum_protocol();
+                            let handshake_or_cancel =
+                                matches!(req, Request::Hello { .. } | Request::Cancel { .. });
+                            if !handshake_or_cancel
+                                && negotiated_protocol >= 1
+                                && minimum > negotiated_protocol
+                            {
+                                let message = format!(
+                                    "request requires protocol {minimum}; this session negotiated protocol {negotiated_protocol} (reconnect with a protocol {minimum} client or use the protocol {negotiated_protocol} operations)"
+                                );
+                                let resp = Response::Error {
+                                    id: req.id(),
+                                    code: ErrorCode::UnsupportedProtocol,
+                                    message,
+                                };
+                                let mut out = stdout.lock().unwrap();
+                                let failed = out.write_all(&frame_response(&resp)).is_err()
+                                    || out.flush().is_err();
+                                drop(out);
+                                if failed {
+                                    broken = true;
+                                    break;
+                                }
+                                continue;
                             }
                             // Capability gate for EVERY family: a
                             // request whose capability the Hello
@@ -240,8 +288,14 @@ fn serve_stdio(roots: Option<Arc<RootSet>>) -> io::Result<()> {
                             }
                             let replies = handle_with_roots(&req, roots.as_deref());
                             for resp in &replies {
-                                if let Response::Pong { capabilities, .. } = resp {
+                                if let Response::Pong {
+                                    protocol,
+                                    capabilities,
+                                    ..
+                                } = resp
+                                {
                                     negotiated = *capabilities;
+                                    negotiated_protocol = *protocol;
                                 }
                             }
                             let mut out = stdout.lock().unwrap();

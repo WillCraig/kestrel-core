@@ -78,6 +78,11 @@ pub enum Capability {
     FsWatch,
     /// Host-side text search (`Search`).
     Search,
+    /// Mutate the remote filesystem tree (`FsCopy`, `FsRename`,
+    /// `FsCreateDir`, `FsRemove`). Protocol v2 only: additionally
+    /// requires a negotiated protocol major of at least 2 (see
+    /// [`crate::Request::minimum_protocol`]).
+    FsMutate,
 }
 
 impl Capability {
@@ -91,11 +96,12 @@ impl Capability {
             Capability::FsWrite => caps.fs_write,
             Capability::FsWatch => caps.fs_watch,
             Capability::Search => caps.search,
+            Capability::FsMutate => caps.fs_mutate,
         }
     }
 
     /// Every capability, in declaration order.
-    pub const ALL: [Capability; 7] = [
+    pub const ALL: [Capability; 8] = [
         Capability::Exec,
         Capability::Pty,
         Capability::Lsp,
@@ -103,6 +109,7 @@ impl Capability {
         Capability::FsWrite,
         Capability::FsWatch,
         Capability::Search,
+        Capability::FsMutate,
     ];
 }
 
@@ -110,8 +117,10 @@ impl Capability {
 ///
 /// Missing JSON fields decode as `false`, and unknown fields are ignored, so
 /// a newer peer can add a capability without breaking an older one — the
-/// older peer simply never enables it. Within protocol major 1 the field set
-/// is closed; adding a field is an additive minor change.
+/// older peer simply never enables it. Within one protocol major the field
+/// set is closed; adding a field is an additive minor change (that is how
+/// `fs_mutate` arrived with protocol v2: v1 peers decode its absence as
+/// `false` and their `Pong` never carries it).
 ///
 /// # Example
 ///
@@ -138,6 +147,12 @@ pub struct Capabilities {
     pub fs_watch: bool,
     /// `Search` is accepted.
     pub search: bool,
+    /// `FsCopy`/`FsRename`/`FsCreateDir`/`FsRemove` are accepted
+    /// (protocol v2; see [`Capability::FsMutate`]). Added in protocol
+    /// v2: a v1 peer never sends the field and a v1 daemon never
+    /// negotiates it, so it reads as `false` for them.
+    #[serde(default)]
+    pub fs_mutate: bool,
 }
 
 impl Capabilities {
@@ -151,6 +166,7 @@ impl Capabilities {
             fs_write: true,
             fs_watch: true,
             search: true,
+            fs_mutate: true,
         }
     }
 
@@ -172,6 +188,7 @@ impl Capabilities {
             fs_write: self.fs_write && other.fs_write,
             fs_watch: self.fs_watch && other.fs_watch,
             search: self.search && other.search,
+            fs_mutate: self.fs_mutate && other.fs_mutate,
         }
     }
 }

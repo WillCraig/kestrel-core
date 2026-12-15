@@ -98,26 +98,127 @@ fn cancel_acknowledges_own_id_and_target_ends_cancelled() {
 
 #[test]
 fn negotiation_accepts_current_major_only() {
+    // Protocol v2 (issue #515): majors 1 and 2 are both accepted and
+    // used as-is — a v1 client keeps working against a v2 daemon,
+    // negotiated at major 1 — while anything outside the supported
+    // range fails loudly (no silent downgrade or upgrade).
     assert_eq!(negotiate_protocol(1), Ok(1));
-    for bad in [0u32, 2, 99] {
+    assert_eq!(negotiate_protocol(2), Ok(2));
+    assert_eq!(kestrel_remote_proto::PROTOCOL_VERSION, 2);
+    for bad in [0u32, 3, 99] {
         assert_eq!(
             negotiate_protocol(bad),
             Err(NegotiationError::UnsupportedProtocol {
                 client_protocol: bad,
                 min_supported: 1,
-                max_supported: 1,
+                max_supported: 2,
             })
         );
     }
     assert_eq!(
         NegotiationError::UnsupportedProtocol {
-            client_protocol: 2,
+            client_protocol: 3,
             min_supported: 1,
-            max_supported: 1,
+            max_supported: 2,
         }
         .error_code(),
         ErrorCode::UnsupportedProtocol
     );
+}
+
+#[test]
+fn v1_capabilities_json_without_fs_mutate_decodes_as_false() {
+    // A protocol-v1 peer's Hello/Pong capabilities carry no `fs_mutate`
+    // field; the v2 field must read as false rather than failing the
+    // decode (additive-within-the-wire evolution), and a v2 peer's
+    // `Capabilities::all()` gains the field without breaking v1 JSON.
+    let v1: Capabilities = serde_json::from_str(
+        r#"{"exec":true,"pty":false,"lsp":false,"fs_read":true,"fs_write":false,"fs_watch":false,"search":true}"#,
+    )
+    .unwrap();
+    assert!(v1.exec && v1.fs_read && v1.search);
+    assert!(!v1.fs_mutate && !Capability::FsMutate.enabled_in(&v1));
+    let v2 = Capabilities::all();
+    assert!(Capability::FsMutate.enabled_in(&v2));
+    let wire = serde_json::to_string(&v2).unwrap();
+    assert!(wire.contains("\"fs_mutate\":true"), "{wire}");
+    let back: Capabilities = serde_json::from_str(&wire).unwrap();
+    assert_eq!(back, v2);
+}
+
+#[test]
+fn v2_fs_mutations_are_gated_by_protocol_and_capability() {
+    // Every v2 mutation requires protocol >= 2 and FsMutate; the v1
+    // message set stays at minimum protocol 1 with its old gates.
+    let v2_cases: Vec<Request> = vec![
+        Request::FsCopy {
+            id: 51,
+            path: "/w/Day14.java".into(),
+            to: "/w/Day15.java".into(),
+            overwrite: false,
+        },
+        Request::FsRename {
+            id: 52,
+            path: "/w/a".into(),
+            to: "/w/b".into(),
+            overwrite: true,
+        },
+        Request::FsCreateDir {
+            id: 53,
+            path: "/w/inputs".into(),
+            all: true,
+        },
+        Request::FsRemove {
+            id: 54,
+            path: "/w/a".into(),
+        },
+    ];
+    for req in &v2_cases {
+        assert_eq!(req.minimum_protocol(), 2, "{req:?}");
+        assert_eq!(
+            req.required_capability(),
+            Some(Capability::FsMutate),
+            "{req:?}"
+        );
+        // Wire round-trip: the tags a v1 decoder would reject are
+        // exactly these (snake_case of the variant names).
+        let json = serde_json::to_value(req).unwrap();
+        let want_tag = match req {
+            Request::FsCopy { .. } => "fs_copy",
+            Request::FsRename { .. } => "fs_rename",
+            Request::FsCreateDir { .. } => "fs_create_dir",
+            Request::FsRemove { .. } => "fs_remove",
+            other => panic!("expected a v2 mutation, got {other:?}"),
+        };
+        assert_eq!(json["type"], want_tag, "{req:?}");
+        let frame = encode(req);
+        let (back, _): (Request, usize) = decode(&frame).unwrap().unwrap();
+        assert_eq!(&back, req);
+    }
+    // Untouched v1 requests still report protocol 1.
+    assert_eq!(
+        Request::FsWrite {
+            id: 55,
+            path: "/w/a".into(),
+            data: "x".into(),
+            atomic: false,
+        }
+        .minimum_protocol(),
+        1
+    );
+    assert_eq!(
+        Request::Hello {
+            id: 56,
+            protocol: 1,
+            version: "v1-client".into(),
+            capabilities: Default::default(),
+        }
+        .minimum_protocol(),
+        1
+    );
+    // The v2-only error codes have stable wire spellings.
+    assert_eq!(ErrorCode::AlreadyExists.as_str(), "already_exists");
+    assert_eq!(ErrorCode::PermissionDenied.as_str(), "permission_denied");
 }
 
 #[test]
@@ -181,6 +282,15 @@ fn capability_intersection_gates_features() {
                 max_results: None,
             },
             Some(Capability::Search),
+        ),
+        (
+            Request::FsCopy {
+                id: 6,
+                path: "/w/Day14.java".into(),
+                to: "/w/Day15.java".into(),
+                overwrite: false,
+            },
+            Some(Capability::FsMutate),
         ),
     ];
     for (req, want) in cases {

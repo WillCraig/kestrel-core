@@ -1,0 +1,6 @@
+{
+  "type": "fs_create_dir",
+  "id": 38,
+  "path": "/work/app/inputs",
+  "all": true
+}

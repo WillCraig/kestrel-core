@@ -14,6 +14,14 @@
 //! are rejected by the daemon with [`crate::ErrorCode::InvalidInput`]; a
 //! binary-safe payload encoding is a protocol-major-2 concern behind the
 //! same framing.
+//!
+//! This module still houses the whole message set: protocol v2 (issue
+//! #515) added its variants to these same enums rather than forking the
+//! types, gated by [`Request::minimum_protocol`] plus the
+//! [`Capability::FsMutate`] capability, so a v1-negotiated session
+//! carries exactly the v1 wire set and existing peers keep compiling
+//! against one `Request`/`Response` pair. The v2 variants are marked
+//! as such on each variant.
 
 pub mod error;
 pub mod fs;
@@ -269,6 +277,85 @@ pub enum Request {
         #[serde(default)]
         recursive: bool,
     },
+    /// Protocol v2: duplicates a regular file on the host, without
+    /// shipping its bytes to the client (the AoC "new day" template
+    /// copy: yesterday's solution becomes today's starting point
+    /// server-side). Answered by [`Response::Ack`] on success.
+    ///
+    /// The source must be an existing regular file (a symlink source is
+    /// followed and its target's bytes copied); directories are
+    /// refused — use `FsRename` to move a tree. The destination's
+    /// parent must already exist (no implicit directories; create them
+    /// with `FsCreateDir` first). With `overwrite: false` an existing
+    /// destination fails with [`ErrorCode::AlreadyExists`]; with
+    /// `true` an existing regular file is replaced. Copying is
+    /// byte-exact (binary-safe, unlike the text-only `FsRead`/`FsWrite`
+    /// payloads). Requires negotiated protocol ≥ 2 and
+    /// [`Capability::FsMutate`].
+    FsCopy {
+        /// Request id echoed by the `Ack`.
+        id: u64,
+        /// Existing regular-file path to duplicate.
+        path: String,
+        /// New path for the copy.
+        #[serde(default)]
+        to: String,
+        /// Replace an existing destination file when true.
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Protocol v2: moves `path` to `to` on the host (files and
+    /// directories). Answered by [`Response::Ack`] on success.
+    ///
+    /// Both parents must already exist. With `overwrite: false` any
+    /// existing destination fails with [`ErrorCode::AlreadyExists`].
+    /// With `overwrite: true` the daemon follows the usual rename
+    /// rules: a file replaces a file, a directory replaces an *empty*
+    /// directory, and kind mismatches (file onto a directory,
+    /// directory onto a file, directory onto a non-empty directory)
+    /// fail. Moving a directory into itself fails. Requires negotiated
+    /// protocol ≥ 2 and [`Capability::FsMutate`].
+    FsRename {
+        /// Request id echoed by the `Ack`.
+        id: u64,
+        /// Existing path to move.
+        path: String,
+        /// Destination path.
+        #[serde(default)]
+        to: String,
+        /// Replace an existing destination (subject to the kind rules
+        /// above) when true.
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Protocol v2: creates a directory on the host. Answered by
+    /// [`Response::Ack`] on success.
+    ///
+    /// With `all: false` this is a single `mkdir`: the parent must
+    /// exist and the path must not (an existing path fails with
+    /// [`ErrorCode::AlreadyExists`]). With `all: true` it is
+    /// `mkdir -p`: missing parents are created and an already-existing
+    /// directory is success. Requires negotiated protocol ≥ 2 and
+    /// [`Capability::FsMutate`].
+    FsCreateDir {
+        /// Request id echoed by the `Ack`.
+        id: u64,
+        /// Directory to create.
+        path: String,
+        /// Create missing parents too (`mkdir -p`) when true.
+        #[serde(default)]
+        all: bool,
+    },
+    /// Protocol v2: removes one file, symlink, or *empty* directory on
+    /// the host. Answered by [`Response::Ack`] on success. A non-empty
+    /// directory fails (remove its contents first). Requires negotiated
+    /// protocol ≥ 2 and [`Capability::FsMutate`].
+    FsRemove {
+        /// Request id echoed by the `Ack`.
+        id: u64,
+        /// Path to remove.
+        path: String,
+    },
     /// Runs a host-side text search under `root`.
     ///
     /// Streams [`Response::SearchResult`] hits until `Exit` (code 0; hit
@@ -317,7 +404,30 @@ impl Request {
             | Request::FsList { id, .. }
             | Request::FsStat { id, .. }
             | Request::FsWatch { id, .. }
+            | Request::FsCopy { id, .. }
+            | Request::FsRename { id, .. }
+            | Request::FsCreateDir { id, .. }
+            | Request::FsRemove { id, .. }
             | Request::Search { id, .. } => *id,
+        }
+    }
+
+    /// The lowest negotiated protocol major that may carry this
+    /// request. Everything is protocol 1 except the v2
+    /// filesystem-mutation operations (`FsCopy`, `FsRename`,
+    /// `FsCreateDir`, `FsRemove`), which return 2: a daemon must
+    /// refuse them on a session negotiated below that major (a
+    /// v1-negotiated client must never be served — or sent — frames
+    /// its decoder cannot read; see the crate docs). Paired with
+    /// [`Request::required_capability`]: the v2 operations need
+    /// negotiated protocol ≥ 2 *and* [`Capability::FsMutate`].
+    pub fn minimum_protocol(&self) -> u32 {
+        match self {
+            Request::FsCopy { .. }
+            | Request::FsRename { .. }
+            | Request::FsCreateDir { .. }
+            | Request::FsRemove { .. } => 2,
+            _ => 1,
         }
     }
 
@@ -339,6 +449,10 @@ impl Request {
             }
             Request::FsWrite { .. } => Some(Capability::FsWrite),
             Request::FsWatch { .. } => Some(Capability::FsWatch),
+            Request::FsCopy { .. }
+            | Request::FsRename { .. }
+            | Request::FsCreateDir { .. }
+            | Request::FsRemove { .. } => Some(Capability::FsMutate),
             Request::Search { .. } => Some(Capability::Search),
         }
     }
@@ -374,7 +488,9 @@ pub enum Response {
         #[serde(default)]
         capabilities: Capabilities,
     },
-    /// Terminal success for `FsWrite` and `Cancel`.
+    /// Terminal success for `FsWrite`, the protocol-v2 filesystem
+    /// mutations (`FsCopy`/`FsRename`/`FsCreateDir`/`FsRemove`), and
+    /// `Cancel`.
     Ack {
         /// Id of the completed request.
         id: u64,
