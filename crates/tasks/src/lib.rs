@@ -10,7 +10,13 @@
 
 pub mod defaults;
 pub mod spec;
+pub mod run_config;
 
+pub use run_config::{
+    compiled_output_path, day_number, from_task_spec, input_candidates, project_plan,
+    resolve_input, run_plan, single_file_plan, InputMode, RunConfig, RunContext, RunPlan,
+    DEFAULT_TIMEOUT_MS,
+};
 pub use defaults::{default_tasks_for, detect_in_dir, detect_kinds, tasks_file_for, ProjectKind};
 pub use spec::{
     parse_tasks_file, substitute, ExpandedTask, ParseError, TaskContext, TaskGroup, TaskSpec,

@@ -13,6 +13,23 @@ path = "src/main.rs"
 
 [dependencies]
 kestrel-remote-proto = { path = "../remote-proto" }
+# PTY sessions for interactive terminals (src/pty.rs). MIT; the crate
+# named by issue #48 ("portable-pty (MIT) in the daemon"). Cross-platform
+# (Unix PTY + Windows ConPTY) so the daemon works on macOS and Linux hosts.
+portable-pty = "0.9"
+# SSH transport for the client (src/client). Apache-2.0; named as a
+# preferred building block in LICENSING.md. Pure-Rust: no `ssh` binary,
+# so it works on iOS where spawning processes is forbidden.
+russh = "0.66"
+# Async runtime russh is built on (MIT).
+tokio = { version = "1", features = ["net", "time", "io-util", "sync", "rt"] }
+# Generic frame decoding in client::FrameStream (already a workspace dep
+# via kestrel-remote-proto).
+serde = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+proptest = { workspace = true }
 
 [lints]
 workspace = true

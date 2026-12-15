@@ -8,7 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+imara-diff = { workspace = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true

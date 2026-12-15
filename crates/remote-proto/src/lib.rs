@@ -1,60 +1,99 @@
-//! Wire protocol for kestrel-remote: length-prefixed JSON frames.
+//! Wire protocol between the Kestrel client and the `kestrel-remote` daemon.
 //!
-//! Frame = 4-byte big-endian length + UTF-8 JSON. See ARCHITECTURE.md.
+//! # Framing
+//!
+//! One frame is a 4-byte big-endian length followed by that many bytes of
+//! UTF-8 JSON: `u32 BE len || JSON`. Frames larger than [`MAX_FRAME`] are
+//! rejected. [`decode`] consumes one frame from the front of a buffer and
+//! returns `Ok(None)` when more bytes are needed, so a streaming reader can
+//! feed it arbitrary chunk boundaries.
+//!
+//! # Version negotiation
+//!
+//! A session opens with [`Request::Hello`] carrying the client's protocol
+//! major ([`PROTOCOL_VERSION`]) and a [`Capabilities`] set. The daemon
+//! replies exactly one of:
+//!
+//! - [`Response::Pong`] with the negotiated major and the intersection of
+//!   both capability sets — the session proceeds, and only negotiated
+//!   capabilities may be used. Sending a request whose
+//!   [`Request::required_capability`] is not negotiated is answered with a
+//!   terminal [`Response::Error`] ([`ErrorCode::Forbidden`]).
+//! - a terminal [`Response::Error`] with [`ErrorCode::UnsupportedProtocol`]
+//!   when [`negotiate_protocol`] rejects the client's major; the daemon then
+//!   closes the session.
+//!
+//! The rules within a protocol major are:
+//!
+//! 1. **Major-only negotiation.** Both sides exchange whole majors. This
+//!    implementation speaks major 1
+//!    ([`MIN_SUPPORTED_PROTOCOL`]..=[`MAX_SUPPORTED_PROTOCOL`]).
+//! 2. **No silent downgrade or upgrade.** A client major inside the daemon's
+//!    range is used as-is; outside it, the handshake fails loudly.
+//! 3. **Additive evolution.** New fields are optional on decode
+//!    (`#[serde(default)]`), unknown fields are ignored, and a missing
+//!    additive field reads as its default — so a major-1 minor revision
+//!    never breaks a peer that predates it.
+//! 4. **Closed variant sets.** New message/event variants are *not* additive
+//!    (an older peer cannot decode them), so they arrive only gated behind a
+//!    capability the older peer never advertises, or with the next major.
+//! 5. **Capabilities gate features.** New operations ship as new
+//!    capabilities, negotiated in the handshake before first use.
+//!
+//! # Ids, streaming and cancellation
+//!
+//! Every message carries a request `id`; see the [`v1`] module docs for the
+//! correlation rules. In short: streamed responses repeat the opening
+//! request's id and end with exactly one terminal [`Response::Exit`] or
+//! [`Response::Error`] for that id ([`Response::is_terminal`]), and
+//! [`Request::Cancel`] aborts an in-flight id. Ids must not repeat while in
+//! flight; after a terminal message the id may be reused.
+//!
+//! # Example
+//!
+//! ```
+//! use kestrel_remote_proto::{decode, encode, Request};
+//! let req = Request::Hello {
+//!     id: 1,
+//!     protocol: kestrel_remote_proto::PROTOCOL_VERSION,
+//!     version: "0.1.0".into(),
+//!     capabilities: Default::default(),
+//! };
+//! let frame = encode(&req);
+//! let (back, used): (Request, usize) = decode(&frame).unwrap().unwrap();
+//! assert_eq!(back, req);
+//! assert_eq!(used, frame.len());
+//! assert!(decode::<Request>(&frame[..2]).unwrap().is_none());
+//! ```
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+pub mod v1;
 
-pub const PROTOCOL_VERSION: u32 = 0;
+pub use v1::{
+    negotiate_capabilities, negotiate_protocol, Capabilities, Capability, EnvEntry, ErrorCode,
+    FsEntry, FsKind, FsStat, NegotiationError, Request, Response, SearchHit, Stream, WatchEvent,
+};
+
+use serde::{de::DeserializeOwned, Serialize};
+
+/// Current wire protocol major spoken by this build.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Lowest protocol major this build accepts in the handshake.
+pub const MIN_SUPPORTED_PROTOCOL: u32 = 1;
+/// Highest protocol major this build accepts in the handshake.
+pub const MAX_SUPPORTED_PROTOCOL: u32 = 1;
 /// Frames larger than this are rejected.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Request {
-    Ping {
-        id: u64,
-    },
-    Exec {
-        id: u64,
-        program: String,
-        args: Vec<String>,
-        cwd: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Stream {
-    Stdout,
-    Stderr,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Response {
-    Pong {
-        id: u64,
-        protocol: u32,
-        version: String,
-    },
-    Output {
-        id: u64,
-        stream: Stream,
-        data: String,
-    },
-    Exit {
-        id: u64,
-        code: i32,
-    },
-    Error {
-        id: u64,
-        message: String,
-    },
-}
-
+/// Why decoding one frame failed.
+///
+/// Decoding never allocates unboundedly from the length prefix: an over-long
+/// declared length is rejected before the payload is touched, and an
+/// incomplete payload yields `Ok(None)`, not an error.
 #[derive(Debug)]
 pub enum DecodeError {
+    /// Declared frame length exceeds [`MAX_FRAME`].
     TooLarge(usize),
+    /// Payload bytes are not valid JSON for the target type.
     Json(serde_json::Error),
 }
 
@@ -69,7 +108,15 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Encodes a message as one frame.
+/// Encodes a message as one frame (4-byte BE length + JSON).
+///
+/// # Example
+///
+/// ```
+/// use kestrel_remote_proto::{encode, Response};
+/// let frame = encode(&Response::Exit { id: 3, code: 0 });
+/// assert_eq!(u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
+/// ```
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
     let json = serde_json::to_vec(msg).expect("protocol types always serialize");
     let mut out = Vec::with_capacity(4 + json.len());
@@ -78,7 +125,22 @@ pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
     out
 }
 
-/// Decodes one frame from the start of "buf". Ok(None) means more bytes are needed.
+/// Decodes one frame from the start of `buf`.
+///
+/// `Ok(None)` means more bytes are needed (either the length prefix or the
+/// payload is incomplete); `Ok(Some((msg, used)))` consumes `used` bytes;
+/// `Err` means the length prefix exceeds [`MAX_FRAME`] or the payload is
+/// not valid JSON for `T`. Never panics on arbitrary input — this is the
+/// crate's untrusted-input boundary and carries a cargo-fuzz target.
+///
+/// # Example
+///
+/// ```
+/// use kestrel_remote_proto::{decode, encode, Response};
+/// let frame = encode(&Response::Ack { id: 9 });
+/// assert_eq!(decode::<Response>(&frame).unwrap().unwrap().0, Response::Ack { id: 9 });
+/// assert!(decode::<Response>(&frame[..frame.len() - 1]).unwrap().is_none());
+/// ```
 pub fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, DecodeError> {
     if buf.len() < 4 {
         return Ok(None);
@@ -105,11 +167,72 @@ mod tests {
             program: "cargo".into(),
             args: vec!["build".into()],
             cwd: None,
+            env: vec![],
+            stdin: None,
+            timeout_ms: None,
         };
         let bytes = encode(&req);
         assert!(decode::<Request>(&bytes[..3]).unwrap().is_none());
         let (back, used): (Request, usize) = decode(&bytes).unwrap().unwrap();
         assert_eq!(back, req);
         assert_eq!(used, bytes.len());
+    }
+
+    #[test]
+    fn concatenated_frames_decode_sequentially() {
+        let a = encode(&Response::Ack { id: 1 });
+        let b = encode(&Response::Exit { id: 2, code: 3 });
+        let a_len = a.len();
+        let mut buf = a;
+        buf.extend_from_slice(&b);
+        let (first, used) = decode::<Response>(&buf).unwrap().unwrap();
+        assert_eq!(first, Response::Ack { id: 1 });
+        assert_eq!(used, a_len);
+        let (second, used2) = decode::<Response>(&buf[used..]).unwrap().unwrap();
+        assert_eq!(second, Response::Exit { id: 2, code: 3 });
+        assert_eq!(used + used2, buf.len());
+    }
+
+    #[test]
+    fn oversized_and_garbage_frames_error() {
+        let huge = (MAX_FRAME as u32 + 1).to_be_bytes();
+        assert!(matches!(
+            decode::<Request>(&huge),
+            Err(DecodeError::TooLarge(_))
+        ));
+        let garbage: &[u8] = b"\x00\x00\x00\x05hello";
+        assert!(matches!(
+            decode::<Request>(garbage),
+            Err(DecodeError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn missing_optional_fields_decode_with_defaults() {
+        // A pre-v1 Exec (no `env`) and pre-code Error still decode.
+        let exec: &[u8] = br#"{"type":"exec","id":1,"program":"ls","args":[],"cwd":null}"#;
+        let req: Request = serde_json::from_slice(exec).unwrap();
+        assert_eq!(req.id(), 1);
+        // Exec without the AoC stdin/timeout fields (a pre-#100 peer)
+        // decodes as EOF stdin with no deadline.
+        match &req {
+            Request::Exec {
+                stdin, timeout_ms, ..
+            } => {
+                assert_eq!(*stdin, None);
+                assert_eq!(*timeout_ms, None);
+            }
+            other => panic!("expected Exec, got {other:?}"),
+        }
+        let err: &[u8] = br#"{"type":"error","id":2,"message":"boom"}"#;
+        let resp: Response = serde_json::from_slice(err).unwrap();
+        assert_eq!(
+            resp,
+            Response::Error {
+                id: 2,
+                code: ErrorCode::Internal,
+                message: "boom".into()
+            }
+        );
     }
 }

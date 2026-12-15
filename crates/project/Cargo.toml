@@ -8,7 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+ignore = "0.4"
 
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true

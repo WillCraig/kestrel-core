@@ -1,0 +1,43 @@
+{
+  "name": "Kestrel Day",
+  "formatVersion": 1,
+  "appearance": "light",
+  "highContrast": false,
+  "ui": {
+    "background": "#f8f8f5",
+    "foreground": "#21252f",
+    "caret": "#21252f",
+    "selectionBackground": "#c9d4f2",
+    "selectionForeground": "#21252f",
+    "currentLineBackground": "#eeeee8",
+    "lineNumberForeground": "#5a6376",
+    "lineNumberActiveForeground": "#21252f",
+    "gutterBackground": "#f8f8f5",
+    "diffAdded": "#116b35",
+    "diffModified": "#a34e00",
+    "diffDeleted": "#c41f1f"
+  },
+  "scopes": [
+    { "scope": "comment", "foreground": "#5a6376", "italic": true },
+    { "scope": "punctuation", "foreground": "#21252f" },
+    { "scope": "keyword", "foreground": "#c2185b" },
+    { "scope": "operator", "foreground": "#c2185b" },
+    { "scope": "storage", "foreground": "#c2185b" },
+    { "scope": "storage.type", "foreground": "#0a6d82", "bold": true },
+    { "scope": "type, entity.name.type, entity.name.class, support.type, entity.name.namespace", "foreground": "#0a6d82" },
+    { "scope": "function, entity.name.function, support.function", "foreground": "#116b35" },
+    { "scope": "string", "foreground": "#7d6200" },
+    { "scope": "string.regexp", "foreground": "#a34e00" },
+    { "scope": "constant.character.escape", "foreground": "#0a6d82" },
+    { "scope": "constant.numeric", "foreground": "#6d28c9" },
+    { "scope": "constant", "foreground": "#a34e00" },
+    { "scope": "macro, entity.name.constant.macro", "foreground": "#c41f1f" },
+    { "scope": "variable.parameter, parameter", "foreground": "#1d5fd6", "italic": true },
+    { "scope": "property, variable.property", "foreground": "#40691a" },
+    { "scope": "entity.name.tag", "foreground": "#c2185b" },
+    { "scope": "attribute, entity.other.attribute-name", "foreground": "#7d6200" },
+    { "scope": "markup.heading", "foreground": "#116b35", "bold": true },
+    { "scope": "markup.link", "foreground": "#1d5fd6", "underline": true },
+    { "scope": "invalid, error", "foreground": "#c41f1f", "bold": true }
+  ]
+}
