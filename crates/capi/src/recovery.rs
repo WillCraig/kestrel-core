@@ -18,8 +18,9 @@
 //! Errors map onto the frozen [`KestrelStatus`] set:
 //! [`RecoveryError::NotFound`] → [`KestrelStatus::NotFound`],
 //! [`RecoveryError::Corrupt`] → [`KestrelStatus::Corrupt`], malformed
-//! ids/arguments and I/O failures → [`KestrelStatus::InvalidArgument`],
-//! a missing/non-directory `dir` → [`KestrelStatus::InvalidPath`].
+//! ids/arguments → [`KestrelStatus::InvalidArgument`], other I/O
+//! failures → [`KestrelStatus::IoError`] (issue #503), a
+//! missing/non-directory `dir` → [`KestrelStatus::InvalidPath`].
 //! Out-parameters are zeroed on entry, so every error leaves them
 //! [`KestrelString::EMPTY`].
 
@@ -37,9 +38,14 @@ fn map_recovery_error(error: &RecoveryError) -> KestrelStatus {
     match error {
         RecoveryError::NotFound { .. } => KestrelStatus::NotFound,
         RecoveryError::Corrupt { .. } => KestrelStatus::Corrupt,
-        RecoveryError::InvalidId { .. }
-        | RecoveryError::InvalidInput { .. }
-        | RecoveryError::Io(_) => KestrelStatus::InvalidArgument,
+        RecoveryError::InvalidId { .. } | RecoveryError::InvalidInput { .. } => {
+            KestrelStatus::InvalidArgument
+        }
+        // Genuine I/O failures (disk full, permissions) are not
+        // caller bugs: report IoError like `kestrel_editor_save_to_path`
+        // so the shell can tell retryable failures from bad arguments
+        // (issue #503).
+        RecoveryError::Io(_) => KestrelStatus::IoError,
     }
 }
 
@@ -179,7 +185,7 @@ unsafe fn bytes_arg<'a>(data: *const u8, len: usize) -> Result<&'a [u8], Kestrel
 /// [`KestrelStatus::InvalidArgument`] for a null `data` with non-zero
 /// `len` or an empty `key`, [`KestrelStatus::InvalidPath`] when `dir`
 /// cannot be created or is not a directory, and
-/// [`KestrelStatus::InvalidArgument`] for other I/O failures. On any
+/// [`KestrelStatus::IoError`] for other I/O failures. On any
 /// error `*out_id` (when non-null) is [`KestrelString::EMPTY`].
 ///
 /// # Safety
@@ -614,6 +620,46 @@ mod tests {
             );
             assert_eq!(take_string(&out_json), b"[]");
         }
+    }
+
+    /// Issue #503: a genuine I/O failure (here: unwritable recovery
+    /// dir, so the atomic entry write fails) must report `IoError`,
+    /// not `InvalidArgument`, and still zero the out-param.
+    #[cfg(unix)]
+    #[test]
+    fn io_failure_on_save_maps_to_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new();
+        let dir_path = temp.0.join("recovery");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir = CString::new(dir_path.to_string_lossy().as_ref()).unwrap();
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let sentinel = KestrelString {
+            ptr: b"stale!".as_ptr().cast(),
+            len: 99,
+        };
+        let mut out_id = sentinel;
+        let status = unsafe {
+            kestrel_recovery_save(
+                dir.as_ptr(),
+                c"k".as_ptr(),
+                c"t".as_ptr(),
+                b"data".as_ptr(),
+                4,
+                &mut out_id,
+            )
+        };
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if status == KestrelStatus::Ok {
+            // Running as root bypasses directory permissions; the
+            // mapping is unobservable there (CI runs non-root).
+            return;
+        }
+        assert_eq!(status, KestrelStatus::IoError);
+        assert!(
+            out_id.ptr.is_null() && out_id.len == 0,
+            "out_id zeroed on error"
+        );
     }
 
     #[test]

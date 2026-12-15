@@ -89,6 +89,16 @@ pub struct EditorConfig {
     pub layout_cache_capacity: usize,
     /// Whether frames include the line-number gutter.
     pub show_gutter: bool,
+    /// Whether gutter numbers are absolute line numbers (Vim
+    /// `number`): the cursor line shows its absolute number even
+    /// when [`Self::relative_line_numbers`] is on.
+    pub absolute_line_numbers: bool,
+    /// Whether gutter numbers are relative distances from the
+    /// cursor line (Vim `relativenumber`): other lines show their
+    /// distance, and the cursor line shows its absolute number
+    /// ([`Self::absolute_line_numbers`]) or `0` when absolute
+    /// numbers are off.
+    pub relative_line_numbers: bool,
 }
 
 impl Default for EditorConfig {
@@ -100,6 +110,8 @@ impl Default for EditorConfig {
             tab_width: kestrel_text::layout::DEFAULT_TAB_WIDTH,
             layout_cache_capacity: kestrel_text::layout::DEFAULT_LAYOUT_CACHE_CAPACITY,
             show_gutter: true,
+            absolute_line_numbers: true,
+            relative_line_numbers: false,
         }
     }
 }
@@ -664,7 +676,7 @@ impl Editor {
 
     /// The first selection, if the shell left any (the search origin
     /// for the find methods below).
-    fn primary_selection(&self) -> Option<Selection> {
+    pub(crate) fn primary_selection(&self) -> Option<Selection> {
         self.selections.as_slice().first().copied()
     }
 
@@ -1200,6 +1212,25 @@ impl Editor {
         if !enabled {
             self.wrap_map = None;
         }
+    }
+
+    /// Shows or hides the line-number gutter (Vim `number` /
+    /// `relativenumber` presence). Takes effect on the next frame;
+    /// the text origin shifts by the gutter width.
+    pub fn set_show_gutter(&mut self, show: bool) {
+        self.config.show_gutter = show;
+    }
+
+    /// Whether gutter numbers are absolute (see
+    /// [`EditorConfig::absolute_line_numbers`]).
+    pub fn set_absolute_line_numbers(&mut self, absolute: bool) {
+        self.config.absolute_line_numbers = absolute;
+    }
+
+    /// Whether gutter numbers are relative distances from the
+    /// cursor line (see [`EditorConfig::relative_line_numbers`]).
+    pub fn set_relative_line_numbers(&mut self, relative: bool) {
+        self.config.relative_line_numbers = relative;
     }
 
     /// Current font size in points (sanitized).
