@@ -1,9 +1,9 @@
 //! kestrel-remote binary. Usage:
 //! `kestrel-remote --version | --stdio [--root <path>]...`
 //!
-//! `--stdio` serves framed requests on stdin/stdout until EOF. PTY and
-//! `Exec` requests are handed to a [`PtyManager`] / [`ExecManager`], whose
-//! output frames arrive on
+//! `--stdio` serves framed requests on stdin/stdout until EOF. PTY, `Exec` and
+//! LSP requests are handed to a [`PtyManager`], [`ExecManager`] and
+//! [`LspManager`], whose output frames arrive on
 //! a bounded channel drained by a forwarder thread — the only other
 //! writer to stdout, under the same lock as the synchronous replies — so
 //! interactive output streams as it happens and a slow client exercises
@@ -26,6 +26,7 @@ use std::thread;
 use std::time::Duration;
 
 use kestrel_remote::exec::ExecManager;
+use kestrel_remote::lsp::LspManager;
 use kestrel_remote::pty::PtyManager;
 use kestrel_remote::{handle, DaemonFs, VERSION};
 use kestrel_remote_proto::{
@@ -117,6 +118,10 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
     });
     let exec = ExecManager::new(pty_tx.clone());
     let manager = PtyManager::new(pty_tx.clone());
+    // Language-server sessions share the same bounded output channel
+    // and forwarder thread: their frames multiplex by id exactly like
+    // PTY frames.
+    let lsp_manager = LspManager::new(pty_tx.clone());
     // Capabilities the Hello handshake negotiated for this session;
     // empty until a Pong is sent, so pre-Hello Fs/Search is refused.
     let mut negotiated = Capabilities::empty();
@@ -139,8 +144,12 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
                             if let Request::Cancel { target, .. } = &req {
                                 manager.cancel(*target);
                                 exec.kill(*target);
+                                lsp_manager.cancel(*target);
                             }
                             if manager.handle(&req) || exec.handle(&req) {
+                                continue;
+                            }
+                            if lsp_manager.handle(&req) {
                                 continue;
                             }
                             // Fs/Search requests need their capability
@@ -213,6 +222,8 @@ fn serve_stdio(roots: Vec<PathBuf>) -> io::Result<()> {
     manager.shutdown();
     exec.shutdown();
     drop(manager);
+    lsp_manager.shutdown();
+    drop(lsp_manager);
     drop(exec);
     drop(fs);
     // The forwarder ends only once every sender is gone; this loop's

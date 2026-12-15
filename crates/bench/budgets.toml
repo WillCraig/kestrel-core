@@ -508,6 +508,10 @@ name = "commands/parse_sequence"
 max_ns_per_iter = 20000
 
 [[bench]]
+name = "commands/palette_query"
+max_ns_per_iter = 100000 # measured ~6.2µs locally (28 commands × 4 fields); ~16x headroom
+
+[[bench]]
 name = "capi/insert_1char_100k_lines"
 # Measured ~153 ns; the Swift shell crosses this per keystroke.
 max_ns_per_iter = 2_000

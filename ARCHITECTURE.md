@@ -212,6 +212,36 @@ file leaves the old settings in place, reporting the effective keys that changed
 `Settings::json_schema()` emits the JSON Schema editors use to complete a
 settings file.
 
+### Command palette and default keymaps (`kestrel-commands`)
+
+The shipped keymaps are data, not code: `assets/keymaps/default.json` (Mac
+conventions for iPad hardware keyboards) and `assets/keymaps/vim.json` are
+embedded with `include_str!` and loaded by `Keymap::with_defaults` /
+`with_defaults_and_vim`, so the bindings the tests exercise are byte-for-byte
+the bindings that ship. The default keymap covers every built-in command in
+`CommandRegistry::with_defaults` with no conflicts (pinned by
+`crates/commands/tests/default_keymaps.rs`); user keymaps layer on top via
+the existing `Layer::User` / negative-entry machinery. Raw text input
+(typing, cut/copy/paste) intentionally has no keymap command — UIKit and the
+Vim engine own those keys.
+
+The Vim layer binds only the mode-exit keys (`escape`, `ctrl-[` →
+`vim.toNormalMode`) under the `vim-*` contexts (`vim-normal`,
+`vim-insert`, `vim-visual`, `vim-visual-line`, `vim-visual-block`,
+`vim-replace`). Plain Vim keys stay with the `kestrel-vim` engine because
+counts and operator-pending sequences cannot be expressed as fixed chords.
+Command chords remain live in every mode because the shell reports `editor`
+alongside the active `vim-*` context; `vim.toggleMode` (`cmd-k cmd-v`) is
+bound in the default layer so Vim can be switched on and off the same way.
+
+`CommandPalette` ranks by `fuzzy_score + boost`: the shared `kestrel-search`
+matcher over title/id/category/description (smart-case, with highlight
+indices into the winning field), plus a recency bonus decaying with last-use
+age and a capped per-use frequency bonus. Usage history round-trips through
+serde `UsageRecord`s for persistence across launches.
+`discoverability_entries` exports every registered command's effective
+binding (category/title sorted, Mac glyphs via `display_sequence`) for the
+shell's Cmd-hold overlay.
 ### Completion contract (`kestrel-lsp::completion`)
 
 `CompletionSession` owns one popup's worth of state (issue #38):
@@ -529,6 +559,27 @@ a host running **`kestrel-remote`** (macOS or Linux).
   `Other` rather than pretending — they need a future protocol major (new variants are
   not additive within a major). `FsStat` does not follow symlinks; `RemoteFs::metadata`
   bridges that with one list probe to honour the trait's followed-symlinks contract.
+### Language servers over the remote protocol (`kestrel-remote::lsp`, `kestrel-lsp::remote`)
+
+- **Daemon (`LspManager`):** `LspSpawn` starts the server process on the host (`LspSpawned`, or a
+  terminal `Error`); its stdout streams back as `LspData` frames per read (no batching window —
+  every hover pays no coalescing delay) and the stream ends with exactly one `Exit` (signal deaths
+  as `128 + signo`) or `Error{cancelled}` for `Cancel`. `LspClose`/shutdown closes the server's
+  stdin first and escalates to kill after a grace period. Every hop is a bounded queue, so a slow
+  client backpressures the server itself; server stderr is drained and discarded (protocol v1 has
+  no channel for it). The daemon never parses the LSP inside the pipe.
+- **Client (`RemoteLspTransport`):** an `AsyncRead` + `AsyncWrite` byte pipe over the
+  `RemoteLspChannel` seam (per-session demux adapter in production, in-memory in tests), so
+  `kestrel-lsp`'s `LspClient` runs unchanged over a remote server. `connect` performs the
+  `LspSpawn`/`LspSpawned` handshake; a pump task moves `LspData` both ways; dropping the transport
+  drains queued writes, then sends `LspClose`. Because protocol v1 `LspData` is a JSON string, the
+  writer holds incomplete UTF-8 characters across chunks (`Utf8ChunkEncoder`) instead of mangling
+  split characters.
+- **Path/URI mapping (`UriMapping`):** optional, inside the transport. Outbound frames are
+  re-framed with URIs under the client root rewritten to the remote root (and `rootPath` paths),
+  inbound frames rewritten back, so the editor keeps its own view of the workspace while the server
+  operates on host paths. Malformed frames pass through
+  untouched (fail-open); with no mapping configured the pipe is byte-transparent.
 
 ## Language support matrix
 

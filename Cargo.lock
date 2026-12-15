@@ -2299,6 +2299,7 @@ dependencies = [
 name = "kestrel-commands"
 version = "0.1.0"
 dependencies = [
+ "kestrel-search",
  "proptest",
  "serde",
  "serde_json",
@@ -2333,6 +2334,7 @@ name = "kestrel-lsp"
 version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
+ "kestrel-remote-proto",
  "kestrel-search",
  "kestrel-settings",
  "kestrel-syntax",
@@ -2355,14 +2357,17 @@ dependencies = [
 name = "kestrel-remote"
 version = "0.1.0"
 dependencies = [
+ "kestrel-lsp",
  "kestrel-project",
  "kestrel-remote-proto",
  "kestrel-search",
+ "lsp-types",
  "notify",
  "portable-pty",
  "proptest",
  "russh",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
