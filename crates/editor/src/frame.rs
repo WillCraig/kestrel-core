@@ -21,14 +21,17 @@
 //! column of margin (issue #409): a visible row can be a 38 KiB line
 //! in a 900 pt viewport that shows ~120 columns, and encoding every
 //! glyph of every visible line produced a ~27 MB blob at 20–40 ms a
-//! frame. Shaping still lays out the full line through the cache
-//! (caret/selection x must stay exact), but only glyphs starting
-//! before the clip edge are encoded, and selection rectangles are
-//! clipped to the text width. The core frame API has no horizontal
-//! scroll offset yet, so anything past the clip edge is invisible by
-//! construction; if horizontal scrolling lands it should arrive as
-//! an explicit [`Viewport`] field, not a return to full-line
-//! encoding.
+//! frame. Shaping is bounded the same way (issue #509): rows hand
+//! the shaper only a viewport-sized prefix of the line (wrapped
+//! rows: up to their segment end), so caret/selection x stays
+//! exact inside the prefix and clamps past it — full-line shaping
+//! cost a glyph-per-char layout for multi-MB single lines. Only
+//! glyphs starting before the clip edge are encoded, and selection
+//! rectangles are clipped to the text width. The core frame API
+//! has no horizontal scroll offset yet, so anything past the clip
+//! edge is invisible by construction; if horizontal scrolling
+//! lands it should arrive as an explicit [`Viewport`] field, not a
+//! return to full-line shaping.
 //!
 //! Highlights ([`HighlightSpan`]) are consumed opportunistically:
 //! [`Editor::set_highlights`](crate::view::Editor::set_highlights)
@@ -263,6 +266,10 @@ struct VisibleRow {
     segment: Option<Segment>,
     laid: Arc<LaidOutLine>,
     line_start_char: usize,
+    /// Char count of the full logical line (terminator excluded).
+    /// `laid` may cover only a shaping prefix (issue #509), so
+    /// caret location must not infer the line length from it.
+    line_char_count: usize,
 }
 
 impl VisibleRow {
@@ -472,7 +479,16 @@ impl Editor {
 
         self.ensure_wrap_map(text_width);
 
-        let rows = self.visible_rows(viewport, &font, font_size);
+        // Bound shaping work per row (issue #509): a multi-MB single
+        // line used to be shaped in full — seconds of shaping and a
+        // glyph-per-char layout retained in the cache — even though
+        // #409 already clips encoding to the viewport and there is
+        // no horizontal scroll offset. Rows now shape only a prefix
+        // the viewport can show (unwrapped) or the wrap segment
+        // (wrapped); columns past the prefix clamp to the laid
+        // width in `x_for_column` and are offscreen regardless.
+        let prefix_chars = shape_prefix_chars(text_width, self.char_advance());
+        let rows = self.visible_rows(viewport, &font, font_size, prefix_chars);
         let row_count = viewport.row_count;
         let frame_height = row_count as f32 * line_height;
 
@@ -604,6 +620,7 @@ impl Editor {
         viewport: &Viewport,
         font: &FontKey,
         font_size: f32,
+        prefix_chars: usize,
     ) -> Vec<VisibleRow> {
         let first = viewport.first_row;
         let want = viewport.row_count;
@@ -626,14 +643,27 @@ impl Editor {
             }
             for (row, logical_line, segment) in specs {
                 let raw = self.buffer().line(logical_line);
-                let stripped = strip_terminator(&raw).to_owned();
-                let laid = self.cache.layout(&stripped, font, font_size, &self.shaper);
+                let stripped = strip_terminator(&raw);
+                // Shape only up to the segment end (issue #509):
+                // glyphs past it are skipped by `push_text_runs`,
+                // and prefix glyphs/x positions are identical.
+                let shape_text = match &segment {
+                    Some(seg) => &stripped[..seg.byte_range.end.min(stripped.len())],
+                    None => clip_to_prefix(stripped, prefix_chars),
+                };
+                let laid = self.cache.layout(shape_text, font, font_size, &self.shaper);
+                let line_char_count = if stripped.is_ascii() {
+                    stripped.len()
+                } else {
+                    stripped.chars().count()
+                };
                 rows.push(VisibleRow {
                     row,
                     logical_line,
                     segment,
                     line_start_char: self.buffer().line_start_char(logical_line),
                     laid,
+                    line_char_count,
                 });
             }
             return rows;
@@ -653,19 +683,31 @@ impl Editor {
         let mut logical_line = first;
         let mut line_start_char = self.buffer().line_start_char(first);
         self.buffer().for_each_line_in_range(first..end, |line| {
-            let laid = cache.layout(strip_terminator(line), font, font_size, shaper);
+            let stripped = strip_terminator(line);
+            let laid = cache.layout(
+                clip_to_prefix(stripped, prefix_chars),
+                font,
+                font_size,
+                shaper,
+            );
             let this_start = line_start_char;
-            line_start_char += if line.is_ascii() {
-                line.len()
+            // Accumulation needs the terminator-inclusive count;
+            // `line_char_count` is the terminator-excluded length
+            // `laid` used to report before prefix clipping (#509) —
+            // the caret logic compares against both shapes.
+            let stripped_count = if stripped.is_ascii() {
+                stripped.len()
             } else {
-                line.chars().count()
+                stripped.chars().count()
             };
+            line_start_char += stripped_count + (line.len() - stripped.len());
             rows.push(VisibleRow {
                 row: logical_line,
                 logical_line,
                 segment: None,
                 line_start_char: this_start,
                 laid,
+                line_char_count: stripped_count,
             });
             logical_line += 1;
         });
@@ -819,7 +861,11 @@ impl Editor {
     ) -> Option<(usize, Arc<LaidOutLine>, usize, f32)> {
         for row in rows {
             let start = row.line_start_char;
-            let end = start + row.laid.source_char_count();
+            // Full logical line length, not the laid prefix length
+            // (issue #509): with prefix shaping, `laid` may end
+            // mid-line, and a wrapped segment end must not be
+            // mistaken for the line end.
+            let end = start + row.line_char_count;
             if head < start || head > end {
                 continue;
             }
@@ -831,7 +877,14 @@ impl Editor {
             // exactly one row match `seg.start <= col < seg.end`, plus
             // the last row matching col == seg.end at line end.
             let in_seg = (col >= seg.start && col < seg.end)
-                || (col == seg.end && col == row.laid.source_char_count());
+                || (col == seg.end && col == row.line_char_count)
+                // Unwrapped rows shape only a prefix (issue #509):
+                // a head past the prefix is still located on this
+                // row so its caret primitive is emitted (the #409
+                // keep-the-caret decision); `x_for_column` clamps
+                // its x to the laid prefix width, which is already
+                // past the viewport edge the shell clips against.
+                || (row.segment.is_none() && col <= row.line_char_count);
             if in_seg {
                 return Some((row.row, row.laid.clone(), seg.start, row.indent_x()));
             }
@@ -845,6 +898,44 @@ impl Editor {
             self.buffer()
                 .line_of_char(head.min(self.buffer().len_chars())),
         )
+    }
+}
+
+/// Char budget for the text handed to the shaper for one unwrapped
+/// row (issue #509): enough columns to overfill the viewport several
+/// times over (the factor covers shapers whose average glyph is
+/// narrower than `char_advance`, e.g. proportional fonts full of
+/// `i`s), with a floor so small viewports still shape a sane chunk
+/// and ordinary lines are never clipped at all. A non-positive or
+/// non-finite advance (custom shaper contract violation) disables
+/// clipping rather than guessing.
+fn shape_prefix_chars(text_width: f32, advance: f32) -> usize {
+    if !advance.is_finite() || advance <= 0.0 || !text_width.is_finite() || text_width < 0.0 {
+        return usize::MAX;
+    }
+    let cols = (text_width / advance).ceil() as usize;
+    cols.saturating_mul(8).saturating_add(64).max(1024)
+}
+
+/// The first `max_chars` chars of `line` (issue #509), borrowing
+/// when the line fits. ASCII fast path slices bytes directly;
+/// otherwise walks char boundaries until the budget is spent —
+/// O(budget), never O(line) — so a giant line costs no more than
+/// the prefix that will actually be shaped.
+fn clip_to_prefix(line: &str, max_chars: usize) -> &str {
+    if max_chars == usize::MAX {
+        return line;
+    }
+    if line.is_ascii() {
+        return if line.len() > max_chars {
+            &line[..max_chars]
+        } else {
+            line
+        };
+    }
+    match line.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &line[..byte_idx],
+        None => line,
     }
 }
 
@@ -1376,6 +1467,11 @@ mod tests {
         // caret past the clip edge is kept (the shell clips it
         // against the viewport when compositing) rather than the
         // frame silently dropping the insertion point.
+        // #509 refinement: past the *shaping* prefix the caret is
+        // still emitted, but its x clamps to the laid prefix width
+        // instead of the exact column x — bounding shaping work on
+        // giant lines is worth more than exact off-screen geometry
+        // the shell clips away anyway.
         let text = "x".repeat(5_000);
         let mut editor = Editor::from_text(&text);
         let mut set = SelectionSet::default();
@@ -1386,10 +1482,82 @@ mod tests {
         assert_eq!(carets.len(), 1);
         match carets[0] {
             EncodedPrimitive::Caret { x, .. } => {
-                assert!(*x > 400.0, "caret x stays exact off-screen: {x}");
+                assert!(*x > 400.0, "caret x stays off-screen: {x}");
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn giant_single_line_shapes_only_a_prefix() {
+        // Regression (issue #509): a 1 MB single line must not be
+        // shaped in full. The visible glyphs are the encode-clipped
+        // prefix either way; the shaping bound is pinned through
+        // the helpers plus the caret clamp above. Here: frame
+        // succeeds, shows the line's first glyphs, and a caret at
+        // the far end is still emitted (clamped x, off-screen).
+        let text = "x".repeat(1024 * 1024);
+        let mut editor = Editor::from_text(&text);
+        let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+        let text_glyphs: usize = frame
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                EncodedPrimitive::GlyphRun { rgba, glyphs, .. }
+                    if *rgba == FrameTheme::default().foreground =>
+                {
+                    Some(glyphs.len())
+                }
+                _ => None,
+            })
+            .sum();
+        let advance = editor.char_advance();
+        let fit = ((400.0 - editor.gutter_width()) / advance) as usize + 2;
+        assert!(
+            text_glyphs <= fit + 5,
+            "visible glyphs bounded by viewport: {text_glyphs} vs fit {fit}"
+        );
+
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(text.len()));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let frame = editor.frame(&Viewport::new(0, 1, 400.0));
+        assert_eq!(caret_primitives(&frame).len(), 1);
+    }
+
+    #[test]
+    fn giant_single_line_wrapped_shapes_segments_only() {
+        // Wrapped twin of the unwrapped regression (issue #509):
+        // rows shape only up to their segment end, and a caret at
+        // a segment boundary still lands on exactly one row.
+        let text = "x".repeat(200_000);
+        let mut editor = Editor::from_text(&text);
+        editor.set_wrap_enabled(true);
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(0));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let frame = editor.frame(&Viewport::new(0, 5, 400.0));
+        assert_eq!(caret_primitives(&frame).len(), 1);
+        assert!(encode(&frame).is_ok());
+    }
+
+    #[test]
+    fn shape_prefix_helpers_bound_the_work() {
+        // Budget: ~8x the columns that fit, floored at 1024; bogus
+        // advances disable clipping instead of guessing.
+        assert_eq!(shape_prefix_chars(800.0, 8.0), 1024);
+        assert_eq!(shape_prefix_chars(800.0, 0.0), usize::MAX);
+        assert_eq!(shape_prefix_chars(800.0, f32::NAN), usize::MAX);
+        assert_eq!(shape_prefix_chars(f32::INFINITY, 8.0), usize::MAX);
+
+        // ASCII slicing and multibyte boundary handling agree.
+        assert_eq!(clip_to_prefix("abcdef", 3), "abc");
+        assert_eq!(clip_to_prefix("abc", 3), "abc");
+        assert_eq!(clip_to_prefix("abc", usize::MAX), "abc");
+        assert_eq!(clip_to_prefix("éééé", 2), "éé");
+        assert_eq!(clip_to_prefix("éééé", 0), "");
+        // Budget stops at char boundaries, never mid-scalar.
+        assert_eq!(clip_to_prefix("aébc", 2), "aé");
     }
 
     #[test]
