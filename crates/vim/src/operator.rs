@@ -546,8 +546,15 @@ fn bracket_range(
     let mut found = None;
     for _ in 0..count.min(100_000) {
         // Scan backward for an unmatched open, skipping nested pairs.
-        let lo = find_bracket_open(chars, from, open, close)?;
-        let hi = find_bracket_close(chars, lo, open, close)?;
+        // A count beyond the nesting depth clamps to the outermost
+        // pair found (as the other text objects do); it must not
+        // discard `found` and cancel the operator.
+        let Some(lo) = find_bracket_open(chars, from, open, close) else {
+            break;
+        };
+        let Some(hi) = find_bracket_close(chars, lo, open, close) else {
+            break;
+        };
         found = Some((lo, hi));
         if lo == 0 {
             break;
