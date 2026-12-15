@@ -1,0 +1,82 @@
+" LazyVim-style IntelliJ IDEA keymap
+" Checked 2026-09-15 against IdeaVim 2.46.2 and LazyVim 16.0.1.
+" IntelliJ action IDs rechecked against IDEA 2026.3 EAP on 2026-09-21.
+" Copilot actions rechecked against GitHub Copilot 1.18.0 (261+ plugin build).
+" Reviewed 2026-09-21 for Escape, :bd, jj, and Which-Key (see REVIEW.md).
+" Primary reference: https://github.com/JetBrains/ideavim/tree/2.46.2
+" Installation, differences, and a shortcut guide are in README.md.
+"
+" IMPORTANT: <Action> and <Plug> mappings use recursive nmap/xmap/imap.
+" IdeaVim explicit----------------
+set number
+set relativenumber
+set scrolloff=4
+set sidescrolloff=8
+set nowrap
+set incsearch
+set hlsearch
+set ignorecase
+set smartcase
+set showmode
+se--------------------
+nnoremap <Space> <Nop>
+xnoremap <Space> <Nop>
+" Clear Vim search matches, then let---------------------------------------------
+set number
+set relativenumber
+set scrolloff=4
+set sidescrolloff=8
+set nowrap
+set incsearch
+set hlsearch
+set ignorecase
+set smartcase
+set showmode
+set showcmd
+set timeout
+set timeoutlen=501
+set clipboard=unnamedplus,ideaput
+set ideajoin
+set idearefactormode=select
+
+" These extensions are bundled with IdeaVim; no Vim plugin manager is needed.
+set commentary
+set surround
+set mini-ai
+set argtextobj
+set NERDTree
+
+" --- Key ownership ----------------------------------------------------------
+" Resolve only the Ctrl shortcuts used below; keep IDE completion in Insert.
+sethandler <C-h> n:vim i:ide
+sethandler <C-j> n:vim i:ide
+sethandler <C-k> n:vim i:ide
+sethandler <C-l> n:vim i:ide
+sethandler <C-d> n-x:vim i:ide
+sethandler <C-u> n-x:vim i:ide
+sethandler <C-f> n-x:vim i:ide
+sethandler <C-b> n-x:vim i:ide
+sethandler <C-s> a:vim
+
+" --- Everyday editing -------------------------------------------------------
+nnoremap <Space> <Noÿÿÿÿÿÿÿÿmap <Space> <Nop>
+" Clear Vim search matches, then let IntelliJ handle its own Escape cleanup.
+" Contextual popups/multiple carets can require a second Escape.
+nnoremap <Esc> :nohlsearch<CR><Esc>
+nnoremap <leader>ur :nohlsearch<CR><Esc>
+" Keep built-in Insert Escape behavior; press Escape again for highlight cleanup.
+inoremap jj <Esc>
+
+" Wrapped-screen movement without a count; 5j / 5k still mean real lines.
+nnoremap <expr> j v:count == 0 ? 'gj' : 'j'
+nnoremap <expr> k v:count == 0 ? 'gk' : 'k'
+xnoremap <expr> j v:count == 0 ? ' j' : 'j'
+xnoremap <expr> k v:count == 0 ? 'gk' : 'k'
+
+" LazyVim: n always searches forward, N backward, even afntentionActions)
+nmap <leader>cr <Action>(RenameElement)
+nmap <leader>cf <Action>(ReformatCode)
+xmap <leader>cf <Action>(ReformatCode)).
+" Reviewed 2026-09-21 for Escape, :bd, jj, and Which-Key (see REVIEW.md).
+" Primary refer
+nmap <leader>co <Actie

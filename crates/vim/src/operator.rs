@@ -222,8 +222,12 @@ impl OpRange {
     /// Whether the range is a "large" delete (linewise or multi-line),
     /// for numbered-register routing.
     pub fn is_large(&self, chars: &[char]) -> bool {
-        self.kind == RangeKind::Linewise
-            || chars[self.start..self.end.min(chars.len())].contains(&'\n')
+        // Clamp like `slice_to_string`: a range computed against one
+        // text state must not slice out of bounds against another
+        // (start=40, end.min(len)=1 panicked here via vimrc fuzz).
+        let start = self.start.min(chars.len());
+        let end = self.end.min(chars.len()).max(start);
+        self.kind == RangeKind::Linewise || chars[start..end].contains(&'\n')
     }
 
     /// The 0-based line indices spanned by this range.
@@ -1296,6 +1300,31 @@ mod tests {
 
     fn ctx() -> MotionContext {
         MotionContext::default()
+    }
+
+    #[test]
+    fn op_range_is_large_clamps_to_text() {
+        // Regression (vimrc_parse fuzz): start beyond the text made
+        // `chars[start..end.min(len)]` slice with start > end.
+        let chars = to_chars("ab\ncd");
+        let far = OpRange {
+            start: 40,
+            end: 50,
+            kind: RangeKind::Charwise,
+        };
+        assert!(!far.is_large(&chars));
+        let reversed = OpRange {
+            start: 4,
+            end: 1,
+            kind: RangeKind::Charwise,
+        };
+        assert!(!reversed.is_large(&chars));
+        let multi = OpRange {
+            start: 0,
+            end: 4,
+            kind: RangeKind::Charwise,
+        };
+        assert!(multi.is_large(&chars));
     }
 
     #[test]

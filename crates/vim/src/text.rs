@@ -121,6 +121,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::reversed_empty_ranges)] // deliberately reversed ranges, below
     fn slice_to_string_clamps_out_of_range() {
         // Regression (vim_visual fuzz): a 0..1 visual range on an
         // empty document panicked slicing.
