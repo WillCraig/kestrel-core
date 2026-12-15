@@ -224,6 +224,9 @@ pub enum VimEffect {
     Write {
         /// Optional `:w file` path.
         path: Option<String>,
+        /// 0-based inclusive line range for a ranged write
+        /// (`:1,2w`); `None` writes the whole buffer (issue #645).
+        range: Option<(usize, usize)>,
     },
     /// `:q` — quit (buffer already checked unmodified, or `!`).
     Quit,
@@ -235,6 +238,8 @@ pub enum VimEffect {
         force: bool,
         /// Optional path.
         path: Option<String>,
+        /// Resolved line range to write (see [`VimEffect::Write`]).
+        range: Option<(usize, usize)>,
     },
     /// `:e` — open/reload a file.
     Edit {
@@ -306,16 +311,21 @@ pub enum VimEffect {
 impl From<&ExEffect> for VimEffect {
     fn from(e: &ExEffect) -> Self {
         match e {
-            ExEffect::Write { path } => VimEffect::Write { path: path.clone() },
+            ExEffect::Write { path, range } => VimEffect::Write {
+                path: path.clone(),
+                range: *range,
+            },
             ExEffect::Quit => VimEffect::Quit,
             ExEffect::WriteQuit {
                 only_if_modified,
                 force,
                 path,
+                range,
             } => VimEffect::WriteQuit {
                 only_if_modified: *only_if_modified,
                 force: *force,
                 path: path.clone(),
+                range: *range,
             },
             ExEffect::Edit { path, force } => VimEffect::Edit {
                 path: path.clone(),
@@ -2301,6 +2311,7 @@ impl VimState {
                     only_if_modified: true,
                     force: false,
                     path: None,
+                    range: None,
                 }),
                 Key::Char('Q') => self.effects.push(VimEffect::Quit),
                 _ => {}
@@ -2855,10 +2866,20 @@ impl VimState {
                 other => self.effects.push(VimEffect::from(other)),
             }
         }
-        if matches!(
-            out.effects.first(),
-            Some(ExEffect::Write { .. } | ExEffect::WriteQuit { .. })
-        ) {
+        // A write clears `modified` only when it covered the whole
+        // buffer (issue #645): a ranged `:1,2w` leaves the rest
+        // unwritten, so the buffer is still modified. The last line
+        // index is the text's '\n' count (line_ranges semantics).
+        let whole_buffer_write = match out.effects.first() {
+            Some(ExEffect::Write { range, .. } | ExEffect::WriteQuit { range, .. }) => {
+                match range {
+                    None => true,
+                    Some((first, last)) => *first == 0 && *last == self.text.matches('\n').count(),
+                }
+            }
+            _ => false,
+        };
+        if whole_buffer_write {
             self.modified = false;
         }
         if let Some(msg) = out.message {
@@ -4879,6 +4900,15 @@ impl VimState {
                     self.cancel_pending();
                 }
             }
+            'p' | 'P' => {
+                // `gp`/`gP`: put like `p`/`P` but leave the cursor
+                // after the pasted text (#695). No operator form.
+                if self.pending_operator.is_none() {
+                    self.do_put_inner(c == 'p', true, if c == 'p' { "gp" } else { "gP" });
+                } else {
+                    self.cancel_pending();
+                }
+            }
             'J' => self.do_join(true),
             'U' | 'u' | '~' | 'q' => {
                 // Reached only with an operator pending (handled
@@ -6807,24 +6837,57 @@ impl VimState {
     }
 
     fn do_put(&mut self, after: bool) {
+        self.do_put_inner(after, false, if after { "p" } else { "P" });
+    }
+
+    /// `p`/`P` (`cursor_after` false) and `gp`/`gP` (true, #695):
+    /// the latter leave the cursor after the pasted text — for
+    /// charwise content one past `apply_put`'s last-pasted-char
+    /// landing spot, for linewise content at the start of the line
+    /// following the inserted block (or of the last inserted line
+    /// when the block lands at EOF), probed against Vim 9.1.
+    /// Blockwise puts keep `apply_put`'s cursor.
+    fn do_put_inner(&mut self, after: bool, cursor_after: bool, body: &str) {
         let count = self.count.take().unwrap_or(1);
         let (prefix, register) = self.take_register();
         let Some(content) = self.registers.get(register) else {
             return;
         };
+        let cur_line = line_of_char(&self.text, self.cursor);
+        let rows = content.rows().len().max(1);
         self.push_undo();
-        let (text, cursor) = apply_put(&self.text, self.cursor, &content, after, count);
+        let (text, put_cursor) = apply_put(&self.text, self.cursor, &content, after, count);
+        let cursor = if !cursor_after {
+            put_cursor
+        } else {
+            match content.kind {
+                crate::register::RegisterKind::Charwise => put_cursor + 1,
+                crate::register::RegisterKind::Linewise => {
+                    let first = if after { cur_line + 1 } else { cur_line };
+                    let after_line = first + rows * count;
+                    let last_line = line_of_char(&text, char_len(&text));
+                    let li = if after_line <= last_line {
+                        after_line
+                    } else {
+                        (after_line - 1).min(last_line)
+                    };
+                    line_range_by_index_char(&text, li).0
+                }
+                crate::register::RegisterKind::Blockwise { .. } => put_cursor,
+            }
+        };
         self.assign_text(text);
         self.bump_text_version();
         self.cursor = cursor;
         self.modified = true;
-        // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
-        // the named register at repeat time, and a count before `.`
-        // replaces the original count (handled by `do_dot`).
+        // `p`/`P`/`gp`/`gP` are dot-repeatable changes (Vim): replay
+        // re-reads the named register at repeat time, and a count
+        // before `.` replaces the original count (handled by
+        // `do_dot`).
         self.last_change = Some(DotChange {
             prefix,
             count: Some(count),
-            body: if after { "p".into() } else { "P".into() },
+            body: body.into(),
             insert: String::new(),
             enter_insert: false,
         });
@@ -7975,7 +8038,11 @@ fn add_subtract_edit(
         let magnitude = i128::from_str_radix(&digits, radix).ok()?;
         let value = if negative { -magnitude } else { magnitude };
         let new = value.checked_add(delta)?;
-        let body = format_radix(new.unsigned_abs(), radix, width);
+        // Vim pads octal results to the original width; decimal
+        // results print plain — including invalid-octal tokens
+        // parsed as decimal (`008` + 1 = `9`, not `009`) and
+        // shrinking values (`100` - 1 = `99`; #697).
+        let body = format_radix(new.unsigned_abs(), radix, if octal { width } else { 0 });
         let mut replacement: Vec<char> = Vec::new();
         if new < 0 {
             replacement.push('-');
@@ -8412,6 +8479,80 @@ mod tests {
         assert_eq!(s.text(), "");
         s.feed("vp");
         assert_eq!(s.text(), "xy");
+    }
+
+    #[test]
+    fn replay_add_subtract_decimal_not_padded() {
+        // #697 (probed against Vim 9.1): only octal results keep
+        // the original zero-padded width; decimal results print
+        // plain, including invalid-octal tokens containing 8/9.
+        let mut s = st("v 008 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 9 x");
+
+        let mut s = st("v 019 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 20 x");
+
+        let mut s = st("v 008 x");
+        s.set_cursor(2);
+        s.feed("<C-x>");
+        assert_eq!(s.text(), "v 7 x");
+
+        let mut s = st("v 100 x");
+        s.set_cursor(2);
+        s.feed("<C-x>");
+        assert_eq!(s.text(), "v 99 x");
+
+        // Valid octal keeps its padding; hex is unchanged.
+        let mut s = st("v 007 x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 010 x");
+        let mut s = st("v 0x1f x");
+        s.set_cursor(2);
+        s.feed("<C-a>");
+        assert_eq!(s.text(), "v 0x20 x");
+    }
+
+    #[test]
+    fn replay_gp_g_p_put_with_cursor_after_text() {
+        // #695 (probed against Vim 9.1): `gp` pastes after the
+        // cursor, `gP` before it, and both leave the cursor after
+        // the pasted text instead of on its last char.
+        let mut s = st("hello world");
+        s.feed("ywgp");
+        assert_eq!(s.text(), "hhello ello world");
+        assert_eq!(s.cursor(), 7);
+
+        let mut s = st("hello world");
+        s.set_cursor(6);
+        s.feed("yiwgP");
+        assert_eq!(s.text(), "hello worldworld");
+        assert_eq!(s.cursor(), 11);
+
+        // Counts repeat the paste; dot-repeat replays `gp`.
+        let mut s = st("hello world");
+        s.feed("yw3gp");
+        assert_eq!(s.text(), "hhello hello hello ello world");
+        assert_eq!(s.cursor(), 19);
+        let mut s = st("hello world");
+        s.feed("ywgp.");
+        assert_eq!(s.text(), "hhello ehello llo world");
+
+        // Linewise: cursor lands on the line after the inserted
+        // block (or the last inserted line at EOF).
+        let mut s = st("aaa\nbbb");
+        s.feed("yyGgp");
+        assert_eq!(s.text(), "aaa\nbbb\naaa");
+        assert_eq!(s.cursor(), 8);
+        let mut s = st("aaa\nbbb");
+        s.feed("jyy");
+        s.feed("gggP");
+        assert_eq!(s.text(), "bbb\naaa\nbbb");
+        assert_eq!(s.cursor(), 4);
     }
 
     #[test]

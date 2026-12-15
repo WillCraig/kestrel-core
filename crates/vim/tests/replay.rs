@@ -325,7 +325,38 @@ fn ex_sequences_and_effects() {
 
     let mut s = st("x");
     let fx = s.feed(":w<CR>");
-    assert_eq!(fx, vec![VimEffect::Write { path: None }]);
+    assert_eq!(
+        fx,
+        vec![VimEffect::Write {
+            path: None,
+            range: None
+        }]
+    );
+    assert!(!s.modified());
+
+    // Issue #645: a ranged write carries its line range and does
+    // NOT clear `modified` (the rest of the buffer is unwritten);
+    // the following whole-buffer :w does.
+    let mut s = st("ab\ncd");
+    s.feed("x");
+    assert!(s.modified());
+    let fx = s.feed(":1w<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::Write {
+            path: None,
+            range: Some((0, 0))
+        }]
+    );
+    assert!(s.modified(), "ranged write leaves buffer modified");
+    let fx = s.feed(":w<CR>");
+    assert_eq!(
+        fx,
+        vec![VimEffect::Write {
+            path: None,
+            range: None
+        }]
+    );
     assert!(!s.modified());
 
     let mut s = st("x");

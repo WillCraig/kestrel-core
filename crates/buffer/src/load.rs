@@ -6,9 +6,10 @@
 //! [`Buffer::load_with_progress`] invokes its callback after every chunk with
 //! the partially-loaded buffer.
 //!
-//! Supported encodings are UTF-8 (with or without a BOM) and UTF-16 LE/BE
+//! Supported encodings are UTF-8 (with or without a BOM), UTF-16 LE/BE
 //! (detected from the BOM, or — for BOM-less files — by a conservative
-//! NUL-position heuristic over an initial sample). Invalid bytes are always
+//! NUL-position heuristic over an initial sample), and UTF-32 LE/BE
+//! (detected from the BOM only; issue #679). Invalid bytes are always
 //! replaced with U+FFFD and flagged in [`LoadMetadata`]; loading never
 //! panics on malformed input.
 //!
@@ -55,6 +56,10 @@ pub enum Encoding {
     Utf16Le,
     /// UTF-16 big-endian.
     Utf16Be,
+    /// UTF-32 little-endian (issue #679).
+    Utf32Le,
+    /// UTF-32 big-endian (issue #679).
+    Utf32Be,
 }
 
 impl Encoding {
@@ -64,6 +69,8 @@ impl Encoding {
             Encoding::Utf8 => &[0xEF, 0xBB, 0xBF],
             Encoding::Utf16Le => &[0xFF, 0xFE],
             Encoding::Utf16Be => &[0xFE, 0xFF],
+            Encoding::Utf32Le => &[0xFF, 0xFE, 0x00, 0x00],
+            Encoding::Utf32Be => &[0x00, 0x00, 0xFE, 0xFF],
         }
     }
 }
@@ -135,7 +142,14 @@ pub fn detect_line_endings(text: &str) -> LineEnding {
 /// Detects the encoding of "sample" from its first bytes.
 ///
 /// A BOM is authoritative: `EF BB BF` is UTF-8, `FF FE` is UTF-16LE and
-/// `FE FF` is UTF-16BE. Without a BOM, a conservative heuristic over the
+/// `FE FF` is UTF-16BE — except that the four-byte UTF-32 BOMs are
+/// checked first (issue #679): `FF FE 00 00` is UTF-32LE and
+/// `00 00 FE FF` is UTF-32BE. That sacrifices the vanishingly rare
+/// UTF-16LE file whose first character is U+0000 (its BOM plus a NUL
+/// unit is byte-identical to a UTF-32LE BOM), matching the detector
+/// precedent of Python and .NET; without it every UTF-32 file decoded
+/// as interleaved-NUL UTF-16 and silently transcoded on the first edit.
+/// Without a BOM, a conservative heuristic over the
 /// first pairs of bytes recognises ASCII-heavy UTF-16 (the high byte of
 /// every ASCII code unit is NUL, on a consistent side); anything else is
 /// treated as UTF-8. The heuristic is biased towards ASCII: BOM-less
@@ -158,7 +172,13 @@ pub fn detect_encoding(sample: &[u8]) -> Encoding {
 /// for BOM-less heuristic detections on weak evidence (see
 /// [`heuristic_utf16`]); BOM detections are authoritative.
 fn detect_encoding_and_bom(sample: &[u8]) -> (Encoding, usize, bool) {
-    if sample.starts_with(&[0xFF, 0xFE]) {
+    // UTF-32 BOMs first (issue #679): FF FE 00 00 starts with the
+    // UTF-16LE BOM, so the two-byte check must not win.
+    if sample.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        (Encoding::Utf32Le, 4, false)
+    } else if sample.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        (Encoding::Utf32Be, 4, false)
+    } else if sample.starts_with(&[0xFF, 0xFE]) {
         (Encoding::Utf16Le, 2, false)
     } else if sample.starts_with(&[0xFE, 0xFF]) {
         (Encoding::Utf16Be, 2, false)
@@ -391,7 +411,7 @@ pub struct LoadMetadata {
     pub is_large_file: bool,
     /// Whether the source looks like binary data rather than text
     /// (issue #508): a NUL byte anywhere in the raw stream, git's
-    /// rule. UTF-16 sources are exempt — their NULs are structural —
+    /// rule. UTF-16/UTF-32 sources are exempt — their NULs are structural —
     /// so a UTF-16 file is never flagged here however many NUL
     /// *characters* it contains. Latin-1/Windows-1252 text has no
     /// NULs and is *not* flagged; it surfaces via
@@ -725,9 +745,61 @@ impl Utf16Decoder {
     }
 }
 
+/// Incremental UTF-32 decoder (issue #679): holds back a trailing
+/// partial unit (1–3 bytes) so code points split across chunks still
+/// decode, and lossily replaces invalid scalar values (surrogates,
+/// values past U+10FFFF) and stray trailing bytes at EOF.
+#[derive(Debug)]
+struct Utf32Decoder {
+    big_endian: bool,
+    carry: Vec<u8>,
+}
+
+impl Utf32Decoder {
+    fn new(big_endian: bool) -> Self {
+        Self {
+            big_endian,
+            carry: Vec::new(),
+        }
+    }
+
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+    fn decode(&mut self, bytes: &[u8], out: &mut String, replacements: &mut usize, eof: bool) {
+        let mut buf = Vec::with_capacity(self.carry.len() + bytes.len());
+        buf.extend_from_slice(&self.carry);
+        buf.extend_from_slice(bytes);
+        self.carry.clear();
+        let mut units = buf.chunks_exact(4);
+        for unit in &mut units {
+            let cp = if self.big_endian {
+                u32::from_be_bytes([unit[0], unit[1], unit[2], unit[3]])
+            } else {
+                u32::from_le_bytes([unit[0], unit[1], unit[2], unit[3]])
+            };
+            match char::from_u32(cp) {
+                Some(c) => out.push(c),
+                None => {
+                    out.push(REPLACEMENT);
+                    *replacements += 1;
+                }
+            }
+        }
+        let remainder = units.remainder();
+        if !remainder.is_empty() {
+            if eof {
+                out.push(REPLACEMENT);
+                *replacements += 1;
+            } else {
+                self.carry.extend_from_slice(remainder);
+            }
+        }
+    }
+}
+
 enum Decoder {
     Utf8(Utf8Decoder),
     Utf16(Utf16Decoder),
+    Utf32(Utf32Decoder),
 }
 
 impl Decoder {
@@ -735,6 +807,7 @@ impl Decoder {
         match self {
             Decoder::Utf8(d) => d.decode(bytes, out, replacements, eof),
             Decoder::Utf16(d) => d.decode(bytes, out, replacements, eof),
+            Decoder::Utf32(d) => d.decode(bytes, out, replacements, eof),
         }
     }
 }
@@ -805,6 +878,8 @@ impl Buffer {
             Encoding::Utf8 => Decoder::Utf8(Utf8Decoder::default()),
             Encoding::Utf16Le => Decoder::Utf16(Utf16Decoder::new(false)),
             Encoding::Utf16Be => Decoder::Utf16(Utf16Decoder::new(true)),
+            Encoding::Utf32Le => Decoder::Utf32(Utf32Decoder::new(false)),
+            Encoding::Utf32Be => Decoder::Utf32(Utf32Decoder::new(true)),
         };
 
         let mut counter = LineCounter::default();
@@ -970,6 +1045,30 @@ impl Buffer {
                     writer.write_all(&scratch)?;
                 }
             }
+            Encoding::Utf32Le | Encoding::Utf32Be => {
+                // Same batched-scratch shape as UTF-16 (issue #454):
+                // one 4-byte unit per char, flushed at 8 KiB.
+                const FLUSH_AT: usize = 8192;
+                let big_endian = self.meta.encoding == Encoding::Utf32Be;
+                let mut scratch: Vec<u8> = Vec::with_capacity(FLUSH_AT + 4);
+                for chunk in self.rope.chunks() {
+                    for c in chunk.chars() {
+                        let bytes = if big_endian {
+                            (c as u32).to_be_bytes()
+                        } else {
+                            (c as u32).to_le_bytes()
+                        };
+                        scratch.extend_from_slice(&bytes);
+                        if scratch.len() >= FLUSH_AT {
+                            writer.write_all(&scratch)?;
+                            scratch.clear();
+                        }
+                    }
+                }
+                if !scratch.is_empty() {
+                    writer.write_all(&scratch)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1009,6 +1108,23 @@ mod tests {
                 unit.to_be_bytes()
             } else {
                 unit.to_le_bytes()
+            });
+        }
+        out
+    }
+
+    fn utf32_bytes(text: &str, big_endian: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(if big_endian {
+            Encoding::Utf32Be.bom()
+        } else {
+            Encoding::Utf32Le.bom()
+        });
+        for c in text.chars() {
+            out.extend_from_slice(&if big_endian {
+                (c as u32).to_be_bytes()
+            } else {
+                (c as u32).to_le_bytes()
             });
         }
         out
@@ -1327,6 +1443,116 @@ mod tests {
         let b = load_bytes(&bytes);
         assert_eq!(b.text(), "\u{FFFD}a\u{FFFD}");
         assert_eq!(b.load_metadata().replacement_count, 2);
+    }
+
+    #[test]
+    fn utf32_bom_le_and_be_decode_and_roundtrip() {
+        // Regression (issue #679): UTF-32 BOMs were mis-detected as
+        // UTF-16 (FF FE 00 00 starts with the UTF-16LE BOM), giving
+        // interleaved-NUL text that silently transcoded on save.
+        for big_endian in [false, true] {
+            let bytes = utf32_bytes("héllo\r\n😀\n", big_endian);
+            let b = load_bytes(&bytes);
+            assert_eq!(b.text(), "héllo\r\n😀\n", "big_endian={big_endian}");
+            assert_eq!(
+                b.encoding(),
+                if big_endian {
+                    Encoding::Utf32Be
+                } else {
+                    Encoding::Utf32Le
+                }
+            );
+            assert!(b.load_metadata().had_bom);
+            assert!(!b.load_metadata().encoding_low_confidence);
+            // Structural NULs: never binary, like UTF-16 (#508).
+            assert!(!b.load_metadata().is_binary);
+            assert_eq!(b.to_bytes(), bytes, "big_endian={big_endian}");
+        }
+        // BOM-only UTF-32 is empty text with the BOM preserved.
+        for bom in [Encoding::Utf32Le.bom(), Encoding::Utf32Be.bom()] {
+            let b = load_bytes(bom);
+            assert!(b.is_empty());
+            assert!(b.load_metadata().had_bom);
+            assert_eq!(b.to_bytes(), bom.to_vec());
+        }
+    }
+
+    #[test]
+    fn utf32_bom_takes_precedence_over_utf16le_bom_plus_nul() {
+        // FF FE 00 00 62 00 62 00: as UTF-16LE+BOM this would be a
+        // NUL char + "bb"; the UTF-32LE reading wins (issue #679),
+        // and 0x00620062 is not a scalar value, so it replaces.
+        let bytes = [0xFF, 0xFE, 0x00, 0x00, 0x62, 0x00, 0x62, 0x00];
+        let b = load_bytes(&bytes);
+        assert_eq!(b.encoding(), Encoding::Utf32Le);
+        assert_eq!(b.text(), "\u{FFFD}");
+        assert_eq!(b.load_metadata().replacement_count, 1);
+        assert_eq!(
+            detect_encoding(&[0xFF, 0xFE, 0x00, 0x00]),
+            Encoding::Utf32Le
+        );
+        assert_eq!(
+            detect_encoding(&[0x00, 0x00, 0xFE, 0xFF]),
+            Encoding::Utf32Be
+        );
+        // A genuine UTF-16LE BOM whose first unit is not NUL stays UTF-16.
+        assert_eq!(detect_encoding(&[0xFF, 0xFE, b'a', 0]), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn utf32_invalid_scalars_and_trailing_bytes_replaced() {
+        let mut bytes = Encoding::Utf32Le.bom().to_vec();
+        bytes.extend_from_slice(&0xD800u32.to_le_bytes()); // surrogate
+        bytes.extend_from_slice(&0x0011_0000u32.to_le_bytes()); // past U+10FFFF
+        bytes.extend_from_slice(&0x0061u32.to_le_bytes()); // 'a'
+        bytes.extend_from_slice(&[0x62, 0x00]); // stray partial unit at EOF
+        let b = load_bytes(&bytes);
+        assert_eq!(b.text(), "\u{FFFD}\u{FFFD}a\u{FFFD}");
+        assert_eq!(b.load_metadata().replacement_count, 3);
+    }
+
+    #[test]
+    fn utf32_decoder_handles_split_units() {
+        // Fed one byte at a time: units straddle every chunk edge.
+        let bytes = utf32_bytes("é😀x", false)[4..].to_vec();
+        let mut d = Utf32Decoder::new(false);
+        let mut out = String::new();
+        let mut repl = 0;
+        for byte in &bytes {
+            d.decode(&[*byte], &mut out, &mut repl, false);
+        }
+        d.decode(&[], &mut out, &mut repl, true);
+        assert_eq!(out, "é😀x");
+        assert_eq!(repl, 0);
+
+        let bytes_be = utf32_bytes("é😀x", true)[4..].to_vec();
+        let mut d = Utf32Decoder::new(true);
+        let mut out = String::new();
+        let mut repl = 0;
+        for chunk in bytes_be.chunks(3) {
+            d.decode(chunk, &mut out, &mut repl, false);
+        }
+        d.decode(&[], &mut out, &mut repl, true);
+        assert_eq!(out, "é😀x");
+        assert_eq!(repl, 0);
+    }
+
+    #[test]
+    fn utf32_split_across_streamed_chunks_intact() {
+        // A long UTF-32LE file (past the detection sample) loaded
+        // with tiny chunks: units straddle chunk boundaries
+        // constantly and must not corrupt (mirrors the UTF-8 test).
+        let text = "ab😀cd\n".repeat(2000);
+        let bytes = utf32_bytes(&text, false);
+        assert!(bytes.len() > SAMPLE_SIZE);
+        let options = LoadOptions {
+            chunk_size: 16,
+            ..Default::default()
+        };
+        let b = Buffer::load_with_options(Cursor::new(&bytes), &options).unwrap();
+        assert_eq!(b.text(), text);
+        assert!(!b.load_metadata().had_invalid_bytes());
+        assert_eq!(b.to_bytes(), bytes);
     }
 
     #[test]
