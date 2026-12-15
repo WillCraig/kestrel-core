@@ -6,9 +6,14 @@ use serde::{Deserialize, Serialize};
 ///
 /// Every [`crate::Response::Error`] carries one of these codes so clients can
 /// react programmatically (retry, prompt, surface a message) instead of
-/// parsing the human-readable `message`. The set is closed within protocol
-/// major 1: a peer that receives an unknown code fails to decode and should
-/// treat the session as broken — see the crate-level versioning rules.
+/// parsing the human-readable `message`. The set is closed within a
+/// protocol major: a peer that receives an unknown code fails to decode
+/// and should treat the session as broken — see the crate-level
+/// versioning rules. [`ErrorCode::AlreadyExists`] and
+/// [`ErrorCode::PermissionDenied`] arrived with protocol v2 and are only
+/// ever sent for the v2 filesystem-mutation operations, which a
+/// v1-negotiated session never carries — so a v1 peer never has to
+/// decode them.
 ///
 /// # Example
 ///
@@ -40,6 +45,17 @@ pub enum ErrorCode {
     Internal,
     /// The daemon does not implement this message yet.
     NotImplemented,
+    /// Protocol v2: something already exists where the operation needed
+    /// free space (`FsCopy`/`FsRename` onto an existing destination
+    /// without `overwrite`, `FsCreateDir` onto an existing path without
+    /// `all`).
+    AlreadyExists,
+    /// Protocol v2: the OS denied the operation (for example copying
+    /// over a read-only file, or creating/removing/renaming inside a
+    /// directory the daemon user cannot write). Distinct from
+    /// [`ErrorCode::Forbidden`], which keeps its existing meaning
+    /// (capability not negotiated, or path outside the served roots).
+    PermissionDenied,
 }
 
 impl ErrorCode {
@@ -55,6 +71,8 @@ impl ErrorCode {
             ErrorCode::Io => "io",
             ErrorCode::Internal => "internal",
             ErrorCode::NotImplemented => "not_implemented",
+            ErrorCode::AlreadyExists => "already_exists",
+            ErrorCode::PermissionDenied => "permission_denied",
         }
     }
 }

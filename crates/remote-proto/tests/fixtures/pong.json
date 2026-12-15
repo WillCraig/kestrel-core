@@ -10,6 +10,7 @@
     "fs_read": true,
     "fs_write": true,
     "fs_watch": true,
-    "search": true
+    "search": true,
+    "fs_mutate": true
   }
 }
