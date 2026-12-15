@@ -11,11 +11,10 @@
 //! - **Hash fallback (O(n), cached per version).** Undoing back to the
 //!   exact saved content advances the version again, so version alone
 //!   would read dirty forever. When the version differs, the current
-//!   content is fingerprinted — a streaming FNV-1a hash over
-//!   [`Buffer::to_bytes`] output (the exact bytes a save writes, in
-//!   the buffer's original encoding) — and compared against the saved
-//!   fingerprint. The result is cached keyed by buffer version, so
-//!   repeated polls without edits stay O(1). **Large files skip this
+//!   content is fingerprinted — a streaming FNV-1a hash over the
+//!   buffer's decoded text encoded as UTF-8 — and compared against
+//!   the saved fingerprint. The result is cached keyed by buffer
+//!   version, so repeated polls without edits stay O(1). **Large files skip this
 //!   fallback in `is_dirty`** (issue #570): one edit would otherwise
 //!   re-hash the whole serialized buffer (measured ~42 ms debug for
 //!   10 MB) on the per-keystroke dirty poll. They read dirty by
@@ -38,10 +37,13 @@
 //! (only the disk moved — safe to reload), `LocalOnly` (only the
 //! buffer moved — a plain save is enough), `Conflict` (both moved to
 //! different contents), and `Deleted` (the file is gone). Comparison
-//! is over serialized bytes, so it is encoding- and BOM-agnostic: a
-//! UTF-16LE file saved by another tool classifies exactly like UTF-8.
+//! is over decoded text (hashed as UTF-8), so it is encoding- and
+//! BOM-agnostic: a UTF-16LE file saved by another tool classifies
+//! exactly like UTF-8, and a lossy load fingerprints the replacement
+//! text it actually holds — the untouched original bytes on disk
+//! classify `Unchanged`, not `ExternalOnly` (issue #601).
 
-use std::io::{self, Write};
+use std::io::{self, Cursor, Write};
 
 use crate::Buffer;
 
@@ -65,9 +67,12 @@ pub enum ExternalChange {
     Deleted,
 }
 
-/// The identity of a buffer's serialized content at capture time:
-/// an FNV-1a hash of [`Buffer::to_bytes`] output plus its byte
-/// length, and the buffer version it was captured at.
+/// The identity of a buffer's decoded content at capture time:
+/// an FNV-1a hash over the text encoded as UTF-8 plus that byte
+/// length, and the buffer version it was captured at. Identity is
+/// the text, not the serialized bytes (issue #601): encoding, BOM
+/// and lossy-load artefacts are not part of it, so the same text
+/// fingerprints identically however it was stored on disk.
 ///
 /// `buffer_version` is only meaningful for fingerprints captured from
 /// an editor buffer (the O(1) dirty fast path); content equality is
@@ -76,9 +81,9 @@ pub enum ExternalChange {
 /// one taken from a buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SavedFingerprint {
-    /// FNV-1a hash of the serialized bytes.
+    /// FNV-1a hash of the decoded text encoded as UTF-8.
     pub hash: u64,
-    /// Serialized byte length.
+    /// UTF-8 byte length of the decoded text.
     pub byte_len: usize,
     /// [`Buffer::version`] at capture, or 0 for disk-byte fingerprints
     /// (see [`Self::from_disk_bytes`]).
@@ -86,9 +91,14 @@ pub struct SavedFingerprint {
 }
 
 impl SavedFingerprint {
-    /// Fingerprints raw serialized bytes (e.g. the current disk file).
+    /// Fingerprints raw disk bytes (e.g. the current disk file) by
+    /// decoding them exactly as an open would ([`Buffer::load`]:
+    /// BOM/encoding detection, lossy replacement) and hashing the
+    /// resulting text — so bytes that decode to the buffer's text
+    /// fingerprint identically to the buffer (issue #601).
     pub fn from_disk_bytes(bytes: &[u8]) -> Self {
-        let (hash, byte_len) = fingerprint_bytes(bytes);
+        let buffer = Buffer::load(Cursor::new(bytes)).expect("reading from a Cursor cannot fail");
+        let (hash, byte_len) = fingerprint_buffer(&buffer);
         Self {
             hash,
             byte_len,
@@ -96,7 +106,7 @@ impl SavedFingerprint {
         }
     }
 
-    /// Whether both fingerprints describe the same serialized bytes.
+    /// Whether both fingerprints describe the same decoded text.
     /// Ignores `buffer_version` (see the struct docs).
     pub fn matches_content(&self, other: &Self) -> bool {
         self.hash == other.hash && self.byte_len == other.byte_len
@@ -151,22 +161,23 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime.
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Fingerprints serialized `bytes` (see [`SavedFingerprint`]).
-pub(crate) fn fingerprint_bytes(bytes: &[u8]) -> (u64, usize) {
-    let mut writer = HashWriter::new();
-    // Writing to HashWriter cannot fail.
-    let _ = writer.write(bytes);
-    writer.finish()
-}
-
-/// Fingerprints a buffer's serialized form by streaming
-/// [`Buffer::write_to`] through the hasher — O(serialized size) time,
-/// O(1) extra memory, no whole-buffer byte copy.
+/// Fingerprints a buffer's decoded text by streaming bounded
+/// `slice` windows through the hasher — O(text size) time, O(1)
+/// extra memory beyond one window, no whole-buffer copy. The
+/// encoding/BOM metadata is deliberately not hashed (issue #601):
+/// identity is the text itself.
 pub(crate) fn fingerprint_buffer(buffer: &Buffer) -> (u64, usize) {
+    const WINDOW_CHARS: usize = 32_768;
     let mut writer = HashWriter::new();
-    buffer
-        .write_to(&mut writer)
-        .expect("writing to HashWriter cannot fail");
+    let len = buffer.len_chars();
+    let mut start = 0;
+    while start < len {
+        let end = (start + WINDOW_CHARS).min(len);
+        let chunk = buffer.slice(start..end);
+        // Writing to HashWriter cannot fail.
+        let _ = writer.write(chunk.as_bytes());
+        start = end;
+    }
     writer.finish()
 }
 
@@ -421,6 +432,64 @@ mod tests {
 
         editor.mark_saved();
         assert!(!editor.is_dirty());
+    }
+
+    #[test]
+    fn lossy_loaded_file_is_not_an_external_change() {
+        // Regression (#601): the saved fingerprint describes the
+        // decoded text the buffer actually holds, so the
+        // untouched original disk bytes classify Unchanged (not
+        // ExternalOnly) and a local edit classifies LocalOnly —
+        // the guarded save is not deadlocked in a reload loop.
+        let disk: &[u8] = b"a\xffb\n";
+        let buffer = Buffer::load(Cursor::new(disk)).unwrap();
+        assert_eq!(buffer.load_metadata().replacement_count, 1);
+        let mut editor = Editor::new(buffer);
+        assert_eq!(
+            editor.check_external_change(Some(disk)),
+            ExternalChange::Unchanged
+        );
+        paste(&mut editor, "!");
+        assert_eq!(
+            editor.check_external_change(Some(disk)),
+            ExternalChange::LocalOnly
+        );
+        // UTF-16 with an orphan surrogate takes the same path.
+        let disk16: &[u8] = &[0xFF, 0xFE, 0x00, 0xD8, 0x61, 0x00];
+        let buffer = Buffer::load(Cursor::new(disk16)).unwrap();
+        assert!(buffer.load_metadata().replacement_count > 0);
+        let editor = Editor::new(buffer);
+        assert_eq!(
+            editor.check_external_change(Some(disk16)),
+            ExternalChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn reencoded_same_text_is_not_an_external_change() {
+        // Regression (#601): identity is decoded text, so
+        // rewriting the saved text in another encoding (or with
+        // a BOM added) moves no content.
+        let mut editor = Editor::from_text("abc");
+        let mut disk16 = vec![0xFF, 0xFE];
+        for unit in "abc".encode_utf16() {
+            disk16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            editor.check_external_change(Some(&disk16)),
+            ExternalChange::Unchanged
+        );
+        paste(&mut editor, "!");
+        assert_eq!(
+            editor.check_external_change(Some(&disk16)),
+            ExternalChange::LocalOnly
+        );
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(b"abc");
+        assert_eq!(
+            editor.check_external_change(Some(&bom)),
+            ExternalChange::LocalOnly
+        );
     }
 
     #[test]

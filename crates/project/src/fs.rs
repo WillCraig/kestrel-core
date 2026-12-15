@@ -549,8 +549,11 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 pub trait Fs: Send + Sync {
     /// Reads the whole file at `path` into memory.
     ///
-    /// Fails with [`FsErrorKind::IsDirectory`] for directories and
-    /// [`FsErrorKind::NotFound`] when the file is missing.
+    /// Fails with [`FsErrorKind::IsDirectory`] for directories,
+    /// [`FsErrorKind::NotFound`] when the file is missing, and
+    /// [`FsErrorKind::InvalidPath`] for non-regular files (FIFO,
+    /// socket, device), whose `open` could block indefinitely
+    /// (issue #651).
     fn read<'a>(&'a self, path: &'a Path) -> FsFuture<'a, Result<Vec<u8>, FsError>>;
 
     /// Reads the whole file and decodes it as UTF-8.
@@ -1375,6 +1378,24 @@ impl LocalFs {
 
     fn read_inner(&self, path: &Path) -> Result<Vec<u8>, FsError> {
         let resolved = self.resolve(path)?;
+        // Refuse non-regular files before opening (issue #651,
+        // mirroring the write side's #590 refusal): `open(2)` on a
+        // FIFO blocks until a writer appears, so `read` there would
+        // hang the calling thread forever instead of failing.
+        // `metadata` follows symlinks, matching `resolve`, so a link
+        // to a FIFO is refused the same way. The check-then-open
+        // race (node swapped between stat and read) remains, as it
+        // does on the write side; directories keep falling through
+        // to `fs::read`'s own `IsDirectory` error.
+        if let Ok(md) = std::fs::metadata(&resolved) {
+            if !md.is_file() && !md.is_dir() {
+                return Err(FsError::new(
+                    FsErrorKind::InvalidPath,
+                    path,
+                    "path is not a regular file",
+                ));
+            }
+        }
         std::fs::read(&resolved).map_err(|e| FsError::with_path(e, path))
     }
 
@@ -2404,6 +2425,51 @@ mod tests {
         assert_eq!(block_on(fs.read(Path::new(&name))).unwrap(), b"x");
         let names = entry_names(&fs, Path::new("."));
         assert_eq!(names, [name]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localfs_read_fifo_refuses_promptly_and_preserves_it() {
+        // Regression (issue #651): reading a FIFO used to block in
+        // `open(2)` until a writer appeared — forever, for a stray
+        // pipe in a project folder. Non-regular paths must refuse
+        // with `InvalidPath` (mirroring the #590 write refusal),
+        // including via a symlink; the FIFO itself is untouched.
+        use std::os::unix::fs::FileTypeExt;
+        let temp = TempDir::new();
+        let fs = LocalFs::new(temp.path()).unwrap();
+        let fifo = temp.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        std::os::unix::fs::symlink("pipe", temp.path().join("pipelink")).unwrap();
+        assert_eq!(
+            err_kind(block_on(fs.read(Path::new("pipe"))), "read fifo"),
+            FsErrorKind::InvalidPath
+        );
+        assert_eq!(
+            err_kind(
+                block_on(fs.read(Path::new("pipelink"))),
+                "read fifo via symlink"
+            ),
+            FsErrorKind::InvalidPath
+        );
+        let md = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(
+            md.file_type().is_fifo(),
+            "the FIFO must survive the refused read"
+        );
+        // Directories still report IsDirectory, missing files NotFound.
+        assert_eq!(
+            err_kind(block_on(fs.read(Path::new("."))), "read dir"),
+            FsErrorKind::IsDirectory
+        );
+        assert_eq!(
+            err_kind(block_on(fs.read(Path::new("missing.txt"))), "read missing"),
+            FsErrorKind::NotFound
+        );
     }
 
     #[cfg(unix)]
