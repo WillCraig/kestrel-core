@@ -94,10 +94,12 @@
 //! core keeps an incremental parse session: the first
 //! [`kestrel_frame`] after install parses once and colours that
 //! frame's viewport (plus a margin), further edits reparse
-//! incrementally on the next frame, and scrolls re-highlight the
-//! new viewport from the cached tree (issue #407) — colours track
-//! typing without the shell driving a background highlighter, and
-//! no keystroke pays a whole-document highlight.
+//! incrementally on a background job (issue #411) — frames never
+//! wait for the reparse and meanwhile serve the last installed
+//! spans with the edited region invalidated — and scrolls
+//! re-highlight the new viewport from the cached tree (issue
+//! #407), so no keystroke pays a whole-document highlight or any
+//! reparse at all.
 //! [`kestrel_editor_set_highlights`] is the manual counterpart: the
 //! shell installs precomputed byte-range spans with packed
 //! `0xRRGGBBAA` colours (empty/reversed/stale spans are dropped in
@@ -147,7 +149,7 @@ use kestrel_remote_proto::{Response, Stream};
 use kestrel_syntax::indent::IndentOptions;
 use kestrel_syntax::{
     ByteEdit, CancellationToken, CommitOutcome, IncrementalSession, Language, LanguageRegistry,
-    Parser,
+    Parser, ReparseJob, ReparseResult,
 };
 use kestrel_tasks::problems::{Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
@@ -171,6 +173,24 @@ pub const MAX_PENDING_EVENTS: usize = 1024;
 /// calls on another handle.
 pub struct KestrelEditor {
     inner: EditorState,
+}
+
+/// A background reparse job in flight off the frame thread
+/// (issue #411): the worker thread owns its job's tree/source
+/// clones, and dropping this struct (editor close, reseed,
+/// language/manual switch) cancels the token so a still-running
+/// parse aborts at its next progress poll instead of leaking.
+struct SyntaxInflight {
+    // `Option` so the poll path can take the handle out for
+    // joining without moving out of a `Drop` type.
+    handle: Option<std::thread::JoinHandle<Option<ReparseResult>>>,
+    token: CancellationToken,
+}
+
+impl Drop for SyntaxInflight {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
 }
 
 struct EditorState {
@@ -205,6 +225,22 @@ struct EditorState {
     /// Logical lines the currently installed spans cover (the last
     /// refreshed viewport ± margin, issue #407).
     syntax_covered_lines: Range<usize>,
+    /// Background reparse currently running off the frame thread,
+    /// and the latest issued job waiting behind it (coalescing:
+    /// a newer issue replaces the stash, issue #411).
+    syntax_inflight: Option<SyntaxInflight>,
+    syntax_stashed: Option<ReparseJob>,
+    /// Source/version of the newest edit issued into the session
+    /// (the diff base for the next `apply_edit`); `None` mirrors
+    /// the committed `syntax_source`/`syntax_version`.
+    syntax_head_source: Option<Arc<[u8]>>,
+    syntax_head_version: Option<u64>,
+    /// Buffer version whose coordinates the session highlight
+    /// cache currently holds (set when spans are served straight
+    /// after an `apply_edit` invalidated/shifted the cache,
+    /// cleared by any commit); serving cache spans is only sound
+    /// while it matches the buffer version.
+    syntax_cache_version: Option<u64>,
     /// Buffer text changed since `syntax_language` highlights were
     /// computed (or they never were); the next frame refreshes them.
     highlights_dirty: bool,
@@ -872,6 +908,13 @@ const HIGHLIGHT_MARGIN_LINES: usize = 100;
 /// the next refresh with a language installed recreates it and does
 /// a clean initial parse, so no edit ever chains onto a stale tree.
 fn drop_syntax_session(state: &mut EditorState) {
+    // Dropping the in-flight job cancels its token (see
+    // `SyntaxInflight`), so its worker aborts and exits.
+    state.syntax_inflight = None;
+    state.syntax_stashed = None;
+    state.syntax_head_source = None;
+    state.syntax_head_version = None;
+    state.syntax_cache_version = None;
     state.syntax_session = None;
     state.syntax_parser = None;
     state.syntax_source = None;
@@ -879,26 +922,130 @@ fn drop_syntax_session(state: &mut EditorState) {
     state.syntax_covered_lines = 0..0;
 }
 
+/// Outcome of polling the background reparse at the top of a frame
+/// (issue #411).
+enum SyntaxPoll {
+    /// No job was running (or none finished yet).
+    Idle,
+    /// A finished job committed; the session is synced to its
+    /// target version (more edits may already be issued ahead).
+    Committed,
+    /// The job failed or committed stale: the session was dropped
+    /// and the next frame does a clean initial parse. Previous
+    /// spans stay installed meanwhile.
+    Failed,
+}
+
+/// Dispatches one reparse job on a fresh worker thread (its own
+/// parser/highlighter, via [`ReparseJob::spawn`]). Returns `false`
+/// when no definition exists for the installed language.
+fn dispatch_syntax_job(state: &mut EditorState, job: ReparseJob) -> bool {
+    let Some(language) = state.syntax_language else {
+        return false;
+    };
+    let Some(definition) = LanguageRegistry::builtin().get(language).copied() else {
+        return false;
+    };
+    let token = CancellationToken::new();
+    let handle = job.spawn(definition, token.clone());
+    state.syntax_inflight = Some(SyntaxInflight {
+        handle: Some(handle),
+        token,
+    });
+    true
+}
+
+/// Polls the in-flight background job without blocking (issue
+/// #411): a finished result is committed (stale results drop the
+/// session, exactly like a synchronous failure), and a stashed
+/// coalesced job is dispatched once the worker slot frees.
+fn poll_syntax_job(state: &mut EditorState) -> SyntaxPoll {
+    let mut committed = false;
+    let finished = state
+        .syntax_inflight
+        .as_ref()
+        .is_some_and(|job| job.handle.as_ref().is_some_and(|h| h.is_finished()));
+    if finished {
+        let mut inflight = state.syntax_inflight.take().expect("checked above");
+        let result = inflight
+            .handle
+            .take()
+            .expect("handle taken once")
+            .join()
+            .ok()
+            .flatten();
+        drop(inflight);
+        let Some(result) = result else {
+            drop_syntax_session(state);
+            return SyntaxPoll::Failed;
+        };
+        let target_version = result.target_version();
+        let source: Arc<[u8]> = Arc::from(result.source());
+        let Some(session) = state.syntax_session.as_mut() else {
+            drop_syntax_session(state);
+            return SyntaxPoll::Failed;
+        };
+        if session.commit(result) != CommitOutcome::Applied {
+            drop_syntax_session(state);
+            return SyntaxPoll::Failed;
+        }
+        state.syntax_source = Some(source);
+        state.syntax_version = Some(target_version);
+        // The commit rewrote the cache in committed-source
+        // coordinates; while newer edits are already issued the
+        // cache must not be served against the buffer, and the
+        // synced path must re-highlight this frame.
+        state.syntax_cache_version = None;
+        state.syntax_covered_lines = 0..0;
+        committed = true;
+    }
+    if state.syntax_inflight.is_none() && state.syntax_stashed.is_some() {
+        let job = state.syntax_stashed.take().expect("checked above");
+        if !dispatch_syntax_job(state, job) {
+            drop_syntax_session(state);
+            return SyntaxPoll::Failed;
+        }
+    }
+    if committed {
+        state.highlights_dirty = state.syntax_version != Some(state.editor.buffer().version())
+            || state.syntax_stashed.is_some();
+        SyntaxPoll::Committed
+    } else {
+        SyntaxPoll::Idle
+    }
+}
+
 /// Refreshes installed syntax highlights for `viewport_lines` when
 /// the buffer changed since the last sync or the viewport scrolled
-/// outside the highlighted coverage (issues #329/#407).
+/// outside the highlighted coverage (issues #329/#407/#411).
 ///
 /// The session tree is kept current incrementally: the first refresh
 /// after install (or after a reseed dropped the session) parses the
-/// whole document once; later edits byte-diff the previously synced
-/// source against the buffer and run one incremental reparse job.
-/// Only the viewport ± [`HIGHLIGHT_MARGIN_LINES`] is highlighted and
-/// installed, so a keystroke in a highlighted 100k-line file costs
-/// the incremental reparse, not a whole-document parse + highlight
-/// (~820 ms → ~35 ms at 3.3 MB on a cloud VM; moving even the
-/// reparse off the frame thread is #411). A parse failure keeps the
-/// previous spans and the dirty flag, so the next frame retries;
-/// with no language installed this is a no-op and manual highlights
-/// ([`kestrel_editor_set_highlights`]) survive edits untouched.
+/// whole document once, synchronously, so that frame is coloured;
+/// later edits byte-diff the newest issued source against the
+/// buffer, chain the edit into the session, and reparse on a
+/// background job — the frame polls for the result at the top of
+/// the next calls and meanwhile serves the spans installed when
+/// the edit was issued (cache invalidated/shifted around the
+/// edit), so a keystroke never waits for the ~35 ms incremental
+/// reparse at 3.3 MB, let alone the whole-document parse +
+/// highlight it replaced (~820 ms). Rapid typing coalesces into
+/// one stashed cumulative job behind the in-flight one. Only the
+/// viewport ± [`HIGHLIGHT_MARGIN_LINES`] is highlighted and
+/// installed. A failed/stale job drops the session, keeps the
+/// previous spans and the dirty flag, and the next frame retries
+/// with a clean initial parse; with no language installed this is
+/// a no-op and manual highlights survive edits untouched.
 fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usize>) {
     let Some(language) = state.syntax_language else {
         return;
     };
+    // Commit a finished background reparse before deciding
+    // anything else (issue #411); a failure already dropped the
+    // session, so the next frame retries the initial parse.
+    if matches!(poll_syntax_job(state), SyntaxPoll::Failed) {
+        return;
+    }
     if state.syntax_session.is_none() {
         let registry = LanguageRegistry::builtin();
         let Some(definition) = registry.get(language).copied() else {
@@ -927,10 +1074,16 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
     if !state.highlights_dirty && viewport_covered {
         return;
     }
-    if state.syntax_version != Some(version) {
+    if state.syntax_version == Some(version) {
+        // Committed tree is current (initially synced, scrolled
+        // only, or committed by the poll above): highlight below
+        // from the committed tree.
+    } else if state.syntax_source.is_none() {
+        // First refresh after install/reseed: one synchronous full
+        // parse so this frame is coloured (issue #407). Edits
+        // against a committed tree take the background path below.
         let text = state.editor.buffer().text();
         let source: Arc<[u8]> = Arc::from(text.as_bytes());
-        let old_source = state.syntax_source.clone();
         let synced = {
             let session = state
                 .syntax_session
@@ -940,34 +1093,118 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
                 .syntax_parser
                 .as_mut()
                 .expect("parser recreated with the session");
-            match old_source
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok())
-            {
-                None => session
-                    .parse_initial(parser, Arc::clone(&source), version)
-                    .is_ok(),
-                Some(old_text) => {
-                    let edit = byte_edit_between(old_text, &text);
-                    let job = session.apply_edit(edit, Arc::clone(&source), version, None);
-                    let token = CancellationToken::new();
-                    match job.run(parser, session.highlighter(), &token) {
-                        Some(result) => session.commit(result) == CommitOutcome::Applied,
-                        None => false,
-                    }
-                }
-            }
+            session
+                .parse_initial(parser, Arc::clone(&source), version)
+                .is_ok()
         };
         if !synced {
-            // The session head advanced past its committed source;
-            // drop it so the next refresh does a clean initial parse
-            // instead of chaining a mismatched edit. Previous spans
-            // and the dirty flag stay, so the next frame retries.
             drop_syntax_session(state);
             return;
         }
-        state.syntax_source = Some(source);
+        state.syntax_source = Some(Arc::clone(&source));
         state.syntax_version = Some(version);
+        state.syntax_head_source = Some(source);
+        state.syntax_head_version = Some(version);
+    } else {
+        // The committed tree lags the buffer versions behind it:
+        // issue the edit into the session and reparse in the
+        // background (#411), serving the just-invalidated cache
+        // spans meanwhile. Net-zero edits (buffer text identical
+        // to the committed source, nothing in flight) skip the
+        // reparse entirely and fall through to the highlight.
+        let text = state.editor.buffer().text();
+        let source: Arc<[u8]> = Arc::from(text.as_bytes());
+        let byte_range = {
+            let buffer = state.editor.buffer();
+            let start_char = buffer.line_start_char(covered_start);
+            let end_char = if covered_end >= line_count {
+                buffer.len_chars()
+            } else {
+                buffer.line_start_char(covered_end)
+            };
+            buffer.char_to_byte(start_char)..buffer.char_to_byte(end_char)
+        };
+        let has_pending = state.syntax_inflight.is_some() || state.syntax_stashed.is_some();
+        if has_pending && state.syntax_head_version == Some(version) {
+            // This exact buffer state was already issued: keep the
+            // spans installed when it was issued. The cache may
+            // only be re-served (for a scrolled viewport) while no
+            // commit has rewritten it into committed coordinates.
+            let viewport_outside = !(state.syntax_covered_lines.start <= vp_start
+                && vp_end <= state.syntax_covered_lines.end);
+            if viewport_outside && state.syntax_cache_version == Some(version) {
+                let spans = state
+                    .syntax_session
+                    .as_ref()
+                    .expect("session present")
+                    .cache()
+                    .spans_in(byte_range);
+                state
+                    .editor
+                    .set_syntax_highlights(&spans, &Theme::kestrel_night());
+                state.syntax_covered_lines = covered_start..covered_end;
+            }
+            return;
+        }
+        let committed_matches = state
+            .syntax_source
+            .as_ref()
+            .is_some_and(|committed| committed[..] == source[..]);
+        if !has_pending && committed_matches {
+            state.syntax_version = Some(version);
+            state.syntax_head_source = Some(Arc::clone(&source));
+            state.syntax_head_version = Some(version);
+            state.syntax_cache_version = None;
+        } else {
+            let head_source = state
+                .syntax_head_source
+                .clone()
+                .or_else(|| state.syntax_source.clone())
+                .expect("committed source checked above");
+            let Some(old_text) = std::str::from_utf8(&head_source).ok() else {
+                drop_syntax_session(state);
+                return;
+            };
+            let edit = byte_edit_between(old_text, &text);
+            let job = {
+                let session = state
+                    .syntax_session
+                    .as_mut()
+                    .expect("session recreated above");
+                session.apply_edit(edit, Arc::clone(&source), version, Some(byte_range.clone()))
+            };
+            state.syntax_head_source = Some(Arc::clone(&source));
+            state.syntax_head_version = Some(version);
+            if state.syntax_inflight.is_none() {
+                let dispatched = dispatch_syntax_job(state, job);
+                if !dispatched {
+                    drop_syntax_session(state);
+                    return;
+                }
+            } else {
+                // One job at a time: the cumulative chained job
+                // replaces any earlier stash.
+                state.syntax_stashed = Some(job);
+            }
+            // `apply_edit` invalidated the cache around the edit
+            // and shifted later spans into new coordinates, so
+            // these spans are sound against the current buffer —
+            // the edited token itself stays plain until the
+            // background reparse lands and commits.
+            let spans = state
+                .syntax_session
+                .as_ref()
+                .expect("session present")
+                .cache()
+                .spans_in(byte_range);
+            state
+                .editor
+                .set_syntax_highlights(&spans, &Theme::kestrel_night());
+            state.syntax_covered_lines = covered_start..covered_end;
+            state.syntax_cache_version = Some(version);
+            state.highlights_dirty = true;
+            return;
+        }
     }
     // Highlight only the covered range from the committed tree.
     let spans = {
@@ -994,6 +1231,7 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
         .set_syntax_highlights(&spans, &Theme::kestrel_night());
     state.editor.set_indent_language(Some(language));
     state.syntax_covered_lines = covered_start..covered_end;
+    state.syntax_cache_version = None;
     state.highlights_dirty = false;
 }
 
@@ -1104,6 +1342,12 @@ fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> Kestrel
     state.syntax_source = None;
     state.syntax_version = None;
     state.syntax_covered_lines = 0..0;
+    // Replacing the in-flight job drops (and cancels) the old one.
+    state.syntax_inflight = None;
+    state.syntax_stashed = None;
+    state.syntax_head_source = None;
+    state.syntax_head_version = None;
+    state.syntax_cache_version = None;
     state.highlights_dirty = true;
     state.editor.set_indent_language(Some(resolved));
     KestrelStatus::Ok
@@ -1182,6 +1426,11 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             syntax_source: None,
             syntax_version: None,
             syntax_covered_lines: 0..0,
+            syntax_inflight: None,
+            syntax_stashed: None,
+            syntax_head_source: None,
+            syntax_head_version: None,
+            syntax_cache_version: None,
             highlights_dirty: false,
         },
     }))
@@ -4032,15 +4281,25 @@ BUILD FAILED in 2s\n";
             );
             let before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
             assert!(before >= 5, "`class` coloured: {before}");
-            // Cursor sits at 0: typing a new keyword colours it too.
+            // Cursor sits at 0: typing a new keyword colours it too,
+            // once the background reparse commits (issue #411: the
+            // frame right after the edit serves the invalidated
+            // cache instead of blocking on the reparse). Poll
+            // frames the way the shell's display loop does.
             assert_eq!(
                 kestrel_editor_insert_text(ed, c"public ".as_ptr()),
                 KestrelStatus::Ok
             );
-            let after = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            let mut after = 0;
+            for _ in 0..1_000 {
+                after = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+                if after >= before + 6 {
+                    break;
+                }
+            }
             assert!(
                 after >= before + 6,
-                "inserted `public` coloured: {before} -> {after}"
+                "inserted `public` coloured after background reparse: {before} -> {after}"
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
@@ -4080,6 +4339,109 @@ BUILD FAILED in 2s\n";
                 bottom > 0,
                 "scrolled viewport recoloured from cached tree: {bottom}"
             );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn highlighted_rapid_edits_recolour_after_background_reparses() {
+        // Issue #411: several edits issued while a background
+        // reparse is in flight coalesce (one cumulative stashed
+        // job) and the final text ends up correctly coloured —
+        // never synchronously on the first frame after typing.
+        let ed = unsafe { kestrel_editor_open(c"class A {}".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"Java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame(ed);
+            // Type a burst, framing between keystrokes like the
+            // shell does; each frame returns immediately with the
+            // previous spans (edited region invalidated) while the
+            // reparses run behind it.
+            for text in [c"public ".as_ptr(), c"final ".as_ptr()] {
+                assert_eq!(kestrel_editor_insert_text(ed, text), KestrelStatus::Ok);
+                let _ = ffi_frame(ed);
+            }
+            // Settled text is "public final class A {}": all three
+            // keywords (6 + 5 + 5 glyphs) coloured.
+            let mut pink = 0;
+            for _ in 0..1_000 {
+                pink = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+                if pink >= 16 {
+                    break;
+                }
+            }
+            assert!(pink >= 16, "background reparses settle coloured: {pink}");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn close_with_background_reparse_in_flight_returns_ok() {
+        // Issue #411: closing an editor whose reparse job is still
+        // running must not hang or panic; the job's token is
+        // cancelled and its thread exits on its own.
+        let mut source = String::from("package aoc.day;\n");
+        for i in 0..2_000 {
+            source.push_str(&format!("public final class Day{i} {{ }}\n"));
+        }
+        for _ in 0..8 {
+            let ed =
+                unsafe { kestrel_editor_open(CString::new(source.as_str()).unwrap().as_ptr()) };
+            assert!(!ed.is_null());
+            unsafe {
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c"java".as_ptr()),
+                    KestrelStatus::Ok
+                );
+                let _ = ffi_frame(ed);
+                assert_eq!(
+                    kestrel_editor_insert_text(ed, c"x".as_ptr()),
+                    KestrelStatus::Ok
+                );
+                // One frame issues the background job; close at once,
+                // very likely while it is still running.
+                let _ = ffi_frame(ed);
+                assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+            }
+        }
+    }
+
+    #[test]
+    fn reseed_during_background_reparse_rehighlights_new_text() {
+        // Issue #411/#407: a reseed while a job is in flight drops
+        // the session (cancelling the job); the next frames parse
+        // and colour the reseeded text.
+        let ed = unsafe { kestrel_editor_open(c"class A {}".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"Java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame(ed);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"public ".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame(ed);
+            let reseeded = b"final class B {}";
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, reseeded.as_ptr(), reseeded.len()),
+                KestrelStatus::Ok
+            );
+            let mut pink = 0;
+            for _ in 0..1_000 {
+                pink = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+                // `final` (5) + `class` (5) coloured.
+                if pink >= 10 {
+                    break;
+                }
+            }
+            assert!(pink >= 10, "reseeded text coloured: {pink}");
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
