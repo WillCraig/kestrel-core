@@ -104,7 +104,12 @@
 //! shell installs precomputed byte-range spans with packed
 //! `0xRRGGBBAA` colours (empty/reversed/stale spans are dropped in
 //! core), which replaces language highlighting until the next
-//! [`kestrel_editor_set_language`] call.
+//! [`kestrel_editor_set_language`] call. That export also clears to
+//! plain text (issue #469) for an explicit no-language designator
+//! (`""`, `"none"`, `"text"`, …) or a path/dotted file designator
+//! with no grammar such as `"inputs/day15.txt"`, so the shell can
+//! call it unconditionally on open-file; bare unknown names still
+//! report `InvalidArgument` with prior highlights untouched.
 //!
 //! # Example
 //!
@@ -900,6 +905,29 @@ fn supported_highlight_language(input: &str) -> Option<Language> {
     Some(language)
 }
 
+/// Whether `input` explicitly designates no language (issue #469):
+/// empty/whitespace-only, or a plain-text token (`none`, `text`,
+/// `plain-text` and its `plaintext`/`plain_text` spellings, `txt`),
+/// case-insensitive after trimming surrounding whitespace.
+fn is_no_language_designator(input: &str) -> bool {
+    let trimmed = input.trim();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "text" | "plain-text" | "plaintext" | "plain_text" | "txt"
+        )
+}
+
+/// Whether `input` purports to name a file rather than a language:
+/// it contains a path separator or a dot (`inputs/day15.txt`,
+/// `data.json`, `.txt`). Such designators with no grammar clear to
+/// plain text (issue #469), while bare unknown names (`bogus`,
+/// `json`) stay [`KestrelStatus::InvalidArgument`].
+fn is_path_or_dotted_designator(input: &str) -> bool {
+    let trimmed = input.trim();
+    trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('.')
+}
+
 /// Logical lines highlighted beyond each side of the viewport so
 /// short scrolls do not re-highlight on every frame (issue #407).
 const HIGHLIGHT_MARGIN_LINES: usize = 100;
@@ -1307,6 +1335,19 @@ fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     k
 }
 
+/// Clears any installed language to plain text (issue #469): the
+/// syntax session (and any background reparse) is dropped, installed
+/// highlights — language or manual — are removed, and language-aware
+/// newline indent is disabled, mirroring
+/// [`kestrel_editor_set_indent_language`] with `-1`.
+fn clear_syntax_language(state: &mut EditorState) {
+    state.syntax_language = None;
+    drop_syntax_session(state);
+    state.highlights_dirty = false;
+    state.editor.clear_highlights();
+    state.editor.set_indent_language(None);
+}
+
 fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> KestrelStatus {
     // SAFETY: null handle is reported by state_mut, not dereferenced.
     let Ok(state) = (unsafe { state_mut(ed) }) else {
@@ -1320,6 +1361,15 @@ fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> Kestrel
         return KestrelStatus::InvalidUtf8;
     };
     let Some(resolved) = supported_highlight_language(valid) else {
+        // Issue #469: an explicit no-language designator (`""`,
+        // `"none"`, `"text"`, …) or a path/dotted file designator
+        // with no grammar (`inputs/day15.txt`) clears to plain text,
+        // so the shell can call this unconditionally on open-file.
+        // Bare unknown names stay errors and leave state untouched.
+        if is_no_language_designator(valid) || is_path_or_dotted_designator(valid) {
+            clear_syntax_language(state);
+            return KestrelStatus::Ok;
+        }
         return KestrelStatus::InvalidArgument;
     };
     let registry = LanguageRegistry::builtin();
@@ -2731,8 +2781,18 @@ pub unsafe extern "C" fn kestrel_editor_set_indent_options(
 /// extension with or without the leading dot (`"java"`, `".rs"`), or
 /// a display name (`"Java"`, `"C++"`, `"TypeScript"`). Every language
 /// in the builtin registry is supported (Java, Rust, Swift, C, C++,
-/// Python, TypeScript, TSX); designators with no grammar — unknown
-/// names, `"blood"`, `"json"`, `"markdown"` — report
+/// Python, TypeScript, TSX).
+///
+/// Clearing to plain text (issue #469): an explicit no-language
+/// designator — `""` (empty or whitespace-only), `"none"`, `"text"`,
+/// `"plain-text"` (also `"plaintext"` / `"plain_text"` / `"txt"`),
+/// case-insensitive — or a path/dotted file designator with no
+/// grammar (`"inputs/day15.txt"`, `"data.json"`, `".txt"`) clears
+/// any installed language and highlights (manual spans included)
+/// and disables language-aware indent, reporting
+/// [`KestrelStatus::Ok`], so the shell can call this unconditionally
+/// on open-file. Bare designators with no grammar — unknown names,
+/// `"blood"`, `"json"`, `"markdown"` — report
 /// [`KestrelStatus::InvalidArgument`] and leave any previously
 /// installed highlights untouched. Null `language` reports
 /// [`KestrelStatus::NullString`], non-UTF-8 bytes
@@ -4488,7 +4548,9 @@ BUILD FAILED in 2s\n";
             );
             let pink_before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
             assert!(pink_before > 0, "java installed: {pink_before}");
-            for lang in ["json", "markdown", "md", "blood", "javascript", "bogus", ""] {
+            // Bare no-grammar names stay rejected (`""` now clears —
+            // see the #469 test below); prior highlights untouched.
+            for lang in ["json", "markdown", "md", "blood", "javascript", "bogus"] {
                 let c_lang = CString::new(lang).unwrap();
                 assert_eq!(
                     kestrel_editor_set_language(ed, c_lang.as_ptr()),
@@ -4520,6 +4582,145 @@ BUILD FAILED in 2s\n";
                 pink_before
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn set_language_no_language_designators_and_paths_clear_to_plain_text() {
+        // Issue #469: explicit no-language tokens and path/dotted
+        // designators with no grammar clear any installed language
+        // (and language-aware indent) and report Ok, so the shell can
+        // call set_language unconditionally on open-file.
+        let ed = unsafe { kestrel_editor_open(CString::new(JAVA_SOURCE).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            for lang in [
+                "",
+                "   ",
+                "none",
+                "NONE",
+                "text",
+                "Text",
+                "plain-text",
+                "plaintext",
+                "plain_text",
+                "txt",
+                "  none  ",
+            ] {
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c"java".as_ptr()),
+                    KestrelStatus::Ok,
+                    "reinstall java before {lang:?}"
+                );
+                assert!(
+                    glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()) > 0,
+                    "java installed before {lang:?}"
+                );
+                let c_lang = CString::new(lang).unwrap();
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c_lang.as_ptr()),
+                    KestrelStatus::Ok,
+                    "{lang:?} clears"
+                );
+                assert_eq!(
+                    glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()),
+                    0,
+                    "{lang:?} removes highlights"
+                );
+                assert!(
+                    (*ed).inner.syntax_language.is_none(),
+                    "{lang:?} clears syntax_language"
+                );
+                assert_eq!(
+                    (*ed).inner.editor.indent_language(),
+                    None,
+                    "{lang:?} clears indent language"
+                );
+            }
+            for lang in [
+                "inputs/day15.txt",
+                "src/data.json",
+                "notes.md",
+                "/tmp/Day15.txt",
+                "inputs\\day15.txt",
+                ".txt",
+                "day15.txt",
+                "x.blood",
+            ] {
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c"java".as_ptr()),
+                    KestrelStatus::Ok,
+                    "reinstall java before {lang:?}"
+                );
+                assert!(glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()) > 0);
+                let c_lang = CString::new(lang).unwrap();
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c_lang.as_ptr()),
+                    KestrelStatus::Ok,
+                    "{lang:?} (path with no grammar) clears"
+                );
+                assert_eq!(
+                    glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()),
+                    0,
+                    "{lang:?} removes highlights"
+                );
+            }
+            // Bare unknown / no-grammar names stay InvalidArgument
+            // and leave the installed language untouched.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let pink_before = glyphs_with_rgba(&ffi_frame(ed), keyword_rgba());
+            assert!(pink_before > 0, "java installed: {pink_before}");
+            for lang in ["bogus", "json", "markdown", "md", "blood", "javascript"] {
+                let c_lang = CString::new(lang).unwrap();
+                assert_eq!(
+                    kestrel_editor_set_language(ed, c_lang.as_ptr()),
+                    KestrelStatus::InvalidArgument,
+                    "{lang:?}"
+                );
+            }
+            assert_eq!(
+                glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()),
+                pink_before
+            );
+            // Clearing is idempotent, including with nothing installed.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"none".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"none".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed), keyword_rgba()), 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+        // Manual spans are cleared too: "no language" means plain text.
+        let ed2 = unsafe { kestrel_editor_open(c"hello world".as_ptr()) };
+        assert!(!ed2.is_null());
+        unsafe {
+            let spans = [KestrelHighlightSpan {
+                start_byte: 0,
+                end_byte: 5,
+                rgba: 0x1122_3344,
+            }];
+            assert_eq!(
+                kestrel_editor_set_highlights(ed2, spans.as_ptr(), spans.len()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed2), 0x1122_3344), 5);
+            assert_eq!(
+                kestrel_editor_set_language(ed2, c"text".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(glyphs_with_rgba(&ffi_frame(ed2), 0x1122_3344), 0);
+            assert_eq!(kestrel_editor_close(ed2), KestrelStatus::Ok);
         }
     }
 
