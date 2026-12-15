@@ -348,6 +348,7 @@ max_ns_per_iter = 2000000 # measured ~208µs after event-sort overlap resolution
 # ~0.7ms here). The <1ms figure is the on-device target for typical
 # files and still needs an iPad measurement; this budget is the CI
 # ceiling (~4x the cloud-VM measurement, per file convention).
+
 [[bench]]
 name = "syntax/incremental_edit_10k_lines"
 max_ns_per_iter = 32000000
@@ -484,6 +485,7 @@ max_ns_per_iter = 100_000_000 # measured 6.2ms (fresh parse + fold query)
 # Completion (issue #38): local re-filter of 5,000 server items per
 # keystroke. Measured ~828us (criterion, sample-size 30, cloud VM);
 # the acceptance budget is < 2 ms, this entry leaves CI headroom.
+
 [[bench]]
 name = "lsp/completion_refilter_5k"
 max_ns_per_iter = 4_000_000 # measured ~828µs; acceptance < 2ms
@@ -572,6 +574,7 @@ max_ns_per_iter = 5000000
 # Daemon path containment (issue #49): 1,000 resolves of an existing
 # in-root file; measured ~2.28ms locally (criterion, 2026-12-15), so
 # ~2.3us per Fs/Search request's root check. Budget leaves ~4x headroom.
+
 [[bench]]
 name = "remote/fs_resolve_1k"
 max_ns_per_iter = 10000000
@@ -649,3 +652,8 @@ frame_path = true
 [[bench]]
 name = "remote/stream_output_1mib"
 max_ns_per_iter = 6000000
+
+[[bench]]
+name = "vim/feed_dia"
+max_ns_per_iter = 50000
+frame_path = true

@@ -1396,7 +1396,7 @@ impl VimState {
                     self.pending_operator = None;
                     let total = multiply_counts(op_ctx.op_count, self.count.take());
                     let range = linewise_range(&self.text, self.cursor, total.unwrap_or(1));
-                    let body = format!("{}{}", op_ctx.op.char_key(), op_ctx.op.char_key());
+                    let body = format!("{}{}", op_ctx.op.keys(), op_ctx.op.char_key());
                     self.execute_operator(
                         op_ctx.op,
                         range,
@@ -2109,7 +2109,12 @@ impl VimState {
         if self.cursor >= le {
             return;
         }
-        let end = (self.cursor + count).min(le);
+        // Vim fails the whole `r` when the count runs past the end of
+        // the line (no partial replace); probed against Vim 9.1.
+        if self.cursor + count > le {
+            return;
+        }
+        let end = self.cursor + count;
         self.push_undo();
         let mut out = chars.clone();
         for slot in &mut out[self.cursor..end] {
@@ -2117,6 +2122,8 @@ impl VimState {
         }
         self.text = out.iter().collect();
         self.modified = true;
+        // Cursor lands on the last replaced char.
+        self.cursor = end - 1;
         self.last_change = Some(DotChange {
             prefix: String::new(),
             count: Some(count),
@@ -2137,6 +2144,9 @@ impl VimState {
         }
         self.push_undo();
         let mut joined: Vec<char> = Vec::new();
+        // Join-point cursor (relative to `joined`), updated at every
+        // join so a counted join lands on the last one.
+        let mut joined_cursor = 0usize;
         for (i, li) in (first..=last).enumerate() {
             let (ls, le) = ranges[li];
             let seg = &chars[ls..le];
@@ -2150,6 +2160,7 @@ impl VimState {
                     }
                     t
                 };
+                let join_pos = joined.len();
                 if !no_space
                     && !joined.is_empty()
                     && !is_blank(*joined.last().unwrap())
@@ -2158,6 +2169,15 @@ impl VimState {
                     joined.push(' ');
                 }
                 joined.extend_from_slice(trimmed);
+                // Vim parks the cursor at the join point: on the
+                // inserted space, or on the first char of the joined
+                // segment; joining an empty segment lands on the last
+                // char before the join (all probed against Vim 9.1).
+                joined_cursor = if trimmed.is_empty() {
+                    join_pos.saturating_sub(1)
+                } else {
+                    join_pos
+                };
             }
         }
         let (start, _end) = ranges[first];
@@ -2167,11 +2187,7 @@ impl VimState {
         out.extend_from_slice(&chars[delete_end..]);
         self.text = out.iter().collect();
         self.modified = true;
-        // Park the cursor near the join point (end of joined text).
-        self.cursor = clamp_normal_cursor(
-            &to_chars(&self.text),
-            start + joined.len().saturating_sub(1).max(start),
-        );
+        self.cursor = start + joined_cursor;
         self.clamp_cursor();
         self.last_change = Some(DotChange {
             prefix: String::new(),
@@ -2184,7 +2200,7 @@ impl VimState {
 
     fn do_put(&mut self, after: bool) {
         let count = self.count.take().unwrap_or(1);
-        let (_, register) = self.take_register();
+        let (prefix, register) = self.take_register();
         let Some(content) = self.registers.get(register) else {
             return;
         };
@@ -2193,6 +2209,16 @@ impl VimState {
         self.text = text;
         self.cursor = cursor;
         self.modified = true;
+        // `p`/`P` are dot-repeatable changes (Vim): replay re-reads
+        // the named register at repeat time, and a count before `.`
+        // replaces the original count (handled by `do_dot`).
+        self.last_change = Some(DotChange {
+            prefix,
+            count: Some(count),
+            body: if after { "p".into() } else { "P".into() },
+            insert: String::new(),
+            enter_insert: false,
+        });
         self.sync_goal();
         self.clamp_cursor();
     }
@@ -2832,6 +2858,7 @@ fn is_doubled(op: Operator, c: char) -> bool {
             | (Operator::Equal, '=')
             | (Operator::Uppercase, 'U')
             | (Operator::Lowercase, 'u')
+            | (Operator::ToggleCase, '~')
     )
 }
 
@@ -2937,7 +2964,9 @@ impl OpKeys for Operator {
     }
 
     fn char_key(&self) -> char {
-        self.keys().chars().next().unwrap_or('d')
+        // The doubling key: the operator's last key char (`d` for
+        // `dd`, `~` for `g~~`, `u` for `guu`, `U` for `gUU`).
+        self.keys().chars().last().unwrap_or('d')
     }
 }
 
