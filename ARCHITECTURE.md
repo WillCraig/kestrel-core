@@ -498,9 +498,14 @@ advertised.
   untouched); highlighting is lazy and incremental against Kestrel Night
   (issue #407): the first frame after install (or after a reseed) parses
   once and colours the viewport ± margin, edits byte-diff against the
-  last synced source for one incremental reparse, and scrolls
+  newest issued source for one incremental reparse, and scrolls
   re-highlight from the cached tree — no frame re-highlights the whole
-  document. It also enables language-aware newline indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
+  document. Since #411 that reparse runs on a background job
+  (`ReparseJob::spawn`, one in flight plus one coalesced stash):
+  frames poll for its result and meanwhile serve the spans installed
+  at issue time with the edited region invalidated, so highlighted
+  typing never waits on a reparse either (closing/reseeding cancels
+  the job's token). It also enables language-aware newline indent. `kestrel_editor_set_highlights(ed, spans, count)` installs manual
   byte-range `KestrelHighlightSpan`s (packed `0xRRGGBBAA`, converted to
   chars in core; empty/reversed/stale spans dropped). Either install
   replaces the other; `kestrel_frame` glyph runs then carry the colours.

@@ -12,10 +12,10 @@
 //! The `editor_highlight_frame` leg goes through the `Editor` API
 //! directly, measuring the foreground install + paint cost with
 //! precomputed viewport spans reinstalled per iteration. The
-//! `capi_highlight_*_5mb` legs (issue #407) measure the real C-API
-//! path at AoC scale: install + first frame pays the one full
-//! parse; a highlighted keystroke pays one incremental reparse +
-//! viewport-only highlight.
+//! `capi_highlight_*_5mb` legs (issues #407/#411) measure the real
+//! C-API path at AoC scale: install + first frame pays the one
+//! full parse; a highlighted keystroke pays only frame-path work
+//! (its incremental reparse runs on a background job).
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use kestrel_bench::sample_java;
@@ -428,10 +428,13 @@ fn e2e_benches(c: &mut Criterion) {
     assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
 
     // Highlighted keystroke at steady state: one-char insert + frame
-    // mid-document. Setup (untimed) undoes the previous char,
-    // re-places the cursor, and frames once so the incremental
-    // session is synced to the pristine text — the timed insert is
-    // then exactly one incremental reparse + viewport highlight.
+    // mid-document. Setup (untimed) undoes the previous char and
+    // re-places the cursor. Since #411 the timed insert pays only
+    // frame-path work (issue the incremental edit, serve the
+    // invalidated cache spans) — the reparse itself runs on a
+    // background job and commits on a later frame's poll. Before
+    // #411 this leg measured the synchronous incremental reparse
+    // (~144 ms at this fixture).
     let ed = open_editor(&text5, false);
     assert_eq!(
         unsafe { kestrel_editor_set_language(ed, java.as_ptr()) },
