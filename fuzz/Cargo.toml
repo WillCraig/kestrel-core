@@ -19,11 +19,11 @@ arbitrary = { version = "1", features = ["derive"] }
 kestrel-settings = { path = "../crates/settings" }
 kestrel-remote = { path = "../crates/remote" }
 kestrel-search = { path = "../crates/search" }
-kestrel-editor = { path = "../crates/editor" }
 kestrel-syntax = { path = "../crates/syntax" }
 kestrel-lsp = { path = "../crates/lsp" }
 serde_json = "1"
 kestrel-git = { path = "../crates/git" }
+kestrel-vim = { path = "../crates/vim" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -100,8 +100,8 @@ name = "replace_preview"
 path = "fuzz_targets/replace_preview.rs"
 
 [[bin]]
-name = "frame_pipeline"
-path = "fuzz_targets/frame_pipeline.rs"
+name = "finder"
+path = "fuzz_targets/finder.rs"
 test = false
 doc = false
 bench = false
@@ -115,6 +115,10 @@ name = "syntax_incremental"
 path = "fuzz_targets/syntax_incremental.rs"
 
 [[bin]]
+name = "syntax_blood"
+path = "fuzz_targets/syntax_blood.rs"
+
+[[bin]]
 name = "lsp_framing"
 path = "fuzz_targets/lsp_framing.rs"
 
@@ -123,3 +127,7 @@ name = "diff_lines"
 path = "fuzz_targets/diff_lines.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "motion"
+path = "fuzz_targets/motion.rs"

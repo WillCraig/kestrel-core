@@ -26,6 +26,7 @@ proptest = { workspace = true }
 kestrel-syntax = { path = "../syntax" }
 kestrel-lsp = { path = "../lsp" }
 kestrel-git = { path = "../git" }
+kestrel-vim = { path = "../vim" }
 
 [[bench]]
 name = "core"
@@ -55,11 +56,15 @@ name = "workloads"
 harness = false
 
 [[bench]]
-name = "frame"
+name = "find"
 harness = false
 
 [[bench]]
 name = "diff"
+harness = false
+
+[[bench]]
+name = "syntax_highlight"
 harness = false
 
 [lints]
