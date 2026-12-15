@@ -50,7 +50,7 @@ pub enum GitError {
     /// Creating the status platform failed.
     StatusPlatform(Box<gix::status::Error>),
     /// The index/worktree status iterator failed while producing items.
-    StatusIter(Box<gix::status::index_worktree::iter::Error>),
+    StatusIter(Box<gix::status::into_iter::Error>),
     /// An item produced by the status iterator carried an error.
     StatusIterItem(Box<gix::status::index_worktree::Error>),
     /// Reading the index failed.
@@ -131,8 +131,8 @@ impl From<gix::status::Error> for GitError {
     }
 }
 
-impl From<gix::status::index_worktree::iter::Error> for GitError {
-    fn from(value: gix::status::index_worktree::iter::Error) -> Self {
+impl From<gix::status::into_iter::Error> for GitError {
+    fn from(value: gix::status::into_iter::Error) -> Self {
         GitError::StatusIter(Box::new(value))
     }
 }
@@ -250,7 +250,7 @@ impl Repository {
 
     /// Path of the worktree root, or `None` for bare repositories.
     pub fn work_dir(&self) -> Option<&Path> {
-        self.inner.work_dir()
+        self.inner.workdir()
     }
 
     /// Whether this is a bare repository (no worktree).
@@ -365,7 +365,7 @@ impl Repository {
     ) -> Result<u64, GitError> {
         let platform = self.inner.rev_walk([tip]);
         let platform = match prune {
-            Some(base) => platform.with_pruned([base]),
+            Some(base) => platform.with_hidden([base]),
             None => platform,
         };
         let walk = platform.all().map_err(|e| GitError::Walk(format!("{e}")))?;

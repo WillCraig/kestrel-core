@@ -42,7 +42,7 @@ use std::thread::JoinHandle;
 
 use gix::bstr::BStr;
 use gix::objs::tree::EntryMode;
-use gix::status::index_worktree::iter::Item as StatusItem;
+use gix::status::index_worktree::Item as StatusItem;
 use gix::status::plumbing::index_as_worktree::traits::{FastEq, SubmoduleStatus};
 use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 use gix::status::plumbing::index_as_worktree_with_renames::{
@@ -656,14 +656,14 @@ fn compute_staged(
 ) -> BTreeMap<PathBuf, FileStatusEntry> {
     let mut out: BTreeMap<PathBuf, FileStatusEntry> = BTreeMap::new();
     // (oid, mode bits) -> source paths, for exact rename detection.
-    let mut deleted: HashMap<(gix::hash::ObjectId, u16), VecDeque<PathBuf>> = HashMap::new();
-    let mut added: Vec<(PathBuf, gix::hash::ObjectId, u16)> = Vec::new();
+    let mut deleted: HashMap<(gix::hash::ObjectId, EntryMode), VecDeque<PathBuf>> = HashMap::new();
+    let mut added: Vec<(PathBuf, gix::hash::ObjectId, EntryMode)> = Vec::new();
 
     for (path, idx) in index {
         let status = classify_staged(head.get(path), idx);
         match status {
             FileIndexStatus::Added => {
-                added.push((path.clone(), idx.oid, idx.mode.0));
+                added.push((path.clone(), idx.oid, idx.mode));
             }
             FileIndexStatus::Unmodified => continue,
             _ => {}
@@ -682,7 +682,7 @@ fn compute_staged(
     for (path, head_entry) in head {
         if !index.contains_key(path) {
             deleted
-                .entry((head_entry.oid, head_entry.mode.0))
+                .entry((head_entry.oid, head_entry.mode))
                 .or_default()
                 .push_back(path.clone());
             out.insert(
@@ -732,10 +732,10 @@ fn entry_for(map: &mut BTreeMap<PathBuf, FileStatusEntry>, path: PathBuf) -> &mu
 /// observable change" (stat refresh only).
 fn classify_entry_status<S>(status: &EntryStatus<(), S>) -> Option<FileWorktreeStatus> {
     match status {
-        EntryStatus::Conflict(_) => Some(FileWorktreeStatus::Conflicted),
+        EntryStatus::Conflict { .. } => Some(FileWorktreeStatus::Conflicted),
         EntryStatus::Change(change) => Some(match change {
             Change::Removed => FileWorktreeStatus::Deleted,
-            Change::Type => FileWorktreeStatus::TypeChanged,
+            Change::Type { .. } => FileWorktreeStatus::TypeChanged,
             Change::Modification { .. } | Change::SubmoduleModification(_) => {
                 FileWorktreeStatus::Modified
             }
