@@ -7,8 +7,8 @@
 //! - motion replay for `needs: null` cases against
 //!   `kestrel-editor::movement` (`live_motions_replay`),
 //! - engine motion replay for `needs: "22"` cases against
-//!   `kestrel-vim::motion` (`vim_engine_motions_replay`; the `{n}|`
-//!   column cases remain ignored),
+//!   `kestrel-vim::motion` (`vim_engine_motions_replay`, including the
+//!   `{n}|` column cases since #622),
 //! - full-engine replay for `needs: "51"` cases against
 //!   `kestrel-vim::state::VimState` (`operators_51_live`: buffer,
 //!   cursor, mode, selection anchor and register contents),
@@ -45,6 +45,97 @@ fn cases_by_category(corpus: &Corpus) -> BTreeMap<&str, usize> {
     }
     counts
 }
+
+/// `needs` issues whose corpus cases are still gated behind an
+/// `#[ignore = "needs #N"]` replay test (`visual_search_needs_52`,
+/// `config_needs_21`). Update this in the same change that lifts an
+/// ignore; `corpus_well_formed` flags the resulting known-set entries
+/// as stale until they are removed.
+///
+/// #22 is deliberately absent: every `needs: "22"` case (67, including
+/// the three `motion-column-*` cases since #622) replays live in
+/// `vim_engine_motions_replay`. The leftover `motions_needs_22` ignore
+/// only names already-live cases and hides nothing.
+const IGNORED_NEEDS: &[&str] = &["21", "52"];
+
+/// The exact set of corpus cases still never replayed because their
+/// owning `#[ignore = "needs #N"]` test is unwired (#849). Pinned by
+/// issue so the unexercised gap cannot silently grow: a new case tagged
+/// with an ignored `needs` issue fails until it is either wired live or
+/// listed here, and an entry that is no longer ignored fails as stale
+/// so a newly-live needs group is flagged.
+const KNOWN_IGNORED_CASES: &[(&str, &[&str])] = &[
+    (
+        "21",
+        &[
+            "config-esc-001",
+            "config-jj-001",
+            "config-jj2-001",
+            "config-jx-001",
+            "config-leader-ur-001",
+            "config-space-001",
+        ],
+    ),
+    (
+        "52",
+        &[
+            "ex-line-001",
+            "ex-noh-001",
+            "ex-sub-001",
+            "ex-suball-001",
+            "ex-subg-001",
+            "ex-write-001",
+            "search-2n-001",
+            "search-atcursor-001",
+            "search-dn-001",
+            "search-force-ci-001",
+            "search-force-cs-001",
+            "search-gn-001",
+            "search-gn2-001",
+            "search-hash-001",
+            "search-lazy-N-001",
+            "search-lazy-N2-001",
+            "search-lazy-n-001",
+            "search-n-001",
+            "search-nn-001",
+            "search-nomatch-001",
+            "search-question-001",
+            "search-regex-anchor-001",
+            "search-regex-dot-001",
+            "search-regex-w-001",
+            "search-repeat-empty-001",
+            "search-slash-001",
+            "search-slash-002",
+            "search-slash-003",
+            "search-star-001",
+            "search-star-mid-001",
+            "search-vis-n-001",
+            "search-vis-q-001",
+            "search-wrap-001",
+            "vis-V2j-001",
+            "vis-Vd-001",
+            "vis-Vj-001",
+            "vis-block-001",
+            "vis-block-I-001",
+            "vis-d-001",
+            "vis-gv-001",
+            "vis-o-001",
+            "vis-search-001",
+            "vis-search-n-001",
+            "vis-shift-001",
+            "vis-shift2-001",
+            "vis-v2j-001",
+            "vis-v3w-001",
+            "vis-va-paren-001",
+            "vis-vaw-001",
+            "vis-vip-001",
+            "vis-viq-001",
+            "vis-viw-001",
+            "vis-vll-001",
+            "vis-y-001",
+        ],
+    ),
+];
 
 #[test]
 fn corpus_well_formed() {
@@ -185,6 +276,62 @@ fn corpus_well_formed() {
             "corpus must contain needs #{issue} cases for its ignore group"
         );
     }
+
+    // The cases still hidden behind an ignored `#[ignore = "needs #N"]`
+    // replay test must match the pinned known set exactly, so the gap
+    // cannot silently grow and stale entries (a newly-live needs group)
+    // fail loudly.
+    for issue in IGNORED_NEEDS {
+        assert!(
+            KNOWN_IGNORED_CASES.iter().any(|(known, _)| known == issue),
+            "IGNORED_NEEDS lists #{issue} but KNOWN_IGNORED_CASES has no group for it"
+        );
+    }
+    let mut known_ignored: HashSet<&str> = HashSet::new();
+    for &(issue, ids) in KNOWN_IGNORED_CASES {
+        assert!(
+            IGNORED_NEEDS.contains(&issue),
+            "KNOWN_IGNORED_CASES lists #{issue}, which is not in IGNORED_NEEDS"
+        );
+        for &id in ids {
+            assert!(
+                known_ignored.insert(id),
+                "KNOWN_IGNORED_CASES lists duplicate case id {id}"
+            );
+            let case = corpus
+                .cases
+                .iter()
+                .find(|case| case.id == id)
+                .unwrap_or_else(|| panic!("KNOWN_IGNORED_CASES lists unknown/stale case id {id}"));
+            assert_eq!(
+                case.needs.as_deref(),
+                Some(issue),
+                "KNOWN_IGNORED_CASES lists {id} under #{issue}, but its needs is {:?}; \
+                 update the known ignored set",
+                case.needs
+            );
+        }
+    }
+    let ignored: HashSet<&str> = corpus
+        .cases
+        .iter()
+        .filter(|case| {
+            case.needs
+                .as_deref()
+                .is_some_and(|issue| IGNORED_NEEDS.contains(&issue))
+        })
+        .map(|case| case.id.as_str())
+        .collect();
+    let mut added: Vec<&str> = ignored.difference(&known_ignored).copied().collect();
+    added.sort_unstable();
+    let mut stale: Vec<&str> = known_ignored.difference(&ignored).copied().collect();
+    stale.sort_unstable();
+    assert!(
+        added.is_empty() && stale.is_empty(),
+        "ignored corpus case set drifted from KNOWN_IGNORED_CASES:\n\
+         new ignored cases (wire live or add to KNOWN_IGNORED_CASES): {added:?}\n\
+         stale known entries / newly-live needs group (remove from KNOWN_IGNORED_CASES): {stale:?}"
+    );
 }
 
 fn transition_key(token: &str) -> &str {
@@ -643,9 +790,10 @@ fn replay_needs(issue: u32) {
 #[test]
 #[ignore = "needs #22"]
 fn motions_needs_22() {
-    // Everything #22 except the column motion `{n}|`, which
-    // `kestrel-vim::motion` does not parse yet, replays live in
-    // `vim_engine_motions_replay` above.
+    // STALE (#849): every #22 case, including the `{n}|` column cases
+    // (which `kestrel-vim::motion` has parsed since #622), already
+    // replays live in `vim_engine_motions_replay` above. Keep the
+    // ignore in place for now, but it must not select new cases.
     let corpus = load_corpus();
     for case in &corpus.cases {
         if case.needs_issue() == Some(22) && case.id.starts_with("motion-column-") {
