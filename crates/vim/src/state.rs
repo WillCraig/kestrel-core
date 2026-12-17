@@ -217,66 +217,9 @@ fn parse_angle(inner: &str) -> Option<Key> {
     }
 }
 
-/// A fold operation requested by a `z…` fold command (issue #741).
-///
-/// The engine emits these as [`VimEffect::Fold`] and keeps no fold
-/// state of its own: applying the operation to the editor's fold
-/// model (computing ranges, rendering collapsed folds, skipping
-/// folded lines in motions) is the shell's follow-up half of #741.
-/// Variant docs name the Vim key(s) that produce them, per Vim's
-/// `fold.txt`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FoldAction {
-    /// `zc`: close one fold under the cursor.
-    Close,
-    /// `zo`: open one fold under the cursor.
-    Open,
-    /// `za`: toggle the fold under the cursor.
-    Toggle,
-    /// `zC`: close all folds under the cursor, recursively.
-    CloseRecursive,
-    /// `zO`: open all folds under the cursor, recursively.
-    OpenRecursive,
-    /// `zA`: toggle the fold under the cursor, recursively.
-    ToggleRecursive,
-    /// `zv`: open just enough folds that the cursor line is not folded.
-    OpenAtCursor,
-    /// `zx`: re-apply `foldlevel` (undoing manual folds), then `zv`.
-    Update,
-    /// `zX`: re-apply `foldlevel` (undoing manual folds), without `zv`.
-    Reset,
-    /// `zm`: fold more — subtract from `foldlevel`.
-    FoldMore,
-    /// `zr`: fold less — add to `foldlevel` (reduce folding).
-    FoldLess,
-    /// `zM`: close all folds (`foldlevel` to 0); the `line` is unused.
-    CloseAll,
-    /// `zR`: open all folds (`foldlevel` to the highest level); the
-    /// `line` is unused.
-    OpenAll,
-}
-
-impl FoldAction {
-    /// Stable snake_case spelling crossing the C boundary (the
-    /// `action` field of the `fold` effect JSON, issue #741).
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            FoldAction::Close => "close",
-            FoldAction::Open => "open",
-            FoldAction::Toggle => "toggle",
-            FoldAction::CloseRecursive => "close_recursive",
-            FoldAction::OpenRecursive => "open_recursive",
-            FoldAction::ToggleRecursive => "toggle_recursive",
-            FoldAction::OpenAtCursor => "open_at_cursor",
-            FoldAction::Update => "update",
-            FoldAction::Reset => "reset",
-            FoldAction::FoldMore => "fold_more",
-            FoldAction::FoldLess => "fold_less",
-            FoldAction::CloseAll => "close_all",
-            FoldAction::OpenAll => "open_all",
-        }
-    }
-}
+// `FoldAction` lives with the editor's pure fold model so both engines
+// run one transition (issue #741); re-exported here for existing paths.
+pub use kestrel_editor::FoldAction;
 
 /// The [`FoldAction`] for the second char of a `z…` fold command, or
 /// `None` when `c` is not a fold command char (`zt`/`zz`/`zb` scroll

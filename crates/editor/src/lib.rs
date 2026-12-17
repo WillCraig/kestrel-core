@@ -8,7 +8,12 @@
 /// Dirty tracking + external-change classification (issue #450).
 pub mod dirty;
 
+/// Pure editor-owned fold model (issue #741).
+pub mod fold;
+
 pub mod movement;
+
+pub use fold::{FoldAction, FoldKey, FoldState, InstalledFold, FOLD_LEVEL_ALL_OPEN};
 
 /// Branching undo tree with transaction grouping and selection restore.
 pub mod undo;
