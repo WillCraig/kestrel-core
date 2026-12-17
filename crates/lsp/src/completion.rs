@@ -1975,7 +1975,19 @@ mod tests {
                 other => panic!("query {query}: expected Local, got {other:?}"),
             }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait (bounded) for the one request to be recorded, then assert
+        // that local typing did not issue another round-trip.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "completion request was never recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(
             seen.lock().unwrap().len(),
             1,
@@ -2127,7 +2139,19 @@ mod tests {
             QueryOutcome::Local(hits) => assert_eq!(hits[0].item.label, "alpine"),
             other => panic!("expected Local, got {other:?}"),
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Wait (bounded) for both requests to be recorded, then assert
+        // that further local typing issued no extra round-trip.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if requests.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "refresh completion request was never recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(requests.lock().unwrap().len(), 2);
         let _ = server_task.await.unwrap();
     }
