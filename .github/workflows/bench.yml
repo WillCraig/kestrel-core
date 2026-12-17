@@ -45,6 +45,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # CI-only: keep file/line backtraces, drop full DWARF to cut the
+  # 17-bench-binaries release-LTO build/link time. Does not change codegen.
+  CARGO_PROFILE_BENCH_DEBUG: line-tables-only
 
 jobs:
   bench-gate:

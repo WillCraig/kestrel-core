@@ -34,12 +34,21 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # CI-only: keep file/line backtraces, drop full DWARF to cut compile
+      # and link time. Does not change codegen or debug assertions.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # macOS tests currently flake on main, so the job fails after
+          # compiling; still persist the dependency cache for the next run.
+          cache-on-failure: true
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - name: Bench smoke
@@ -56,7 +65,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cbindgen 0.28.0
+        id: cbindgen-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cbindgen
+          key: cbindgen-${{ runner.os }}-${{ runner.arch }}-0.28.0
       - name: Install cbindgen 0.28.0
+        if: steps.cbindgen-cache.outputs.cache-hit != 'true'
         run: cargo install cbindgen --version 0.28.0 --locked
       - name: Regenerate include/kestrel.h
         run: cbindgen --config cbindgen.toml --output crates/capi/include/kestrel.h crates/capi/src/lib.rs
@@ -80,6 +96,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          # One cache entry per Apple target; without the matrix key both
+          # jobs restore and race to save the same key.
+          key: ${{ matrix.target }}
       - name: Build staticlib
         run: cargo build -p kestrel-capi --release --target ${{ matrix.target }}
       - name: Verify the archive exists
