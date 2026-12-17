@@ -129,7 +129,11 @@ impl JsoncNumber {
             return Some(v);
         }
         let f = self.as_f64();
-        if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+        // Strict upper bound (#836): `i64::MAX as f64` rounds to 2^63,
+        // so `f <= i64::MAX as f64` admits 2^63 itself and `f as i64`
+        // then saturates to i64::MAX. -2^63 is exact in f64, so the
+        // lower bound stays inclusive.
+        if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9223372036854775808.0 {
             Some(f as i64)
         } else {
             None
@@ -846,6 +850,25 @@ mod tests {
         assert_eq!(
             parse("1e3").unwrap().value.as_number().unwrap().as_i64(),
             Some(1000)
+        );
+        // #836: 2^63 does not fit in i64; it must not saturate.
+        assert_eq!(
+            parse("9223372036854775808")
+                .unwrap()
+                .value
+                .as_number()
+                .unwrap()
+                .as_i64(),
+            None
+        );
+        assert_eq!(
+            parse("-9223372036854775808")
+                .unwrap()
+                .value
+                .as_number()
+                .unwrap()
+                .as_i64(),
+            Some(i64::MIN)
         );
         assert_eq!(
             parse("-2.5e-2")
