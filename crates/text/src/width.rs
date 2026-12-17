@@ -530,6 +530,83 @@ mod tests {
         assert_eq!(column_to_char_offset("\tx", 3, usize::MAX), 0);
     }
 
+    #[test]
+    fn char_grapheme_width_matches_grapheme_width_for_boundary_scalars() {
+        // Documented contract: a scalar is measured exactly as a
+        // one-scalar grapheme. Pins control, format and wide scalars
+        // that the line-based tests only reach inside clusters.
+        let zeroes = [
+            '\u{0}', '\t', '\u{7f}', '\u{85}', '\u{300}', '\u{200d}', '\u{202e}', '\u{2060}',
+            '\u{fe0f}', '\u{ad}',
+        ];
+        for ch in zeroes {
+            assert_eq!(char_grapheme_width(ch), 0, "{ch:?}");
+            assert_eq!(
+                char_grapheme_width(ch),
+                grapheme_width(&ch.to_string()),
+                "{ch:?}"
+            );
+        }
+        assert_eq!(char_grapheme_width(' '), 1);
+        assert_eq!(char_grapheme_width('\u{fffd}'), 1);
+        assert_eq!(char_grapheme_width('\u{1f1fa}'), 1); // lone regional indicator
+        assert_eq!(char_grapheme_width('\u{4e2d}'), 2);
+        assert_eq!(char_grapheme_width('\u{1f44d}'), 2);
+        for ch in ['a', ' ', '\u{fffd}', '\u{4e2d}', '\u{1f44d}', '\u{1f3fd}'] {
+            assert_eq!(
+                char_grapheme_width(ch),
+                grapheme_width(&ch.to_string()),
+                "{ch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_width_zero_behaves_as_one_in_every_mapping() {
+        // `display_columns` with tab_width 0 is covered in `ascii_and_tabs`;
+        // the offset mappings share `eff_tab_width` and must agree too.
+        for line in ["\tx", "a\tb"] {
+            for off in 0..=line.chars().count() {
+                assert_eq!(
+                    char_offset_to_column(line, off, 0),
+                    char_offset_to_column(line, off, 1),
+                    "char {off} in {line:?}"
+                );
+            }
+            for off in 0..=line.len() {
+                assert_eq!(
+                    byte_offset_to_column(line, off, 0),
+                    byte_offset_to_column(line, off, 1),
+                    "byte {off} in {line:?}"
+                );
+            }
+            for col in 0..=display_columns(line, 1) {
+                assert_eq!(
+                    column_to_char_offset(line, col, 0),
+                    column_to_char_offset(line, col, 1)
+                );
+                assert_eq!(
+                    column_to_byte_offset(line, col, 0),
+                    column_to_byte_offset(line, col, 1)
+                );
+            }
+            assert_eq!(display_columns(line, 0), display_columns(line, 1));
+        }
+        assert_eq!(byte_offset_to_column("", 99, 4), 0);
+        assert_eq!(column_to_byte_offset("", 99, 4), 0);
+    }
+
+    #[test]
+    fn huge_tab_width_saturates_across_tabs_and_column_lookups() {
+        // `huge_tab_width_saturates_instead_of_overflowing` covers one tab
+        // via column mappings; a second tab and the far column must not wrap.
+        assert_eq!(display_columns("\t\t", usize::MAX), usize::MAX);
+        assert_eq!(char_offset_to_column("\t\t", 2, usize::MAX), usize::MAX);
+        assert_eq!(byte_offset_to_column("\t\t", 2, usize::MAX), usize::MAX);
+        assert_eq!(column_to_char_offset("\tx", usize::MAX, 4), 2);
+        assert_eq!(column_to_byte_offset("\tx", usize::MAX, 4), 2);
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;

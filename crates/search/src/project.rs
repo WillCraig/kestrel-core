@@ -2030,6 +2030,285 @@ mod tests {
         assert!(rel_paths(&fx.root, &matches).contains(&"linked/outside.txt".to_string()));
     }
 
+    #[test]
+    fn matched_text_rejects_non_boundary_out_of_bounds_and_reversed_ranges() {
+        // Documented: `matched_text` returns Some only when the range
+        // lands on char boundaries of the line. Real search ranges are
+        // always valid (covered by the proptest below); these are the
+        // hand-built neighbours.
+        let matched = SearchMatch {
+            path: PathBuf::from("f.txt"),
+            line_number: 1,
+            // "éxy": é is bytes 0..2, x is 2, y is 3.
+            line: "\u{e9}xy".to_string(),
+            ranges: vec![],
+        };
+        assert_eq!(matched.first_range(), None);
+        assert_eq!(matched.matched_text(MatchRange::new(0, 2)), Some("\u{e9}"));
+        assert_eq!(
+            matched.matched_text(MatchRange::new(0, 1)),
+            None,
+            "mid-scalar end"
+        );
+        assert_eq!(
+            matched.matched_text(MatchRange::new(1, 2)),
+            None,
+            "mid-scalar start"
+        );
+        assert_eq!(
+            matched.matched_text(MatchRange::new(2, 1)),
+            None,
+            "reversed"
+        );
+        assert_eq!(
+            matched.matched_text(MatchRange::new(0, 99)),
+            None,
+            "out of bounds"
+        );
+        assert_eq!(matched.matched_text(MatchRange::new(3, 3)), Some(""));
+        assert_eq!(
+            matched.matched_text(MatchRange::new(5, 5)),
+            None,
+            "empty past end of 4-byte line"
+        );
+        // Byte length saturates at 0 for a reversed range (documented).
+        assert_eq!(MatchRange::new(5, 2).len(), 0);
+        assert!(MatchRange::new(4, 4).is_empty());
+    }
+
+    #[test]
+    fn cancellation_token_clones_share_one_flag() {
+        let token = CancellationToken::new();
+        let clone = token.clone();
+        assert!(!token.is_cancelled());
+        clone.cancel();
+        assert!(
+            token.is_cancelled(),
+            "cancelling a clone cancels the original"
+        );
+        assert!(clone.is_cancelled());
+        token.cancel(); // idempotent
+        assert!(token.is_cancelled());
+        assert!(!CancellationToken::default().is_cancelled());
+    }
+
+    #[test]
+    fn search_options_defaults_and_builder_accumulation() {
+        let options = SearchOptions::new("needle");
+        assert_eq!(options.kind, PatternKind::Literal);
+        assert_eq!(options.case, CaseSensitivity::Smart);
+        assert!(!options.whole_word);
+        assert!(options.include_globs.is_empty());
+        assert!(options.exclude_globs.is_empty());
+        assert_eq!(options.max_results, None);
+        assert!(!options.follow_links);
+        assert!(!options.search_hidden);
+        assert!(options.respect_ignore);
+        assert_eq!(options.threads, 0);
+        assert_eq!(SearchOptions::regex("x").kind, PatternKind::Regex);
+
+        let built = SearchOptions::literal("x")
+            .with_case(CaseSensitivity::Sensitive)
+            .with_whole_word(true)
+            .with_include_glob("*.rs")
+            .with_include_glob("*.txt")
+            .with_exclude_glob("target/**")
+            .with_max_results(7)
+            .with_threads(3);
+        assert_eq!(built.case, CaseSensitivity::Sensitive);
+        assert!(built.whole_word);
+        assert_eq!(
+            built.include_globs,
+            vec!["*.rs".to_string(), "*.txt".to_string()]
+        );
+        assert_eq!(built.exclude_globs, vec!["target/**".to_string()]);
+        assert_eq!(built.max_results, Some(7));
+        assert_eq!(built.threads, 3);
+    }
+
+    #[test]
+    fn search_error_display_and_source() {
+        assert_eq!(
+            SearchError::EmptyPattern.to_string(),
+            "search pattern is empty"
+        );
+        assert_eq!(
+            SearchError::InvalidRegex("boom".into()).to_string(),
+            "invalid search pattern: boom"
+        );
+        assert_eq!(
+            SearchError::InvalidGlob {
+                pattern: "[".into(),
+                message: "bad".into()
+            }
+            .to_string(),
+            "invalid glob \"[\": bad"
+        );
+        assert_eq!(
+            SearchError::RootNotFound(PathBuf::from("/nope")).to_string(),
+            "search root does not exist: /nope"
+        );
+        let io = SearchError::Io(io::Error::new(io::ErrorKind::NotFound, "missing"));
+        assert_eq!(io.to_string(), "search I/O error: missing");
+        assert_eq!(
+            std::error::Error::source(&io).map(ToString::to_string),
+            Some("missing".to_string())
+        );
+        for err in [
+            SearchError::EmptyPattern,
+            SearchError::InvalidRegex("x".into()),
+            SearchError::InvalidGlob {
+                pattern: "[".into(),
+                message: "bad".into(),
+            },
+            SearchError::RootNotFound(PathBuf::from("/nope")),
+        ] {
+            assert!(std::error::Error::source(&err).is_none(), "{err}");
+        }
+    }
+
+    #[test]
+    fn replace_preview_template_edges_and_fallback() {
+        let matches = vec![SearchMatch {
+            path: PathBuf::from("a.txt"),
+            line_number: 1,
+            line: "user@example.com".to_string(),
+            ranges: vec![MatchRange::new(0, 16)],
+        }];
+        let options = SearchOptions::regex(r"(\w+)@example\.com");
+        let replaced = |template: &str| {
+            preview_replace_with_options(&matches, &options, template)
+                .unwrap()
+                .files[0]
+                .lines[0]
+                .replaced
+                .clone()
+        };
+        // Unknown names and out-of-range groups expand to empty.
+        assert_eq!(replaced("$nope|X"), "|X");
+        assert_eq!(replaced("${nope}|X"), "|X");
+        assert_eq!(replaced("$2|X"), "|X");
+        // Braces delimit the group name; without them `$1x` is one
+        // (unknown) name and also expands to empty.
+        assert_eq!(replaced("${1}x"), "userx");
+        assert_eq!(replaced("$1x"), "");
+        // An empty template deletes the match.
+        assert_eq!(replaced(""), "");
+        assert_eq!(
+            preview_replace_with_options(&matches, &options, "")
+                .unwrap()
+                .total_matches,
+            1
+        );
+
+        let named_matches = vec![SearchMatch {
+            path: PathBuf::from("a.txt"),
+            line_number: 1,
+            line: "user@example.com".to_string(),
+            ranges: vec![MatchRange::new(0, 16)],
+        }];
+        let named = SearchOptions::regex(r"(?P<user>\w+)@example\.com");
+        for template in ["$user@x", "${user}@x"] {
+            let preview = preview_replace_with_options(&named_matches, &named, template).unwrap();
+            assert_eq!(preview.files[0].lines[0].replaced, "user@x", "{template}");
+        }
+
+        // A hand-built range that is not exactly the capture at its
+        // position falls back to the literal replacement text.
+        let partial = vec![SearchMatch {
+            path: PathBuf::from("a.txt"),
+            line_number: 1,
+            line: "user@example.com".to_string(),
+            ranges: vec![MatchRange::new(0, 4)],
+        }];
+        let preview = preview_replace_with_options(&partial, &options, "$1@kestrel.dev").unwrap();
+        assert_eq!(
+            preview.files[0].lines[0].replaced,
+            "$1@kestrel.dev@example.com"
+        );
+
+        // A pattern that no longer compiles is an error, not a preview.
+        let err =
+            preview_replace_with_options(&matches, &SearchOptions::regex("("), "x").unwrap_err();
+        assert!(matches!(err, SearchError::InvalidRegex(_)), "{err:?}");
+    }
+
+    #[test]
+    fn replace_preview_interleaved_input_keeps_first_seen_file_order() {
+        let mk = |path: &str, line_number: u64, line: &str| SearchMatch {
+            path: PathBuf::from(path),
+            line_number,
+            line: line.to_string(),
+            ranges: vec![MatchRange::new(0, 6)],
+        };
+        let matches = vec![
+            mk("b.txt", 2, "needle2"),
+            mk("a.txt", 1, "needle1"),
+            mk("b.txt", 1, "needle1"),
+        ];
+        let preview = preview_replace(&matches, "hay");
+        assert_eq!(preview.total_files, 2);
+        assert_eq!(preview.total_matches, 3);
+        assert_eq!(preview.files[0].path, PathBuf::from("b.txt"));
+        assert_eq!(preview.files[1].path, PathBuf::from("a.txt"));
+        let b_lines: Vec<u64> = preview.files[0]
+            .lines
+            .iter()
+            .map(|l| l.line_number)
+            .collect();
+        assert_eq!(b_lines, vec![1, 2], "lines within a file are sorted");
+        assert_eq!(preview.files[0].lines[0].replaced, "hay1");
+        assert_eq!(preview.files[0].lines[1].replaced, "hay2");
+    }
+
+    #[test]
+    fn max_results_zero_delivers_nothing_and_truncates() {
+        let fx = Fixture::new();
+        fx.write("a.txt", "needle\nneedle\n");
+        let (matches, stats) = collect(
+            &fx.root,
+            &SearchOptions::literal("needle").with_max_results(0),
+        );
+        assert!(matches.is_empty());
+        assert_eq!(stats.matched_lines, 0);
+        assert_eq!(stats.total_matches, 0);
+        assert!(stats.truncated, "a zero cap truncates before delivery");
+    }
+
+    #[test]
+    fn whole_word_is_unicode_aware() {
+        let fx = Fixture::new();
+        fx.write("a.txt", "caf\u{e9}x caf\u{e9} xcaf\u{e9} caf\u{e9}.\n");
+        let (matches, _) = collect(
+            &fx.root,
+            &SearchOptions::literal("caf\u{e9}")
+                .with_case(CaseSensitivity::Sensitive)
+                .with_whole_word(true),
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches[0].ranges,
+            vec![MatchRange::new(7, 12), MatchRange::new(20, 25)]
+        );
+        for range in &matches[0].ranges {
+            assert_eq!(matches[0].matched_text(*range), Some("caf\u{e9}"));
+        }
+    }
+
+    #[test]
+    fn last_line_without_newline_is_searched() {
+        let fx = Fixture::new();
+        fx.write("a.txt", "first\nlast needle");
+        let (matches, _) = collect(
+            &fx.root,
+            &SearchOptions::literal("needle").with_case(CaseSensitivity::Sensitive),
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line_number, 2);
+        assert_eq!(matches[0].line, "last needle");
+        assert_eq!(matches[0].ranges, vec![MatchRange::new(5, 11)]);
+    }
+
     mod proptests {
         use super::*;
         use proptest::prelude::*;

@@ -1048,6 +1048,46 @@ mod tests {
         assert!(fuzzy_batch_scores::<&str>("mrs", &[]).is_empty());
     }
 
+    #[test]
+    fn fuzzy_score_clamps_negative_alignment_to_zero() {
+        // Documented: `fuzzy_score` clamps to a non-negative u32, while
+        // `fuzzy_match` reports the raw (here negative) alignment score.
+        let candidate = format!("{}z", "a".repeat(200));
+        let m = fuzzy_match("z", &candidate).expect("z is a subsequence");
+        assert_eq!(m.indices, vec![200]);
+        assert!(
+            m.score < 0,
+            "leading-gap penalty should dominate: {}",
+            m.score
+        );
+        assert_eq!(fuzzy_score("z", &candidate), Some(0));
+        assert_eq!(
+            fuzzy_batch_scores("z", &[candidate.as_str()]),
+            vec![Some(m.score)]
+        );
+    }
+
+    #[test]
+    fn combining_query_uses_char_indices_not_graphemes() {
+        // Matching is per scalar: a decomposed query matches the same
+        // decomposed candidate char-for-char, and neither form matches
+        // the precomposed scalar.
+        assert_eq!(indices("e\u{301}", "e\u{301}"), vec![0, 1]);
+        assert!(fuzzy_match("e\u{301}", "\u{e9}").is_none());
+        assert!(fuzzy_match("\u{e9}", "e\u{301}").is_none());
+        assert_eq!(indices("\u{e9}", "x\u{e9}y"), vec![1]);
+    }
+
+    #[test]
+    fn top_k_with_max_k_returns_all_matches() {
+        let candidates = ["src/main.rs", "src/lib.rs", "src/models.rs", "README.md"];
+        let hits = fuzzy_top_k("mrs", &candidates, usize::MAX);
+        assert_eq!(hits.len(), 2); // main.rs and models.rs only
+        assert_eq!(hits[0].candidate, "src/main.rs");
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+        assert!(hits.iter().all(|h| h.candidate != "README.md"));
+    }
+
     /// Independent recomputation of an alignment's score from its indices,
     /// used to check the DP backtracking is honest.
     fn alignment_score(query: &[char], candidate: &[char], positions: &[usize]) -> i32 {

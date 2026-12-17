@@ -1217,6 +1217,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn finder_config_defaults_match_documented_values() {
+        let config = FinderConfig::default();
+        assert_eq!(config.open_boost, 32);
+        assert_eq!(config.recency_boost, 24);
+        assert_eq!(config.recency_half_life_ms, 24 * 60 * 60 * 1000);
+        assert_eq!(config.history_capacity, 2048);
+    }
+
+    #[test]
+    fn add_all_counts_only_newly_indexed_valid_paths() {
+        let mut index = FinderIndex::new(FinderConfig::default());
+        // Documented: returns how many paths were newly indexed, so a
+        // duplicate and an escaping path do not count.
+        assert_eq!(
+            index.add_all(&["src/a.rs", "src/a.rs", "../bad.rs", "src/b.rs"]),
+            2
+        );
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.add_all(&["src/a.rs", "src/c.rs"]), 1);
+        assert_eq!(index.len(), 3);
+    }
+
+    #[test]
+    fn zero_recency_half_life_decays_immediately() {
+        // Documented: a zero half-life is treated as 1 ms, so the boost
+        // halves 1 ms after access and is gone almost immediately.
+        let config = FinderConfig {
+            recency_half_life_ms: 0,
+            ..FinderConfig::default()
+        };
+        let mut index = FinderIndex::from_paths(&["a.rs", "b.rs"], config);
+        assert!(index.record_access_at(Path::new("b.rs"), 1_000));
+        let boost_at = |now| {
+            index
+                .query_at("b.rs", 4, now)
+                .iter()
+                .find(|h| h.display == "b.rs")
+                .unwrap()
+                .boost
+        };
+        assert_eq!(boost_at(1_000), 24);
+        assert_eq!(boost_at(1_001), 12);
+        assert_eq!(boost_at(2_000), 0);
+    }
+
+    #[test]
+    fn sync_with_empty_paths_clears_the_index() {
+        let mut index = FinderIndex::from_paths(&["src/a.rs", "src/b.rs"], FinderConfig::default());
+        let report = index.sync_with_paths(&[] as &[&str]);
+        assert_eq!(
+            report,
+            SyncReport {
+                added: 0,
+                removed: 2
+            }
+        );
+        assert!(index.is_empty());
+        assert!(index.query_at("rs", 4, 0).is_empty());
+    }
+
     // ---- scanner integration (issue #17) ----
 
     static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);

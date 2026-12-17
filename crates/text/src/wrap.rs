@@ -1364,6 +1364,71 @@ mod tests {
         assert_eq!(p.space_width(), 1.0);
     }
 
+    #[test]
+    fn wrap_line_direct_empty_and_terminator_only_lines() {
+        // Existing `wrap_line` tests use non-empty words; the empty and
+        // terminator-only shapes still yield exactly one empty segment.
+        for text in ["", "\n", "\r\n", "\r"] {
+            let segs = wrap_line(text, &cols(3.0));
+            assert_eq!(segs.len(), 1, "{text:?}");
+            assert_eq!(segs[0].byte_range, 0..0, "{text:?}");
+            assert_eq!(segs[0].width, 0.0, "{text:?}");
+            assert_eq!(segs[0].byte_len(), 0, "{text:?}");
+        }
+        for text in ["abc\n", "abc\r\n", "abc\r"] {
+            let segs = wrap_line(text, &cols(3.0));
+            assert_eq!(segs.len(), 1, "{text:?}");
+            assert_eq!(segs[0].byte_range, 0..3, "{text:?}");
+            assert_eq!(segs[0].byte_len(), 3, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn effective_width_and_provider_sanitizing_edges() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                WrapConfig::new(bad, ColumnWidth::new(4)).effective_width(),
+                f64::INFINITY,
+                "width {bad}"
+            );
+        }
+        assert_eq!(
+            WrapConfig::new(2.5, ColumnWidth::new(4)).effective_width(),
+            2.5
+        );
+        assert_eq!(ColumnWidth::new(0).tab_width, 1);
+        for bad in [
+            MonospaceWidth::new(f64::NAN, f64::NAN),
+            MonospaceWidth::new(-5.0, -1.0),
+        ] {
+            assert_eq!(bad.advance('a', 0.0), 0.0);
+            assert_eq!(bad.advance('\t', 0.0), 0.0);
+            assert_eq!(bad.cluster_width_of("\u{4e2d}", 0.0), 0.0);
+            assert_eq!(bad.space_width(), 0.0);
+        }
+        // An invalid CharWidth tab width falls back to the closure's own
+        // tab advance (documented on `CharWidth`).
+        for tab_width in [f64::NAN, -2.0, 0.0, f64::INFINITY] {
+            let provider = CharWidth::new(|ch: char| if ch == '\t' { 7.0 } else { 1.0 }, tab_width);
+            assert_eq!(provider.advance('\t', 0.0), 7.0, "tab_width {tab_width}");
+            assert_eq!(provider.advance('a', 0.0), 1.0);
+        }
+    }
+
+    #[test]
+    fn empty_wrap_map_answers_none_everywhere() {
+        let map = WrapMap::new(cols(8.0), [] as [&str; 0]);
+        assert_eq!(map.line_count(), 0);
+        assert_eq!(map.row_count(), 0);
+        assert_eq!(map.locate(0, 0), None);
+        assert_eq!(map.segment(0), None);
+        assert_eq!(map.line_for_row(0), None);
+        assert_eq!(map.row_range_for_line(0), None);
+        assert_eq!(map.row_count_for_line(0), None);
+        assert_eq!(map.line_byte_len(0), None);
+        assert_eq!(map.segments_for_line(0), None);
+    }
+
     fn line_strategy() -> impl Strategy<Value = String> {
         prop::collection::vec(
             prop_oneof![

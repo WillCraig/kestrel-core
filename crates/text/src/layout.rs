@@ -1454,6 +1454,76 @@ mod tests {
         let _ = LaidOutLine::from_parts(Arc::from("a"), runs, Vec::new(), Vec::new());
     }
 
+    #[test]
+    fn hit_test_aliases_match_primary_apis() {
+        // `caret_x_for_column` / `column_at_x` are documented aliases; no
+        // existing test calls them. Exercise infinities and empty lines too.
+        for text in ["", "a\u{4e2d}b"] {
+            let line = shape(text, 10.0);
+            for col in [0usize, 1, 2, 3, 99] {
+                assert_eq!(
+                    line.caret_x_for_column(col),
+                    line.x_for_column(col),
+                    "{text:?} col {col}"
+                );
+            }
+            for x in [
+                -5.0f32,
+                0.0,
+                3.0,
+                6.0,
+                100.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ] {
+                assert_eq!(line.column_at_x(x), line.column_for_x(x), "{text:?} x {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_and_ratio_fall_back_for_negative_infinity_and_signed_zero() {
+        assert_eq!(sanitize_font_size(f32::NEG_INFINITY), DEFAULT_FONT_SIZE);
+        assert_eq!(sanitize_font_size(-0.0), DEFAULT_FONT_SIZE);
+        assert_eq!(sanitize_font_size(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2.0] {
+            assert_eq!(
+                MonospaceShaper::new()
+                    .with_char_width_ratio(bad)
+                    .char_width_ratio(),
+                DEFAULT_CHAR_WIDTH_RATIO,
+                "ratio {bad}"
+            );
+        }
+        assert_eq!(
+            MonospaceShaper::new()
+                .with_char_width_ratio(2.0)
+                .char_width_ratio(),
+            2.0
+        );
+        assert_eq!(FontKey::new("x").with_weight(901).weight(), 900);
+        assert_eq!(FontKey::new("x").with_weight(u16::MAX).weight(), 900);
+        assert_eq!(FontKey::new("").family(), "");
+    }
+
+    #[test]
+    fn lone_terminator_shapes_to_no_clusters() {
+        // Embedded terminators are covered in `terminators_are_unshaped`;
+        // a line that is only a terminator shapes to nothing at all.
+        for (text, chars) in [("\r\n", 2usize), ("\n", 1), ("\r", 1)] {
+            let line = shape(text, 10.0);
+            assert_eq!(line.width(), 0.0, "{text:?}");
+            assert!(line.clusters().is_empty(), "{text:?}");
+            assert!(line.glyphs().is_empty(), "{text:?}");
+            assert!(line.runs().is_empty(), "{text:?}");
+            assert_eq!(line.text(), text);
+            assert_eq!(line.source_char_count(), chars);
+            assert_eq!(line.x_for_column(0), 0.0);
+            assert_eq!(line.column_for_x(10.0), 0);
+        }
+    }
+
     mod prop_tests {
         use super::*;
         use proptest::prelude::*;
