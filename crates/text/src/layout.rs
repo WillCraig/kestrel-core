@@ -50,7 +50,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::width::grapheme_width;
 
@@ -634,11 +633,13 @@ impl MonospaceShaper {
                 i += 1;
                 continue;
             }
-            // Remaining ASCII controls (including DEL): ask
-            // unicode-width exactly like the generic path does for
-            // their single-byte grapheme, then fold zero-width
-            // clusters into the previous one like the generic path.
-            let w = UnicodeWidthStr::width(&line[i..i + 1]);
+            // Remaining ASCII controls (including DEL) and '~':
+            // measure with grapheme_width exactly like the generic
+            // path (controls are 0 there; raw unicode-width says 1,
+            // which made shaping depend on unrelated non-ASCII
+            // chars — #837), then fold zero-width clusters into
+            // the previous one like the generic path.
+            let w = grapheme_width(&line[i..i + 1]);
             if w == 0 {
                 if let Some(last) = clusters.last_mut() {
                     last.char_range.end = i + 1;
@@ -1115,6 +1116,19 @@ mod tests {
 
     fn shape(line: &str, size: f32) -> LaidOutLine {
         MonospaceShaper::new().shape(line, &mono(), size)
+    }
+
+    #[test]
+    fn control_chars_agree_between_ascii_and_grapheme_paths() {
+        // #837: BEL must fold into the previous cluster on both
+        // paths; '~' (which shares the fallback branch) keeps a cell.
+        let ascii = shape("a\u{7}b", 10.0);
+        assert_eq!(ascii.clusters().len(), 2);
+        assert_eq!(ascii.clusters()[0].char_range, 0..2);
+        assert_eq!(ascii.width(), 12.0);
+        let tilde = shape("a~b", 10.0);
+        assert_eq!(tilde.clusters().len(), 3);
+        assert_eq!(tilde.width(), 18.0);
     }
 
     #[test]
