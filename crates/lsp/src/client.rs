@@ -1689,18 +1689,22 @@ mod tests {
         // Wait (bounded) for the reader task to deliver the notification.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let notifs = handler.notifications.lock().unwrap();
-            if notifs
-                .iter()
-                .any(|n| n.method == "textDocument/publishDiagnostics")
-            {
+            let delivered = {
+                let notifs = handler.notifications.lock().unwrap();
+                if notifs
+                    .iter()
+                    .any(|n| n.method == "textDocument/publishDiagnostics")
+                {
+                    true
+                } else if tokio::time::Instant::now() >= deadline {
+                    panic!("handler missed diagnostics: {notifs:?}");
+                } else {
+                    false
+                }
+            };
+            if delivered {
                 break;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "handler missed diagnostics: {notifs:?}"
-            );
-            drop(notifs);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
