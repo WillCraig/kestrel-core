@@ -29,12 +29,14 @@
 //!   bit), symlink targets are staged verbatim, and a missing worktree
 //!   file stages a deletion.
 //! * **Hunks** are the [`Hunk`]s from [`diff_texts`](crate::diff::diff_texts)
-//!   between the two texts named in each operation. They are spliced
-//!   by line ranges only (bounds and ordering are validated); content
-//!   inside hunk ranges is taken from the "new" text verbatim. Pass
-//!   hunks computed from the current texts — stale out-of-range hunks
-//!   are rejected, but in-range stale hunks splice whatever lines
-//!   currently sit at those ranges.
+//!   between the two texts named in each operation. Every hunk
+//!   operation re-derives that diff and rejects any requested hunk
+//!   that is not present by exact range — a *stale* hunk (one
+//!   addressed from a diff the caller saw before the file changed)
+//!   fails with [`GitError::InvalidHunk`] instead of splicing
+//!   whatever lines now sit at those ranges. Within a hunk's ranges
+//!   content is taken from the "new" text verbatim, and bounds and
+//!   ordering are still validated.
 //! * Hunk operations require UTF-8 content on both sides and reject
 //!   binary files with [`GitError::BinaryFile`]. Whole-file staging is
 //!   byte-exact and happily stages binaries.
@@ -53,7 +55,7 @@ use std::path::{Component, Path, PathBuf};
 use gix::bstr::BStr;
 use gix::objs::tree::EntryMode;
 
-use crate::diff::{split_lines, Hunk};
+use crate::diff::{diff_texts, split_lines, Hunk};
 use crate::repo::{bytes_to_path, write_atomic, GitError, Repository};
 
 /// Splices the selected `hunks` from `new_text` into `old_text` and
@@ -164,6 +166,30 @@ fn validate_hunks(hunks: &[Hunk], old_len: usize, new_len: usize) -> Result<(), 
         }
         prev_old_end = hunk.old_range.end;
         prev_new_end = hunk.new_range.end;
+    }
+    Ok(())
+}
+
+/// Rejects any hunk not present, by exact line range, in the diff
+/// between `old_text` and `new_text`.
+///
+/// This is the stale-hunk guard for per-hunk staging/unstaging/
+/// discarding. A hunk is addressed by the four range numbers a diff
+/// payload reports (`old_start`/`old_count`/`new_start`/`new_count`,
+/// the change-only range), and is only safe to apply when the current
+/// diff still contains that exact hunk. A hunk that merely fits within
+/// the texts' bounds but no longer matches the current diff (because
+/// the file changed since the diff was computed) is rejected here
+/// rather than splicing the wrong lines.
+fn verify_hunks_current(old_text: &str, new_text: &str, hunks: &[Hunk]) -> Result<(), GitError> {
+    let current = diff_texts(old_text, new_text);
+    for hunk in hunks {
+        if !current.contains(hunk) {
+            return Err(GitError::InvalidHunk(format!(
+                "hunk ({:?} -> {:?}) is stale: it is not in the current diff",
+                hunk.old_range, hunk.new_range
+            )));
+        }
     }
     Ok(())
 }
@@ -280,6 +306,7 @@ impl Repository {
         reject_conflicted(&state, &rel)?;
         let index_text = self.index_text(&state, &rel)?;
         let worktree_text = worktree_text(&abs, &rel)?;
+        verify_hunks_current(&index_text, &worktree_text, hunks)?;
         let new_text = apply_hunks_to(&index_text, &worktree_text, hunks)?;
         let oid = self.write_blob(new_text.as_bytes())?;
         let mode = index_mode(&state, &rel)
@@ -314,6 +341,7 @@ impl Repository {
             None => String::new(),
         };
         let index_text = self.index_text(&state, &rel)?;
+        verify_hunks_current(&head_text, &index_text, hunks)?;
         let new_text = unstage_hunk_text(&head_text, &index_text, hunks)?;
         let oid = self.write_blob(new_text.as_bytes())?;
         let mode = index_mode(&state, &rel)
@@ -387,6 +415,7 @@ impl Repository {
         reject_conflicted(&state, &rel)?;
         let index_text = self.index_text(&state, &rel)?;
         let worktree_text = worktree_text(&abs, &rel)?;
+        verify_hunks_current(&index_text, &worktree_text, hunks)?;
         let new_text = discard_hunk_text(&index_text, &worktree_text, hunks)?;
         match abs.symlink_metadata() {
             Ok(_) => write_atomic(&abs, new_text.as_bytes())
@@ -403,6 +432,85 @@ impl Repository {
                     .map_err(|e| io_err("writing worktree file", e))
             }
             Err(e) => Err(io_err("stat worktree file", e)),
+        }
+    }
+
+    /// Discard all worktree changes to one file: revert the worktree
+    /// content to the index version, or delete an untracked file. The
+    /// index is not modified.
+    ///
+    /// Destructive — the discarded edits are not recoverable from git
+    /// — so `confirmed` must be `true`, exactly like
+    /// [`discard_hunks`](Self::discard_hunks); without it, returns
+    /// [`GitError::ConfirmationRequired`] and changes nothing.
+    ///
+    /// Semantics (matching `git restore --worktree -- <path>` for
+    /// tracked paths, and `git clean`-style removal for untracked):
+    ///
+    /// * **Tracked** (present in the index): the worktree file is
+    ///   rewritten to the index blob content. A file deleted from the
+    ///   worktree is restored; a file edited after staging reverts to
+    ///   its staged content.
+    /// * **Untracked** (absent from the index, including a staged
+    ///   deletion, whose index entry was removed): the worktree file
+    ///   is removed; an already-missing file is a no-op.
+    ///
+    /// Symlinks and read-only worktree files are refused untouched
+    /// (the same guards as [`discard_hunks`](Self::discard_hunks)),
+    /// and the rewrite is atomic (sibling temp file + rename).
+    pub fn discard_file(&self, path: impl AsRef<Path>, confirmed: bool) -> Result<(), GitError> {
+        if !confirmed {
+            return Err(GitError::ConfirmationRequired);
+        }
+        let work_dir = self.require_worktree()?;
+        let rel = rel_path_bytes(path.as_ref())?;
+        refuse_symlinked_parent(&work_dir, &rel)?;
+        let abs = work_dir.join(bytes_to_path(&rel));
+        if abs
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(GitError::InvalidPath(format!(
+                "refusing to discard symlink {}",
+                path.as_ref().display()
+            )));
+        }
+        let state = self.load_index_state()?;
+        reject_conflicted(&state, &rel)?;
+        match index_mode_and_oid(&state, &rel) {
+            Some(_) => {
+                // Tracked (or added): restore the worktree file to the
+                // index content. A read-only file is the do-not-touch
+                // signal and is refused untouched (see discard_hunks).
+                refuse_readonly_worktree_file(&abs, path.as_ref())?;
+                let index_text = self.index_text(&state, &rel)?;
+                match abs.symlink_metadata() {
+                    Ok(_) => write_atomic(&abs, index_text.as_bytes())
+                        .map_err(|e| io_err("writing worktree file", e)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if index_text.is_empty() {
+                            return Ok(());
+                        }
+                        if let Some(parent) = abs.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| io_err("creating parent directories", e))?;
+                        }
+                        write_atomic(&abs, index_text.as_bytes())
+                            .map_err(|e| io_err("writing worktree file", e))
+                    }
+                    Err(e) => Err(io_err("stat worktree file", e)),
+                }
+            }
+            None => {
+                // Untracked (or a staged deletion): remove the worktree
+                // file; a missing file is already clean.
+                match fs::remove_file(&abs) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(io_err("removing untracked file", e)),
+                }
+            }
         }
     }
 }

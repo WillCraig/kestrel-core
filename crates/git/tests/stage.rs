@@ -409,6 +409,72 @@ fn discard_one_hunk_keeps_other_changes_and_index() {
     assert_eq!(entry.worktree_status, FileWorktreeStatus::Modified);
 }
 
+#[test]
+fn discard_file_requires_confirmation_and_reverts_tracked_edit() {
+    let repo = seeded_repo();
+    repo.write("tracked.txt", "changed\n");
+    let handle = repo.open();
+
+    // Without confirmation nothing changes.
+    let result = handle.discard_file("tracked.txt", false);
+    assert!(
+        matches!(result, Err(GitError::ConfirmationRequired)),
+        "{result:?}"
+    );
+    assert_eq!(repo.read("tracked.txt"), "changed\n");
+
+    // Confirmed: worktree reverts to the index (= HEAD) content.
+    handle.discard_file("tracked.txt", true).unwrap();
+    assert_eq!(repo.read("tracked.txt"), "one\n");
+    assert_eq!(
+        repo.index_content("tracked.txt"),
+        "one",
+        "discard must not touch the index"
+    );
+    assert!(
+        find(&repo.status(), "tracked.txt").is_none(),
+        "reverted file is clean again: {:?}",
+        repo.status()
+    );
+}
+
+#[test]
+fn discard_file_restores_deleted_tracked_file_and_removes_untracked() {
+    let repo = seeded_repo();
+    let handle = repo.open();
+
+    // A tracked file deleted from the worktree is restored.
+    fs::remove_file(repo.path().join("tracked.txt")).unwrap();
+    handle.discard_file("tracked.txt", true).unwrap();
+    assert_eq!(repo.read("tracked.txt"), "one\n");
+
+    // An untracked file is removed entirely.
+    repo.write("scratch.txt", "throwaway\n");
+    handle.discard_file("scratch.txt", true).unwrap();
+    assert!(
+        !repo.path().join("scratch.txt").exists(),
+        "untracked file must be deleted"
+    );
+    // Discarding an already-absent untracked file is a no-op.
+    handle.discard_file("scratch.txt", true).unwrap();
+}
+
+#[test]
+fn discard_file_reverts_edit_after_staging_to_staged_content() {
+    let repo = seeded_repo();
+    repo.write("tracked.txt", "staged\n");
+    let handle = repo.open();
+    handle.stage_file("tracked.txt").unwrap();
+    // Edit further after staging; discarding reverts to the staged
+    // content, not HEAD.
+    repo.write("tracked.txt", "staged then more\n");
+    handle.discard_file("tracked.txt", true).unwrap();
+    assert_eq!(repo.read("tracked.txt"), "staged\n");
+    let entry = repo.entry("tracked.txt");
+    assert_eq!(entry.index_status, FileIndexStatus::Modified);
+    assert_eq!(entry.worktree_status, FileWorktreeStatus::Unmodified);
+}
+
 /// Issue #453: the discard rewrite goes through write_atomic, so the
 /// file's permissions survive and no temp files litter the worktree.
 #[cfg(unix)]
@@ -458,21 +524,60 @@ fn out_of_bounds_hunk_is_rejected_without_touching_index() {
 }
 
 #[test]
-fn stage_hunk_on_untracked_file_splices_from_empty_base() {
+fn stage_hunk_on_untracked_file_stages_the_whole_file_hunk() {
     let repo = seeded_repo();
     repo.write("new.txt", "a\nb\nc\nd\ne\n");
-    // The editor may offer any line range as a hunk against the empty
-    // index content; staging must splice exactly that range.
+    // Against the empty index content the whole file is one added
+    // hunk (the change-only range diff_file reports); staging it must
+    // index the full file.
     let hunk = Hunk {
         old_range: 0..0,
-        new_range: 0..2,
+        new_range: 0..5,
     };
     repo.open().stage_hunk("new.txt", &hunk).unwrap();
-    assert_eq!(repo.index_content("new.txt"), "a\nb");
+    assert_eq!(repo.index_content("new.txt"), "a\nb\nc\nd\ne");
     let entries = repo.status_files();
     let entry = find(&entries, "new.txt").expect("entry");
     assert_eq!(entry.index_status, FileIndexStatus::Added);
-    assert_eq!(entry.worktree_status, FileWorktreeStatus::Modified);
+    assert_eq!(entry.worktree_status, FileWorktreeStatus::Unmodified);
+}
+
+#[test]
+fn stale_hunk_is_rejected_without_touching_index() {
+    // A hunk whose ranges are in-bounds but no longer present in the
+    // current diff (e.g. addressed from a diff the user saw before the
+    // file changed) must be rejected, not spliced: `0..1` is the
+    // unchanged first line, which is not a hunk of this diff.
+    let repo = seeded_eight_line_repo();
+    repo.write("tracked.txt", EIGHT_LINES_EDITED);
+    let before = repo.index_bytes();
+    let stale = Hunk {
+        old_range: 0..1,
+        new_range: 0..1,
+    };
+    let result = repo.open().stage_hunk("tracked.txt", &stale);
+    assert!(
+        matches!(result, Err(GitError::InvalidHunk(_))),
+        "{result:?}"
+    );
+    assert_eq!(repo.index_bytes(), before, "rejected hunk leaves the index");
+
+    // A shifted hunk (the file gained a line at the top) is likewise
+    // stale even though its old 1..2 range is still within bounds.
+    repo.write(
+        "tracked.txt",
+        "line0\nline1\nLINE2\nline3\nline4\nline5\nline6\nLINE7\nline8\n",
+    );
+    let shifted = Hunk {
+        old_range: 1..2,
+        new_range: 1..2,
+    };
+    let result = repo.open().stage_hunk("tracked.txt", &shifted);
+    assert!(
+        matches!(result, Err(GitError::InvalidHunk(_))),
+        "{result:?}"
+    );
+    assert_eq!(repo.index_bytes(), before, "rejected hunk leaves the index");
 }
 
 #[test]

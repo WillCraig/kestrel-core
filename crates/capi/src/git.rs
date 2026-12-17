@@ -42,9 +42,13 @@
 //!   "old_count", "new_start", "new_count", "mark":
 //!   "added"|"modified"|"deleted", "lines": [{"kind":
 //!   "context"|"delete"|"insert", "old_line": n|null,
-//!   "new_line": n|null, "text": string}]}]}`. Line numbers are
-//!   1-based; `old_start`/`new_start` are the context-expanded region
-//!   starts (0-based) covering `lines`.
+//!   "new_line": n|null, "text": string}]}]}`. Line numbers in
+//!   `lines` are 1-based; `old_start`/`old_count`/`new_start`/
+//!   `new_count` are the **change-only** range (0-based start, line
+//!   counts) of each hunk — the same four numbers that address a hunk
+//!   in [`kestrel_git_stage_hunk`], [`kestrel_git_unstage_hunk`] and
+//!   [`kestrel_git_discard_hunk`], which reject a stale hunk whose
+//!   ranges are no longer in the current diff.
 //!
 //! # Errors
 //!
@@ -101,7 +105,7 @@ use kestrel_git::diff::split_lines;
 use kestrel_git::gutter::BaseSource;
 use kestrel_git::{
     diff_texts, CancelToken, Credential, CredentialProvider, CredentialRequest, FileIndexStatus,
-    FileWorktreeStatus, GitError, LogOptions, ProgressEvent, ProgressSink, PullOutcome,
+    FileWorktreeStatus, GitError, Hunk, LogOptions, ProgressEvent, ProgressSink, PullOutcome,
     RemoteOptions, RemoteRef, Repository, SshAuthProvider, StatusOptions, Transport,
     UntrackedFiles,
 };
@@ -869,6 +873,207 @@ pub unsafe extern "C" fn kestrel_git_unstage_file(
     })
 }
 
+/// Validates the path and hunk-range arguments shared by the per-hunk
+/// exports, returning the owned path and a reconstructed [`Hunk`].
+/// Degenerate (zero lines on both sides) or overflowing ranges are
+/// rejected as [`KestrelStatus::InvalidArgument`] before any engine
+/// call.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated string or null (reported).
+unsafe fn hunk_args(
+    state: &mut KestrelGit,
+    path: *const c_char,
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+) -> Result<(String, Hunk), KestrelStatus> {
+    // SAFETY: caller guarantees `path` NUL-terminated or null.
+    let Ok(path) = (unsafe { required_string(path) }) else {
+        return Err(if path.is_null() {
+            KestrelStatus::NullString
+        } else {
+            KestrelStatus::InvalidUtf8
+        });
+    };
+    let (Some(old_end), Some(new_end)) = (
+        old_start.checked_add(old_count),
+        new_start.checked_add(new_count),
+    ) else {
+        state.last_error =
+            format!("hunk range ({old_start}..+{old_count}, {new_start}..+{new_count}) overflows");
+        return Err(KestrelStatus::InvalidArgument);
+    };
+    if old_end == old_start && new_end == new_start {
+        state.last_error = "hunk is empty on both sides".to_string();
+        return Err(KestrelStatus::InvalidArgument);
+    }
+    Ok((
+        path,
+        Hunk {
+            old_range: old_start..old_end,
+            new_range: new_start..new_end,
+        },
+    ))
+}
+
+/// Stages one hunk of repository-relative `path`. The hunk is
+/// addressed exactly as [`kestrel_git_diff_file`] emits it:
+/// `old_start`/`old_count`/`new_start`/`new_count` are the change-only
+/// range (0-based start and line counts) of a hunk in the index→
+/// worktree diff. The engine re-derives the current diff and rejects a
+/// stale hunk (ranges no longer present — the file changed since the
+/// diff was shown) with [`KestrelStatus::InvalidArgument`] and a
+/// last-error message, rather than splicing the wrong lines. An empty
+/// hunk (zero lines on both sides) is rejected too.
+///
+/// # Safety
+/// `git` must be a live handle (or null, reported); `path` must be a
+/// valid NUL-terminated string (or null, reported as
+/// [`KestrelStatus::NullString`]).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_stage_hunk(
+    git: *mut KestrelGit,
+    path: *const c_char,
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(git) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `path` NUL-terminated or null.
+        let (path, hunk) =
+            match unsafe { hunk_args(state, path, old_start, old_count, new_start, new_count) } {
+                Ok(args) => args,
+                Err(status) => return status,
+            };
+        match run(state, |repo| repo.stage_hunk(&path, &hunk)) {
+            Ok(()) => KestrelStatus::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
+/// Unstages one hunk of repository-relative `path`. The hunk is
+/// addressed exactly as [`kestrel_git_diff_file`] emits it for the
+/// staged (HEAD → index) diff: `old_start`/`old_count`/`new_start`/
+/// `new_count` are the change-only range. Stale hunks are rejected as
+/// in [`kestrel_git_stage_hunk`].
+///
+/// # Safety
+/// Same contract as [`kestrel_git_stage_hunk`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_unstage_hunk(
+    git: *mut KestrelGit,
+    path: *const c_char,
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(git) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `path` NUL-terminated or null.
+        let (path, hunk) =
+            match unsafe { hunk_args(state, path, old_start, old_count, new_start, new_count) } {
+                Ok(args) => args,
+                Err(status) => return status,
+            };
+        match run(state, |repo| repo.unstage_hunk(&path, &hunk)) {
+            Ok(()) => KestrelStatus::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
+/// Discards (reverts) one hunk of repository-relative `path` in the
+/// worktree, restoring those lines to their index content. Addressed
+/// as in [`kestrel_git_stage_hunk`]; stale hunks are rejected. The
+/// index is not modified.
+///
+/// Destructive — the discarded edits are not recoverable from git —
+/// so `confirmed` must be non-zero (the result of an explicit user
+/// confirmation). With `confirmed` zero the engine returns
+/// [`KestrelStatus::InvalidArgument`] (with the confirmation-required
+/// message in the handle's last error) and changes nothing.
+///
+/// # Safety
+/// Same contract as [`kestrel_git_stage_hunk`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_discard_hunk(
+    git: *mut KestrelGit,
+    path: *const c_char,
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+    confirmed: u32,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(git) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `path` NUL-terminated or null.
+        let (path, hunk) =
+            match unsafe { hunk_args(state, path, old_start, old_count, new_start, new_count) } {
+                Ok(args) => args,
+                Err(status) => return status,
+            };
+        match run(state, |repo| {
+            repo.discard_hunk(&path, &hunk, confirmed != 0)
+        }) {
+            Ok(()) => KestrelStatus::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
+/// Discards all worktree changes to one repository-relative `path`:
+/// reverts the worktree file to its index content, or deletes an
+/// untracked file. The index is not modified. See the engine's
+/// `Repository::discard_file` for the exact semantics (tracked →
+/// restored to index content; untracked or staged-deletion → removed).
+///
+/// Destructive, so `confirmed` must be non-zero as in
+/// [`kestrel_git_discard_hunk`].
+///
+/// # Safety
+/// Same contract as [`kestrel_git_stage_hunk`].
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_discard_file(
+    git: *mut KestrelGit,
+    path: *const c_char,
+    confirmed: u32,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(git) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `path` NUL-terminated or null.
+        let Ok(path) = (unsafe { required_string(path) }) else {
+            return if path.is_null() {
+                KestrelStatus::NullString
+            } else {
+                KestrelStatus::InvalidUtf8
+            };
+        };
+        match run(state, |repo| repo.discard_file(&path, confirmed != 0)) {
+            Ok(()) => KestrelStatus::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
 /// Commits the current index with `message` and writes the new commit
 /// hex id to `oid_out`. Author/committer name+email may each be null
 /// (use repository config); setting exactly one half of a pair
@@ -943,6 +1148,94 @@ pub unsafe extern "C" fn kestrel_git_commit(
             template: None,
         };
         match run(state, |repo| repo.commit(&options)) {
+            Ok(oid) => {
+                // SAFETY: `oid_out` checked non-null and writable.
+                unsafe { string_out(oid_out, oid.as_bytes()) }
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Amends HEAD: replaces the HEAD commit with a new commit carrying
+/// the current index tree and HEAD's parents, matching
+/// `git commit --amend`, and writes the new commit hex id to
+/// `oid_out`. Staged changes are included (the index tree); an
+/// unchanged index still rewrites the commit (reword-only amend).
+///
+/// `message` may be null to keep HEAD's existing message, or a
+/// non-empty string to replace it (an empty string fails like
+/// `git commit --amend -m ""`). Author/committer handling matches the
+/// engine: the author name, email **and timestamp** are preserved from
+/// the amended commit unless `author_name`/`author_email` override
+/// them (timestamp still preserved); the committer comes from the
+/// repository config unless `committer_name`/`committer_email`
+/// override it, and is stamped with the current time. Setting exactly
+/// one half of a name/email pair reports
+/// [`KestrelStatus::InvalidArgument`].
+///
+/// # Safety
+/// `git` must be a live handle (or null, reported); every string must
+/// be a valid NUL-terminated string or null; `oid_out` must be
+/// writable for one `KestrelString` (or null, reported — but then the
+/// new id is lost, so pass a real out).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_git_amend(
+    git: *mut KestrelGit,
+    message: *const c_char,
+    author_name: *const c_char,
+    author_email: *const c_char,
+    committer_name: *const c_char,
+    committer_email: *const c_char,
+    oid_out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if oid_out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `oid_out` writable.
+        unsafe { zero_out(oid_out) };
+        // SAFETY: null handle reported by state_mut.
+        let Ok(state) = (unsafe { state_mut(git) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees all strings NUL-terminated or null.
+        let (message, author, committer) = unsafe {
+            match (
+                optional_string(message),
+                optional_string(author_name),
+                optional_string(author_email),
+                optional_string(committer_name),
+                optional_string(committer_email),
+            ) {
+                (Ok(m), Ok(an), Ok(ae), Ok(cn), Ok(ce)) => {
+                    let pair = |name: Option<String>, email: Option<String>| match (name, email) {
+                        (Some(n), Some(e)) => Ok(Some(Identity::new(n, e))),
+                        (None, None) => Ok(None),
+                        _ => Err(KestrelStatus::InvalidArgument),
+                    };
+                    match (pair(an, ae), pair(cn, ce)) {
+                        (Ok(a), Ok(c)) => (m, a, c),
+                        _ => {
+                            state.last_error =
+                                "identity name and email must be set together".to_string();
+                            return KestrelStatus::InvalidArgument;
+                        }
+                    }
+                }
+                _ => return KestrelStatus::InvalidUtf8,
+            }
+        };
+        // `allow_empty` is irrelevant for amend (reword-only amend is
+        // always permitted); `message: None` keeps HEAD's message.
+        let options = CommitOptions {
+            message,
+            author,
+            committer,
+            allow_empty: false,
+            template: None,
+        };
+        match run(state, |repo| repo.amend(&options)) {
             Ok(oid) => {
                 // SAFETY: `oid_out` checked non-null and writable.
                 unsafe { string_out(oid_out, oid.as_bytes()) }
@@ -2665,5 +2958,223 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&bare);
         let _ = fs::remove_dir_all(&work);
+    }
+
+    const EIGHT: &str = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+    const EIGHT_EDITED: &str = "line1\nLINE2\nline3\nline4\nline5\nline6\nLINE7\nline8\n";
+    const FIRST_ONLY: &str = "line1\nLINE2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+
+    /// The change-only range of the `i`th hunk in a diff payload.
+    fn hunk_range(value: &serde_json::Value, i: usize) -> (usize, usize, usize, usize) {
+        let hunk = &value["hunks"][i];
+        (
+            hunk["old_start"].as_u64().unwrap() as usize,
+            hunk["old_count"].as_u64().unwrap() as usize,
+            hunk["new_start"].as_u64().unwrap() as usize,
+            hunk["new_count"].as_u64().unwrap() as usize,
+        )
+    }
+
+    /// Index content of `rel` via the CLI, trailing newline trimmed.
+    fn index_text(fx: &Fixture, rel: &str) -> String {
+        fx.git_ok(&["show", &format!(":{rel}")])
+            .trim_end_matches('\n')
+            .to_string()
+    }
+
+    #[test]
+    fn per_hunk_stage_unstage_and_discard_roundtrip() {
+        let Some(fx) = Fixture::new() else { return };
+        fx.write("tracked.txt", EIGHT);
+        fx.git_ok(&["add", "."]);
+        fx.git_ok(&["commit", "-m", "seed"]);
+        fx.write("tracked.txt", EIGHT_EDITED);
+        let git = open_fixture(&fx);
+        let path = std::ffi::CString::new("tracked.txt").unwrap();
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            // Two hunks in the worktree diff.
+            assert_eq!(
+                kestrel_git_diff_file(git, path.as_ptr(), 0, std::ptr::null(), 0, &mut out),
+                KestrelStatus::Ok
+            );
+            let value = json_at(&out);
+            assert_eq!(value["hunks"].as_array().unwrap().len(), 2);
+
+            // Stage only the first hunk, addressed by its change-only
+            // range from the diff payload.
+            let (os, oc, ns, nc) = hunk_range(&value, 0);
+            assert_eq!(
+                kestrel_git_stage_hunk(git, path.as_ptr(), os, oc, ns, nc),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                index_text(&fx, "tracked.txt"),
+                FIRST_ONLY.trim_end_matches('\n')
+            );
+
+            // Unstage it again.
+            assert_eq!(
+                kestrel_git_unstage_hunk(git, path.as_ptr(), os, oc, ns, nc),
+                KestrelStatus::Ok
+            );
+            assert_eq!(index_text(&fx, "tracked.txt"), EIGHT.trim_end_matches('\n'));
+
+            // Discard the second hunk from the worktree; unconfirmed is
+            // refused untouched, confirmed reverts only that hunk.
+            let (os, oc, ns, nc) = hunk_range(&value, 1);
+            assert_eq!(
+                kestrel_git_discard_hunk(git, path.as_ptr(), os, oc, ns, nc, 0),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                fs::read_to_string(fx.dir.join("tracked.txt")).unwrap(),
+                EIGHT_EDITED,
+                "unconfirmed discard must not touch the file"
+            );
+            assert_eq!(
+                kestrel_git_discard_hunk(git, path.as_ptr(), os, oc, ns, nc, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                fs::read_to_string(fx.dir.join("tracked.txt")).unwrap(),
+                FIRST_ONLY,
+                "second hunk discarded, first kept"
+            );
+
+            // Discard the whole file (confirmed): revert to HEAD.
+            assert_eq!(
+                kestrel_git_discard_file(git, path.as_ptr(), 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                fs::read_to_string(fx.dir.join("tracked.txt")).unwrap(),
+                EIGHT,
+                "discard file reverts to HEAD content"
+            );
+            assert_eq!(kestrel_git_close(git), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn amend_rewrites_head_with_reword_and_staged_changes() {
+        let Some(fx) = Fixture::new() else { return };
+        fx.write("a.txt", "one\n");
+        fx.git_ok(&["add", "."]);
+        fx.git_ok(&["commit", "-m", "seed"]);
+        // A second commit so the amended commit has a parent to
+        // preserve.
+        fx.write("a.txt", "one plus\n");
+        fx.git_ok(&["add", "."]);
+        fx.git_ok(&["commit", "-m", "second"]);
+        let git = open_fixture(&fx);
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            let seed = fx.git_ok(&["rev-parse", "HEAD~1"]).trim().to_string();
+            let original = fx.git_ok(&["rev-parse", "HEAD"]).trim().to_string();
+
+            // Reword-only amend with an explicit author override.
+            let msg = std::ffi::CString::new("second (reworded)").unwrap();
+            let name = std::ffi::CString::new("Override").unwrap();
+            let email = std::ffi::CString::new("o@example.com").unwrap();
+            assert_eq!(
+                kestrel_git_amend(
+                    git,
+                    msg.as_ptr(),
+                    name.as_ptr(),
+                    email.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut out,
+                ),
+                KestrelStatus::Ok
+            );
+            let amended = take_string(&out);
+            assert_ne!(amended, original);
+            assert_eq!(fx.git_ok(&["rev-parse", "HEAD"]).trim(), amended);
+            assert_eq!(
+                fx.git_ok(&["log", "-1", "--format=%s"]).trim(),
+                "second (reworded)"
+            );
+            assert_eq!(fx.git_ok(&["log", "-1", "--format=%an"]).trim(), "Override");
+            assert_eq!(fx.git_ok(&["log", "-1", "--format=%P"]).trim(), seed);
+
+            // Amend again with a staged change and a null message: the
+            // tree updates, the message and author are preserved.
+            fx.write("a.txt", "two\n");
+            fx.git_ok(&["add", "a.txt"]);
+            assert_eq!(
+                kestrel_git_amend(
+                    git,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut out,
+                ),
+                KestrelStatus::Ok
+            );
+            let amended2 = take_string(&out);
+            assert_ne!(amended2, amended);
+            assert_eq!(
+                fx.git_ok(&["log", "-1", "--format=%s"]).trim(),
+                "second (reworded)"
+            );
+            assert_eq!(fx.git_ok(&["log", "-1", "--format=%an"]).trim(), "Override");
+            assert_eq!(fx.git_ok(&["show", "HEAD:a.txt"]).trim(), "two");
+
+            assert_eq!(kestrel_git_close(git), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn per_hunk_error_paths_and_stale_rejection() {
+        let Some(fx) = Fixture::new() else { return };
+        fx.write("tracked.txt", EIGHT);
+        fx.git_ok(&["add", "."]);
+        fx.git_ok(&["commit", "-m", "seed"]);
+        fx.write("tracked.txt", EIGHT_EDITED);
+        let git = open_fixture(&fx);
+        let path = std::ffi::CString::new("tracked.txt").unwrap();
+        unsafe {
+            // Null handle.
+            assert_eq!(
+                kestrel_git_stage_hunk(std::ptr::null_mut(), path.as_ptr(), 0, 1, 0, 1),
+                KestrelStatus::NullHandle
+            );
+            // Null path.
+            assert_eq!(
+                kestrel_git_stage_hunk(git, std::ptr::null(), 0, 1, 0, 1),
+                KestrelStatus::NullString
+            );
+            // Empty hunk (zero lines on both sides).
+            assert_eq!(
+                kestrel_git_stage_hunk(git, path.as_ptr(), 0, 0, 0, 0),
+                KestrelStatus::InvalidArgument
+            );
+            // Stale hunk: an unchanged first line is not a hunk of the
+            // current diff, so it is rejected rather than spliced.
+            assert_eq!(
+                kestrel_git_stage_hunk(git, path.as_ptr(), 0, 1, 0, 1),
+                KestrelStatus::InvalidArgument
+            );
+            let mut err = KestrelString::EMPTY;
+            assert_eq!(kestrel_git_last_error(git, &mut err), KestrelStatus::Ok);
+            assert!(
+                take_string(&err).contains("stale"),
+                "last error must explain the stale hunk"
+            );
+            // Discard requires confirmation.
+            assert_eq!(
+                kestrel_git_discard_file(git, path.as_ptr(), 0),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_git_discard_hunk(git, path.as_ptr(), 6, 1, 6, 1, 0),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(kestrel_git_close(git), KestrelStatus::Ok);
+        }
     }
 }

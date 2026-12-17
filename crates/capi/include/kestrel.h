@@ -2144,6 +2144,86 @@ enum KestrelStatus kestrel_git_stage_file(struct KestrelGit *git, const char *pa
 enum KestrelStatus kestrel_git_unstage_file(struct KestrelGit *git, const char *path);
 
 /**
+ * Stages one hunk of repository-relative `path`. The hunk is
+ * addressed exactly as [`kestrel_git_diff_file`] emits it:
+ * `old_start`/`old_count`/`new_start`/`new_count` are the change-only
+ * range (0-based start and line counts) of a hunk in the index→
+ * worktree diff. The engine re-derives the current diff and rejects a
+ * stale hunk (ranges no longer present — the file changed since the
+ * diff was shown) with [`KestrelStatus::InvalidArgument`] and a
+ * last-error message, rather than splicing the wrong lines. An empty
+ * hunk (zero lines on both sides) is rejected too.
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); `path` must be a
+ * valid NUL-terminated string (or null, reported as
+ * [`KestrelStatus::NullString`]).
+ */
+enum KestrelStatus kestrel_git_stage_hunk(struct KestrelGit *git,
+                                          const char *path,
+                                          size_t old_start,
+                                          size_t old_count,
+                                          size_t new_start,
+                                          size_t new_count);
+
+/**
+ * Unstages one hunk of repository-relative `path`. The hunk is
+ * addressed exactly as [`kestrel_git_diff_file`] emits it for the
+ * staged (HEAD → index) diff: `old_start`/`old_count`/`new_start`/
+ * `new_count` are the change-only range. Stale hunks are rejected as
+ * in [`kestrel_git_stage_hunk`].
+ *
+ * # Safety
+ * Same contract as [`kestrel_git_stage_hunk`].
+ */
+enum KestrelStatus kestrel_git_unstage_hunk(struct KestrelGit *git,
+                                            const char *path,
+                                            size_t old_start,
+                                            size_t old_count,
+                                            size_t new_start,
+                                            size_t new_count);
+
+/**
+ * Discards (reverts) one hunk of repository-relative `path` in the
+ * worktree, restoring those lines to their index content. Addressed
+ * as in [`kestrel_git_stage_hunk`]; stale hunks are rejected. The
+ * index is not modified.
+ *
+ * Destructive — the discarded edits are not recoverable from git —
+ * so `confirmed` must be non-zero (the result of an explicit user
+ * confirmation). With `confirmed` zero the engine returns
+ * [`KestrelStatus::InvalidArgument`] (with the confirmation-required
+ * message in the handle's last error) and changes nothing.
+ *
+ * # Safety
+ * Same contract as [`kestrel_git_stage_hunk`].
+ */
+enum KestrelStatus kestrel_git_discard_hunk(struct KestrelGit *git,
+                                            const char *path,
+                                            size_t old_start,
+                                            size_t old_count,
+                                            size_t new_start,
+                                            size_t new_count,
+                                            uint32_t confirmed);
+
+/**
+ * Discards all worktree changes to one repository-relative `path`:
+ * reverts the worktree file to its index content, or deletes an
+ * untracked file. The index is not modified. See the engine's
+ * `Repository::discard_file` for the exact semantics (tracked →
+ * restored to index content; untracked or staged-deletion → removed).
+ *
+ * Destructive, so `confirmed` must be non-zero as in
+ * [`kestrel_git_discard_hunk`].
+ *
+ * # Safety
+ * Same contract as [`kestrel_git_stage_hunk`].
+ */
+enum KestrelStatus kestrel_git_discard_file(struct KestrelGit *git,
+                                            const char *path,
+                                            uint32_t confirmed);
+
+/**
  * Commits the current index with `message` and writes the new commit
  * hex id to `oid_out`. Author/committer name+email may each be null
  * (use repository config); setting exactly one half of a pair
@@ -2165,6 +2245,38 @@ enum KestrelStatus kestrel_git_commit(struct KestrelGit *git,
                                       const char *committer_email,
                                       uint32_t allow_empty,
                                       struct KestrelString *oid_out);
+
+/**
+ * Amends HEAD: replaces the HEAD commit with a new commit carrying
+ * the current index tree and HEAD's parents, matching
+ * `git commit --amend`, and writes the new commit hex id to
+ * `oid_out`. Staged changes are included (the index tree); an
+ * unchanged index still rewrites the commit (reword-only amend).
+ *
+ * `message` may be null to keep HEAD's existing message, or a
+ * non-empty string to replace it (an empty string fails like
+ * `git commit --amend -m ""`). Author/committer handling matches the
+ * engine: the author name, email **and timestamp** are preserved from
+ * the amended commit unless `author_name`/`author_email` override
+ * them (timestamp still preserved); the committer comes from the
+ * repository config unless `committer_name`/`committer_email`
+ * override it, and is stamped with the current time. Setting exactly
+ * one half of a name/email pair reports
+ * [`KestrelStatus::InvalidArgument`].
+ *
+ * # Safety
+ * `git` must be a live handle (or null, reported); every string must
+ * be a valid NUL-terminated string or null; `oid_out` must be
+ * writable for one `KestrelString` (or null, reported — but then the
+ * new id is lost, so pass a real out).
+ */
+enum KestrelStatus kestrel_git_amend(struct KestrelGit *git,
+                                     const char *message,
+                                     const char *author_name,
+                                     const char *author_email,
+                                     const char *committer_name,
+                                     const char *committer_email,
+                                     struct KestrelString *oid_out);
 
 /**
  * Writes the default commit-message template (comment lines the
