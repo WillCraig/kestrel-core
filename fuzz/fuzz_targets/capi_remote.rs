@@ -620,6 +620,7 @@ fuzz_target!(|data: &[u8]| {
                 fs_write: false,
                 fs_watch: selector % 5 == 0,
                 search: true,
+                fs_mutate: selector % 7 == 0,
             },
         },
         Response::Ack { id: pick_id(37) },
