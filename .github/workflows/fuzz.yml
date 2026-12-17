@@ -4,10 +4,18 @@ name: Fuzz
 # default branch. Each target in fuzz/fuzz_targets/ runs for 5 minutes;
 # adding a target file is enough to include it in the rotation.
 
+# PAUSED (manual dispatch only) as of 2026-12-17 per Will.
+# GitHub-hosted runner problems (macOS/iOS queue times and pre-existing
+# reds) were burning time; local gates on Delvargo are the gate while
+# paused (see CONTRIBUTING.md "CI paused" note). To re-enable the weekly
+# fuzz schedule, uncomment the original trigger under `on:` below.
+# Known-reds: #858 (macOS daemon-watch flake), #859 (bench gate).
+
 on:
-  schedule:
-    # Mondays 03:17 UTC
-    - cron: "17 3 * * 1"
+  # Original automatic trigger (paused 2026-12-17; uncomment to re-enable):
+  # schedule:
+  #   # Mondays 03:17 UTC
+  #   - cron: "17 3 * * 1"
   workflow_dispatch:
 
 permissions:

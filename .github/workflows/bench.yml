@@ -21,18 +21,37 @@ name: Bench gate
 #
 # Override: add the `bench-gate-override` label AND a
 # `bench-gate justification: <reason>` line to the PR body (maintainer
-# approval still required). Adding the label re-triggers this workflow.
+# approval still required). Adding the label re-triggers this workflow
+# only when the PR trigger below is re-enabled.
+
+# PAUSED (manual dispatch only) as of 2026-12-17 per Will.
+# GitHub-hosted runner problems (macOS/iOS queue times and pre-existing
+# reds) were burning time; local gates on Delvargo are the gate while
+# paused (see CONTRIBUTING.md "CI paused" note). To re-enable automatic
+# bench runs, uncomment the original PR trigger under `on:` below.
+# Speed fixes from #856 are included for when runners return; their
+# cache-hit/compile behavior is UNPROVEN until CI actually runs again.
+# Manual dispatch: benches the selected ref (head) against the `base_ref`
+# input (default main); the PR `bench-gate-override` lookup is PR-only and
+# is skipped, and `labeled` events do not exist.
+# Known-reds: #858 (macOS daemon-watch flake), #859 (bench gate).
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled]
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "scripts/bench-gate"
-      - ".github/workflows/bench.yml"
+  # Original automatic trigger (paused 2026-12-17; uncomment to re-enable):
+  # pull_request:
+  #   types: [opened, synchronize, reopened, labeled]
+  #   paths:
+  #     - "crates/**"
+  #     - "Cargo.toml"
+  #     - "Cargo.lock"
+  #     - "scripts/bench-gate"
+  #     - ".github/workflows/bench.yml"
   workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Base ref to bench against on manual dispatch (PR trigger uses PR base SHA)"
+        required: false
+        default: "main"
 
 permissions:
   contents: read
@@ -107,7 +126,7 @@ jobs:
       - name: Check out PR base (main)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.inputs.base_ref || github.sha }}
           path: base-src
 
       - name: Bench PR base in the same job

@@ -31,7 +31,35 @@ cargo test --workspace
 cargo test -p kestrel-bench --benches   # bench smoke
 ```
 
-CI runs the same on ubuntu-latest and macos-latest (GitHub-hosted runners only).
+### CI paused — local gates are the gate (2026-12-17)
+
+Automatic GitHub Actions CI is **paused as of 2026-12-17 per Will** because of
+GitHub-hosted runner queue times and pre-existing reds (#858, #859). Every
+workflow in `.github/workflows/` is `workflow_dispatch` manual only; the original
+triggers are preserved commented-out directly under `on:` — uncomment them to
+re-enable automatic CI when runners are back. The speed fixes from #856 are
+already in place, but their cache-hit/compile behavior is unproven until then.
+
+While paused, the gate is the local Delvargo gate:
+
+```sh
+flock /tmp/kestrel-core-gate.lock sh -c '
+  CARGO_INCREMENTAL=0 cargo fmt --all --check &&
+  CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets -- -D warnings &&
+  CARGO_INCREMENTAL=0 cargo test --workspace
+'
+```
+
+Also run the bench smoke (`cargo test -p kestrel-bench --benches`) and the daemon
+check (`cargo run -q -p kestrel-remote -- --version`). Heavy cargo work is
+serialized on `/tmp/kestrel-core-gate.lock`; re-gate the combined `main` after
+merges while parallel work is landing.
+
+Known reds, not deleted/weakened/ignored:
+- #858 — macOS daemon-watch test `remote::tests::daemon_shuttle_write_read_list_stat_search_and_watch`
+  flake at `crates/capi/src/remote.rs:4513` (fix/verify when CI returns).
+- #859 — bench gate ~50m median and pre-existing budget breaches (re-baseline/budget
+  decision needed when CI returns; gate not weakened).
 
 ## Labels
 

@@ -35,9 +35,13 @@ cargo test --workspace
 cargo run -p kestrel-remote -- --version
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check` on ubuntu-latest and
-clippy/test plus a bench smoke (`cargo test -p kestrel-bench --benches`) and the daemon
-`--version` check on ubuntu-latest and macos-latest.
+Automatic CI is **paused as of 2026-12-17 per Will** because of GitHub-hosted
+runner queues and pre-existing reds (#858, #859); all workflows are manual
+`workflow_dispatch` only, with the original triggers preserved as comments under
+`on:` for re-enabling later. The local gate on Delvargo — serialized under
+`/tmp/kestrel-core-gate.lock` with `CARGO_INCREMENTAL=0`, plus the bench smoke
+and daemon check — is the gate while paused; see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 Fuzzing is separate from the workspace gate: `fuzz/` is a standalone cargo-fuzz crate
 (empty `[workspace]` table in `fuzz/Cargo.toml`, nightly toolchain) with 53 `[[bin]]`

@@ -10,13 +10,24 @@ name: cargo-deny
 # unchanged Cargo.lock; nothing needs to land for the graph to become
 # vulnerable or unmaintained.
 
+# PAUSED (manual dispatch only) as of 2026-12-17 per Will.
+# GitHub-hosted runner problems (macOS/iOS queue times and pre-existing
+# reds) were burning time; local gates on Delvargo are the gate while
+# paused (see CONTRIBUTING.md "CI paused" note). To re-enable automatic
+# checks, uncomment the original triggers under `on:` below (this also
+# restores the weekly RustSec schedule). Speed fixes from #856 are
+# included for when runners return; their cache-hit behavior is UNPROVEN
+# until CI actually runs again.
+# Known-reds: #858 (macOS daemon-watch flake), #859 (bench gate).
+
 on:
-  pull_request:
-  push:
-    branches: [main]
-  schedule:
-    # Mondays 06:23 UTC.
-    - cron: "23 6 * * 1"
+  # Original automatic triggers (paused 2026-12-17; uncomment to re-enable):
+  # pull_request:
+  # push:
+  #   branches: [main]
+  # schedule:
+  #   # Mondays 06:23 UTC.
+  #   - cron: "23 6 * * 1"
   workflow_dispatch:
 
 permissions:
