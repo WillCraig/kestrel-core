@@ -9204,6 +9204,25 @@ impl VimState {
         &self.jump_list
     }
 
+    /// Index of the current jump-list entry (the `:jumps` panel's
+    /// `>` row), or `None` when at the present (past the newest
+    /// entry). Additive status surface for the shell (kestrel #101).
+    pub fn jump_index(&self) -> Option<usize> {
+        self.jump_index
+    }
+
+    /// Named marks as `(name, line, col)` triples with 0-based char
+    /// positions, sorted by name (the `BTreeMap` order), for the
+    /// shell's `:marks` panel (kestrel #101). Includes the visual
+    /// (`<`/`>`) and context (`'`/`` ` ``) marks when set.
+    pub fn marks(&self) -> Vec<(char, usize, usize)> {
+        self.motion_ctx
+            .marks
+            .iter()
+            .map(|(name, (line, col))| (*name, *line, *col))
+            .collect()
+    }
+
     /// Change list positions (char offsets, oldest first).
     pub fn change_positions(&self) -> &[usize] {
         &self.change_list

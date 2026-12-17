@@ -449,6 +449,14 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
         // first, for the shell's :jumps panel and status display.
         "jumps": state.jump_positions(),
         "changes": state.change_positions(),
+        // Current jump entry (kestrel #101, additive): index into
+        // `jumps` for the panel's `>` row, or null at the present
+        // (no `<C-o>` navigation outstanding).
+        "jump_index": state.jump_index(),
+        // Named marks (kestrel #101, additive): `[{"mark", "line",
+        // "col"}]` with 0-based char positions, sorted by name,
+        // for the shell's :marks panel.
+        "marks": marks_value(state),
         // Easymotion label overlay (#473, additive): whether the
         // overlay is opted in, and the labels the shell should draw
         // at their char offsets while a session is pending.
@@ -515,6 +523,23 @@ pub(crate) fn easymotion_labels_value(state: &VimState) -> serde_json::Value {
         .map(|c| serde_json::json!({
             "label": c.label,
             "offset": c.offset,
+        }))
+        .collect::<Vec<_>>())
+}
+
+/// Named-marks JSON for `state` (kestrel #101, shared by the pure
+/// and editor-path exports): `[{"mark": string, "line": 0-based
+/// line, "col": 0-based char column}]`, sorted by mark name (the
+/// engine's `BTreeMap` order). Empty until a mark is set; the
+/// shell displays lines/columns 1-based.
+pub(crate) fn marks_value(state: &VimState) -> serde_json::Value {
+    serde_json::json!(state
+        .marks()
+        .iter()
+        .map(|(name, line, col)| serde_json::json!({
+            "mark": name.to_string(),
+            "line": line,
+            "col": col,
         }))
         .collect::<Vec<_>>())
 }
@@ -1510,6 +1535,53 @@ mod tests {
             let status = status_json(vim);
             assert_eq!(status["viewport_top"], 20);
             assert_eq!(status["options"]["viewport_top"], 20);
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn status_json_carries_marks_and_jump_index() {
+        // kestrel #101: `marks` (0-based line/col, sorted by name)
+        // and `jump_index` (the :jumps panel's `>` row; null at the
+        // present) ride the additive status JSON so the shell's
+        // :marks/:jumps panels show real engine state.
+        let vim = unsafe { kestrel_vim_new(c"alpha\nbeta\ngamma\ndelta".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            let status = status_json(vim);
+            assert_eq!(status["marks"], serde_json::json!([]));
+            assert_eq!(status["jump_index"], serde_json::Value::Null);
+            assert_eq!(status["jumps"], serde_json::json!([]));
+            // Mark `a` on line 2 (`beta`, char offset 6).
+            let _ = feed_json(vim, "j");
+            let _ = feed_json(vim, "ma");
+            // Search to `delta` records the origin (offset 6) as a
+            // jump; at the present the index is null again.
+            let _ = feed_json(vim, "/delta<CR>");
+            let _ = feed_json(vim, "mB");
+            let status = status_json(vim);
+            // Sorted by name; the search landing also set the
+            // context marks (' and `) at its origin (line 2).
+            assert_eq!(
+                status["marks"],
+                serde_json::json!([
+                    {"mark": "'", "line": 1, "col": 0},
+                    {"mark": "B", "line": 3, "col": 0},
+                    {"mark": "`", "line": 1, "col": 0},
+                    {"mark": "a", "line": 1, "col": 0},
+                ])
+            );
+            assert_eq!(status["jumps"], serde_json::json!([6]));
+            assert_eq!(status["jump_index"], serde_json::Value::Null);
+            // `<C-o>` pushes the present (offset 17) and steps to
+            // the recorded origin; `<Tab>` (forward) returns.
+            let _ = feed_json(vim, "<C-o>");
+            let status = status_json(vim);
+            assert_eq!(status["jumps"], serde_json::json!([6, 17]));
+            assert_eq!(status["jump_index"], 0);
+            let _ = feed_json(vim, "<Tab>");
+            let status = status_json(vim);
+            assert_eq!(status["jump_index"], 1);
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
         }
     }
