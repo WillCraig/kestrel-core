@@ -1307,7 +1307,6 @@ fn build_preview(
     let mut files: Vec<FileReplacePreview> = Vec::new();
     let mut total_matches = 0usize;
     for matched in matches {
-        total_matches += matched.ranges.len();
         let index = match files.iter().position(|f| f.path == matched.path) {
             Some(index) => index,
             None => {
@@ -1318,9 +1317,13 @@ fn build_preview(
                 files.len() - 1
             }
         };
-        let replaced = splice_line(&matched.line, &matched.ranges, |range| {
+        // Count only ranges actually spliced (#838): the doc says
+        // "ranges that would be replaced", and splice_line skips
+        // overlapping/reversed/out-of-bounds hand-built ranges.
+        let (replaced, spliced) = splice_line(&matched.line, &matched.ranges, |range| {
             replacement_for(matched, range)
         });
+        total_matches += spliced;
         files[index].lines.push(LineReplacePreview {
             line_number: matched.line_number,
             original: matched.line.clone(),
@@ -1347,10 +1350,11 @@ fn splice_line(
     line: &str,
     ranges: &[MatchRange],
     replacement_for: impl Fn(MatchRange) -> Vec<u8>,
-) -> String {
+) -> (String, usize) {
     let bytes = line.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut cursor = 0usize;
+    let mut spliced = 0usize;
     for range in ranges {
         if range.end < range.start || range.start < cursor || range.start > bytes.len() {
             continue;
@@ -1359,9 +1363,10 @@ fn splice_line(
         out.extend_from_slice(&bytes[cursor..range.start]);
         out.extend_from_slice(&replacement_for(*range));
         cursor = end;
+        spliced += 1;
     }
     out.extend_from_slice(&bytes[cursor..]);
-    String::from_utf8_lossy(&out).into_owned()
+    (String::from_utf8_lossy(&out).into_owned(), spliced)
 }
 
 /// Expands a `$`-template against the captures of the match at `range` in
@@ -2010,6 +2015,27 @@ mod tests {
     fn replace_preview_empty_input_is_empty() {
         let preview = preview_replace(&[], "x");
         assert_eq!(preview, ReplacePreview::default());
+    }
+
+    #[test]
+    fn replace_preview_total_counts_only_spliced_ranges() {
+        // #838: skipped (overlapping/out-of-bounds/reversed) ranges
+        // must not count toward total_matches.
+        let matches = vec![SearchMatch {
+            path: PathBuf::from("f"),
+            line_number: 1,
+            line: "abcdefgh".to_string(),
+            ranges: vec![
+                MatchRange::new(1, 3),
+                MatchRange::new(2, 5),
+                MatchRange::new(9, 20),
+                MatchRange::new(6, 4),
+                MatchRange::new(5, 6),
+            ],
+        }];
+        let preview = preview_replace(&matches, "X");
+        assert_eq!(preview.files[0].lines[0].replaced, "aXdeXgh");
+        assert_eq!(preview.total_matches, 2);
     }
 
     #[cfg(unix)]
