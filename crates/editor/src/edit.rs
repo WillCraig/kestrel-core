@@ -413,6 +413,89 @@ pub fn replace_range(
     Ok(outcome)
 }
 
+/// Replaces multiple disjoint hunks in ascending pre-edit coordinates as
+/// one transaction carrying explicit before/after selection sets (the
+/// multi-hunk counterpart of [`replace_range`] used by the Vim bridge and
+/// fold remapping).
+///
+/// Each hunk range is validated (ordered, non-overlapping, in bounds)
+/// before any mutation; on error the buffer is left untouched. Empty
+/// no-op hunks (empty range with empty text) are ignored like in
+/// [`execute`].
+pub(crate) fn replace_hunks(
+    buffer: &mut Buffer,
+    hunks: &[Edit],
+    before: SelectionSet,
+    after: SelectionSet,
+) -> Result<EditOutcome, EditError> {
+    let len_chars = buffer.len_chars();
+    let mut prev_end = 0usize;
+    for hunk in hunks {
+        if hunk.range.start > hunk.range.end {
+            return Err(EditError::SelectionOutOfBounds {
+                offset: hunk.range.start,
+                len_chars,
+            });
+        }
+        if hunk.range.end > len_chars {
+            return Err(EditError::SelectionOutOfBounds {
+                offset: hunk.range.end,
+                len_chars,
+            });
+        }
+        if hunk.range.start < prev_end {
+            return Err(EditError::SelectionOutOfBounds {
+                offset: hunk.range.start,
+                len_chars,
+            });
+        }
+        prev_end = hunk.range.end;
+    }
+    let mut edits = Vec::with_capacity(hunks.len());
+    let mut inverse_edits = Vec::with_capacity(hunks.len());
+    let mut shift: i64 = 0;
+    for hunk in hunks {
+        let deleted_len = hunk.removed_chars();
+        let inserted_len = hunk.inserted_chars();
+        if deleted_len == 0 && inserted_len == 0 {
+            continue;
+        }
+        let deleted = if deleted_len > 0 {
+            buffer.slice(hunk.range.clone())
+        } else {
+            String::new()
+        };
+        let start = (hunk.range.start as i64 + shift) as usize;
+        inverse_edits.push(Edit {
+            range: start..start + inserted_len,
+            text: deleted,
+        });
+        edits.push(Edit {
+            range: hunk.range.clone(),
+            text: hunk.text.clone(),
+        });
+        shift += inserted_len as i64 - deleted_len as i64;
+    }
+    apply_edits(buffer, &edits);
+    Ok(EditOutcome {
+        selections: after.clone(),
+        transaction: Transaction {
+            edits,
+            inverse_edits,
+            before,
+            after,
+        },
+    })
+}
+
+/// Replaces the transaction's after-selections (and the outcome's
+/// display selections) after the caller has snapped them to the
+/// editor's visibility invariant.
+pub(crate) fn set_selections_after(outcome: &mut EditOutcome, after: SelectionSet) {
+    outcome.transaction.after = after.clone();
+    outcome.selections = after;
+}
+
 /// Replaces the transaction's before-selections, leaving its
 /// after-selections (and the outcome's display selections) as built.
 ///

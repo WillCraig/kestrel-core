@@ -45,16 +45,19 @@
 //! ```
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use kestrel_syntax::indent::IndentOptions;
-use kestrel_syntax::Language;
+use kestrel_syntax::{FoldRange, Language};
 use kestrel_text::layout::{sanitize_font_size, LayoutCache, MonospaceShaper};
 use kestrel_text::wrap::{MonospaceWidth, WrapConfig, WrapMap};
 
 use crate::dirty::{fingerprint_buffer, ExternalChange, SavedFingerprint};
 use crate::edit;
 use crate::find::{FindError, FindMatch, FindOptions};
+use crate::fold::{FoldAction, FoldKey, FoldState, InstalledFold};
 use crate::frame::HighlightSpan;
 use crate::movement::{apply_motion, Motion};
 use crate::undo::{RecordOptions, UndoConfig, UndoTree};
@@ -223,6 +226,9 @@ pub struct Editor {
     buffer_epoch: u64,
     goal_column: Option<usize>,
     moved_since_edit: bool,
+    /// Editor-owned fold state (issue #741, slice 2): installed ranges,
+    /// manual open/closed overrides, foldlevel and foldenable.
+    fold_state: FoldState,
     started: Instant,
 }
 
@@ -266,6 +272,7 @@ impl Editor {
             buffer_epoch: 0,
             goal_column: None,
             moved_since_edit: false,
+            fold_state: FoldState::new(),
             started: Instant::now(),
         }
     }
@@ -296,6 +303,100 @@ impl Editor {
     /// version match across a reseed proves nothing.
     pub fn buffer_epoch(&self) -> u64 {
         self.buffer_epoch
+    }
+
+    /// The editor-owned fold state (issue #741): installed ranges,
+    /// manual open/closed overrides, foldlevel and foldenable.
+    pub fn fold_state(&self) -> &FoldState {
+        &self.fold_state
+    }
+
+    /// The currently installed fold ranges, laminar and outermost-first.
+    pub fn fold_ranges(&self) -> &[InstalledFold] {
+        self.fold_state.ranges()
+    }
+
+    /// Applies one `z…` fold action at `line` (clamped to the buffer).
+    /// A line hidden by a closed fold targets that fold's header line,
+    /// matching the selection invariant; selections left on a newly
+    /// hidden line snap to the enclosing closed fold's header.
+    pub fn apply_fold_action(
+        &mut self,
+        action: FoldAction,
+        line: usize,
+        count: Option<NonZeroUsize>,
+    ) {
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        let line = self.hidden_header_for_line(line).unwrap_or(line);
+        self.fold_state.apply_action(action, line, count);
+        self.snap_selections();
+    }
+
+    /// Installs fold ranges from their byte anchors, normalizing against
+    /// the current buffer: byte endpoints are clamped to char
+    /// coordinates and rows recomputed from the bytes (never trusted from
+    /// stale caller rows). Empty or single-line ranges are dropped,
+    /// ranges sorted/deduped/laminarized, levels recomputed, and manual
+    /// overrides reconciled by exact key (see [`FoldState::install`]).
+    pub fn set_fold_ranges(&mut self, ranges: &[FoldRange]) {
+        let normalized: Vec<FoldRange> = ranges
+            .iter()
+            .map(|range| {
+                let start_char = self.buffer.byte_to_char(range.start_byte);
+                let end_char = self.buffer.byte_to_char(range.end_byte);
+                FoldRange {
+                    start_byte: self.buffer.char_to_byte(start_char),
+                    end_byte: self.buffer.char_to_byte(end_char),
+                    start_row: self.buffer.line_of_char(start_char),
+                    end_row: self.buffer.line_of_char(end_char),
+                }
+            })
+            .collect();
+        self.fold_state.install(&normalized);
+        self.snap_selections();
+    }
+
+    /// Clears all installed fold ranges and manual overrides, preserving
+    /// `foldlevel`/`foldenable`.
+    pub fn clear_fold_ranges(&mut self) {
+        self.fold_state.clear_ranges();
+        self.snap_selections();
+    }
+
+    /// Sets `foldenable`; while false no lines are hidden but stored fold
+    /// state is retained for re-enabling. Re-enabling snaps selections
+    /// that would be hidden onto their enclosing fold's header.
+    pub fn set_fold_enabled(&mut self, enabled: bool) {
+        self.fold_state.set_enabled(enabled);
+        self.snap_selections();
+    }
+
+    /// Sets `foldlevel` (clamped to `0..=FOLD_LEVEL_ALL_OPEN`) and clears
+    /// manual overrides, matching `:set foldlevel`.
+    pub fn set_foldlevel(&mut self, level: i32) {
+        self.fold_state.set_foldlevel_clear_manual(level);
+        self.snap_selections();
+    }
+
+    /// Manual-opens every closed fold enclosing `line` (`zv` at `line`).
+    pub fn reveal_line(&mut self, line: usize) {
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        self.fold_state.reveal_line(line);
+        self.snap_selections();
+    }
+
+    /// Bridge write-back: intersects `manual` with the installed keys,
+    /// applies `foldlevel`/`enabled`, and snaps any selection endpoint
+    /// left on a now-hidden line to its enclosing fold's header.
+    pub fn adopt_fold_closed_state(
+        &mut self,
+        manual: BTreeMap<FoldKey, bool>,
+        foldlevel: i32,
+        enabled: bool,
+    ) {
+        self.fold_state
+            .adopt_fold_closed_state(manual, foldlevel, enabled);
+        self.snap_selections();
     }
 
     /// The current (sorted, merged) selection set. Never empty unless
@@ -401,6 +502,7 @@ impl Editor {
         // is clean from here on (issue #450).
         self.capture_saved_fingerprint();
         let existing = self.selections.clone();
+        self.fold_state.clear();
         self.selections = self.clamped(existing);
         self.undo = UndoTree::with_config(self.selections.clone(), self.config.undo);
         self.highlights.clear();
@@ -711,6 +813,40 @@ impl Editor {
         )
     }
 
+    /// Replaces multiple disjoint hunks (ascending, non-overlapping
+    /// pre-edit char ranges) as one undoable transaction and installs
+    /// `selections_after`. This is the multi-hunk bridge entry point
+    /// (issue #741): every hunk is remapped/opened against fold state as
+    /// its own edit, never as one coarse span.
+    ///
+    /// # Errors
+    ///
+    /// [`EditError`] when any hunk is reversed, out of bounds, or
+    /// unordered/overlapping; on error nothing changes.
+    pub fn apply_replace_hunks(
+        &mut self,
+        hunks: &[edit::Edit],
+        selections_after: SelectionSet,
+        groupable_typing: bool,
+    ) -> Result<HandleOutcome, EditError> {
+        let len = self.buffer.len_chars();
+        let mut span = (len, 0usize);
+        for hunk in hunks {
+            span.0 = span.0.min(hunk.range.start.min(len));
+            span.1 = span.1.max(hunk.range.end.min(len));
+        }
+        if hunks.is_empty() {
+            span = (0, 0);
+        }
+        self.apply_edit(
+            move |buf, sels| {
+                edit::replace_hunks(buf, hunks, sels.clone(), selections_after.clone())
+            },
+            groupable_typing,
+            span,
+        )
+    }
+
     /// The first selection, if the shell left any (the search origin
     /// for the find methods below).
     pub(crate) fn primary_selection(&self) -> Option<Selection> {
@@ -938,8 +1074,27 @@ impl Editor {
         let last_line_pre = self.buffer.line_of_char(hi);
         let removed_lines_pre = last_line_pre + 1 - first_line_pre;
 
-        let outcome = op(&mut self.buffer, &self.selections)?;
-        self.selections = outcome.selections;
+        let mut outcome = if self.fold_state.ranges().is_empty() {
+            // No folds installed: the no-fold hot path is byte-for-byte
+            // the original direct edit.
+            op(&mut self.buffer, &self.selections)?
+        } else {
+            // Run the operation against a cheap rope-sharing snapshot
+            // first so its exact edit hunks are known before any real
+            // buffer mutation: hidden-text edits must open their folds
+            // first, and fold anchors remap per hunk in application
+            // order against the intermediate buffer.
+            let mut preview = self.buffer.snapshot();
+            let outcome = op(&mut preview, &self.selections)?;
+            self.open_folds_for_edits(outcome.transaction.edits());
+            self.after_transaction(&outcome.transaction);
+            outcome
+        };
+        let snapped = self.clamped(outcome.selections.clone());
+        if snapped != outcome.selections {
+            edit::set_selections_after(&mut outcome, snapped.clone());
+        }
+        self.selections = snapped;
         let transaction = outcome.transaction;
         let changed = !transaction.is_empty();
         if changed {
@@ -980,6 +1135,106 @@ impl Editor {
             transaction: if changed { Some(transaction) } else { None },
             buffer_changed: changed,
         })
+    }
+
+    /// Opens every effectively closed fold whose hidden lines intersect
+    /// any edit hunk: records manual-open overrides before the buffer is
+    /// mutated so no edit can be invisible. Edits on a closed fold's
+    /// visible header line do not open it; edits touching hidden lines
+    /// (including nested closed folds) open every covering fold.
+    fn open_folds_for_edits(&mut self, edits: &[edit::Edit]) {
+        if self.fold_state.hidden_lines().is_empty() || edits.is_empty() {
+            return;
+        }
+        let len = self.buffer.len_chars();
+        let mut targets: Vec<usize> = Vec::new();
+        for edit in edits {
+            let (first_line, last_line) = {
+                let buffer = &self.buffer;
+                let start = edit.range.start.min(len);
+                let end = edit.range.end.min(len).max(start);
+                if start == end {
+                    let line = buffer.line_of_char(start);
+                    (line, line)
+                } else {
+                    (
+                        buffer.line_of_char(start),
+                        buffer.line_of_char(end.min(len)),
+                    )
+                }
+            };
+            for fold in self.fold_state.ranges() {
+                if fold.end_row <= fold.start_row || !self.fold_state.is_effective_closed(fold) {
+                    continue;
+                }
+                let hidden_first = fold.start_row + 1;
+                let hidden_last = fold.end_row;
+                let lo = first_line.max(hidden_first);
+                let hi = last_line.min(hidden_last);
+                if lo <= hi {
+                    targets.push(lo);
+                }
+            }
+        }
+        for line in targets {
+            self.fold_state.reveal_line(line);
+        }
+    }
+
+    /// Applies one already-recorded transaction to the real buffer while
+    /// keeping fold state in current coordinates: each hunk is applied in
+    /// the edit layer's reverse order and remapped immediately against
+    /// the intermediate buffer (`line_of_byte` over that state), so
+    /// multi-hunk transactions never remap across untouched text.
+    fn after_transaction(&mut self, transaction: &edit::Transaction) {
+        if self.fold_state.ranges().is_empty() {
+            transaction.apply(&mut self.buffer);
+            return;
+        }
+        for edit in transaction.edits().iter().rev() {
+            let range = edit.range.clone();
+            let replaced_bytes =
+                self.buffer.char_to_byte(range.start)..self.buffer.char_to_byte(range.end);
+            let old_line_count = self.buffer.line_count();
+            self.buffer.replace(range, &edit.text);
+            let line_delta = self.buffer.line_count() as isize - old_line_count as isize;
+            let new_byte_len = edit.text.len();
+            let buffer = &self.buffer;
+            self.fold_state
+                .remap_edit(replaced_bytes, new_byte_len, line_delta, &|byte| {
+                    buffer.line_of_char(buffer.byte_to_char(byte))
+                });
+        }
+    }
+
+    /// The header row of the outermost closed fold hiding `line`, if any.
+    fn hidden_header_for_line(&self, line: usize) -> Option<usize> {
+        let hidden = self.fold_state.hidden_lines();
+        let index = hidden.partition_point(|range| range.end <= line);
+        hidden
+            .get(index)
+            .filter(|range| range.start <= line && line < range.end)
+            .map(|range| range.start.saturating_sub(1))
+    }
+
+    /// Clamps a char offset into the buffer and snaps it to the header
+    /// line start when it lands on a hidden line.
+    fn snap_offset(&self, offset: usize) -> usize {
+        let offset = offset.min(self.buffer.len_chars());
+        let line = self.buffer.line_of_char(offset);
+        match self.hidden_header_for_line(line) {
+            Some(header) => self.buffer.line_start_char(header),
+            None => offset,
+        }
+    }
+
+    /// Re-snaps the current selections after a fold visibility change.
+    fn snap_selections(&mut self) {
+        if self.fold_state.hidden_lines().is_empty() {
+            return;
+        }
+        let current = std::mem::take(&mut self.selections);
+        self.selections = self.clamped(current);
     }
 
     /// Exact min/max char offsets the next edit of `kind` will touch,
@@ -1133,7 +1388,8 @@ impl Editor {
         };
         let single_tx = step.edits.len() == 1;
         for tx in &step.edits {
-            tx.apply(&mut self.buffer);
+            self.open_folds_for_edits(tx.edits());
+            self.after_transaction(tx);
         }
         self.selections = self.clamped(step.selection.clone());
         self.moved_since_edit = true;
@@ -1297,11 +1553,22 @@ impl Editor {
 
     fn clamped(&self, set: SelectionSet) -> SelectionSet {
         let len = self.buffer.len_chars();
+        let has_hidden = !self.fold_state.hidden_lines().is_empty();
         let mut out = SelectionSet::default();
         for sel in set.as_slice() {
+            let anchor = sel.anchor.min(len);
+            let head = sel.head.min(len);
             out.add(Selection {
-                anchor: sel.anchor.min(len),
-                head: sel.head.min(len),
+                anchor: if has_hidden {
+                    self.snap_offset(anchor)
+                } else {
+                    anchor
+                },
+                head: if has_hidden {
+                    self.snap_offset(head)
+                } else {
+                    head
+                },
             });
         }
         out
@@ -1989,5 +2256,812 @@ mod tests {
         assert_eq!(editor.buffer().text(), "abc");
         assert_eq!(cursors(&editor), vec![0]);
         assert!(!editor.can_undo());
+    }
+
+    // ---- Editor fold ownership, lifecycle and cursor invariant ----
+    // (issue #741 slice 2)
+
+    const FOLD_TEXT: &str = "fn a() {\n  one\n  two\n}\nfn b() {\n  three\n}\n";
+
+    fn fold_lines(text: &str, start_row: usize, end_row: usize) -> FoldRange {
+        let mut starts = vec![0usize];
+        for (i, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        let start_byte = starts[start_row];
+        let next_start = starts.get(end_row + 1).copied().unwrap_or(text.len());
+        let end_byte =
+            if next_start > start_byte && text.as_bytes().get(next_start - 1) == Some(&b'\n') {
+                next_start - 1
+            } else {
+                next_start
+            };
+        FoldRange {
+            start_byte,
+            end_byte,
+            start_row: 0,
+            end_row: 0,
+        }
+    }
+
+    fn fold_editor() -> Editor {
+        let mut editor = Editor::from_text(FOLD_TEXT);
+        editor.set_fold_ranges(&[fold_lines(FOLD_TEXT, 0, 3), fold_lines(FOLD_TEXT, 4, 6)]);
+        editor
+    }
+
+    fn hidden_lines(editor: &Editor) -> Vec<(usize, usize)> {
+        editor
+            .fold_state()
+            .hidden_lines()
+            .iter()
+            .map(|range| (range.start, range.end))
+            .collect()
+    }
+
+    fn assert_cursors_visible(editor: &Editor) {
+        let hidden = editor.fold_state().hidden_lines();
+        for sel in editor.selections().as_slice() {
+            for offset in [sel.anchor, sel.head] {
+                assert!(offset <= editor.buffer().len_chars());
+                let line = editor.buffer().line_of_char(offset);
+                assert!(
+                    !hidden
+                        .iter()
+                        .any(|range| range.start <= line && line < range.end),
+                    "selection endpoint {offset} on hidden line {line} (hidden {hidden:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_fold_ranges_recomputes_rows_clamps_and_installs_laminar() {
+        let mut editor = Editor::from_text(FOLD_TEXT);
+        editor.set_fold_ranges(&[
+            // Wrong caller rows must be recomputed from byte anchors.
+            FoldRange {
+                start_byte: 0,
+                end_byte: 22,
+                start_row: 77,
+                end_row: 88,
+            },
+            // Crosses the outer range: dropped by laminarization.
+            FoldRange {
+                start_byte: 20,
+                end_byte: 30,
+                start_row: 0,
+                end_row: 0,
+            },
+            FoldRange {
+                start_byte: 23,
+                end_byte: 41,
+                start_row: 99,
+                end_row: 99,
+            },
+            // Stale past-end anchors clamp to the end and drop.
+            FoldRange {
+                start_byte: 1000,
+                end_byte: 2000,
+                start_row: 1,
+                end_row: 2,
+            },
+            // Single-line after row recomputation: dropped.
+            FoldRange {
+                start_byte: 9,
+                end_byte: 14,
+                start_row: 0,
+                end_row: 5,
+            },
+        ]);
+        let ranges = editor.fold_ranges();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(
+            ranges[0].key,
+            FoldKey {
+                start_byte: 0,
+                end_byte: 22
+            }
+        );
+        assert_eq!(
+            (ranges[0].start_row, ranges[0].end_row, ranges[0].level),
+            (0, 3, 1)
+        );
+        assert_eq!(
+            ranges[1].key,
+            FoldKey {
+                start_byte: 23,
+                end_byte: 41
+            }
+        );
+        assert_eq!(
+            (ranges[1].start_row, ranges[1].end_row, ranges[1].level),
+            (4, 6, 1)
+        );
+        assert!(editor.fold_state().hidden_lines().is_empty());
+    }
+
+    #[test]
+    fn fold_action_snaps_selection_and_hidden_line_targets_enclosing_header() {
+        let mut editor = fold_editor();
+        let key_a = editor.fold_ranges()[0].key;
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(17)); // hidden line 2 once folded
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&true));
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+        assert_cursors_visible(&editor);
+
+        editor.apply_fold_action(FoldAction::Close, 5, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4), (5, 7)]);
+
+        // Opening from a hidden line targets its enclosing closed header.
+        editor.apply_fold_action(FoldAction::Open, 5, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        // Toggling from a hidden line opens its enclosing closed fold.
+        editor.apply_fold_action(FoldAction::Toggle, 2, None);
+        assert!(editor.fold_state().hidden_lines().is_empty());
+    }
+
+    #[test]
+    fn external_selections_and_outcome_selections_snap_to_header() {
+        let mut editor = fold_editor();
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+
+        // Selection from hidden line 1 to visible line 4.
+        let mut span = SelectionSet::default();
+        span.add(Selection {
+            anchor: 11,
+            head: 23,
+        });
+        editor.handle(EditorCommand::SetSelections(span)).unwrap();
+        assert_eq!(
+            editor.selections().as_slice(),
+            &[Selection {
+                anchor: 0,
+                head: 23
+            }]
+        );
+        assert_cursors_visible(&editor);
+
+        // Both endpoints hidden collapse onto the header cursor.
+        let mut both = SelectionSet::default();
+        both.add(Selection {
+            anchor: 17,
+            head: 15,
+        });
+        editor.handle(EditorCommand::SetSelections(both)).unwrap();
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+
+        // apply_edit outcome selections bypass SetSelections: snap too.
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(17));
+        let outcome = editor
+            .apply_replace_range(0..4, "fn z", after, false)
+            .unwrap();
+        assert!(outcome.buffer_changed);
+        assert!(editor.buffer().text().starts_with("fn z() {"));
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+        assert_eq!(outcome.selections, *editor.selections());
+    }
+
+    #[test]
+    fn hidden_line_edits_open_covering_folds_before_applying() {
+        let mut editor = fold_editor();
+        let key_a = editor.fold_ranges()[0].key;
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+
+        // Editing the visible header keeps the fold closed.
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(0));
+        editor
+            .apply_replace_range(0..4, "fn z", after.clone(), false)
+            .unwrap();
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&true));
+
+        // Editing a hidden line opens it first (replace-range path).
+        editor
+            .apply_replace_range(17..20, "TWO", after.clone(), false)
+            .unwrap();
+        assert_eq!(editor.buffer().line(2), "  TWO\n");
+        assert!(editor.fold_state().hidden_lines().is_empty());
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&false));
+
+        // replace-all hunks hidden across the fold open it first too.
+        let mut editor = fold_editor();
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        let replaced = editor
+            .replace_all_matches("o", &FindOptions::default(), "0")
+            .unwrap();
+        assert_eq!(replaced, 2);
+        assert_eq!(editor.buffer().line(1), "  0ne\n");
+        assert_eq!(editor.buffer().line(2), "  tw0\n");
+        assert!(editor.fold_state().hidden_lines().is_empty());
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), FOLD_TEXT);
+        assert!(editor.fold_state().hidden_lines().is_empty());
+    }
+
+    #[test]
+    fn nested_closed_folds_both_open_for_a_hidden_edit() {
+        let mut editor = Editor::from_text(FOLD_TEXT);
+        editor.set_fold_ranges(&[fold_lines(FOLD_TEXT, 0, 3), fold_lines(FOLD_TEXT, 1, 2)]);
+        let key_outer = editor.fold_ranges()[0].key;
+        let key_inner = editor.fold_ranges()[1].key;
+        editor.apply_fold_action(FoldAction::Close, 2, None); // inner
+        editor.apply_fold_action(FoldAction::Close, 1, None); // outer
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        assert_eq!(editor.fold_state().manual().get(&key_outer), Some(&true));
+        assert_eq!(editor.fold_state().manual().get(&key_inner), Some(&true));
+
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(0));
+        editor
+            .apply_replace_range(17..20, "TWO", after, false)
+            .unwrap();
+        assert_eq!(editor.buffer().line(2), "  TWO\n");
+        assert!(editor.fold_state().hidden_lines().is_empty());
+        assert_eq!(editor.fold_state().manual().get(&key_outer), Some(&false));
+        assert_eq!(editor.fold_state().manual().get(&key_inner), Some(&false));
+    }
+
+    #[test]
+    fn undo_and_redo_of_hidden_text_open_the_fold_first() {
+        let mut editor = fold_editor();
+        let key_a = editor.fold_ranges()[0].key;
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(9)); // line 1 start, visible before folding
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor
+            .handle(EditorCommand::InsertText("X".to_owned()))
+            .unwrap();
+        assert_eq!(editor.buffer().line(1), "X  one\n");
+        let inserted_key = editor.fold_ranges()[0].key;
+        assert_eq!(
+            inserted_key,
+            FoldKey {
+                start_byte: 0,
+                end_byte: 23
+            }
+        );
+
+        editor.apply_fold_action(FoldAction::Close, 1, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        assert_eq!(editor.fold_state().manual().get(&inserted_key), Some(&true));
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+
+        // Undo deletes text inside the closed fold: opens it first.
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), FOLD_TEXT);
+        assert!(editor.fold_state().hidden_lines().is_empty());
+        assert_eq!(editor.fold_ranges()[0].key, key_a);
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&false));
+
+        // Close again, then redo inserts inside the fold: opens first.
+        editor.apply_fold_action(FoldAction::Close, 1, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        editor.handle(EditorCommand::Redo).unwrap();
+        assert_eq!(editor.buffer().line(1), "X  one\n");
+        assert!(editor.fold_state().hidden_lines().is_empty());
+        assert_eq!(
+            editor.fold_state().manual().get(&inserted_key),
+            Some(&false)
+        );
+    }
+
+    #[test]
+    fn handle_edit_and_undo_redo_remap_fold_anchors_and_rows() {
+        let mut editor = fold_editor();
+        let key_a = editor.fold_ranges()[0].key;
+        let key_b = editor.fold_ranges()[1].key;
+        editor.apply_fold_action(FoldAction::Close, 5, None);
+        assert_eq!(hidden_lines(&editor), vec![(5, 7)]);
+
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(0));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor
+            .handle(EditorCommand::InsertText("\n".to_owned()))
+            .unwrap();
+        assert_eq!(editor.buffer().text(), format!("\n{FOLD_TEXT}"));
+        let ranges = editor.fold_ranges();
+        assert_eq!(
+            ranges[0].key,
+            FoldKey {
+                start_byte: 1,
+                end_byte: 23
+            }
+        );
+        assert_eq!((ranges[0].start_row, ranges[0].end_row), (1, 4));
+        assert_eq!(
+            ranges[1].key,
+            FoldKey {
+                start_byte: 24,
+                end_byte: 42
+            }
+        );
+        assert_eq!((ranges[1].start_row, ranges[1].end_row), (5, 7));
+        assert_eq!(hidden_lines(&editor), vec![(6, 8)]);
+        let moved_b = FoldKey {
+            start_byte: 24,
+            end_byte: 42,
+        };
+        assert_eq!(editor.fold_state().manual().get(&moved_b), Some(&true));
+        assert_eq!(editor.fold_state().manual().len(), 1);
+
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), FOLD_TEXT);
+        assert_eq!(editor.fold_ranges()[0].key, key_a);
+        assert_eq!(editor.fold_ranges()[1].key, key_b);
+        assert_eq!(
+            (
+                editor.fold_ranges()[1].start_row,
+                editor.fold_ranges()[1].end_row
+            ),
+            (4, 6)
+        );
+        assert_eq!(hidden_lines(&editor), vec![(5, 7)]);
+        assert_eq!(editor.fold_state().manual().get(&key_b), Some(&true));
+
+        editor.handle(EditorCommand::Redo).unwrap();
+        assert_eq!(editor.buffer().text(), format!("\n{FOLD_TEXT}"));
+        assert_eq!(editor.fold_ranges()[1].key, moved_b);
+        assert_eq!(hidden_lines(&editor), vec![(6, 8)]);
+    }
+
+    #[test]
+    fn multi_hunk_replace_remaps_per_hunk_and_preserves_fold_between() {
+        let text = "aa\nfn x() {\n  body\n}\nzz\n";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 1, 3)]);
+        let key = editor.fold_ranges()[0].key;
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        assert_eq!(hidden_lines(&editor), vec![(2, 4)]);
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(0));
+
+        editor
+            .apply_replace_hunks(
+                &[edit::Edit::new(0..2, "AA"), edit::Edit::new(21..23, "ZZ")],
+                after.clone(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(editor.buffer().text(), "AA\nfn x() {\n  body\n}\nZZ\n");
+        assert_eq!(editor.fold_ranges()[0].key, key);
+        assert_eq!(
+            (
+                editor.fold_ranges()[0].start_row,
+                editor.fold_ranges()[0].end_row
+            ),
+            (1, 3)
+        );
+        assert_eq!(hidden_lines(&editor), vec![(2, 4)]);
+        assert_eq!(editor.fold_state().manual().get(&key), Some(&true));
+
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), text);
+        assert_eq!(editor.fold_ranges()[0].key, key);
+        assert_eq!(editor.fold_state().manual().get(&key), Some(&true));
+
+        // Two hunks with a newline before the fold and a replacement after
+        // it: the fold shifts once, not across the untouched middle.
+        editor
+            .apply_replace_hunks(
+                &[
+                    edit::Edit::new(0..0, "X\n"),
+                    edit::Edit::new(21..23, "ZZZZ"),
+                ],
+                after,
+                false,
+            )
+            .unwrap();
+        assert_eq!(editor.buffer().text(), "X\naa\nfn x() {\n  body\n}\nZZZZ\n");
+        assert_eq!(
+            editor.fold_ranges()[0].key,
+            FoldKey {
+                start_byte: 5,
+                end_byte: 22
+            }
+        );
+        assert_eq!(
+            (
+                editor.fold_ranges()[0].start_row,
+                editor.fold_ranges()[0].end_row
+            ),
+            (2, 4)
+        );
+        assert_eq!(hidden_lines(&editor), vec![(3, 5)]);
+        let moved = FoldKey {
+            start_byte: 5,
+            end_byte: 22,
+        };
+        assert_eq!(editor.fold_state().manual().get(&moved), Some(&true));
+        assert_eq!(editor.fold_state().manual().len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn multi_hunk_hitting_hidden_line_opens_fold_and_invalid_hunks_do_nothing() {
+        let text = "aa\nfn x() {\n  body\n}\nzz\n";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 1, 3)]);
+        let key = editor.fold_ranges()[0].key;
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(0));
+        editor
+            .apply_replace_hunks(
+                &[edit::Edit::new(0..2, "AA"), edit::Edit::new(14..18, "BODY")],
+                after.clone(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(editor.buffer().text(), "AA\nfn x() {\n  BODY\n}\nzz\n");
+        assert!(editor.fold_state().hidden_lines().is_empty());
+        assert_eq!(editor.fold_state().manual().get(&key), Some(&false));
+
+        let before = editor.buffer().text();
+        let sels = editor.selections().clone();
+        // Reversed, out-of-bounds, and overlapping hunks fail atomically.
+        assert!(editor
+            .apply_replace_hunks(&[edit::Edit::new(10..5, "x")], after.clone(), false)
+            .is_err());
+        assert!(editor
+            .apply_replace_hunks(&[edit::Edit::new(0..999, "x")], after.clone(), false)
+            .is_err());
+        assert!(editor
+            .apply_replace_hunks(
+                &[edit::Edit::new(0..4, "x"), edit::Edit::new(2..5, "y")],
+                after,
+                false,
+            )
+            .is_err());
+        assert_eq!(editor.buffer().text(), before);
+        assert_eq!(editor.selections(), &sels);
+    }
+
+    #[test]
+    fn disabled_hides_nothing_but_reenable_snaps_and_reseed_clears() {
+        let mut editor = fold_editor();
+        let key_a = editor.fold_ranges()[0].key;
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+
+        editor.set_fold_enabled(false);
+        assert!(editor.fold_state().hidden_lines().is_empty());
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&true));
+        // While disabled, line 2 is visible and may hold the cursor.
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(17));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(17)]);
+        editor.set_fold_enabled(true);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+        assert_cursors_visible(&editor);
+
+        // Reseed clears ranges, manual overrides, foldlevel and foldenable.
+        editor.set_foldlevel(5);
+        editor.set_fold_enabled(false);
+        editor.reseed(Buffer::from_text("fresh\ntext"));
+        assert!(editor.fold_ranges().is_empty());
+        assert!(editor.fold_state().manual().is_empty());
+        assert_eq!(editor.fold_state().foldlevel(), 99);
+        assert!(editor.fold_state().enabled());
+        assert!(editor.fold_state().hidden_lines().is_empty());
+    }
+
+    #[test]
+    fn set_foldlevel_adopt_and_clear_lifecycle_snap_selections() {
+        let mut editor = fold_editor();
+        let key_a = editor.fold_ranges()[0].key;
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(32)); // line 5, inner of fold B
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.apply_fold_action(FoldAction::Close, 2, None); // manual A
+        assert_eq!(editor.fold_state().manual().len(), 1);
+
+        // :set foldlevel clears manual and level-closes both folds; cursor
+        // in fold B snaps to B's header (line 4 start char 23).
+        editor.set_foldlevel(0);
+        assert!(editor.fold_state().manual().is_empty());
+        assert_eq!(hidden_lines(&editor), vec![(1, 4), (5, 7)]);
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(23)]);
+        assert_cursors_visible(&editor);
+        editor.set_foldlevel(99);
+        assert!(editor.fold_state().hidden_lines().is_empty());
+
+        // adopt intersects manual with installed keys and snaps.
+        let mut manual = BTreeMap::new();
+        manual.insert(key_a, true);
+        let stale = FoldKey {
+            start_byte: 7,
+            end_byte: 8,
+        };
+        manual.insert(stale, true);
+        let mut inner = SelectionSet::default();
+        inner.add(Selection::cursor(17));
+        editor.handle(EditorCommand::SetSelections(inner)).unwrap();
+        editor.adopt_fold_closed_state(manual, 99, true);
+        assert_eq!(editor.fold_state().manual().len(), 1);
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&true));
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+
+        editor.clear_fold_ranges();
+        assert!(editor.fold_ranges().is_empty());
+        assert!(editor.fold_state().manual().is_empty());
+        assert!(editor.fold_state().hidden_lines().is_empty());
+    }
+
+    #[test]
+    fn handle_command_spanning_hidden_fold_opens_it_before_editing() {
+        let mut editor = fold_editor();
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        // Endpoints are visible (header start and line 4 start) but the
+        // selection spans the hidden lines in between.
+        let mut spanning = SelectionSet::default();
+        spanning.add(Selection {
+            anchor: 0,
+            head: 23,
+        });
+        editor
+            .handle(EditorCommand::SetSelections(spanning))
+            .unwrap();
+        assert_eq!(
+            editor.selections().as_slice(),
+            &[Selection {
+                anchor: 0,
+                head: 23
+            }]
+        );
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+
+        editor.handle(EditorCommand::Backspace).unwrap();
+        assert!(editor.buffer().text().starts_with("fn b() {"));
+        assert!(editor.fold_state().hidden_lines().is_empty());
+        // Deleting the whole fold span collapses its key to 0..0 (empty
+        // keys are dropped at the next reconcile); the manual-open state
+        // survives on the remapped key.
+        assert_eq!(
+            editor.fold_state().manual().get(&FoldKey {
+                start_byte: 0,
+                end_byte: 0
+            }),
+            Some(&false)
+        );
+        assert_cursors_visible(&editor);
+    }
+
+    #[test]
+    fn multibyte_byte_anchors_normalize_and_remap_by_bytes() {
+        let text = "é\nline2\nline3\nend\n";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[FoldRange {
+            start_byte: 3,
+            end_byte: 14,
+            start_row: 99,
+            end_row: 99,
+        }]);
+        let key = FoldKey {
+            start_byte: 3,
+            end_byte: 14,
+        };
+        assert_eq!(editor.fold_ranges()[0].key, key);
+        assert_eq!(
+            (
+                editor.fold_ranges()[0].start_row,
+                editor.fold_ranges()[0].end_row
+            ),
+            (1, 2)
+        );
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        assert_eq!(hidden_lines(&editor), vec![(2, 3)]);
+
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(0));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor
+            .handle(EditorCommand::InsertText("é".to_owned()))
+            .unwrap();
+        // Two UTF-8 bytes inserted before the fold shift both anchors
+        // by 2, while one char was inserted.
+        assert_eq!(editor.buffer().text(), format!("é{text}"));
+        assert_eq!(
+            editor.fold_ranges()[0].key,
+            FoldKey {
+                start_byte: 5,
+                end_byte: 16
+            }
+        );
+        assert_eq!(hidden_lines(&editor), vec![(2, 3)]);
+        let moved = FoldKey {
+            start_byte: 5,
+            end_byte: 16,
+        };
+        assert_eq!(editor.fold_state().manual().get(&moved), Some(&true));
+
+        editor.handle(EditorCommand::Undo).unwrap();
+        assert_eq!(editor.buffer().text(), text);
+        assert_eq!(editor.fold_ranges()[0].key, key);
+        assert_eq!(editor.fold_state().manual().get(&key), Some(&true));
+    }
+
+    #[test]
+    fn no_fold_edit_path_leaves_fold_state_untouched() {
+        let mut editor = Editor::from_text("abc");
+        editor
+            .handle(EditorCommand::InsertText("X".to_owned()))
+            .unwrap();
+        editor.handle(EditorCommand::Undo).unwrap();
+        editor.handle(EditorCommand::Redo).unwrap();
+        assert_eq!(editor.buffer().text(), "Xabc");
+        assert_eq!(editor.fold_state().version(), 0);
+        assert!(editor.fold_ranges().is_empty());
+    }
+
+    mod proptest_folds {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn line_text() -> impl Strategy<Value = String> {
+            prop::collection::vec("[a-z]{0,5}", 1..8).prop_map(|lines| lines.join("\n"))
+        }
+
+        fn visible(editor: &Editor) -> bool {
+            let hidden = editor.fold_state().hidden_lines();
+            for sel in editor.selections().as_slice() {
+                for offset in [sel.anchor, sel.head] {
+                    if offset > editor.buffer().len_chars() {
+                        return false;
+                    }
+                    let line = editor.buffer().line_of_char(offset);
+                    if hidden.iter().any(|r| r.start <= line && line < r.end) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        fn invariants(editor: &Editor) -> Result<(), TestCaseError> {
+            prop_assert!(visible(editor));
+            let hidden = editor.fold_state().hidden_lines();
+            for range in hidden {
+                prop_assert!(range.start < range.end);
+                prop_assert!(range.end <= editor.buffer().line_count());
+            }
+            for pair in hidden.windows(2) {
+                prop_assert!(pair[0].end <= pair[1].start);
+            }
+            let len_bytes = editor.buffer().len_bytes();
+            let last_line = editor.buffer().line_count().saturating_sub(1);
+            let ranges = editor.fold_ranges();
+            for fold in ranges {
+                prop_assert!(fold.key.start_byte <= fold.key.end_byte);
+                prop_assert!(fold.key.end_byte <= len_bytes);
+                prop_assert!(fold.start_row <= fold.end_row);
+                prop_assert!(fold.end_row <= last_line);
+                prop_assert!(fold.level >= 1 && fold.level <= 99);
+            }
+            for key in editor.fold_state().manual().keys() {
+                prop_assert!(ranges.iter().any(|fold| fold.key == *key));
+            }
+            Ok(())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(96))]
+
+            #[test]
+            fn random_fold_operations_keep_cursor_visible_and_anchors_current(
+                text in line_text(),
+                raw_folds in prop::collection::vec((0usize..7, 0usize..7), 0..5),
+                ops in prop::collection::vec(
+                    (0u8..7, 0usize..13, 0usize..4, 0i8..4), 0..30),
+            ) {
+                let mut editor = Editor::from_text(&text);
+                let line_count = editor.buffer().line_count();
+                let ranges: Vec<FoldRange> = raw_folds
+                    .into_iter()
+                    .filter_map(|(a, b)| {
+                        let s = a % line_count;
+                        let e = b % line_count;
+                        if s >= e {
+                            return None;
+                        }
+                        let start_char = editor.buffer().line_start_char(s);
+                        let end_char = if e + 1 < line_count {
+                            editor.buffer().line_start_char(e + 1).saturating_sub(1)
+                        } else {
+                            editor.buffer().len_chars()
+                        };
+                        Some(FoldRange {
+                            start_byte: editor.buffer().char_to_byte(start_char),
+                            end_byte: editor.buffer().char_to_byte(end_char),
+                            start_row: 0,
+                            end_row: 0,
+                        })
+                    })
+                    .collect();
+                editor.set_fold_ranges(&ranges);
+                invariants(&editor)?;
+
+                let actions = [
+                    FoldAction::Close,
+                    FoldAction::Open,
+                    FoldAction::Toggle,
+                    FoldAction::CloseRecursive,
+                    FoldAction::OpenRecursive,
+                    FoldAction::ToggleRecursive,
+                    FoldAction::OpenAtCursor,
+                    FoldAction::Update,
+                    FoldAction::Reset,
+                    FoldAction::FoldMore,
+                    FoldAction::FoldLess,
+                    FoldAction::CloseAll,
+                    FoldAction::OpenAll,
+                ];
+                for (kind, a, b, delta) in ops {
+                    let len = editor.buffer().len_chars();
+                    match kind {
+                        0 => {
+                            let action = actions[a % actions.len()];
+                            let line = b % editor.buffer().line_count();
+                            let count = if a % 2 == 0 {
+                                None
+                            } else {
+                                NonZeroUsize::new((b % 4) + 1)
+                            };
+                            editor.apply_fold_action(action, line, count);
+                        }
+                        1 => editor.set_fold_enabled(a % 2 == 0),
+                        2 => editor.set_foldlevel(i32::from(delta)),
+                        3 => {
+                            let mut set = SelectionSet::default();
+                            let count = (b % 3) + 1;
+                            for k in 0..count {
+                                let off = (b * 7 + k * 3 + a) % (len + 1);
+                                set.add(Selection::cursor(off));
+                            }
+                            editor
+                                .handle(EditorCommand::SetSelections(set))
+                                .unwrap();
+                        }
+                        4 => {
+                            let text = ["a", "\n", "é"][b % 3];
+                            editor
+                                .handle(EditorCommand::InsertText(text.to_owned()))
+                                .unwrap();
+                        }
+                        5 => {
+                            if b % 2 == 0 {
+                                editor.handle(EditorCommand::Undo).unwrap();
+                            } else {
+                                editor.handle(EditorCommand::Redo).unwrap();
+                            }
+                        }
+                        _ => {
+                            let range = 0..0;
+                            let mut after = SelectionSet::default();
+                            after.add(Selection::cursor(0));
+                            editor
+                                .apply_replace_range(range, ["x", "\n"][b % 2], after, false)
+                                .unwrap();
+                        }
+                    }
+                    invariants(&editor)?;
+                }
+            }
+        }
     }
 }
