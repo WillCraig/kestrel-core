@@ -46,6 +46,7 @@
 
 pub mod editor;
 pub mod git;
+pub mod highlight;
 pub mod lsp;
 pub mod recovery;
 pub mod remote;

@@ -372,6 +372,13 @@ typedef struct KestrelEditor KestrelEditor;
 typedef struct KestrelGit KestrelGit;
 
 /**
+ * Opaque highlighter handle. Created by [`kestrel_highlighter_new`],
+ * released by [`kestrel_highlighter_free`]; never construct or inspect
+ * one directly.
+ */
+typedef struct KestrelHighlighter KestrelHighlighter;
+
+/**
  * Opaque carrier handle created by [`kestrel_remote_ssh_open`] and
  * released by [`kestrel_remote_ssh_close`]; never construct or
  * inspect one directly.
@@ -583,6 +590,56 @@ typedef int32_t (*KestrelGitSshHostKeyCallback)(void*,
  * thread. `current` / `maximum` are -1 when unknown.
  */
 typedef void (*KestrelGitProgressCallback)(void*, const char*, int64_t, int64_t);
+
+/**
+ * One highlight span. All offsets are into the highlighter's current
+ * text. Byte offsets are UTF-8 byte offsets; UTF-16 offsets are
+ * UTF-16 code-unit offsets into the same text. Both ranges are
+ * half-open, so the span covers bytes start_byte up to but not
+ * including end_byte, and likewise for UTF-16. `kind` is the
+ * kestrel_syntax Scope discriminant (0 is None and is never emitted;
+ * see [`kestrel_syntax_kind_name`]).
+ */
+typedef struct KestrelSyntaxSpan {
+  /**
+   * Inclusive UTF-8 byte offset.
+   */
+  size_t start_byte;
+  /**
+   * Exclusive UTF-8 byte offset.
+   */
+  size_t end_byte;
+  /**
+   * Inclusive UTF-16 code-unit offset.
+   */
+  size_t start_utf16;
+  /**
+   * Exclusive UTF-16 code-unit offset.
+   */
+  size_t end_utf16;
+  /**
+   * Token kind: the Scope discriminant for this span.
+   */
+  uint32_t kind;
+} KestrelSyntaxSpan;
+
+/**
+ * Core-owned span array. Release exactly once with
+ * [`kestrel_syntax_spans_free`]. The pointer may be non-null even when
+ * len is 0; treat len == 0 as empty either way.
+ */
+typedef struct KestrelSyntaxSpanList {
+  /**
+   * Pointer to the first span (dangling but aligned when len is 0
+   * and the list came from a spans export; null only in
+   * [`KestrelSyntaxSpanList::EMPTY`] or a zeroed out-parameter).
+   */
+  struct KestrelSyntaxSpan *ptr;
+  /**
+   * Number of spans at `ptr`.
+   */
+  size_t len;
+} KestrelSyntaxSpanList;
 
 /**
  * Receives one queued event's JSON bytes synchronously on the
@@ -2330,6 +2387,156 @@ enum KestrelStatus kestrel_git_push(struct KestrelGit *git,
  * `transport_out` must be writable for one `u32` (or null, reported).
  */
 enum KestrelStatus kestrel_git_transport_for_url(const char *url, uint32_t *transport_out);
+
+/**
+ * Creates a highlighter for `language`: a path (such as a Java source
+ * path), a bare or dotted extension, or a display name in any case,
+ * resolved exactly like kestrel_editor_set_language. Returns null if
+ * `language` is null, not UTF-8, unknown, or names a language with
+ * no grammar (such as Blood). The new highlighter holds empty text.
+ * Free it with [`kestrel_highlighter_free`].
+ *
+ * # Safety
+ * `language` must be a valid NUL-terminated string, or null.
+ */
+struct KestrelHighlighter *kestrel_highlighter_new(const char *language);
+
+/**
+ * Frees a highlighter. Null is a no-op returning Ok.
+ *
+ * # Safety
+ * `hl` must come from [`kestrel_highlighter_new`] and must not be
+ * used afterwards.
+ */
+enum KestrelStatus kestrel_highlighter_free(struct KestrelHighlighter *hl);
+
+/**
+ * Replaces the highlighter's whole text with `len` UTF-8 bytes at
+ * `text` (not NUL-terminated; `text` may be null only when `len` is
+ * 0) and does a full parse with a highlight-cache reset. Use on open,
+ * document switch, or whenever an incremental edit cannot be
+ * described. Returns NullHandle for a null handle, InvalidArgument
+ * for a null `text` with non-zero `len`, and InvalidUtf8 for non-UTF-8
+ * bytes. On any error the text is unchanged.
+ *
+ * # Safety
+ * `hl` must be a live handle (or null, reported), and `text` must
+ * point at `len` readable bytes (or be null with `len` 0).
+ */
+enum KestrelStatus kestrel_highlighter_set_text(struct KestrelHighlighter *hl,
+                                                const uint8_t *text,
+                                                size_t len);
+
+/**
+ * Applies one incremental edit to the current text: replaces the
+ * UTF-16 range [start_utf16, end_utf16) with `inserted_len` UTF-8
+ * bytes at `inserted` (`inserted` may be null only when
+ * `inserted_len` is 0), then reparses incrementally. Equal start and
+ * end is an insertion; zero inserted length is a deletion. A reversed
+ * range or an offset splitting a surrogate pair is InvalidArgument;
+ * an offset past the end is OutOfRange; invalid UTF-8 in `inserted`
+ * is InvalidUtf8. Every error leaves the text unchanged.
+ *
+ * # Safety
+ * `hl` must be a live handle (or null, reported), and `inserted`
+ * must point at `inserted_len` readable bytes (or be null with
+ * `inserted_len` 0).
+ */
+enum KestrelStatus kestrel_highlighter_edit_utf16(struct KestrelHighlighter *hl,
+                                                  size_t start_utf16,
+                                                  size_t end_utf16,
+                                                  const uint8_t *inserted,
+                                                  size_t inserted_len);
+
+/**
+ * Byte-offset twin of [`kestrel_highlighter_edit_utf16`], for callers
+ * that already track UTF-8 offsets. Same validation rules, in byte
+ * units: a non-character-boundary offset is InvalidArgument.
+ *
+ * # Safety
+ * `hl` must be a live handle (or null, reported), and `inserted`
+ * must point at `inserted_len` readable bytes (or be null with
+ * `inserted_len` 0).
+ */
+enum KestrelStatus kestrel_highlighter_edit_bytes(struct KestrelHighlighter *hl,
+                                                  size_t start_byte,
+                                                  size_t end_byte,
+                                                  const uint8_t *inserted,
+                                                  size_t inserted_len);
+
+/**
+ * Writes the highlight spans overlapping the UTF-8 byte range
+ * [start_byte, end_byte) (the visible range) to `out`. The range is
+ * clamped to the text; start at or past end yields an empty list
+ * with Ok. `out` is zeroed first, so every error leaves it empty.
+ * The caller must free `out` with [`kestrel_syntax_spans_free`].
+ * Returns InvalidArgument for a null `out` and NullHandle for a null
+ * handle.
+ *
+ * # Safety
+ * `hl` must be a live handle (or null, reported), and `out` must be
+ * writable for one KestrelSyntaxSpanList (or null, reported).
+ */
+enum KestrelStatus kestrel_highlighter_spans(struct KestrelHighlighter *hl,
+                                             size_t start_byte,
+                                             size_t end_byte,
+                                             struct KestrelSyntaxSpanList *out);
+
+/**
+ * Line-based twin of [`kestrel_highlighter_spans`]: spans for logical
+ * lines [first_line, first_line + line_count) (0-based), which
+ * matches how the app asks today (firstLine, rowCount). Lines split
+ * after each newline character. A first_line past the last line, or
+ * a zero line_count, yields an empty list with Ok. `out` is zeroed
+ * first, so every error leaves it empty.
+ *
+ * # Safety
+ * `hl` must be a live handle (or null, reported), and `out` must be
+ * writable for one KestrelSyntaxSpanList (or null, reported).
+ */
+enum KestrelStatus kestrel_highlighter_spans_lines(struct KestrelHighlighter *hl,
+                                                   size_t first_line,
+                                                   size_t line_count,
+                                                   struct KestrelSyntaxSpanList *out);
+
+/**
+ * Current text length in UTF-8 bytes, or 0 for a null handle or on
+ * panic.
+ *
+ * # Safety
+ * `hl` must be a live handle from [`kestrel_highlighter_new`], or null.
+ */
+size_t kestrel_highlighter_len_bytes(const struct KestrelHighlighter *hl);
+
+/**
+ * Current text length in UTF-16 code units, or 0 for a null handle
+ * or on panic.
+ *
+ * # Safety
+ * `hl` must be a live handle from [`kestrel_highlighter_new`], or null.
+ */
+size_t kestrel_highlighter_len_utf16(const struct KestrelHighlighter *hl);
+
+/**
+ * Frees a span list obtained from a spans export and zeroes it. A
+ * null list pointer, or a list with a null pointer and zero length,
+ * is a no-op returning Ok. A forged list (null pointer, non-zero
+ * length) returns InvalidArgument and frees nothing.
+ *
+ * # Safety
+ * `list` must point at a KestrelSyntaxSpanList from a spans export
+ * that has not been freed or mutated since; freeing twice, or
+ * freeing a forged pointer, is undefined behaviour.
+ */
+enum KestrelStatus kestrel_syntax_spans_free(struct KestrelSyntaxSpanList *list);
+
+/**
+ * Stable capture name of a token kind (such as the keyword or
+ * function-call names), as a static NUL-terminated string owned by
+ * core (do not free). Unknown kinds return the plain-text name. Lets
+ * the app map kinds to its theme without hard-coding numbers.
+ */
+const char *kestrel_syntax_kind_name(uint32_t kind);
 
 /**
  * Builds an `initialize` request params document from launch-plan

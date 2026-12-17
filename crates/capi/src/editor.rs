@@ -1106,7 +1106,7 @@ fn utf8_text(bytes: &[u8]) -> Result<&str, KestrelStatus> {
 /// (`Java`, `C++`, `TypeScript`). Returns `None` for anything else
 /// (including empty input); grammar availability is checked
 /// separately by [`supported_highlight_language`].
-fn language_from_name_or_extension(input: &str) -> Option<Language> {
+pub(crate) fn language_from_name_or_extension(input: &str) -> Option<Language> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -1128,7 +1128,7 @@ fn language_from_name_or_extension(input: &str) -> Option<Language> {
 /// grammar for it (issue #329). Languages without a grammar — Blood
 /// (awaiting upstream), JSON and Markdown (no `Language` entry or
 /// grammar yet) — return `None`.
-fn supported_highlight_language(input: &str) -> Option<Language> {
+pub(crate) fn supported_highlight_language(input: &str) -> Option<Language> {
     let language = language_from_name_or_extension(input)?;
     LanguageRegistry::builtin().get(language).copied()?;
     Some(language)
