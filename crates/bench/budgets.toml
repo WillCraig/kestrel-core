@@ -468,6 +468,36 @@ max_ns_per_iter = 2_000_000
 name = "editor/frame_long_lines_60row_38kib"
 max_ns_per_iter = 8_000_000
 
+# Issue #741 slice 3: fold-closed frame/scroll/keystroke benches on the
+# 100k-line fixture with many closed folds (5k folds, 45k hidden lines).
+# Developer-machine means (criterion, revised Dec 17): closed frame
+# 142us, closed wrapped frame 103us, wrapped+folded keystroke 206us,
+# 20-frame scroll sweep 2.88ms, fold toggle 28us, edit+undo remap 83us.
+# Budgets leave ~5-15x headroom for shared CI runners.
+[[bench]]
+name = "editor/frame_fold_closed_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_fold_closed_wrapped_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_fold_keystroke_wrapped_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_fold_scroll_60line_100k"
+max_ns_per_iter = 30_000_000
+
+[[bench]]
+name = "editor/fold_toggle_100k"
+max_ns_per_iter = 500_000
+
+[[bench]]
+name = "editor/fold_edit_remap_100k"
+max_ns_per_iter = 1_500_000
+
 [[bench]]
 name = "editor/undo_multi_cursor_100"
 max_ns_per_iter = 500_000

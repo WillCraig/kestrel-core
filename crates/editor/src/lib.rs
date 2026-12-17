@@ -11,6 +11,10 @@ pub mod dirty;
 /// Pure editor-owned fold model (issue #741).
 pub mod fold;
 
+/// Composed display-row map and additive frame metadata (issue #741,
+/// slice 3).
+pub mod display;
+
 pub mod movement;
 
 pub use fold::{FoldAction, FoldKey, FoldState, InstalledFold, FOLD_LEVEL_ALL_OPEN};
@@ -28,6 +32,7 @@ pub mod frame;
 pub mod view;
 
 pub use dirty::{ExternalChange, SavedFingerprint};
+pub use display::{FrameFoldInfo, FrameInfo, FrameRowInfo};
 pub use edit::{
     backspace, delete_forward, insert_newline, insert_newline_with_hook, insert_text, paste,
     replace_range, Edit, EditError, EditOutcome, NewlineContext, Transaction,

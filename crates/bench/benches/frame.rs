@@ -8,8 +8,11 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use kestrel_bench::sample_text;
 use kestrel_buffer::Buffer;
-use kestrel_editor::{Editor, EditorCommand, EditorConfig, Selection, SelectionSet, Viewport};
+use kestrel_editor::{
+    Editor, EditorCommand, EditorConfig, FoldAction, Selection, SelectionSet, Viewport,
+};
 use kestrel_render::encode::EncodedPrimitive;
+use kestrel_syntax::FoldRange;
 
 const LINES: usize = 100_000;
 const MID_LINE: usize = 50_000;
@@ -36,6 +39,46 @@ fn editor_with_cursor(text: &str, config: EditorConfig, cursor_line: usize) -> E
     editor
         .handle(EditorCommand::SetSelections(set))
         .expect("cursor in bounds");
+    editor
+}
+
+/// Byte anchors for `LINES`-style ASCII sample text: one closed fold
+/// every `block` lines spanning `span` lines (header visible; the `span`
+/// lines after it hidden).
+fn sample_fold_ranges(text: &str, block: usize, span: usize) -> Vec<FoldRange> {
+    let mut line_starts = Vec::new();
+    let mut offset = 0usize;
+    for piece in text.split_inclusive('\n') {
+        line_starts.push(offset);
+        offset += piece.len();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start + span < line_starts.len() {
+        ranges.push(FoldRange {
+            start_byte: line_starts[start],
+            end_byte: line_starts[start + span],
+            start_row: start,
+            end_row: start + span,
+        });
+        start += block;
+    }
+    ranges
+}
+
+/// Editor on `text` with many folds installed and closed (`foldlevel=0`),
+/// cursor on `cursor_line` (a fold header, visible).
+fn folded_editor_with_cursor(
+    text: &str,
+    config: EditorConfig,
+    cursor_line: usize,
+    block: usize,
+    span: usize,
+) -> Editor {
+    let mut editor = editor_with_cursor(text, config, cursor_line);
+    let ranges = sample_fold_ranges(text, block, span);
+    editor.set_fold_ranges(&ranges);
+    editor.set_foldlevel(0);
     editor
 }
 
@@ -195,6 +238,134 @@ fn frame_benches(c: &mut Criterion) {
                 .encode_frame(black_box(&viewport), &mut blob)
                 .expect("frame encodes");
             black_box(blob.len())
+        });
+    });
+
+    // Fold-closed frame benches (issue #741, slice 3): 100k lines with
+    // many closed folds (one fold per 20 lines, 9 hidden lines each =
+    // 45k hidden lines / 5k folds), viewport mid-file on a fold header.
+    // Unwrapped warm frame + encode.
+    c.bench_function("editor/frame_fold_closed_60line_100k", |b| {
+        let mut editor = folded_editor_with_cursor(&text, EditorConfig::default(), MID_LINE, 20, 9);
+        let first_row = editor
+            .display_row_for_logical_line(MID_LINE, VIEWPORT_WIDTH)
+            .expect("cursor line visible");
+        let viewport = Viewport::new(first_row, VIEWPORT_ROWS, VIEWPORT_WIDTH);
+        let mut blob: Vec<u8> = Vec::new();
+        let _ = editor.encode_frame(&viewport, &mut blob); // warm
+        b.iter(|| {
+            editor
+                .encode_frame(black_box(&viewport), &mut blob)
+                .expect("frame encodes");
+            black_box(blob.len())
+        });
+    });
+
+    // Wrapped closed-fold frame + encode (wrap map over the whole
+    // document, display map over visible lines only).
+    c.bench_function("editor/frame_fold_closed_wrapped_60line_100k", |b| {
+        let width = 300.0;
+        let config = EditorConfig {
+            wrap_enabled: true,
+            ..Default::default()
+        };
+        let mut editor = folded_editor_with_cursor(&text, config, MID_LINE, 20, 9);
+        let first_row = editor
+            .display_row_for_logical_line(MID_LINE, width)
+            .expect("cursor line visible");
+        let viewport = Viewport::new(first_row, VIEWPORT_ROWS, width);
+        let mut blob: Vec<u8> = Vec::new();
+        let _ = editor.encode_frame(&viewport, &mut blob); // warm (builds wrap map)
+        b.iter(|| {
+            editor
+                .encode_frame(black_box(&viewport), &mut blob)
+                .expect("frame encodes");
+            black_box(blob.len())
+        });
+    });
+
+    // Wrapped + folded keystroke: the §6 cache-key regression guard.
+    // Each iteration types one char on the header line of a visible fold,
+    // frames and encodes; setup undoes it. Display-cache rebuilding is
+    // O(#hidden ranges), never an O(visible-lines) wrap-prefix scan.
+    c.bench_function("editor/frame_fold_keystroke_wrapped_60line_100k", |b| {
+        let width = 300.0;
+        let config = EditorConfig {
+            wrap_enabled: true,
+            ..Default::default()
+        };
+        let mut editor = folded_editor_with_cursor(&text, config, MID_LINE, 20, 9);
+        let first_row = editor
+            .display_row_for_logical_line(MID_LINE, width)
+            .expect("cursor line visible");
+        let viewport = Viewport::new(first_row, VIEWPORT_ROWS, width);
+        let editor = std::cell::RefCell::new(editor);
+        let mut blob: Vec<u8> = Vec::new();
+        let _ = editor.borrow_mut().encode_frame(&viewport, &mut blob); // warm
+        b.iter_batched(
+            || {
+                let _ = editor.borrow_mut().handle(EditorCommand::Undo);
+            },
+            |_| {
+                let mut editor = editor.borrow_mut();
+                editor
+                    .handle(EditorCommand::InsertText("x".to_owned()))
+                    .expect("insert");
+                editor
+                    .encode_frame(black_box(&viewport), &mut blob)
+                    .expect("frame encodes");
+                black_box(blob.len())
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    // Fold-closed scroll sweep: 20 consecutive unwrapped frames stepping
+    // across folded headers/bodies on the 100k-line fixture.
+    c.bench_function("editor/frame_fold_scroll_60line_100k", |b| {
+        let mut editor = folded_editor_with_cursor(&text, EditorConfig::default(), MID_LINE, 20, 9);
+        let first_row = editor
+            .display_row_for_logical_line(MID_LINE, VIEWPORT_WIDTH)
+            .expect("cursor line visible");
+        let base = first_row.saturating_sub(10);
+        let mut blob: Vec<u8> = Vec::new();
+        for step in 0..20 {
+            let vp = Viewport::new(base + step, VIEWPORT_ROWS, VIEWPORT_WIDTH);
+            let _ = editor.encode_frame(&vp, &mut blob);
+        }
+        b.iter(|| {
+            let mut total = 0usize;
+            for step in 0..20 {
+                let vp = Viewport::new(base + step, VIEWPORT_ROWS, VIEWPORT_WIDTH);
+                editor
+                    .encode_frame(black_box(&vp), &mut blob)
+                    .expect("frame encodes");
+                total += blob.len();
+            }
+            black_box(total)
+        });
+    });
+
+    // Fold toggle state change on the 100k-line many-folds fixture
+    // (applies the shared pure transition + hidden-line cache rebuild).
+    c.bench_function("editor/fold_toggle_100k", |b| {
+        let mut editor = folded_editor_with_cursor(&text, EditorConfig::default(), MID_LINE, 20, 9);
+        b.iter(|| {
+            editor.apply_fold_action(FoldAction::Toggle, MID_LINE, None);
+            black_box(editor.fold_state().hidden_lines().len())
+        });
+    });
+
+    // Edit remap across the many-folds fixture: insert + undo, each
+    // transaction remapping fold anchors per hunk.
+    c.bench_function("editor/fold_edit_remap_100k", |b| {
+        let mut editor = folded_editor_with_cursor(&text, EditorConfig::default(), MID_LINE, 20, 9);
+        b.iter(|| {
+            editor
+                .handle(EditorCommand::InsertText("x".to_owned()))
+                .expect("insert");
+            editor.handle(EditorCommand::Undo).expect("undo");
+            black_box(editor.fold_ranges().len())
         });
     });
 

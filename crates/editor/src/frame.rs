@@ -70,13 +70,18 @@ use kestrel_theme::{parse_hex, Rgba, Theme, KESTREL_NIGHT};
 
 use crate::view::Editor;
 
-/// A rectangular window onto the document, in display rows.
+/// A rectangular window onto the document, in unified display rows.
 ///
-/// `first_row` is a logical line index when soft wrap is off, or a
-/// display-row index (into the wrap map) when wrap is on — the editor
-/// owns that interpretation; the shell just feeds back the scroll
-/// offset it maintains. `row_count` is how many rows to produce.
-/// `width_points` is the full viewport width including the gutter.
+/// `first_row` is always an index into the composed display-row space:
+/// visible logical lines (closed folds hide their body rows), expanded
+/// into `WrapMap` segments when soft wrap is on. With no closed folds
+/// this is bit-identical to the old spaces (logical line unwrapped,
+/// wrap-map row wrapped); the shell just feeds back the scroll offset it
+/// maintains. After a fold change above the viewport, read
+/// [`FrameInfo::anchored_first_row`] from [`Editor::last_frame_info`] for
+/// a stable view (`docs/vim-folds.md` §1.6). `row_count` is how many rows
+/// to produce. `width_points` is the full viewport width including the
+/// gutter.
 ///
 /// All fields are sanitized by [`Editor::frame`]: a non-finite or
 /// non-positive width becomes 0 (an empty but encodable frame), and
@@ -216,10 +221,13 @@ fn palette(name: &str, fallback: u32) -> u32 {
 }
 
 /// Colours for one frame, packed `0xRRGGBBAA`. The default palette is
-/// the "Kestrel Night" theme from `kestrel-theme`, with three documented
+/// the "Kestrel Night" theme from `kestrel-theme`, with documented
 /// additions the palette itself does not name: the gutter background
 /// (a darker shade of the background), the selection fill (the theme
-/// purple at 40% alpha) and the caret (the theme foreground).
+/// purple at 40% alpha), the caret (the theme foreground), and the fold
+/// placeholder background/suffix colours (`fold_background` defaults to
+/// `current_line`, `fold_placeholder` to `gutter_foreground`; issue
+/// #741).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameTheme {
     /// Whole-viewport background.
@@ -236,6 +244,10 @@ pub struct FrameTheme {
     pub gutter_foreground: u32,
     /// Caret colour.
     pub caret: u32,
+    /// Background of a closed fold's header row(s) (issue #741, slice 3).
+    pub fold_background: u32,
+    /// Colour of the ASCII fold suffix `  ... N line(s)`.
+    pub fold_placeholder: u32,
 }
 
 impl Default for FrameTheme {
@@ -243,16 +255,29 @@ impl Default for FrameTheme {
         // Cached (#327): frame() asks for the default per frame, and
         // palette() linear-scans + hex-parses on every call.
         static DEFAULT: std::sync::OnceLock<FrameTheme> = std::sync::OnceLock::new();
-        *DEFAULT.get_or_init(|| Self {
-            background: palette("background", 0x282a36ff),
-            gutter_background: 0x2122_2cff,
-            current_line: palette("current_line", 0x44475aff),
-            selection: 0xbd93_f966,
-            foreground: palette("foreground", 0xf8f8f2ff),
-            gutter_foreground: palette("comment", 0x6272a4ff),
-            caret: palette("foreground", 0xf8f8f2ff),
+        *DEFAULT.get_or_init(|| {
+            let current_line = palette("current_line", 0x44475aff);
+            let gutter_foreground = palette("comment", 0x6272a4ff);
+            Self {
+                background: palette("background", 0x282a36ff),
+                gutter_background: 0x2122_2cff,
+                current_line,
+                selection: 0xbd93_f966,
+                foreground: palette("foreground", 0xf8f8f2ff),
+                gutter_foreground,
+                caret: palette("foreground", 0xf8f8f2ff),
+                fold_background: current_line,
+                fold_placeholder: gutter_foreground,
+            }
         })
     }
+}
+
+/// Fold summary attached to a visible row of a closed fold's header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FoldRowInfo {
+    hidden_lines: usize,
+    level: u32,
 }
 
 /// A visible row resolved against the buffer: which logical line and
@@ -270,6 +295,11 @@ struct VisibleRow {
     /// `laid` may cover only a shaping prefix (issue #509), so
     /// caret location must not infer the line length from it.
     line_char_count: usize,
+    /// Fold-filtered visible logical-line index (wrap segments do not
+    /// advance it); relative gutter numbers count this space.
+    visible_index: usize,
+    /// Set on every display row of a closed fold's header line.
+    fold: Option<FoldRowInfo>,
 }
 
 impl VisibleRow {
@@ -305,6 +335,21 @@ impl VisibleRow {
             .as_ref()
             .is_none_or(|s| s.byte_range.start == 0)
     }
+
+    /// Whether this row is the last display row of its logical line
+    /// (where a closed fold's suffix goes).
+    fn is_line_end(&self) -> bool {
+        self.segment.is_none() || self.char_range().end == self.line_char_count
+    }
+}
+
+/// One folded wrapped display row to materialize and shape.
+struct FoldedRowSpec {
+    row: usize,
+    logical_line: usize,
+    segment: Option<Segment>,
+    visible_index: usize,
+    fold: Option<FoldRowInfo>,
 }
 
 /// Paint geometry for one row's text runs: where the row sits in
@@ -489,6 +534,18 @@ impl Editor {
         // width in `x_for_column` and are offscreen regardless.
         let prefix_chars = shape_prefix_chars(text_width, self.char_advance());
         let rows = self.visible_rows(viewport, &font, font_size, prefix_chars);
+        let cursor_line = self.cursor_line();
+
+        // Record the additive frame metadata (issue #741, slice 3):
+        // row mapping, fold headers, totals and the anchored viewport
+        // top for the next fold-change frame.
+        self.refresh_display_cache();
+        let frame_info = self.build_frame_info(viewport, &rows);
+        let current_fold_version = self.fold_state.version();
+        self.display.last_frame_anchor_line = frame_info.first_logical_line;
+        self.display.last_frame_fold_version = Some(current_fold_version);
+        self.display.last_frame_info = Some(frame_info);
+
         let row_count = viewport.row_count;
         let frame_height = row_count as f32 * line_height;
 
@@ -511,7 +568,7 @@ impl Editor {
         }
 
         // Current-line highlight under the text.
-        if let Some(cursor_line) = self.cursor_line() {
+        if let Some(cursor_line) = cursor_line {
             for (slot, row) in rows.iter().enumerate() {
                 if row.logical_line == cursor_line {
                     primitives.push(EncodedPrimitive::Rect {
@@ -522,6 +579,21 @@ impl Editor {
                         rgba: theme.current_line,
                     });
                 }
+            }
+        }
+
+        // Closed-fold header backgrounds: after the current-line
+        // highlight and under glyphs/selections. On a wrapped header
+        // every segment row of the header line gets the rect.
+        for (slot, row) in rows.iter().enumerate() {
+            if row.fold.is_some() {
+                primitives.push(EncodedPrimitive::Rect {
+                    x: gutter_w,
+                    y: slot as f32 * line_height,
+                    w: text_width,
+                    h: line_height,
+                    rgba: theme.fold_background,
+                });
             }
         }
 
@@ -540,7 +612,21 @@ impl Editor {
                 let seg_global = (line_range.start + seg.start)..(line_range.start + seg.end);
                 let lo = sel.start().max(seg_global.start);
                 let hi = sel.end().min(seg_global.end);
+                // A selection covering any char of a closed fold's
+                // hidden span extends the header row's rect to the
+                // clip edge, so a fold inside a selection reads as
+                // selected (Vim behaviour; §1.3).
+                let covers_hidden = row.fold.is_some() && self.selection_covers_hidden(sel, row);
                 if lo >= hi {
+                    if covers_hidden && text_width > 0.0 {
+                        primitives.push(EncodedPrimitive::Rect {
+                            x: gutter_w,
+                            y: slot as f32 * line_height,
+                            w: text_width,
+                            h: line_height,
+                            rgba: theme.selection,
+                        });
+                    }
                     continue;
                 }
                 let x1 = row.indent_x()
@@ -551,7 +637,11 @@ impl Editor {
                 // spanning a 38 KiB line otherwise emits a rect
                 // hundreds of thousands of points wide.
                 let vx1 = x1.clamp(0.0, text_width);
-                let vx2 = x2.clamp(0.0, text_width);
+                let vx2 = if covers_hidden {
+                    text_width
+                } else {
+                    x2.clamp(0.0, text_width)
+                };
                 if vx2 > vx1 {
                     primitives.push(EncodedPrimitive::Rect {
                         x: gutter_w + vx1,
@@ -580,6 +670,11 @@ impl Editor {
         // offset yet); encoding them made long-line frames O(line
         // length) instead of O(viewport) (#409).
         let clip_x = text_width + self.char_advance();
+        let gutter_cursor_line = self.primary_selection().map(|s| {
+            self.buffer()
+                .line_of_char(s.head.min(self.buffer().len_chars()))
+        });
+        let cursor_visible_index = gutter_cursor_line.map(|line| self.visible_logical_index(line));
         for (slot, row) in rows.iter().enumerate() {
             let y = slot as f32 * line_height;
             self.push_text_runs(
@@ -593,8 +688,28 @@ impl Editor {
                 },
                 theme,
             );
+            if row.fold.is_some() && row.is_line_end() {
+                self.push_fold_suffix(
+                    &mut primitives,
+                    row,
+                    gutter_w,
+                    text_width,
+                    clip_x,
+                    y + metrics.ascent,
+                    &font,
+                    font_size,
+                    theme,
+                );
+            }
             if gutter_w > 0.0 && row.is_line_start() {
-                self.push_line_number(&mut primitives, row, gutter_w, y + metrics.ascent, theme);
+                self.push_line_number(
+                    &mut primitives,
+                    row,
+                    cursor_visible_index,
+                    gutter_w,
+                    y + metrics.ascent,
+                    theme,
+                );
             }
         }
 
@@ -612,9 +727,84 @@ impl Editor {
         }
     }
 
+    /// Builds the additive [`FrameInfo`] for the rows just produced and
+    /// computes `anchored_first_row` per `docs/vim-folds.md` §1.6.
+    fn build_frame_info(&self, viewport: &Viewport, rows: &[VisibleRow]) -> crate::FrameInfo {
+        let display = self.display_map();
+        let total_display_rows = display.total_display_rows();
+        let total_logical_lines = self.buffer.line_count();
+        let first_row = viewport.first_row.min(total_display_rows);
+        let current_fold_version = self.fold_state.version();
+
+        let anchored_first_row = match (
+            self.display.last_frame_fold_version,
+            self.display.last_frame_anchor_line,
+        ) {
+            (None, _) => first_row,
+            (Some(previous), _) if previous == current_fold_version => first_row,
+            (Some(_), Some(line)) => {
+                let anchored = if line < total_logical_lines {
+                    display
+                        .display_row_for_line(line)
+                        .unwrap_or_else(|| total_display_rows.saturating_sub(1))
+                } else {
+                    total_display_rows.saturating_sub(1)
+                };
+                anchored.min(total_display_rows.saturating_sub(1))
+            }
+            (Some(_), None) => first_row,
+        };
+
+        let rows: Vec<crate::FrameRowInfo> = rows
+            .iter()
+            .map(|row| crate::FrameRowInfo {
+                display_row: row.row,
+                logical_line: row.logical_line,
+                fold: row.fold.map(|fold| crate::FrameFoldInfo {
+                    hidden_lines: fold.hidden_lines,
+                    level: fold.level,
+                    end_line: row.logical_line + fold.hidden_lines,
+                }),
+            })
+            .collect();
+
+        crate::FrameInfo {
+            first_row,
+            row_count: rows.len(),
+            total_display_rows,
+            total_logical_lines,
+            first_logical_line: rows.first().map(|row| row.logical_line),
+            last_logical_line: rows.last().map(|row| row.logical_line),
+            anchored_first_row,
+            rows,
+        }
+    }
+
+    /// Whether selection `sel` covers any char of the hidden span of the
+    /// closed fold whose header row is `row`.
+    fn selection_covers_hidden(&self, sel: &crate::Selection, row: &VisibleRow) -> bool {
+        let Some(fold) = row.fold else {
+            return false;
+        };
+        let line_count = self.buffer.line_count();
+        let start_line = row.logical_line.saturating_add(1);
+        if start_line >= line_count || fold.hidden_lines == 0 {
+            return false;
+        }
+        let end_line = (row.logical_line + fold.hidden_lines).min(line_count.saturating_sub(1));
+        let hidden_start = self.buffer.line_start_char(start_line);
+        let hidden_end = if end_line + 1 < line_count {
+            self.buffer.line_start_char(end_line + 1)
+        } else {
+            self.buffer.len_chars()
+        };
+        sel.start() < hidden_end && sel.end() > hidden_start
+    }
+
     /// Resolves the viewport to visible rows, shaping each one's
     /// logical line through the cache. This is the only place shaping
-    /// happens, and it is bounded by `viewport.row_count`.
+    /// happens, and it is bounded by `viewport.row_count`. Closed folds'
+    /// hidden lines never reach this loop (`docs/vim-folds.md` §1.2/§6).
     fn visible_rows(
         &mut self,
         viewport: &Viewport,
@@ -628,25 +818,127 @@ impl Editor {
         if want == 0 {
             return rows;
         }
-        if self.wrap_map().is_some() {
-            // Wrapped: (display row, logical line, segment) triples
-            // to materialize, through the map's row indexing.
-            let map = self.wrap_map().expect("checked above");
-            let end = first.saturating_add(want).min(map.row_count());
-            let mut specs: Vec<(usize, usize, Option<Segment>)> = Vec::new();
-            let mut row = first;
-            while row < end {
-                if let Some(line) = map.line_for_row(row) {
-                    specs.push((row, line, map.segment(row).cloned()));
+        let has_hidden = !self.fold_state.hidden_lines().is_empty();
+        if let Some(map) = self.wrap_map.as_ref() {
+            if !has_hidden {
+                // No-fold fast path (unchanged from main): wrapped
+                // (display row, logical line, segment) triples through
+                // the map's row indexing.
+                let end = first.saturating_add(want).min(map.row_count());
+                let mut specs: Vec<(usize, usize, Option<Segment>)> = Vec::new();
+                let mut row = first;
+                while row < end {
+                    if let Some(line) = map.line_for_row(row) {
+                        specs.push((row, line, map.segment(row).cloned()));
+                    }
+                    row += 1;
                 }
-                row += 1;
+                for (row, logical_line, segment) in specs {
+                    let raw = self.buffer.line(logical_line);
+                    let stripped = strip_terminator(&raw);
+                    // Shape only up to the segment end (issue #509):
+                    // glyphs past it are skipped by `push_text_runs`,
+                    // and prefix glyphs/x positions are identical.
+                    let shape_text = match &segment {
+                        Some(seg) => &stripped[..seg.byte_range.end.min(stripped.len())],
+                        None => clip_to_prefix(stripped, prefix_chars),
+                    };
+                    let laid = self.cache.layout(shape_text, font, font_size, &self.shaper);
+                    let line_char_count = if stripped.is_ascii() {
+                        stripped.len()
+                    } else {
+                        stripped.chars().count()
+                    };
+                    rows.push(VisibleRow {
+                        row,
+                        logical_line,
+                        segment,
+                        line_start_char: self.buffer.line_start_char(logical_line),
+                        laid,
+                        line_char_count,
+                        visible_index: logical_line,
+                        fold: None,
+                    });
+                }
+                return rows;
             }
-            for (row, logical_line, segment) in specs {
-                let raw = self.buffer().line(logical_line);
+
+            // Folded + wrapped: resolve the first visible line/segment
+            // once through the O(log F + log L) display map, then walk
+            // visible lines/segments from the WrapMap skipping hidden
+            // ranges, emitting at most `want` rows.
+            let line_count = self.buffer.line_count();
+            let fold_version = self.fold_state.version();
+            let wrap_generation = self.wrap_generation;
+            {
+                let hidden = self.fold_state.hidden_lines();
+                self.display.cache.ensure(
+                    line_count,
+                    fold_version,
+                    wrap_generation,
+                    hidden,
+                    Some(map),
+                );
+            }
+            let mut specs: Vec<FoldedRowSpec> = Vec::new();
+            {
+                let display = self.display_map();
+                let total = display.total_display_rows();
+                let first_clamped = first.min(total);
+                let end = first_clamped.saturating_add(want).min(total);
+                if first_clamped >= end {
+                    return rows;
+                }
+                let start_raw = display
+                    .raw_wrap_row_for_display_row(first_clamped)
+                    .unwrap_or(0);
+                let mut line = map.line_for_row(start_raw).unwrap_or(0);
+                let mut raw_begin = start_raw;
+                let mut drow = first_clamped;
+                while line < line_count && drow < end {
+                    if let Some(index) = display.hidden_range_index(line) {
+                        line = display.hidden[index].end.min(line_count);
+                        continue;
+                    }
+                    let Some(range) = map.row_range_for_line(line) else {
+                        break;
+                    };
+                    let from = raw_begin.max(range.start);
+                    let fold = self
+                        .fold_state
+                        .is_closed_header(line)
+                        .map(|closed| FoldRowInfo {
+                            hidden_lines: closed.end_row - closed.start_row,
+                            level: closed.level,
+                        });
+                    let visible_index = display.visible_line_index(line);
+                    for raw in from..range.end {
+                        if drow >= end {
+                            break;
+                        }
+                        specs.push(FoldedRowSpec {
+                            row: drow,
+                            logical_line: line,
+                            segment: map.segment(raw).cloned(),
+                            visible_index,
+                            fold,
+                        });
+                        drow += 1;
+                    }
+                    raw_begin = 0;
+                    line += 1;
+                }
+            }
+            for FoldedRowSpec {
+                row,
+                logical_line,
+                segment,
+                visible_index,
+                fold,
+            } in specs
+            {
+                let raw = self.buffer.line(logical_line);
                 let stripped = strip_terminator(&raw);
-                // Shape only up to the segment end (issue #509):
-                // glyphs past it are skipped by `push_text_runs`,
-                // and prefix glyphs/x positions are identical.
                 let shape_text = match &segment {
                     Some(seg) => &stripped[..seg.byte_range.end.min(stripped.len())],
                     None => clip_to_prefix(stripped, prefix_chars),
@@ -661,20 +953,130 @@ impl Editor {
                     row,
                     logical_line,
                     segment,
-                    line_start_char: self.buffer().line_start_char(logical_line),
+                    line_start_char: self.buffer.line_start_char(logical_line),
                     laid,
                     line_char_count,
+                    visible_index,
+                    fold,
                 });
             }
             return rows;
         }
-        // Unwrapped (#327): one streaming pass over the viewport
-        // lines — a single rope seek, borrowed line slices, and
-        // line starts accumulated from char counts instead of a
-        // `line()` seek + alloc and a `line_start_char` seek per row.
-        // The cache is taken out so the streaming closure can borrow
-        // it mutably beside the buffer; it is restored right after.
-        let end = first.saturating_add(want).min(self.buffer().line_count());
+
+        if has_hidden {
+            // Folded + unwrapped: stream logical lines in the gaps
+            // between hidden ranges intersecting the viewport (one
+            // `for_each_line_in_range` per gap), so shaping stays
+            // O(viewport).
+            let line_count = self.buffer.line_count();
+            let fold_version = self.fold_state.version();
+            let wrap_generation = self.wrap_generation;
+            {
+                let hidden = self.fold_state.hidden_lines();
+                let wrap = self.wrap_map.as_ref();
+                self.display
+                    .cache
+                    .ensure(line_count, fold_version, wrap_generation, hidden, wrap);
+            }
+            let (first_clamped, gaps) = {
+                let display = self.display_map();
+                let total = display.total_display_rows();
+                let first_clamped = first.min(total);
+                let end = first_clamped.saturating_add(want).min(total);
+                if first_clamped >= end {
+                    return rows;
+                }
+                let first_line = display
+                    .logical_line_for_display_row(first_clamped)
+                    .unwrap_or(0);
+                let last_line = display
+                    .logical_line_for_display_row(end - 1)
+                    .unwrap_or(first_line);
+                let hidden = display.hidden;
+                let mut gaps: Vec<Range<usize>> = Vec::new();
+                let mut current = first_line;
+                let mut index = hidden.partition_point(|range| range.end <= first_line);
+                while current <= last_line {
+                    while index < hidden.len() && hidden[index].end <= current {
+                        index += 1;
+                    }
+                    if index < hidden.len() && hidden[index].start <= current {
+                        current = hidden[index].end;
+                        index += 1;
+                        continue;
+                    }
+                    let gap_end = if index < hidden.len() {
+                        hidden[index].start.min(last_line + 1)
+                    } else {
+                        last_line + 1
+                    };
+                    if current < gap_end {
+                        gaps.push(current..gap_end);
+                    }
+                    if gap_end > last_line {
+                        break;
+                    }
+                    current = gap_end;
+                }
+                (first_clamped, gaps)
+            };
+
+            let mut cache = std::mem::take(&mut self.cache);
+            let shaper = &self.shaper;
+            let fold_state = &self.fold_state;
+            let buffer = &self.buffer;
+            let mut drow = first_clamped;
+            for gap in gaps {
+                let mut logical_line = gap.start;
+                let mut line_start_char = buffer.line_start_char(gap.start);
+                buffer.for_each_line_in_range(gap, |line| {
+                    let stripped = strip_terminator(line);
+                    let laid = cache.layout(
+                        clip_to_prefix(stripped, prefix_chars),
+                        font,
+                        font_size,
+                        shaper,
+                    );
+                    let this_start = line_start_char;
+                    let stripped_count = if stripped.is_ascii() {
+                        stripped.len()
+                    } else {
+                        stripped.chars().count()
+                    };
+                    line_start_char += stripped_count + (line.len() - stripped.len());
+                    let fold =
+                        fold_state
+                            .is_closed_header(logical_line)
+                            .map(|closed| FoldRowInfo {
+                                hidden_lines: closed.end_row - closed.start_row,
+                                level: closed.level,
+                            });
+                    rows.push(VisibleRow {
+                        row: drow,
+                        logical_line,
+                        segment: None,
+                        line_start_char: this_start,
+                        laid,
+                        line_char_count: stripped_count,
+                        visible_index: drow,
+                        fold,
+                    });
+                    logical_line += 1;
+                    drow += 1;
+                });
+            }
+            self.cache = cache;
+            return rows;
+        }
+
+        // Unwrapped + no folds (#327, unchanged): one streaming pass
+        // over the viewport lines — a single rope seek, borrowed line
+        // slices, and line starts accumulated from char counts instead
+        // of a `line()` seek + alloc and a `line_start_char` seek per
+        // row. The cache is taken out so the streaming closure can
+        // borrow it mutably beside the buffer; it is restored right
+        // after.
+        let end = first.saturating_add(want).min(self.buffer.line_count());
         if first >= end {
             return rows;
         }
@@ -708,6 +1110,8 @@ impl Editor {
                 line_start_char: this_start,
                 laid,
                 line_char_count: stripped_count,
+                visible_index: logical_line,
+                fold: None,
             });
             logical_line += 1;
         });
@@ -785,12 +1189,68 @@ impl Editor {
         }
     }
 
+    /// Emits the ASCII fold suffix `  ... N line(s)` after the header
+    /// text on its last display row, clipped by the same #409 edge as
+    /// ordinary glyphs (`docs/vim-folds.md` §1.3).
+    #[allow(clippy::too_many_arguments)]
+    fn push_fold_suffix(
+        &mut self,
+        primitives: &mut Vec<EncodedPrimitive>,
+        row: &VisibleRow,
+        gutter_w: f32,
+        text_width: f32,
+        clip_x: f32,
+        baseline_y: f32,
+        font: &FontKey,
+        font_size: f32,
+        theme: &FrameTheme,
+    ) {
+        let Some(fold) = row.fold else {
+            return;
+        };
+        if text_width <= 0.0 && clip_x <= 0.0 {
+            return;
+        }
+        let suffix = format!(
+            "  ... {} line{}",
+            fold.hidden_lines,
+            if fold.hidden_lines == 1 { "" } else { "s" }
+        );
+        let laid = self.cache.layout(&suffix, font, font_size, &self.shaper);
+        let text_end_x = row.indent_x() + (row.laid.width() - row.segment_origin_x());
+        let glyphs: Vec<EncodedGlyph> = laid
+            .glyphs()
+            .iter()
+            .take_while(|glyph| text_end_x + glyph.x < clip_x)
+            .map(|glyph| EncodedGlyph {
+                glyph_id: glyph.glyph_id,
+                dx: glyph.x,
+                dy: 0.0,
+            })
+            .collect();
+        if !glyphs.is_empty() {
+            primitives.push(EncodedPrimitive::GlyphRun {
+                x: gutter_w + text_end_x,
+                y: baseline_y,
+                rgba: theme.fold_placeholder,
+                glyphs,
+            });
+        }
+    }
+
     /// The gutter text for `line` (0-based logical line): absolute
     /// by default; with relative numbers, the distance from the
-    /// cursor (primary selection head) line, except the cursor line
+    /// cursor (primary selection head) line in folded visible
+    /// logical-line space (closed folds collapse to one line, wrap
+    /// continuation rows do not advance it), except the cursor line
     /// itself, which shows its absolute number (`number` on) or `0`
     /// (`number` off) — Vim semantics.
-    fn gutter_number_text(&self, line: usize) -> String {
+    fn gutter_number_text(
+        &self,
+        line: usize,
+        visible_index: usize,
+        cursor_visible_index: Option<usize>,
+    ) -> String {
         if !self.config().relative_line_numbers {
             return (line + 1).to_string();
         }
@@ -805,7 +1265,8 @@ impl Editor {
                 "0".to_string()
             }
         } else {
-            line.abs_diff(cursor_line).to_string()
+            let cursor_visible = cursor_visible_index.unwrap_or(visible_index);
+            visible_index.abs_diff(cursor_visible).to_string()
         }
     }
 
@@ -815,12 +1276,14 @@ impl Editor {
         &mut self,
         primitives: &mut Vec<EncodedPrimitive>,
         row: &VisibleRow,
+        cursor_visible_index: Option<usize>,
         gutter_w: f32,
         baseline_y: f32,
         theme: &FrameTheme,
     ) {
         let font = FontKey::monospace();
-        let number = self.gutter_number_text(row.logical_line);
+        let number =
+            self.gutter_number_text(row.logical_line, row.visible_index, cursor_visible_index);
         let font_size = self.font_size();
         let laid = self.cache.layout(&number, &font, font_size, &self.shaper);
         let pad = self.char_advance() * 0.5;
@@ -976,6 +1439,7 @@ mod tests {
     use super::*;
     use crate::view::{Editor, EditorCommand};
     use crate::{Selection, SelectionSet};
+    use kestrel_buffer::Buffer;
     use kestrel_render::encode::{decode, encode};
 
     fn caret_primitives(frame: &EncodedFrame) -> Vec<&EncodedPrimitive> {
@@ -1682,6 +2146,774 @@ mod tests {
         assert_eq!(editor.buffer().text(), "abc");
     }
 
+    // ---- Fold display rows, placeholders and FrameInfo (slice 3) ----
+
+    use crate::{FoldAction, FrameFoldInfo, FrameInfo, FrameRowInfo};
+    use kestrel_syntax::FoldRange;
+
+    fn fold_lines(text: &str, start_row: usize, end_row: usize) -> FoldRange {
+        let buffer = Buffer::from_text(text);
+        let line_count = buffer.line_count();
+        assert!(start_row < end_row && end_row < line_count);
+        let start_char = buffer.line_start_char(start_row);
+        let end_char = buffer.line_start_char(end_row);
+        FoldRange {
+            start_byte: buffer.char_to_byte(start_char),
+            end_byte: buffer.char_to_byte(end_char),
+            start_row,
+            end_row,
+        }
+    }
+
+    fn theme_with_fold_colors() -> FrameTheme {
+        FrameTheme {
+            fold_background: 0x1122_33ff,
+            fold_placeholder: 0x4455_66ff,
+            ..FrameTheme::default()
+        }
+    }
+
+    fn glyph_run_text(glyphs: &[EncodedGlyph]) -> String {
+        glyphs
+            .iter()
+            .filter_map(|g| char::from_u32(g.glyph_id))
+            .collect()
+    }
+
+    fn placeholder_runs(frame: &EncodedFrame, theme: &FrameTheme) -> Vec<String> {
+        frame
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. }
+                    if *rgba == theme.fold_placeholder =>
+                {
+                    Some(glyph_run_text(glyphs))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn gutter_number_runs(frame: &EncodedFrame, theme: &FrameTheme) -> Vec<String> {
+        frame
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, rgba, .. }
+                    if *rgba == theme.gutter_foreground =>
+                {
+                    Some(glyph_run_text(glyphs))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fold_background_rects(
+        frame: &EncodedFrame,
+        theme: &FrameTheme,
+    ) -> Vec<(f32, f32, f32, f32)> {
+        frame
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                EncodedPrimitive::Rect {
+                    x, y, w, h, rgba, ..
+                } if *rgba == theme.fold_background => Some((*x, *y, *w, *h)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn selection_rects(frame: &EncodedFrame, theme: &FrameTheme) -> Vec<(f32, f32, f32, f32)> {
+        frame
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                EncodedPrimitive::Rect {
+                    x, y, w, h, rgba, ..
+                } if *rgba == theme.selection => Some((*x, *y, *w, *h)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unwrapped_fold_frame_hides_rows_and_emits_placeholder() {
+        let text = "fn a() {\n    QQQQ1();\n    QQQQ2();\nTAIL();";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 2)]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let theme = theme_with_fold_colors();
+        let frame = editor.frame_with_theme(&Viewport::new(0, 4, 420.0), &theme);
+
+        // Hidden lines are never shaped or painted.
+        let glyphs: Vec<u32> = frame
+            .primitives
+            .iter()
+            .flat_map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, .. } => {
+                    glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(
+            !glyphs.contains(&u32::from(b'Q')),
+            "hidden-line glyph leaked into the frame"
+        );
+        assert!(glyphs.contains(&u32::from(b'T')), "tail stays visible");
+
+        // Background rect on the closed header row, full text width.
+        let rects = fold_background_rects(&frame, &theme);
+        assert_eq!(rects.len(), 1);
+        let gutter = editor.gutter_width();
+        let text_width = 420.0 - gutter;
+        assert!((rects[0].0 - gutter).abs() < 1e-4);
+        assert!((rects[0].2 - text_width).abs() < 1e-4);
+        assert_eq!(rects[0].1, 0.0);
+
+        // ASCII suffix on the header row, singular/plural exact.
+        assert_eq!(placeholder_runs(&frame, &theme), vec!["  ... 2 lines"]);
+        assert!(encode(&frame).is_ok());
+
+        let info = editor.last_frame_info().expect("frame recorded");
+        assert_eq!(
+            info,
+            &FrameInfo {
+                first_row: 0,
+                row_count: 2,
+                total_display_rows: 2,
+                total_logical_lines: 4,
+                first_logical_line: Some(0),
+                last_logical_line: Some(3),
+                anchored_first_row: 0,
+                rows: vec![
+                    FrameRowInfo {
+                        display_row: 0,
+                        logical_line: 0,
+                        fold: Some(FrameFoldInfo {
+                            hidden_lines: 2,
+                            level: 1,
+                            end_line: 2,
+                        }),
+                    },
+                    FrameRowInfo {
+                        display_row: 1,
+                        logical_line: 3,
+                        fold: None,
+                    },
+                ],
+            }
+        );
+
+        // One hidden line uses the singular suffix.
+        let text = "h\nq\nz";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 1)]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let frame = editor.frame_with_theme(&Viewport::new(0, 3, 400.0), &theme);
+        assert_eq!(placeholder_runs(&frame, &theme), vec!["  ... 1 line"]);
+    }
+
+    #[test]
+    fn wrapped_fold_frame_marks_every_header_segment_and_suffixes_last() {
+        let text = "let value = compute(alpha, beta, gamma, delta);\nQQQQ hidden one\nQQQQ hidden two\nend();";
+        let config = crate::view::EditorConfig {
+            wrap_enabled: true,
+            ..Default::default()
+        };
+        let mut editor = Editor::with_config(Buffer::from_text(text), config);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 2)]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let theme = theme_with_fold_colors();
+        let width = 400.0;
+        let frame = editor.frame_with_theme(&Viewport::new(0, 6, width), &theme);
+        assert!(encode(&frame).is_ok());
+
+        let info = editor.last_frame_info().expect("frame recorded").clone();
+        let header_rows: Vec<FrameRowInfo> = info
+            .rows
+            .iter()
+            .filter(|row| row.logical_line == 0)
+            .cloned()
+            .collect();
+        assert!(
+            header_rows.len() >= 2,
+            "long header wraps across segments: {:?}",
+            info.rows
+        );
+        assert!(header_rows.iter().all(|row| row.fold.is_some()));
+        assert!(info
+            .rows
+            .iter()
+            .all(|row| !matches!(row.logical_line, 1 | 2)));
+
+        // Background rect covers every display row of the wrapped header.
+        let rects = fold_background_rects(&frame, &theme);
+        assert_eq!(rects.len(), header_rows.len());
+
+        // Suffix appears once, on the last display row of the header.
+        assert_eq!(placeholder_runs(&frame, &theme), vec!["  ... 2 lines"]);
+        let line_height = editor
+            .shaper()
+            .font_metrics(&FontKey::monospace(), editor.font_size())
+            .line_height();
+        let suffix_y = frame
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                EncodedPrimitive::GlyphRun { y, rgba, .. } if *rgba == theme.fold_placeholder => {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .expect("suffix run");
+        let last_header_slot = info
+            .rows
+            .iter()
+            .position(|row| row.logical_line == 0)
+            .map(|first| first + header_rows.len() - 1)
+            .unwrap();
+        assert!(
+            suffix_y > last_header_slot as f32 * line_height,
+            "suffix baseline sits on the last header row"
+        );
+        assert!(
+            suffix_y < (last_header_slot as f32 + 1.0) * line_height,
+            "suffix baseline within the last header row"
+        );
+
+        // Display queries agree with the produced frame rows.
+        let total = editor.display_row_count(width);
+        assert_eq!(total, info.total_display_rows);
+        for row in &info.rows {
+            assert_eq!(
+                editor.logical_line_for_display_row(row.display_row, width),
+                Some(row.logical_line)
+            );
+        }
+        assert_eq!(editor.logical_line_for_display_row(total, width), None);
+        assert_eq!(editor.display_row_for_logical_line(4, width), None);
+        let header_row = editor.display_row_for_logical_line(0, width).unwrap();
+        assert_eq!(header_row, 0);
+        // Hidden line maps to its enclosing closed fold's header row.
+        assert_eq!(editor.display_row_for_logical_line(1, width), Some(0));
+        assert_eq!(editor.display_row_for_logical_line(2, width), Some(0));
+    }
+
+    #[test]
+    fn long_header_clips_or_omits_the_fold_suffix() {
+        let long_header = "x".repeat(240);
+        let text = format!("{long_header}\nhidden\ntail\n");
+        let mut editor = Editor::from_text(&text);
+        editor.set_fold_ranges(&[fold_lines(&text, 0, 1)]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let theme = theme_with_fold_colors();
+        let frame = editor.frame_with_theme(&Viewport::new(0, 3, 160.0), &theme);
+        assert!(encode(&frame).is_ok());
+        assert!(
+            placeholder_runs(&frame, &theme).is_empty(),
+            "a header wider than the viewport shows no suffix"
+        );
+        // The background rect still marks the fold.
+        assert_eq!(fold_background_rects(&frame, &theme).len(), 1);
+    }
+
+    #[test]
+    fn relative_line_numbers_count_folded_visible_lines_not_wrap_rows() {
+        let text = "L0\nL1\nL2 hidden\nL3 hidden\nL4\nL5 cursor\nL6\nL7";
+        for wrap in [false, true] {
+            let text = if wrap {
+                // Make visible lines wrap so continuation rows are present.
+                "L0000000000000000000000000000000000\nL1111111111111111111111111111111111\nL2 hidden\nL3 hidden\nL4444444444444444444444444444444444\nL5555555555555555555555555555555555 cursor\nL6666666666666666666666666666666666\nL7777777777777777777777777777777777"
+            } else {
+                text
+            };
+            let config = crate::view::EditorConfig {
+                wrap_enabled: wrap,
+                ..Default::default()
+            };
+            let mut editor = Editor::with_config(Buffer::from_text(text), config);
+            let mut set = SelectionSet::default();
+            // Cursor on line 5.
+            set.add(Selection::cursor(editor.buffer().line_start_char(5)));
+            editor.handle(EditorCommand::SetSelections(set)).unwrap();
+            editor.set_relative_line_numbers(true);
+            editor.set_fold_ranges(&[fold_lines(text, 1, 3)]);
+            editor.apply_fold_action(FoldAction::Close, 1, None);
+            let theme = theme_with_fold_colors();
+            let width = if wrap { 180.0 } else { 420.0 };
+            let frame = editor.frame_with_theme(&Viewport::new(0, 20, width), &theme);
+            // Visible logical lines: 0,1(header),4,5(cursor),6,7.
+            // Visible indices:        0,1,        2,3,        4,5.
+            // Cursor is line 5 -> abs "6"; distances 3,2,1,_,1,2.
+            assert_eq!(
+                gutter_number_runs(&frame, &theme),
+                vec!["3", "2", "1", "6", "1", "2"],
+                "wrap={wrap}"
+            );
+            let info = editor.last_frame_info().unwrap().clone();
+            // Each visible logical line appears at least once; count
+            // distinct lines to verify wrap rows repeat logical lines.
+            let distinct: std::collections::BTreeSet<usize> =
+                info.rows.iter().map(|row| row.logical_line).collect();
+            assert_eq!(
+                distinct.into_iter().collect::<Vec<_>>(),
+                vec![0, 1, 4, 5, 6, 7]
+            );
+            if wrap {
+                assert!(
+                    info.rows.len() > 6,
+                    "wrapped lines produce continuation rows"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selection_over_hidden_span_extends_header_rect_to_clip_edge() {
+        let text = "head\nfold header\nQQQQ1\nQQQQ2\ntail\n";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 1, 3)]);
+        editor.apply_fold_action(FoldAction::Close, 1, None);
+        let mut set = SelectionSet::default();
+        set.add(Selection {
+            anchor: 0,
+            head: editor.buffer().line_start_char(4),
+        });
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let theme = theme_with_fold_colors();
+        let width = 420.0;
+        let frame = editor.frame_with_theme(&Viewport::new(0, 4, width), &theme);
+        let info = editor.last_frame_info().unwrap();
+        let header_slot = info
+            .rows
+            .iter()
+            .position(|row| row.logical_line == 1)
+            .expect("fold header visible");
+        let line_height = editor
+            .shaper()
+            .font_metrics(&FontKey::monospace(), editor.font_size())
+            .line_height();
+        let gutter = editor.gutter_width();
+        let rects = selection_rects(&frame, &theme);
+        let header_rect = rects
+            .iter()
+            .find(|(_, y, _, _)| (*y - header_slot as f32 * line_height).abs() < 1e-3)
+            .expect("selection rect on fold header row");
+        let right = header_rect.0 + header_rect.2;
+        assert!(
+            (right - (gutter + width - gutter)).abs() < 1e-3,
+            "header selection extends to clip edge: {header_rect:?}"
+        );
+        // A selection not covering the hidden span does not extend.
+        let mut set = SelectionSet::default();
+        set.add(Selection { anchor: 0, head: 2 });
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let frame = editor.frame_with_theme(&Viewport::new(0, 4, width), &theme);
+        let rects = selection_rects(&frame, &theme);
+        assert!(rects
+            .iter()
+            .all(|(x, _, w, _)| *x + *w < gutter + width - gutter - 1.0));
+    }
+
+    #[test]
+    fn carets_never_target_hidden_lines_and_multicursor_survives_folds() {
+        let text = "head\nfold header\nQQQQ1\nQQQQ2\ntail\n";
+        let mut editor = Editor::from_text(text);
+        let mut set = SelectionSet::default();
+        // Cursor on hidden line 2 plus one on the tail.
+        set.add(Selection::cursor(editor.buffer().line_start_char(2) + 1));
+        set.add(Selection::cursor(editor.buffer().line_start_char(4)));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.set_fold_ranges(&[fold_lines(text, 1, 3)]);
+        editor.apply_fold_action(FoldAction::Close, 1, None);
+        let theme = theme_with_fold_colors();
+        let frame = editor.frame_with_theme(&Viewport::new(0, 4, 420.0), &theme);
+        let carets = caret_primitives(&frame);
+        assert_eq!(carets.len(), 2);
+        let info = editor.last_frame_info().unwrap();
+        let header_slot = info
+            .rows
+            .iter()
+            .position(|row| row.logical_line == 1)
+            .unwrap();
+        let line_height = editor
+            .shaper()
+            .font_metrics(&FontKey::monospace(), editor.font_size())
+            .line_height();
+        assert!(carets.iter().any(|caret| match caret {
+            EncodedPrimitive::Caret { y, .. } => {
+                (*y - header_slot as f32 * line_height).abs() < 1e-3
+            }
+            _ => false,
+        }));
+        // No caret sits on a hidden line: every caret y matches a visible slot.
+        for caret in carets {
+            if let EncodedPrimitive::Caret { y, .. } = caret {
+                let slot = (y / line_height).round() as usize;
+                assert!(slot < info.rows.len());
+                assert!(info.rows[slot].fold.is_some() || info.rows[slot].logical_line == 4);
+            }
+        }
+        // FrameInfo never lists a hidden logical line.
+        let hidden = editor.fold_state().hidden_lines();
+        assert!(info.rows.iter().all(|row| {
+            !hidden
+                .iter()
+                .any(|range| range.start <= row.logical_line && row.logical_line < range.end)
+        }));
+    }
+
+    #[test]
+    fn frame_info_pre_frame_shape_and_encode_frame_records_it() {
+        let mut editor = Editor::from_text("a\nb");
+        assert!(editor.last_frame_info().is_none());
+        let pre = FrameInfo::default();
+        assert_eq!(pre.first_row, 0);
+        assert_eq!(pre.row_count, 0);
+        assert_eq!(pre.total_display_rows, 0);
+        assert_eq!(pre.total_logical_lines, 0);
+        assert_eq!(pre.first_logical_line, None);
+        assert_eq!(pre.last_logical_line, None);
+        assert_eq!(pre.anchored_first_row, 0);
+        assert!(pre.rows.is_empty());
+
+        let mut blob = Vec::new();
+        editor
+            .encode_frame(&Viewport::new(0, 2, 300.0), &mut blob)
+            .unwrap();
+        let info = editor.last_frame_info().expect("encode_frame records");
+        assert_eq!(info.total_logical_lines, 2);
+        assert_eq!(info.total_display_rows, 2);
+        assert_eq!(info.row_count, 2);
+        assert_eq!(info.first_logical_line, Some(0));
+        assert_eq!(info.last_logical_line, Some(1));
+        assert_eq!(info.anchored_first_row, 0);
+        assert_eq!(info.rows.len(), 2);
+
+        // Post-clamp first_row and empty produced rows past the end.
+        let _ = editor.frame(&Viewport::new(99, 3, 300.0));
+        let past = editor.last_frame_info().unwrap();
+        assert_eq!(past.first_row, 2);
+        assert_eq!(past.row_count, 0);
+        assert_eq!(past.first_logical_line, None);
+        assert_eq!(past.last_logical_line, None);
+        // Same fold version: anchored equals clamped first_row.
+        assert_eq!(past.anchored_first_row, 2);
+    }
+
+    #[test]
+    fn anchored_first_row_tracks_heading_logical_line_across_fold_change() {
+        let text = "L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 3)]);
+        // Frame at display row 3 while all folds are open: heading is line 3.
+        let _ = editor.frame(&Viewport::new(3, 2, 400.0));
+        assert_eq!(
+            editor.last_frame_info().unwrap().first_logical_line,
+            Some(3)
+        );
+        // Close the fold 0..=3: line 3 is now hidden, so the stable anchor
+        // is its enclosing header line 0 at display row 0.
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let _ = editor.frame(&Viewport::new(3, 2, 400.0));
+        let info = editor.last_frame_info().unwrap();
+        assert_eq!(info.first_logical_line, Some(6));
+        assert_eq!(info.anchored_first_row, 0);
+        assert_eq!(info.total_display_rows, 7);
+
+        // Fold closes above the viewport: anchor follows the same logical
+        // line to its new display row (line 5 was row 5, now row 2).
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 3)]);
+        let _ = editor.frame(&Viewport::new(5, 2, 400.0));
+        assert_eq!(
+            editor.last_frame_info().unwrap().first_logical_line,
+            Some(5)
+        );
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let _ = editor.frame(&Viewport::new(5, 2, 400.0));
+        let info = editor.last_frame_info().unwrap();
+        assert_eq!(info.anchored_first_row, 2);
+        assert_eq!(editor.display_row_for_logical_line(5, 400.0), Some(2));
+    }
+
+    #[test]
+    fn display_cache_invalidation_rules_and_no_per_keystroke_rebuild() {
+        let text = "fold header line that is long enough to wrap sometimes\nQQQQ hidden one\nQQQQ hidden two\ntail line one\nvisible line two\nvisible line three\nvisible line four\n";
+        let config = crate::view::EditorConfig {
+            wrap_enabled: true,
+            ..Default::default()
+        };
+        let mut editor = Editor::with_config(Buffer::from_text(text), config);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 2)]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let width = 220.0;
+        let _ = editor.frame(&Viewport::new(0, 8, width));
+        let rebuilds = editor.display.cache.rebuilds;
+        let generation = editor.wrap_generation;
+
+        // Edit on a line after the fold: resync_wrap splices the map but
+        // neither the fold version nor wrap_generation changes, so the
+        // display cache is not rebuilt on the next frame.
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(editor.buffer().line_start_char(4)));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor
+            .handle(EditorCommand::InsertText("x".to_owned()))
+            .unwrap();
+        let _ = editor.frame(&Viewport::new(0, 8, width));
+        assert_eq!(editor.wrap_generation, generation);
+        assert_eq!(editor.display.cache.rebuilds, rebuilds);
+        // Another identical frame stays a cache hit too.
+        let _ = editor.frame(&Viewport::new(0, 8, width));
+        assert_eq!(editor.display.cache.rebuilds, rebuilds);
+
+        // Fold toggle invalidates (fold version changes).
+        editor.apply_fold_action(FoldAction::Open, 0, None);
+        let _ = editor.frame(&Viewport::new(0, 8, width));
+        assert_eq!(editor.display.cache.rebuilds, rebuilds + 1);
+
+        // Re-install + close, then re-wrap at a new width invalidates.
+        editor.set_fold_ranges(&[fold_lines(text, 0, 2)]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let _ = editor.frame(&Viewport::new(0, 8, width));
+        let before_rewrap = editor.display.cache.rebuilds;
+        let gen_before = editor.wrap_generation;
+        let _ = editor.frame(&Viewport::new(0, 8, 140.0));
+        assert!(editor.wrap_generation > gen_before);
+        assert!(editor.display.cache.rebuilds > before_rewrap);
+
+        // set_wrap_enabled, set_font_size and reseed bump the generation.
+        let gen = editor.wrap_generation;
+        editor.set_wrap_enabled(false);
+        assert!(editor.wrap_generation > gen);
+        let gen = editor.wrap_generation;
+        editor.set_wrap_enabled(true);
+        assert!(editor.wrap_generation > gen);
+        let gen = editor.wrap_generation;
+        editor.set_font_size(18.0);
+        assert!(editor.wrap_generation > gen);
+        let gen = editor.wrap_generation;
+        editor.reseed(Buffer::from_text(text));
+        assert!(editor.wrap_generation > gen);
+    }
+
+    #[test]
+    fn unwrapped_display_queries_round_trip_with_nested_and_disjoint_folds() {
+        let text = (0..20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut editor = Editor::from_text(&text);
+        // Outer 0..=9 with inner 2..=5, and disjoint 12..=14.
+        editor.set_fold_ranges(&[
+            fold_lines(&text, 0, 9),
+            fold_lines(&text, 2, 5),
+            fold_lines(&text, 12, 14),
+        ]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        editor.apply_fold_action(FoldAction::Close, 12, None);
+        let width = 400.0;
+        // Hidden: lines 1..=9 and 13..=14 (inner fold absorbed by outer).
+        let hidden = editor.fold_state().hidden_lines().to_vec();
+        assert_eq!(hidden, vec![1..10, 13..15]);
+        let total = editor.display_row_count(width);
+        assert_eq!(total, 20 - 9 - 2);
+        let mut visible = Vec::new();
+        for row in 0..total {
+            let line = editor.logical_line_for_display_row(row, width).unwrap();
+            assert!(!hidden.iter().any(|r| r.contains(&line)));
+            assert_eq!(editor.display_row_for_logical_line(line, width), Some(row));
+            visible.push(line);
+        }
+        assert_eq!(visible, vec![0, 10, 11, 12, 15, 16, 17, 18, 19]);
+        // Hidden lines map to their enclosing closed fold header row.
+        assert_eq!(editor.display_row_for_logical_line(5, width), Some(0));
+        assert_eq!(editor.display_row_for_logical_line(14, width), Some(3));
+        assert_eq!(editor.logical_line_for_display_row(total, width), None);
+        assert_eq!(editor.display_row_for_logical_line(20, width), None);
+        assert_eq!(editor.display_row_for_logical_line(usize::MAX, width), None);
+    }
+
+    #[test]
+    fn viewport_logical_lines_maps_display_rows_to_logical_range() {
+        let text = (0..12).map(|i| format!("L{i}\n")).collect::<String>();
+        let mut editor = Editor::from_text(&text);
+        editor.set_fold_ranges(&[fold_lines(&text, 2, 6)]);
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        // Hidden: lines 3..=6 (4 lines). Visible: 0,1,2,7,8,9,10,11.
+        // Display rows 1..4 show logical 1,2,7,8.
+        assert_eq!(
+            editor.viewport_logical_lines(&Viewport::new(1, 4, 400.0)),
+            1..9
+        );
+        // Empty produced rows -> empty range.
+        assert_eq!(
+            editor.viewport_logical_lines(&Viewport::new(99, 4, 400.0)),
+            0..0
+        );
+        assert_eq!(
+            editor.viewport_logical_lines(&Viewport::new(0, 0, 400.0)),
+            0..0
+        );
+    }
+
+    #[test]
+    fn folded_wrapped_display_queries_round_trip_all_segments() {
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa\nQQQQ hidden\nQQQQ hidden\nwrap me please wrap me please\nlast\n";
+        let config = crate::view::EditorConfig {
+            wrap_enabled: true,
+            ..Default::default()
+        };
+        let mut editor = Editor::with_config(Buffer::from_text(text), config);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 2)]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let width = 140.0;
+        // Force wrap map at width.
+        let frame = editor.frame(&Viewport::new(0, 20, width));
+        let info = editor.last_frame_info().unwrap().clone();
+        let total = editor.display_row_count(width);
+        assert_eq!(total, info.total_display_rows);
+        assert!(total > 3, "visible lines wrap into multiple rows");
+        let hidden = editor.fold_state().hidden_lines().to_vec();
+        let mut header_rows = 0usize;
+        for row in 0..total {
+            let line = editor.logical_line_for_display_row(row, width).unwrap();
+            assert!(!hidden.iter().any(|r| r.contains(&line)));
+            let row_info = info
+                .rows
+                .iter()
+                .find(|r| r.display_row == row)
+                .expect("every display row produced");
+            assert_eq!(row_info.logical_line, line);
+            if line == 0 {
+                header_rows += 1;
+                assert!(row_info.fold.is_some());
+            }
+        }
+        assert!(header_rows >= 2, "header wraps across segments");
+        // Continuation rows do not get distinct display_row_for_logical_line:
+        // the line's first row is returned.
+        let first = editor.display_row_for_logical_line(0, width).unwrap();
+        assert_eq!(first, 0);
+        // Out-of-range rows are None, and the query is width-sensitive.
+        assert_eq!(editor.logical_line_for_display_row(total, width), None);
+        let narrow_total = editor.display_row_count(80.0);
+        assert!(narrow_total >= total);
+        assert!(encode(&frame).is_ok());
+    }
+
+    #[test]
+    fn fold_spanning_viewport_with_crlf_and_unicode_header() {
+        let text = "fn café() {\r\n    QQQQ中();\r\n    QQQQ文();\r\n}\r\nTAIL();";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 2)]);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        let theme = theme_with_fold_colors();
+        // Viewport starts at the header and extends past the fold to tail;
+        // the fold spans the viewport middle and hides the Unicode body.
+        let frame = editor.frame_with_theme(&Viewport::new(0, 8, 320.0), &theme);
+        assert!(encode(&frame).is_ok());
+        let glyphs: Vec<u32> = frame
+            .primitives
+            .iter()
+            .flat_map(|p| match p {
+                EncodedPrimitive::GlyphRun { glyphs, .. } => {
+                    glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(!glyphs.contains(&u32::from('中')));
+        assert!(!glyphs.contains(&u32::from('文')));
+        assert!(glyphs.contains(&u32::from('T')));
+        assert!(glyphs.contains(&u32::from('é')));
+        assert_eq!(placeholder_runs(&frame, &theme), vec!["  ... 2 lines"]);
+        let info = editor.last_frame_info().unwrap();
+        assert_eq!(
+            info.rows.iter().map(|r| r.logical_line).collect::<Vec<_>>(),
+            vec![0, 3, 4]
+        );
+        // Viewport starting on the tail (fold entirely above it) shows
+        // only tail lines and no placeholder.
+        let frame = editor.frame_with_theme(&Viewport::new(1, 4, 320.0), &theme);
+        let info = editor.last_frame_info().unwrap();
+        assert_eq!(
+            info.rows.iter().map(|r| r.logical_line).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(placeholder_runs(&frame, &theme).is_empty());
+    }
+
+    #[test]
+    fn no_fold_frame_bytes_match_main_baseline() {
+        // FNV-1a 64 of the encoded KDL1 blob for the fixed no-fold fixture
+        // below, captured from origin/main before slice 3 (programmatic
+        // baseline, also pins relative numbers and wrapped rows).
+        fn fnv(bytes: &[u8]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+        fn fixture(wrap: bool, relative: bool) -> Vec<u8> {
+            let text = "fn main() {\r\n    let café = \"héllo\";\n    if x {\n        y();\n    }\n    println!(\"👍\");\n}\nlast line";
+            let config = crate::view::EditorConfig {
+                wrap_enabled: wrap,
+                ..Default::default()
+            };
+            let mut editor = Editor::with_config(Buffer::from_text(text), config);
+            let mut set = SelectionSet::default();
+            set.add(Selection::cursor(20));
+            set.add(Selection {
+                anchor: 4,
+                head: 12,
+            });
+            editor.handle(EditorCommand::SetSelections(set)).unwrap();
+            editor.set_relative_line_numbers(relative);
+            let frame = editor.frame(&Viewport::new(1, 5, if wrap { 160.0 } else { 420.0 }));
+            encode(&frame).unwrap()
+        }
+        let cases = [
+            (
+                "unwrapped",
+                false,
+                false,
+                1166usize,
+                0x525d_f2e9_18c6_df74u64,
+            ),
+            ("unwrapped_rel", false, true, 1166, 0xa1a5_efdb_9be3_8589),
+            ("wrapped", true, false, 942, 0x2f3b_1ffc_e5b7_f05a),
+            ("wrapped_rel", true, true, 942, 0xb27b_e9e4_bbf4_46a4),
+        ];
+        for (name, wrap, relative, len, hash) in cases {
+            let blob = fixture(wrap, relative);
+            assert_eq!(blob.len(), len, "{name} length drifted from main baseline");
+            assert_eq!(
+                fnv(&blob),
+                hash,
+                "{name} frame bytes drifted from main baseline"
+            );
+        }
+
+        // Installing folds while they are all open must not change the frame.
+        let text = "abc\ndef\nghi\n";
+        let mut plain = Editor::from_text(text);
+        let mut folded = Editor::from_text(text);
+        folded.set_fold_ranges(&[fold_lines(text, 0, 1)]);
+        let vp = Viewport::new(0, 3, 400.0);
+        assert_eq!(
+            encode(&plain.frame(&vp)).unwrap(),
+            encode(&folded.frame(&vp)).unwrap()
+        );
+    }
+
     mod props {
         use super::*;
         use crate::view::EditorCommand;
@@ -1758,6 +2990,95 @@ mod tests {
                     editor.selections().as_slice().first().map(|s| s.head),
                     Some(pos)
                 );
+            }
+
+            /// Arbitrary fold ranges + viewport never emit a hidden row,
+            /// row mapping round-trips, and the frame still encodes.
+            #[test]
+            fn arbitrary_fold_ranges_and_viewports_never_emit_hidden_rows(
+                doc in docs_strategy(),
+                ranges in prop::collection::vec((0..8usize, 0..8usize), 0..4),
+                first_row in 0..10usize,
+                row_count in 0..10usize,
+                width_bits in any::<u32>(),
+                wrap in any::<bool>(),
+                close_all in any::<bool>(),
+            ) {
+                let config = crate::view::EditorConfig {
+                    wrap_enabled: wrap,
+                    ..Default::default()
+                };
+                let mut editor = Editor::with_config(
+                    kestrel_buffer::Buffer::from_text(&doc),
+                    config,
+                );
+                let line_count = editor.buffer().line_count();
+                let mut folds = Vec::new();
+                for (start, end) in ranges {
+                    if start < line_count && end < line_count && start < end {
+                        folds.push(super::fold_lines(&doc, start, end));
+                    }
+                }
+                editor.set_fold_ranges(&folds);
+                if close_all {
+                    editor.set_foldlevel(0);
+                }
+                let width = f32::from_bits(width_bits);
+                let viewport = Viewport::new(first_row, row_count, width);
+                let frame = editor.frame(&viewport);
+                let blob = encode(&frame).expect("folded frame encodes");
+                prop_assert_eq!(decode(&blob).expect("folded frame decodes"), frame.clone());
+                let info = editor.last_frame_info().expect("frame recorded").clone();
+                let hidden = editor.fold_state().hidden_lines().to_vec();
+                prop_assert_eq!(info.rows.len(), info.row_count);
+                prop_assert!(info.row_count <= row_count);
+                prop_assert!(info.total_display_rows >= info.row_count);
+                let mut previous_row: Option<usize> = None;
+                for row in &info.rows {
+                    prop_assert!(!hidden
+                        .iter()
+                        .any(|range| range.contains(&row.logical_line)));
+                    if let Some(previous) = previous_row {
+                        prop_assert!(row.display_row > previous);
+                    }
+                    previous_row = Some(row.display_row);
+                }
+                // Display-row queries agree with every produced row and
+                // hidden lines never resolve to themselves as a display row.
+                let total = editor.display_row_count(width);
+                prop_assert_eq!(total, info.total_display_rows);
+                for row in &info.rows {
+                    prop_assert_eq!(
+                        editor.logical_line_for_display_row(row.display_row, width),
+                        Some(row.logical_line)
+                    );
+                }
+                for range in &hidden {
+                    for hidden_line in range.clone().take(3) {
+                        if hidden_line < editor.buffer().line_count() {
+                            let display_row =
+                                editor.display_row_for_logical_line(hidden_line, width);
+                            prop_assert!(display_row.is_some());
+                            let shown = editor
+                                .logical_line_for_display_row(
+                                    display_row.expect("hidden line maps to header"),
+                                    width,
+                                )
+                                .expect("mapped display row in bounds");
+                            prop_assert!(!hidden.iter().any(|r| r.contains(&shown)));
+                        }
+                    }
+                }
+                // viewport_logical_lines covers exactly the logical lines
+                // in the produced rows.
+                let logical_range = editor.viewport_logical_lines(&viewport);
+                if let (Some(first), Some(last)) =
+                    (info.first_logical_line, info.last_logical_line)
+                {
+                    prop_assert_eq!(logical_range, first..last + 1);
+                } else {
+                    prop_assert_eq!(logical_range, 0..0);
+                }
             }
         }
     }

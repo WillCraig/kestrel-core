@@ -183,15 +183,22 @@ enum SpanKind {
 /// viewport frames via [`Editor::frame`](crate::frame) (see that
 /// module). Construct with [`Editor::new`] or [`Editor::from_text`].
 pub struct Editor {
-    buffer: Buffer,
+    pub(crate) buffer: Buffer,
     selections: SelectionSet,
     undo: EditorUndoTree,
     config: EditorConfig,
     pub(crate) shaper: MonospaceShaper,
     pub(crate) cache: LayoutCache,
-    wrap_map: Option<WrapMap<MonospaceWidth>>,
+    pub(crate) wrap_map: Option<WrapMap<MonospaceWidth>>,
     /// Text width (points, excluding gutter) the wrap map was built at.
     wrap_text_width: f32,
+    /// Bumped only when the wrap configuration/map is rebuilt, resized,
+    /// dropped or reseeded (not on ordinary per-edit `resync_wrap`
+    /// splices). Keys the display-map's wrapped row-total cache (issue
+    /// #741, slice 3).
+    pub(crate) wrap_generation: u64,
+    /// Display-row map cache and last-frame metadata (issue #741, slice 3).
+    pub(crate) display: crate::display::DisplayState,
     /// Installed highlight spans, consumed by
     /// [`Editor::frame`](crate::frame::Editor::frame). Sorted by start
     /// via `set_highlights`.
@@ -228,7 +235,7 @@ pub struct Editor {
     moved_since_edit: bool,
     /// Editor-owned fold state (issue #741, slice 2): installed ranges,
     /// manual open/closed overrides, foldlevel and foldenable.
-    fold_state: FoldState,
+    pub(crate) fold_state: FoldState,
     started: Instant,
 }
 
@@ -264,6 +271,8 @@ impl Editor {
             cache,
             wrap_map: None,
             wrap_text_width: 0.0,
+            wrap_generation: 0,
+            display: crate::display::DisplayState::default(),
             highlights: Vec::new(),
             indent_language: None,
             text_cache: None,
@@ -507,6 +516,7 @@ impl Editor {
         self.undo = UndoTree::with_config(self.selections.clone(), self.config.undo);
         self.highlights.clear();
         self.wrap_map = None;
+        self.wrap_generation = self.wrap_generation.wrapping_add(1);
         self.goal_column = None;
         self.moved_since_edit = true;
         changed
@@ -1478,7 +1488,9 @@ impl Editor {
     /// wrap cost, paid on enable/resize, never per keystroke.
     pub(crate) fn ensure_wrap_map(&mut self, text_width: f32) {
         if !self.config.wrap_enabled {
-            self.wrap_map = None;
+            if self.wrap_map.take().is_some() {
+                self.wrap_generation = self.wrap_generation.wrapping_add(1);
+            }
             return;
         }
         let fresh = self.wrap_map.as_ref().is_some_and(|map| {
@@ -1499,11 +1511,7 @@ impl Editor {
             lines.iter().map(String::as_str),
         ));
         self.wrap_text_width = text_width;
-    }
-
-    /// The wrap map, when wrapping is enabled and built.
-    pub(crate) fn wrap_map(&self) -> Option<&WrapMap<MonospaceWidth>> {
-        self.wrap_map.as_ref()
+        self.wrap_generation = self.wrap_generation.wrapping_add(1);
     }
 
     /// Whether soft wrapping is enabled.
@@ -1515,9 +1523,16 @@ impl Editor {
     /// next frame (which builds the map at that viewport's width);
     /// disabling drops the map immediately.
     pub fn set_wrap_enabled(&mut self, enabled: bool) {
-        self.config.wrap_enabled = enabled;
-        if !enabled {
-            self.wrap_map = None;
+        let mut changed = false;
+        if self.config.wrap_enabled != enabled {
+            self.config.wrap_enabled = enabled;
+            changed = true;
+        }
+        if !enabled && self.wrap_map.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            self.wrap_generation = self.wrap_generation.wrapping_add(1);
         }
     }
 
@@ -1550,8 +1565,12 @@ impl Editor {
     /// so entries for the old size simply stop being hit; the wrap map
     /// is dropped and rebuilt on the next frame.
     pub fn set_font_size(&mut self, size: f32) {
-        self.config.font_size = sanitize_font_size(size);
-        self.wrap_map = None;
+        let size = sanitize_font_size(size);
+        let changed = self.config.font_size.to_bits() != size.to_bits();
+        self.config.font_size = size;
+        if self.wrap_map.take().is_some() || changed {
+            self.wrap_generation = self.wrap_generation.wrapping_add(1);
+        }
     }
 
     /// Lifetime layout-cache counters, for diagnostics and tests
