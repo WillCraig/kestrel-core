@@ -1656,7 +1656,7 @@ implementation PRs.
   (closing/update actions re-enable `foldenable`; opening actions do
   not); `2za` opens/closes two folds (decision made once); exact-key
   reconciliation keeps/drops manual entries as specified; `remap_edit`
-  matches an independent char-offset model for insert at start/end,
+  matches an independent byte-offset model for insert at start/end,
   delete, replace at boundaries, inside folds, and across folds;
   `reveal_line`/enclosing lookups on nested folds (including header
   line as enclosing).

@@ -230,10 +230,13 @@ impl FoldState {
                 }
             }
             FoldAction::Open => {
+                // Opening actions record state even while `foldenable` is
+                // off, so target the *stored* closed folds rather than the
+                // effective (all-open-while-disabled) state.
                 let targets: Vec<FoldKey> = {
                     let mut targets = Vec::new();
                     for fold in self.enclosing(line) {
-                        if self.key_closed(fold.key, fold.level) {
+                        if self.stored_closed(fold.key, fold.level) {
                             targets.push(fold.key);
                             if targets.len() >= count {
                                 break;
@@ -575,12 +578,16 @@ impl FoldState {
     }
 
     fn key_closed(&self, key: FoldKey, level: u32) -> bool {
-        self.enabled
-            && self
-                .manual
-                .get(&key)
-                .copied()
-                .unwrap_or(i64::from(level) > i64::from(self.foldlevel))
+        self.enabled && self.stored_closed(key, level)
+    }
+
+    /// Stored closed state ignoring `foldenable`; used by opening actions
+    /// that must record state even while folds are disabled.
+    fn stored_closed(&self, key: FoldKey, level: u32) -> bool {
+        self.manual
+            .get(&key)
+            .copied()
+            .unwrap_or(i64::from(level) > i64::from(self.foldlevel))
     }
 
     fn subtree_keys(&self, outer: FoldKey) -> Vec<FoldKey> {
@@ -1275,6 +1282,31 @@ mod tests {
         // The whole outer subtree opened; only the disjoint fold stays
         // closed by level.
         assert_eq!(state.hidden_lines(), &[hr(12, 14)]);
+
+        // zo records manual open while disabled for stored level-closed
+        // folds; re-enabling keeps them open.
+        let mut state = nested_state();
+        state.set_foldlevel(0);
+        state.set_enabled(false);
+        state.apply_action(FoldAction::Open, 3, None);
+        let outer = FoldKey {
+            start_byte: 0,
+            end_byte: 100,
+        };
+        assert_eq!(state.manual().get(&outer), Some(&false));
+        assert!(!state.enabled());
+        state.set_enabled(true);
+        // Outer opened; nested + disjoint folds remain level-closed.
+        assert_eq!(state.hidden_lines(), &[hr(3, 6), hr(12, 14)]);
+
+        // zo records manual open while disabled for a manually closed fold.
+        let mut state = nested_state();
+        state.apply_action(FoldAction::Close, 3, None);
+        state.set_enabled(false);
+        state.apply_action(FoldAction::Open, 3, None);
+        assert!(!state.enabled());
+        state.set_enabled(true);
+        assert!(state.hidden_lines().is_empty());
 
         // zc while disabled closes and enables.
         let mut state = nested_state();
