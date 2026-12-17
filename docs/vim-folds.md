@@ -238,12 +238,14 @@ impl FoldState {
     pub fn hidden_lines(&self) -> &[Range<usize>];   // cached, rebuilt on version bump
     pub fn is_closed_header(&self, line: usize) -> Option<&InstalledFold>;
     pub fn enclosing(&self, line: usize) -> impl Iterator<Item = &InstalledFold>;
-    pub fn remap_edit(&mut self, replaced: Range<usize>, new_len: usize); // char coords
+    pub fn remap_edit(&mut self, replaced_bytes: Range<usize>, new_byte_len: usize,
+                      line_delta: isize,
+                      line_of_byte: &dyn Fn(usize) -> usize); // byte coords
     pub fn reveal_line(&mut self, line: usize);     // `zv` at a line
     pub fn adopt_fold_closed_state(&mut self, manual: BTreeMap<FoldKey, bool>,
                                    foldlevel: i32, enabled: bool); // bridge write-back
-    // ... accessors: foldlevel, set_foldlevel, enabled, set_enabled,
-    // version, max_level, ranges, clear
+    // ... accessors: foldlevel, set_foldlevel (+ clear-manual variant),
+    // enabled, set_enabled, version, max_level, ranges, manual, clear
 }
 ```
 
@@ -756,11 +758,18 @@ incremental reparse.
 The editor remaps all fold data (installed ranges' keys/rows and
 every `manual` key) through each applied **edit hunk**, so between
 reparses the installed set is always in current coordinates.
-Remapping one hunk — a replacement of char range `[a, b)` by `n`
-chars, in char offsets against `Buffer` (the editor's native unit;
-byte keys are converted through `byte_to_char`/`char_to_byte` once
-per transaction for the keys that move), delta `d = n - (b - a)` —
-maps each fold endpoint independently with explicit affinity:
+`FoldState` is pure over byte anchors (no `Buffer`), so the pure API
+is byte-span based: `remap_edit(replaced_bytes: Range<usize>,
+new_byte_len: usize, line_delta: isize, line_of_byte: &dyn Fn(usize)
+-> usize)`. The editor converts each char-offset hunk against
+`Buffer` (`byte_to_char`/`char_to_byte`) to a byte span for the keys
+that move, computes the hunk's line delta, and passes a closure
+mapping post-edit byte coordinates to their line; `line_delta` shifts
+rows of folds strictly after the hunk, while intersecting folds
+recompute their rows (both endpoints) from the remapped keys via
+`line_of_byte`. Remapping one hunk — a replacement of byte range
+`[a, b)` by `n` bytes, delta `d = n - (b - a)` — maps each fold
+endpoint independently with explicit affinity:
 
 | Endpoint `p` | New position |
 |---|---|
@@ -779,9 +788,9 @@ typing at the exact header start leaves the fold start after the
 inserted text (the fold is not swallowed), while typing at the fold
 end is inside it. Rows of ranges after the hunk shift by the hunk's
 line delta; ranges intersecting the hunk get rows recomputed from
-their remapped keys via `Buffer::line_of_char` at remap time (only
-intersecting folds pay this — bounded by nesting depth plus
-neighbours).
+their remapped keys through the caller's `line_of_byte` closure at
+remap time (only intersecting folds pay this — bounded by nesting
+depth plus neighbours; the editor closure wraps `Buffer::line_of_char`).
 
 **Hunks, not one coarse replace span.** A transaction may carry many
 disjoint `Edit`s (multi-cursor); `edit.rs::apply_edits` applies them
@@ -1647,7 +1656,7 @@ implementation PRs.
   (closing/update actions re-enable `foldenable`; opening actions do
   not); `2za` opens/closes two folds (decision made once); exact-key
   reconciliation keeps/drops manual entries as specified; `remap_edit`
-  matches an independent char-offset model for insert at start/end,
+  matches an independent byte-offset model for insert at start/end,
   delete, replace at boundaries, inside folds, and across folds;
   `reveal_line`/enclosing lookups on nested folds (including header
   line as enclosing).
