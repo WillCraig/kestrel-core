@@ -207,4 +207,69 @@ mod tests {
             assert_eq!(Keystroke::parse(&k.to_string()).unwrap(), k, "{s}");
         }
     }
+
+    #[test]
+    fn parse_accepts_remaining_modifier_aliases() {
+        let meta = Keystroke::parse("meta-x").unwrap();
+        assert!(meta.modifiers.cmd && !meta.modifiers.alt);
+        for alias in ["opt-x", "option-x", "alt-x"] {
+            let k = Keystroke::parse(alias).unwrap();
+            assert!(k.modifiers.alt, "{alias}");
+            assert_eq!(k.key, "x");
+        }
+        assert!(Keystroke::parse("control-x").unwrap().modifiers.ctrl);
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_modifiers_across_aliases() {
+        for dup in ["cmd-meta-p", "ctrl-control-p", "alt-opt-p", "alt-option-p"] {
+            assert!(Keystroke::parse(dup).is_err(), "{dup}");
+        }
+    }
+
+    #[test]
+    fn new_lowercases_and_modifiers_none_checks() {
+        assert!(Modifiers::NONE.is_none());
+        assert!(Modifiers::default().is_none());
+        assert!(!Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        }
+        .is_none());
+        let k = Keystroke::new(Modifiers::NONE, "F5");
+        assert_eq!(k.key, "f5");
+        assert!(k.modifiers.is_none());
+        // The "-" key can be built directly (it cannot be parsed, as
+        // "-" is the separator) and displays as itself.
+        let dash = Keystroke::new(
+            Modifiers {
+                cmd: true,
+                ..Modifiers::NONE
+            },
+            "-",
+        );
+        assert_eq!(dash.to_string(), "cmd--");
+        assert!(Keystroke::parse("-").is_err());
+    }
+
+    #[test]
+    fn display_orders_all_modifiers_canonically() {
+        let k = Keystroke::new(
+            Modifiers {
+                cmd: true,
+                ctrl: true,
+                alt: true,
+                shift: true,
+            },
+            "P",
+        );
+        assert_eq!(k.to_string(), "cmd-ctrl-alt-shift-p");
+    }
+
+    #[test]
+    fn parse_error_display_and_source() {
+        let err = Keystroke::parse("hyper-p").unwrap_err();
+        assert_eq!(err.to_string(), "invalid keystroke: hyper-p");
+        assert!(std::error::Error::source(&err).is_none());
+    }
 }

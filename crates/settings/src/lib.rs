@@ -626,4 +626,105 @@ mod tests {
         // And the schema itself is valid JSON text.
         assert!(serde_json::to_string(&schema).is_ok());
     }
+
+    #[test]
+    fn for_language_lsp_command_override_replaces_top_level() {
+        let mut s = Settings {
+            lsp: Some(LspSettings {
+                enabled: true,
+                command: Some("clangd".to_string()),
+                args: vec!["--top".to_string()],
+            }),
+            ..Default::default()
+        };
+        s.languages.insert(
+            "rust".to_string(),
+            LanguageOverride {
+                lsp: Some(LspOverride {
+                    command: Some("rust-analyzer".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let rust = s.for_language("rust");
+        assert_eq!(rust.lsp_command.as_deref(), Some("rust-analyzer"));
+        assert!(rust.lsp_enabled, "enabled inherited from the top level");
+        assert_eq!(
+            rust.lsp_args,
+            ["--top"],
+            "args inherited when not overridden"
+        );
+        let other = s.for_language("c");
+        assert_eq!(other.lsp_command.as_deref(), Some("clangd"));
+    }
+
+    #[test]
+    fn legacy_parse_merges_case_differing_language_keys_per_field() {
+        let s =
+            parse(r#"{"languages": {"RUST": {"formatter": "rustfmt"}, "Rust": {"tab_width": 2}}}"#)
+                .unwrap();
+        assert_eq!(s.languages.len(), 1);
+        let eff = s.for_language("rust");
+        assert_eq!(eff.tab_width, 2);
+        assert_eq!(eff.formatter.as_deref(), Some("rustfmt"));
+    }
+
+    #[test]
+    fn schema_lsp_override_and_scalar_constraints() {
+        let schema = Settings::json_schema();
+        let props = &schema["properties"];
+        assert_eq!(props["font_size"]["minimum"], MIN_FONT_SIZE);
+        assert_eq!(props["font_size"]["maximum"], MAX_FONT_SIZE);
+        assert_eq!(props["theme"]["minLength"], 1);
+        assert_eq!(props["formatter"]["minLength"], 1);
+        assert_eq!(
+            props["vim_mode"]["type"],
+            serde_json::json!(["boolean", "null"])
+        );
+        assert_eq!(
+            props["soft_wrap"]["type"],
+            serde_json::json!(["boolean", "null"])
+        );
+
+        let lsp_override = &schema["$defs"]["lspOverride"];
+        assert_eq!(lsp_override["additionalProperties"], false);
+        for key in ["enabled", "command", "args"] {
+            assert!(
+                lsp_override["properties"].get(key).is_some(),
+                "missing lspOverride.{key}"
+            );
+        }
+        assert_eq!(lsp_override["properties"]["command"]["minLength"], 1);
+        let or_null = &schema["$defs"]["lspSettingsOrNull"];
+        assert_eq!(or_null["anyOf"].as_array().unwrap().len(), 2);
+        let language_tab = &schema["$defs"]["languageOverride"]["properties"]["tab_width"];
+        assert_eq!(language_tab["minimum"], MIN_TAB_WIDTH);
+        assert_eq!(language_tab["maximum"], MAX_TAB_WIDTH);
+        let lsp_command = &schema["$defs"]["lspSettings"]["properties"]["command"];
+        assert_eq!(lsp_command["minLength"], 1);
+        let lsp_args = &schema["$defs"]["lspSettings"]["properties"]["args"];
+        assert_eq!(lsp_args["items"], serde_json::json!({"type": "string"}));
+    }
+
+    #[test]
+    fn from_jsonc_empty_document_is_a_parse_error() {
+        let err = Settings::from_jsonc("").unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::Parse);
+        assert_eq!(err.layer, "user");
+        assert_eq!(err.path, "$");
+    }
+
+    #[test]
+    fn lsp_settings_default_enables_without_command() {
+        let lsp = LspSettings::default();
+        assert!(lsp.enabled);
+        assert_eq!(lsp.command, None);
+        assert!(lsp.args.is_empty());
+        // A language with no top-level LSP block inherits those defaults.
+        let eff = Settings::default().for_language("rust");
+        assert!(eff.lsp_enabled);
+        assert_eq!(eff.lsp_command, None);
+        assert!(eff.lsp_args.is_empty());
+    }
 }

@@ -1936,6 +1936,165 @@ mod tests {
             "duplicate modifiers are rejected"
         );
     }
+    #[test]
+    fn sequence_constructors_and_accessors() {
+        let empty_err = KeySequence::new(Vec::new()).unwrap_err();
+        assert_eq!(
+            empty_err.to_string(),
+            "invalid key sequence: sequence is empty"
+        );
+        assert!(std::error::Error::source(&empty_err).is_none());
+
+        let single = KeySequence::single(stroke("cmd-p"));
+        assert_eq!(single.len(), 1);
+        assert!(!single.is_empty());
+        assert_eq!(single.as_slice(), [stroke("cmd-p")]);
+        assert_eq!(single.iter().collect::<Vec<_>>(), vec![&stroke("cmd-p")]);
+        assert_eq!(KeySequence::from(stroke("cmd-p")), single);
+
+        let chord = seq("cmd-k cmd-s");
+        assert!(chord.is_prefix_of(&chord), "equal counts as a prefix");
+        assert!(!chord.is_proper_prefix_of(&chord));
+        assert!(!seq("cmd-s").is_prefix_of(&chord), "suffix is not a prefix");
+        assert!(
+            !chord.is_prefix_of(&seq("cmd-k")),
+            "longer is not a prefix of shorter"
+        );
+        assert!(!chord.is_proper_prefix_of(&seq("cmd-k")));
+    }
+
+    #[test]
+    fn context_insert_remove_and_collection() {
+        let mut ctx = Context::new();
+        assert!(ctx.is_empty());
+        assert!(ctx.insert("editor"));
+        assert!(
+            !ctx.insert("editor"),
+            "second insert reports already active"
+        );
+        assert_eq!(ctx.len(), 1);
+        assert!(ctx.contains("editor"));
+        assert!(!ctx.contains("finder"));
+        assert!(ctx.remove("editor"));
+        assert!(!ctx.remove("editor"), "second remove reports not active");
+        assert!(ctx.is_empty());
+
+        let deduped = Context::from_names(["editor", "editor", "vim-normal"]);
+        assert_eq!(deduped.len(), 2);
+        let collected: Context = ["editor", "finder"].into_iter().collect();
+        assert_eq!(collected.len(), 2);
+        assert!(collected.contains("finder"));
+        let names: Vec<&str> = collected.iter().collect();
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn predicate_always_never_specificity_and_overlap_edges() {
+        assert!(Predicate::Always.is_always());
+        assert!(!Predicate::Never.is_always());
+        assert!(!Predicate::Context("editor".into()).is_always());
+        let ctx = Context::with("editor");
+        assert!(Predicate::Always.evaluate(&ctx));
+        assert!(!Predicate::Never.evaluate(&ctx));
+        assert!(!Predicate::Never.evaluate(&Context::new()));
+
+        assert_eq!(Predicate::Always.specificity(), 0);
+        assert_eq!(Predicate::Never.specificity(), 0);
+        assert_eq!(
+            Predicate::Not(Box::new(Predicate::Context("editor".into()))).specificity(),
+            1,
+            "negation passes specificity through"
+        );
+
+        let editor = Predicate::Context("editor".into());
+        let finder = Predicate::Context("finder".into());
+        assert!(!Predicate::Never.overlaps(&editor));
+        assert!(!editor.overlaps(&Predicate::Never));
+        assert!(!Predicate::Always.overlaps(&Predicate::Never));
+        assert!(Predicate::Always.overlaps(&editor));
+        assert!(
+            editor.overlaps(&finder),
+            "distinct names assumed satisfiable"
+        );
+        let not_editor = Predicate::Not(Box::new(editor.clone()));
+        assert!(!not_editor.overlaps(&editor));
+        assert!(!editor.overlaps(&not_editor));
+        assert!(not_editor.overlaps(&finder));
+    }
+
+    #[test]
+    fn layer_from_str_trim_case_and_errors() {
+        use std::str::FromStr as _;
+        assert_eq!(Layer::from_str("default").unwrap(), Layer::Default);
+        assert_eq!(Layer::from_str(" USER ").unwrap(), Layer::User);
+        assert_eq!(Layer::default(), Layer::Default);
+        assert!(Layer::Default < Layer::User);
+        let err = Layer::from_str("project").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("(expected \"default\" or \"user\")"),
+            "{err}"
+        );
+        assert!(std::error::Error::source(&err).is_none());
+    }
+
+    #[test]
+    fn binding_getters_and_when_error() {
+        let binding = Binding::new(seq("cmd-z"), "editor.undo");
+        assert_eq!(binding.sequence(), &seq("cmd-z"));
+        assert_eq!(binding.command().as_str(), "editor.undo");
+        assert_eq!(binding.predicate(), &Predicate::Always);
+        assert_eq!(binding.layer(), Layer::Default);
+        assert_eq!(binding.order(), 0, "fresh bindings have order 0");
+
+        let refined = binding
+            .with_predicate(Predicate::Context("editor".into()))
+            .in_layer(Layer::User);
+        assert_eq!(refined.predicate(), &Predicate::Context("editor".into()));
+        assert_eq!(refined.layer(), Layer::User);
+
+        assert!(Binding::new(seq("cmd-z"), "editor.undo")
+            .when("editor &&")
+            .is_err());
+        let guarded = Binding::new(seq("cmd-z"), "editor.undo")
+            .when("editor")
+            .unwrap();
+        assert_eq!(guarded.predicate().to_string(), "editor");
+    }
+
+    #[test]
+    fn load_report_is_clean_reflects_conflicts() {
+        assert!(LoadReport::default().is_clean());
+        let dirty = LoadReport {
+            added: 1,
+            removed: 0,
+            conflicts: vec![Conflict {
+                sequence: seq("cmd-z"),
+                existing_command: CommandId::new("editor.undo"),
+                incoming_command: CommandId::new("editor.redo"),
+                existing_layer: Layer::Default,
+                incoming_layer: Layer::Default,
+            }],
+        };
+        assert!(!dirty.is_clean());
+    }
+
+    #[test]
+    fn keymap_clear_resets_counts_and_bindings() {
+        let mut km = Keymap::new();
+        assert!(km.is_empty());
+        km.bind(Binding::new(seq("cmd-z"), "editor.undo"));
+        km.bind(Binding::new(seq("cmd-k cmd-s"), "workbench.showSettings"));
+        assert_eq!(km.binding_count(), 2);
+        assert_eq!(km.sequence_count(), 2);
+        assert!(!km.is_empty());
+        km.clear();
+        assert!(km.is_empty());
+        assert_eq!(km.binding_count(), 0);
+        assert_eq!(km.sequence_count(), 0);
+        assert!(km.lookup(&seq("cmd-z")).is_empty());
+        assert!(km.bindings().is_empty());
+    }
 }
 
 #[cfg(test)]

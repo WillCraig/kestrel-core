@@ -226,6 +226,44 @@ mod tests {
         assert!(contrast_ratio(comment, bg) < MIN_CONTRAST_AA);
     }
 
+    #[test]
+    fn channel_accessors_and_zero_padding() {
+        let color = Rgba(1, 2, 3, 4);
+        assert_eq!(color.r(), 1);
+        assert_eq!(color.g(), 2);
+        assert_eq!(color.b(), 3);
+        assert_eq!(color.a(), 4);
+        assert_eq!(Rgba::rgb(1, 2, 3).a(), 255);
+        assert_eq!(Rgba(1, 2, 3, 4).to_hex(), "#01020304");
+        assert_eq!(Rgba(1, 2, 3, 4).to_string(), "#01020304");
+        assert_eq!(Rgba::parse("#FF79C680"), Some(Rgba(0xff, 0x79, 0xc6, 0x80)));
+    }
+
+    #[test]
+    fn method_forms_agree_with_free_functions() {
+        let a = Rgba::rgb(10, 20, 30);
+        let b = Rgba(200, 210, 220, 7);
+        assert_eq!(a.luminance(), relative_luminance(a));
+        assert_eq!(a.contrast_ratio(b), contrast_ratio(a, b));
+        assert_eq!(b.contrast_ratio(a), contrast_ratio(a, b));
+        // Alpha is ignored by both contrast entry points.
+        assert_eq!(
+            a.contrast_ratio(Rgba(200, 210, 220, 255)),
+            a.contrast_ratio(b)
+        );
+    }
+
+    #[test]
+    fn serde_round_trip_and_rejection() {
+        let color = Rgba(0xff, 0x79, 0xc6, 0x80);
+        let text = serde_json::to_string(&color).unwrap();
+        assert_eq!(text, "\"#ff79c680\"");
+        let back: Rgba = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, color);
+        let err = serde_json::from_str::<Rgba>("\"red\"").unwrap_err();
+        assert!(err.to_string().contains("invalid color"), "{err}");
+    }
+
     proptest! {
         #[test]
         fn hex_round_trips_for_any_color(r: u8, g: u8, b: u8, a: u8) {

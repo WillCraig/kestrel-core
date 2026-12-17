@@ -629,4 +629,74 @@ mod tests {
             assert!(!c.title.is_empty());
         }
     }
+
+    #[test]
+    fn id_and_category_string_conversions() {
+        let id = CommandId::new("editor.undo");
+        assert_eq!(id.as_str(), "editor.undo");
+        assert_eq!(id.to_string(), "editor.undo");
+        assert_eq!(AsRef::<str>::as_ref(&id), "editor.undo");
+        assert_eq!(std::borrow::Borrow::<str>::borrow(&id), "editor.undo");
+        assert_eq!(CommandId::from("editor.undo"), id);
+        assert_eq!(CommandId::from("editor.undo".to_string()), id);
+        assert!(!id.is_empty());
+        assert!(CommandId::new("").is_empty());
+
+        let category = Category::new("editor");
+        assert_eq!(category.as_str(), "editor");
+        assert_eq!(category.to_string(), "editor");
+        assert_eq!(AsRef::<str>::as_ref(&category), "editor");
+        assert_eq!(std::borrow::Borrow::<str>::borrow(&category), "editor");
+        assert_eq!(Category::from("editor"), category);
+        assert_eq!(Category::from("editor".to_string()), category);
+    }
+
+    #[test]
+    fn with_description_preserves_identity_fields() {
+        let plain = Command::new("editor.undo", "Undo", "editor");
+        assert_eq!(plain.description, None);
+        let described = plain.clone().with_description("Undo the last edit");
+        assert_eq!(described.id, plain.id);
+        assert_eq!(described.title, plain.title);
+        assert_eq!(described.category, plain.category);
+        assert_eq!(described.description.as_deref(), Some("Undo the last edit"));
+    }
+
+    #[test]
+    fn register_error_display_and_source() {
+        assert_eq!(
+            RegisterError::EmptyId.to_string(),
+            "command id must not be empty"
+        );
+        let dup = RegisterError::DuplicateId(CommandId::new("editor.undo"));
+        assert_eq!(dup.to_string(), "duplicate command id: editor.undo");
+        assert!(std::error::Error::source(&RegisterError::EmptyId).is_none());
+        assert!(std::error::Error::source(&dup).is_none());
+    }
+
+    #[test]
+    fn clear_empties_and_allows_reregistration() {
+        let mut r = CommandRegistry::new();
+        r.register(cmd("editor.undo")).unwrap();
+        r.register(cmd("editor.redo")).unwrap();
+        assert_eq!(r.len(), 2);
+        r.clear();
+        assert!(r.is_empty());
+        assert_eq!(r.len(), 0);
+        assert!(r.commands().is_empty());
+        assert!(!r.contains(&CommandId::new("editor.undo")));
+        assert_eq!(r.get_by_str("editor.undo"), None);
+        // The same id registers cleanly after a clear.
+        r.register(cmd("editor.undo")).unwrap();
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn commands_slice_and_iter_agree() {
+        let r = CommandRegistry::with_defaults();
+        let via_slice: Vec<&CommandId> = r.commands().iter().map(|c| &c.id).collect();
+        let via_iter: Vec<&CommandId> = r.iter().map(|c| &c.id).collect();
+        assert_eq!(via_slice, via_iter);
+        assert_eq!(via_slice.len(), r.len());
+    }
 }

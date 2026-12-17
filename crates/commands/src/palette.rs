@@ -627,6 +627,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn usage_default_and_palette_accessors() {
+        let usage = PaletteUsage::default();
+        assert_eq!(usage.use_count(), 0);
+        assert_eq!(usage.last_used_ms(), None);
+
+        let registry = CommandRegistry::with_defaults();
+        let config = PaletteConfig {
+            recency_boost: 3,
+            ..PaletteConfig::default()
+        };
+        let mut palette = CommandPalette::from_registry(&registry, config);
+        assert_eq!(palette.config(), &config);
+        assert_eq!(palette.command_count(), registry.len());
+        assert_eq!(palette.history_len(), 0);
+        let undo = CommandId::new("editor.undo");
+        assert!(!palette.contains(&undo));
+        assert_eq!(palette.usage(&undo), None);
+
+        assert!(palette.record_use_at(&undo, 5_000));
+        assert!(palette.contains(&undo));
+        assert_eq!(palette.history_len(), 1);
+        let recorded = palette.usage(&undo).unwrap();
+        assert_eq!(recorded.use_count(), 1);
+        assert_eq!(recorded.last_used_ms(), Some(5_000));
+    }
+
+    #[test]
+    fn clear_history_drops_all_usage() {
+        let registry = CommandRegistry::with_defaults();
+        let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+        palette.record_use_at(&CommandId::new("editor.undo"), 1_000);
+        palette.record_use_at(&CommandId::new("editor.redo"), 2_000);
+        assert_eq!(palette.history_len(), 2);
+        palette.clear_history();
+        assert_eq!(palette.history_len(), 0);
+        assert!(palette.export_history().is_empty());
+        assert_eq!(palette.usage(&CommandId::new("editor.undo")), None);
+        // Recording still works after a clear.
+        assert!(palette.record_use_at(&CommandId::new("editor.undo"), 3_000));
+        assert_eq!(palette.history_len(), 1);
+    }
+
+    #[test]
+    fn import_history_skips_unknown_and_last_duplicate_wins() {
+        let registry = CommandRegistry::with_defaults();
+        let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+        let records = vec![
+            UsageRecord {
+                id: "editor.undo".to_string(),
+                use_count: 2,
+                last_used_ms: Some(100),
+            },
+            UsageRecord {
+                id: "not.registered".to_string(),
+                use_count: 9,
+                last_used_ms: Some(200),
+            },
+            UsageRecord {
+                id: "editor.undo".to_string(),
+                use_count: 5,
+                last_used_ms: Some(300),
+            },
+        ];
+        // Two records apply (the duplicate included); the unknown id is skipped.
+        assert_eq!(palette.import_history(&records), 2);
+        assert_eq!(palette.history_len(), 1);
+        let usage = palette.usage(&CommandId::new("editor.undo")).unwrap();
+        assert_eq!(usage.use_count(), 5, "last duplicate wins");
+        assert_eq!(usage.last_used_ms(), Some(300));
+        assert_eq!(palette.usage(&CommandId::new("not.registered")), None);
+        assert_eq!(palette.import_history(&[]), 0);
+    }
+
     // ---- property tests ----
 
     const POOL: [(&str, &str, &str); 6] = [

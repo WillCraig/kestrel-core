@@ -1305,6 +1305,75 @@ mod tests {
         assert_eq!(stack.resolve().unwrap().tab_width, 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn layer_kind_names_and_stack_default() {
+        assert_eq!(LayerKind::User.name(), "user");
+        assert_eq!(LayerKind::Project.name(), "project");
+        let stack = SettingsStack::default();
+        assert_eq!(stack.defaults(), &Settings::default());
+        assert_eq!(stack.user_text(), None);
+        assert_eq!(stack.project_text(), None);
+    }
+
+    #[test]
+    fn stack_text_getters_track_loaded_layers() {
+        let defaults = Settings {
+            tab_width: 3,
+            ..Default::default()
+        };
+        let mut stack = SettingsStack::with_defaults(defaults.clone());
+        assert_eq!(stack.defaults(), &defaults);
+        stack.set_user_text("{ \"tab_width\": 2 }").unwrap();
+        stack.set_project_text("{ \"font_size\": 18 }").unwrap();
+        assert_eq!(stack.user_text(), Some("{ \"tab_width\": 2 }"));
+        assert_eq!(stack.project_text(), Some("{ \"font_size\": 18 }"));
+        // A failed load keeps the previously loaded text.
+        assert!(stack.set_user_text("{ \"nope\": 1 }").is_err());
+        assert_eq!(stack.user_text(), Some("{ \"tab_width\": 2 }"));
+    }
+
+    #[test]
+    fn io_error_has_no_location_in_display() {
+        let missing = std::env::temp_dir().join("kestrel-settings-missing-833/settings.jsonc");
+        let mut stack = SettingsStack::new();
+        let err = stack.reload_file(LayerKind::Project, &missing).unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::Io);
+        assert_eq!(err.line(), None);
+        assert_eq!(err.column(), None);
+        let text = err.to_string();
+        assert!(
+            text.contains("project") || text.contains("settings.jsonc"),
+            "{text}"
+        );
+        assert!(text.contains("$"), "{text}");
+        assert!(!text.contains("at line"), "{text}");
+        assert!(std::error::Error::source(&err).is_none());
+    }
+
+    #[test]
+    fn reload_project_text_reports_changed_keys() {
+        let mut stack = SettingsStack::new();
+        stack.set_project_text("{ \"tab_width\": 2 }").unwrap();
+        let report = stack.reload_project_text("{ \"tab_width\": 6 }").unwrap();
+        assert_eq!(report.settings.tab_width, 6);
+        assert_eq!(report.changed_keys, ["tab_width"]);
+        assert_eq!(stack.project_text(), Some("{ \"tab_width\": 6 }"));
+        // An identical reload reports no changed keys.
+        let again = stack.reload_project_text("{ \"tab_width\": 6 }").unwrap();
+        assert!(again.changed_keys.is_empty());
+    }
+
+    #[test]
+    fn parse_error_kind_and_path() {
+        let mut stack = SettingsStack::new();
+        let err = stack.set_project_text("{oops").unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::Parse);
+        assert_eq!(err.layer, "project");
+        assert_eq!(err.path, "$");
+        assert!(err.line().is_some());
+        assert!(err.column().is_some());
+    }
 }
 
 #[cfg(test)]

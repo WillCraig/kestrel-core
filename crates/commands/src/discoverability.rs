@@ -336,4 +336,39 @@ mod tests {
             assert_eq!(Predicate::parse(&when).unwrap().to_string(), when);
         }
     }
+
+    #[test]
+    fn display_formats_remaining_named_keys() {
+        let cases = [
+            ("arrowup", "↑"),
+            ("arrowleft", "←"),
+            ("arrowright", "→"),
+            ("tab", "⇥"),
+            ("backspace", "⌫"),
+            ("delete", "⌦"),
+            ("home", "Home"),
+            ("end", "End"),
+            ("pageup", "PgUp"),
+            ("pagedown", "PgDn"),
+            ("f12", "F12"),
+            ("hyper", "Hyper"),
+        ];
+        for (input, expected) in cases {
+            let seq = KeySequence::parse(input).unwrap();
+            assert_eq!(display_sequence(&seq), expected, "{input}");
+        }
+        // Modifier order is cmd, ctrl, alt, shift with every glyph present.
+        let seq = KeySequence::parse("cmd-ctrl-alt-shift-p").unwrap();
+        assert_eq!(display_sequence(&seq), "⌘⌃⌥⇧P");
+        // A directly built "-" keystroke displays as the bare glyph.
+        let dash = KeySequence::single(crate::Keystroke::new(crate::Modifiers::NONE, "-"));
+        assert_eq!(display_sequence(&dash), "-");
+    }
+
+    #[test]
+    fn discoverability_entries_empty_keymap_is_empty() {
+        let registry = CommandRegistry::with_defaults();
+        let keymap = Keymap::new();
+        assert!(discoverability_entries(&keymap, &registry).is_empty());
+    }
 }

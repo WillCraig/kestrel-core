@@ -986,6 +986,178 @@ mod tests {
         assert!(err.to_string().contains('5'), "{err}");
     }
 
+    #[test]
+    fn error_display_covers_every_variant() {
+        let cases: Vec<(ThemeError, &str)> = vec![
+            (ThemeError::NotAnObject, "must be an object"),
+            (
+                ThemeError::UnsupportedVersion(9),
+                "unsupported theme formatVersion 9",
+            ),
+            (ThemeError::EmptyName, "theme name is empty"),
+            (
+                ThemeError::NameTooLong { len: 5, max: 4 },
+                "5 chars, exceeding the 4-char limit",
+            ),
+            (
+                ThemeError::TooManyRules { count: 9, max: 4 },
+                "9 scope rules exceeds the limit of 4",
+            ),
+            (
+                ThemeError::EmptyScope { index: 2 },
+                "scope rule 2 has an empty scope",
+            ),
+            (
+                ThemeError::ScopeTooLong {
+                    index: 1,
+                    len: 300,
+                    max: MAX_SCOPE_LEN,
+                },
+                "scope rule 1 selector is 300 bytes",
+            ),
+        ];
+        for (err, needle) in cases {
+            let text = err.to_string();
+            assert!(text.contains(needle), "{text}");
+            assert!(
+                std::error::Error::source(&err).is_none(),
+                "non-JSON variants carry no source: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_for_theme_ui_and_styles() {
+        let theme = Theme::default();
+        assert_eq!(theme.name, "Untitled Theme");
+        assert_eq!(theme.format_version, SUPPORTED_FORMAT_VERSION);
+        assert_eq!(theme.appearance, Appearance::Dark);
+        assert!(!theme.high_contrast);
+        assert!(theme.rules.is_empty());
+        assert!(theme.validate().is_ok());
+
+        let ui = UiColors::default();
+        assert_eq!(ui.caret, hex("#f8f8f2"));
+        assert_eq!(ui.selection_foreground, Some(hex("#f8f8f2")));
+        assert_eq!(ui.selection_background, hex("#44475a"));
+        assert_eq!(ui.diff_added, hex("#50fa7b"));
+        assert_eq!(ui.diff_modified, hex("#ffb86c"));
+        assert_eq!(ui.diff_deleted, hex("#ff5555"));
+        assert_eq!(ui.gutter_background, ui.background);
+
+        let plain = ResolvedStyle::plain(hex("#112233"));
+        assert_eq!(plain.foreground, hex("#112233"));
+        assert!(!plain.bold && !plain.italic && !plain.underline);
+
+        let rule = ScopeRule::colored("keyword", hex("#ff79c6"));
+        assert_eq!(rule.scope, "keyword");
+        assert_eq!(rule.foreground, Some(hex("#ff79c6")));
+        assert_eq!(rule.bold, None);
+        assert_eq!(rule.italic, None);
+        assert_eq!(rule.underline, None);
+    }
+
+    #[test]
+    fn validate_rejects_hand_built_limit_violations() {
+        let whitespace = Theme {
+            name: "   ".to_string(),
+            ..Theme::default()
+        };
+        assert!(matches!(whitespace.validate(), Err(ThemeError::EmptyName)));
+
+        // Name length counts chars, not bytes: 129 accented chars fail.
+        let long_name = Theme {
+            name: "é".repeat(MAX_NAME_LEN + 1),
+            ..Theme::default()
+        };
+        assert!(matches!(
+            long_name.validate(),
+            Err(ThemeError::NameTooLong { len, max })
+                if len == MAX_NAME_LEN + 1 && max == MAX_NAME_LEN
+        ));
+        let at_limit = Theme {
+            name: "é".repeat(MAX_NAME_LEN),
+            ..Theme::default()
+        };
+        assert!(at_limit.validate().is_ok());
+
+        let many_rules = Theme {
+            rules: vec![ScopeRule::colored("keyword", hex("#ff79c6")); MAX_RULES + 1],
+            ..Theme::default()
+        };
+        assert!(matches!(
+            many_rules.validate(),
+            Err(ThemeError::TooManyRules { count, max })
+                if count == MAX_RULES + 1 && max == MAX_RULES
+        ));
+
+        // Comma-separated parts are validated even without the loader.
+        let empty_part = Theme {
+            rules: vec![ScopeRule::colored("keyword,,storage", hex("#ff79c6"))],
+            ..Theme::default()
+        };
+        assert!(matches!(
+            empty_part.validate(),
+            Err(ThemeError::EmptyScope { index: 0 })
+        ));
+
+        // Scope length counts bytes: 129 two-byte chars exceed 256 bytes.
+        let long_scope = Theme {
+            rules: vec![ScopeRule::colored(
+                "é".repeat(MAX_SCOPE_LEN / 2 + 1),
+                hex("#ff79c6"),
+            )],
+            ..Theme::default()
+        };
+        assert!(matches!(
+            long_scope.validate(),
+            Err(ThemeError::ScopeTooLong { index: 0, len, .. })
+                if len == (MAX_SCOPE_LEN / 2 + 1) * 2
+        ));
+    }
+
+    #[test]
+    fn from_json_bytes_accepts_valid_document() {
+        let theme = Theme::from_json_bytes(b"{\"name\": \"Bytes\"}").unwrap();
+        assert_eq!(theme.name, "Bytes");
+        let text = theme.to_json_string().unwrap();
+        assert!(text.contains("\"formatVersion\": 1"), "{text}");
+        assert!(text.contains("\"name\": \"Bytes\""), "{text}");
+    }
+
+    #[test]
+    fn meets_contrast_at_custom_thresholds() {
+        let night = Theme::kestrel_night();
+        // Kestrel Night is not AA throughout (dim comments) ...
+        assert!(!night.meets_wcag_aa());
+        // ... but at a 1:1 floor nothing can fail, caret included here
+        // because its 3:1 non-text ratio also clears the night palette.
+        assert!(
+            night.meets_contrast(1.0),
+            "{:?}",
+            night.contrast_violations(1.0)
+        );
+        // At AAA the plain night theme fails more pairs than at AA.
+        let aaa = night.contrast_violations(crate::color::MIN_CONTRAST_AAA);
+        let aa = night.contrast_violations(MIN_CONTRAST_AA);
+        assert!(aaa.len() > aa.len(), "aaa={} aa={}", aaa.len(), aa.len());
+        assert!(aaa
+            .iter()
+            .all(|v| v.required == crate::color::MIN_CONTRAST_AAA || v.scope == "ui.caret"));
+    }
+
+    #[test]
+    fn foreground_for_matches_style_for() {
+        let night = Theme::kestrel_night();
+        for scope in ["keyword.control", "string.quoted", "nope.scope", ""] {
+            assert_eq!(
+                night.foreground_for(scope),
+                night.style_for(scope).foreground,
+                "{scope}"
+            );
+        }
+    }
+
     proptest! {
         // The loader must be total: arbitrary text/bytes yield Ok or Err,
         // never a panic (this is the same property the fuzz target hammers).

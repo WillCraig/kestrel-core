@@ -970,6 +970,93 @@ mod tests {
             serde_json::json!({"a": [1, 2.5, true, null]})
         );
     }
+
+    #[test]
+    fn span_unknown_and_spanned_new() {
+        assert!(!Span::UNKNOWN.is_known());
+        assert_eq!(Span::UNKNOWN.location(), "?");
+        let span = parse("1").unwrap().span;
+        assert!(span.is_known());
+        assert_eq!(span.location(), "1:1");
+        let spanned = Spanned::new(42, span);
+        assert_eq!(spanned.value, 42);
+        assert_eq!(spanned.span, span);
+    }
+
+    #[test]
+    fn number_accessors_cover_integral_and_fractional_forms() {
+        let cases: [(&str, Option<i64>, Option<u32>, bool); 6] = [
+            ("2", Some(2), Some(2), true),
+            ("2.0", Some(2), Some(2), true),
+            ("1e2", Some(100), Some(100), true),
+            ("-3", Some(-3), None, true),
+            ("3.5", None, None, false),
+            ("1e20", None, None, false),
+        ];
+        for (raw, i64_value, u32_value, integer) in cases {
+            let parsed = parse(raw).unwrap();
+            let number = parsed.value.as_number().unwrap();
+            assert_eq!(number.raw(), raw);
+            assert_eq!(number.to_string(), raw, "{raw}");
+            assert_eq!(number.as_i64(), i64_value, "{raw}");
+            assert_eq!(number.as_u32(), u32_value, "{raw}");
+            assert_eq!(number.is_integer(), integer, "{raw}");
+        }
+        let parsed = parse("2.5").unwrap();
+        assert_eq!(parsed.value.as_number().unwrap().as_f64(), 2.5);
+    }
+
+    #[test]
+    fn value_accessors_and_kind_names() {
+        let object = parse(r#"{"s": "x", "n": 1, "b": true}"#).unwrap().value;
+        assert_eq!(object.kind_name(), "object");
+        assert_eq!(object.as_object().unwrap().len(), 3);
+        assert_eq!(object.as_array(), None);
+        assert_eq!(object.as_str(), None);
+        assert_eq!(object.as_bool(), None);
+        assert_eq!(object.as_number(), None);
+        assert_eq!(object.get("s").unwrap().value.as_str(), Some("x"));
+        assert_eq!(object.get("missing"), None);
+
+        let array = parse("[1]").unwrap().value;
+        assert_eq!(array.kind_name(), "array");
+        assert_eq!(array.as_array().unwrap().len(), 1);
+        assert_eq!(array.get("s"), None, "get on a non-object is None");
+
+        for (src, kind) in [
+            ("null", "null"),
+            ("false", "boolean"),
+            ("1", "number"),
+            (r#""x""#, "string"),
+        ] {
+            assert_eq!(parse(src).unwrap().value.kind_name(), kind, "{src}");
+        }
+        assert_eq!(parse("true").unwrap().value.as_bool(), Some(true));
+        assert_eq!(parse("1").unwrap().value.as_bool(), None);
+    }
+
+    #[test]
+    fn serde_conversion_keeps_large_integers_and_degrades_overflow() {
+        let parsed = parse("18446744073709551615").unwrap();
+        assert_eq!(parsed.value.to_serde_value(), serde_json::json!(u64::MAX));
+        let parsed = parse("1e400").unwrap();
+        assert_eq!(
+            parsed.value.to_serde_value(),
+            serde_json::Value::Null,
+            "non-finite numbers degrade to null"
+        );
+    }
+
+    #[test]
+    fn error_accessors_and_display() {
+        let span = parse("1").unwrap().span;
+        let err = JsoncError::new("boom", span);
+        assert_eq!(err.message(), "boom");
+        assert_eq!(err.span(), span);
+        assert_eq!((err.line(), err.column()), (1, 1));
+        assert_eq!(err.to_string(), "boom at line 1 column 1");
+        assert!(std::error::Error::source(&err).is_none());
+    }
 }
 
 #[cfg(test)]
