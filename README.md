@@ -23,6 +23,7 @@ highlighting only — see [docs/blood.md](docs/blood.md).
 - [CONTRIBUTING.md](CONTRIBUTING.md) — issue-first agent workflow and the pre-push gate
 - [LICENSING.md](LICENSING.md) — MIT, and why no Zed code
 - [docs/blood.md](docs/blood.md) — Blood support plan: what exists until its compiler ships
+- [docs/vim-folds.md](docs/vim-folds.md) — Vim folds design (issue #741): editor-owned fold state, frame/shell contract
 - [fuzz/README.md](fuzz/README.md) — cargo-fuzz setup for parsers of untrusted input
 
 ## Gate
