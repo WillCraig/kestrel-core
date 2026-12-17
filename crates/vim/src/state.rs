@@ -2590,9 +2590,9 @@ impl VimState {
     /// never landed under the shipped config. The other
     /// one-literal-char pendings (bracket second char, mark names,
     /// `ZZ`/`ZQ` second char) are also literal in Vim (probed
-    /// against Vim 9.1) but are tracked separately: bypassing them
-    /// perturbs the fuzz-calibrated mapping ping-pong bound
-    /// (#675 test) and needs its own recalibration pass.
+    /// against Vim 9.1) and are included too (#801); bypassing
+    /// them perturbs the fuzz-calibrated mapping ping-pong bound,
+    /// recalibrated in the #675 test with justification.
     fn mapping_bypass(&self) -> bool {
         self.pending_search.is_some()
             || self.pending_ex.is_some()
@@ -2618,6 +2618,13 @@ impl VimState {
             || self.pending_gs
             || self.pending_insert_register
             || self.pending_sneak.is_some()
+            // One-literal-char pendings (#801): bracket-motion
+            // second char, mark set/jump names, `ZZ`/`ZQ` second
+            // char — all data in Vim, like sneak targets.
+            || self.pending_bracket.is_some()
+            || self.pending_mark.is_some()
+            || self.pending_set_mark
+            || self.pending_zz
             || self
                 .insert_session
                 .as_ref()
@@ -11298,8 +11305,19 @@ mod tests {
             chars <= 4096,
             "ping-pong mapping grew text unboundedly: {chars} chars"
         );
+        // Bound recalibrated for #801 (was <= 600, observed 503):
+        // bypassing pending_bracket makes the `[d` inside the
+        // corrupted RHS consume `d` literally as a bracket second
+        // char instead of buffering it as a mapping prefix, so
+        // more bounded feed_mapped rounds emit effects before the
+        // E223/round caps trip — observed deterministically 1497
+        // effects for this fixed 3-char feed, text still <= 4096
+        // chars above. The caps, not this number, are the safety
+        // property; 1600 leaves headroom for the exact count
+        // while still failing on the original unbounded blowup
+        // (tens of thousands).
         assert!(
-            effects.len() <= 600,
+            effects.len() <= 1600,
             "ping-pong mapping emitted unbounded effects: {}",
             effects.len()
         );
