@@ -802,7 +802,12 @@ impl Editor {
         groupable_typing: bool,
     ) -> Result<HandleOutcome, EditError> {
         let len = self.buffer.len_chars();
-        let span = (range.start.min(len), range.end.min(len));
+        // A reversed range is rejected by `replace_range`; keep the
+        // resync span ordered so the pre-validation line math cannot
+        // underflow on a malformed cross-line range.
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        let span = (start.min(end), start.max(end));
         let owned = text.to_owned();
         self.apply_edit(
             move |buf, sels| {
@@ -832,8 +837,10 @@ impl Editor {
         let len = self.buffer.len_chars();
         let mut span = (len, 0usize);
         for hunk in hunks {
-            span.0 = span.0.min(hunk.range.start.min(len));
-            span.1 = span.1.max(hunk.range.end.min(len));
+            let start = hunk.range.start.min(len);
+            let end = hunk.range.end.min(len);
+            span.0 = span.0.min(start.min(end));
+            span.1 = span.1.max(start.max(end));
         }
         if hunks.is_empty() {
             span = (0, 0);
@@ -1311,7 +1318,14 @@ impl Editor {
             set.add(Selection::cursor(0));
         }
         self.goal_column = goal;
-        self.selections = set;
+        // Fold visibility invariant (§3.4): a motion that lands on a
+        // hidden line snaps to the enclosing closed fold's header. The
+        // fold-aware motion model replaces this in slice 4.
+        self.selections = if self.fold_state.hidden_lines().is_empty() {
+            set
+        } else {
+            self.clamped(set)
+        };
         self.moved_since_edit = true;
         HandleOutcome {
             selections: self.selections.clone(),
@@ -1925,9 +1939,18 @@ mod tests {
             .is_err());
         let reversed = std::ops::Range { start: 3, end: 1 };
         assert!(editor
-            .apply_replace_range(reversed, "x", set, false)
+            .apply_replace_range(reversed, "x", set.clone(), false)
             .is_err());
         assert_eq!(editor.buffer().text(), "hello world");
+
+        // A reversed range spanning lines must also return an error, not
+        // panic in the pre-validation line-span math.
+        let mut multiline = Editor::from_text("a\nb\nc\nd\n");
+        let reversed_multiline = std::ops::Range { start: 8, end: 0 };
+        assert!(multiline
+            .apply_replace_range(reversed_multiline, "x", set, false)
+            .is_err());
+        assert_eq!(multiline.buffer().text(), "a\nb\nc\nd\n");
     }
 
     #[test]
@@ -2711,9 +2734,14 @@ mod tests {
 
         let before = editor.buffer().text();
         let sels = editor.selections().clone();
-        // Reversed, out-of-bounds, and overlapping hunks fail atomically.
+        // Reversed (including a reversed range spanning lines, whose
+        // unnormalised line span used to underflow), out-of-bounds, and
+        // overlapping hunks fail atomically.
         assert!(editor
             .apply_replace_hunks(&[edit::Edit::new(10..5, "x")], after.clone(), false)
+            .is_err());
+        assert!(editor
+            .apply_replace_hunks(&[edit::Edit::new(20..0, "x")], after.clone(), false)
             .is_err());
         assert!(editor
             .apply_replace_hunks(&[edit::Edit::new(0..999, "x")], after.clone(), false)
@@ -2758,6 +2786,41 @@ mod tests {
         assert_eq!(editor.fold_state().foldlevel(), 99);
         assert!(editor.fold_state().enabled());
         assert!(editor.fold_state().hidden_lines().is_empty());
+    }
+
+    #[test]
+    fn move_landing_on_hidden_line_snaps_to_header() {
+        let mut editor = fold_editor();
+        editor.apply_fold_action(FoldAction::Close, 2, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+
+        let mut at_header = SelectionSet::default();
+        at_header.add(Selection::cursor(0));
+        editor
+            .handle(EditorCommand::SetSelections(at_header))
+            .unwrap();
+        editor.handle(EditorCommand::Move(Motion::Down)).unwrap();
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+        assert_cursors_visible(&editor);
+
+        let mut below = SelectionSet::default();
+        below.add(Selection::cursor(23)); // line 4 start, just below fold A
+        editor.handle(EditorCommand::SetSelections(below)).unwrap();
+        editor.handle(EditorCommand::Move(Motion::Up)).unwrap();
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+        assert_cursors_visible(&editor);
+    }
+
+    #[test]
+    fn reversed_cross_line_hunk_errors_without_panicking() {
+        let mut editor = Editor::from_text("a\nb\nc\nd\n");
+        let mut after = SelectionSet::default();
+        after.add(Selection::cursor(0));
+        let reversed = std::ops::Range { start: 8, end: 0 };
+        assert!(editor
+            .apply_replace_hunks(&[edit::Edit::new(reversed, "x")], after, false)
+            .is_err());
+        assert_eq!(editor.buffer().text(), "a\nb\nc\nd\n");
     }
 
     #[test]
