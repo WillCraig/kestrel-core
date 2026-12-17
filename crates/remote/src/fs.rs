@@ -1429,10 +1429,16 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
             break;
         }
         match component {
-            Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+            Component::RootDir | Component::Prefix(_) => {
                 last_was_dir_symlink = false;
                 last_was_file_symlink = false;
             }
+            // A `.` component pops nothing on the OS, so it must
+            // not clear the symlink flags (#831): only RootDir /
+            // Prefix restart the walk. (Today `Path::components`
+            // normalises interior `.` away, so this arm is latent
+            // defence, locked by the ./ regression tests.)
+            Component::CurDir => {}
             Component::ParentDir => {
                 if last_was_dir_symlink {
                     walked.diverged = true;
@@ -3345,6 +3351,67 @@ mod tests {
         assert_eq!(code, ErrorCode::Forbidden);
         assert!(block_on(remote_fs.read(Path::new("sub/escapelink/../secret.txt"))).is_err());
         // The decoy was never served or touched.
+        assert_eq!(
+            std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
+            b"SUB-SECRET"
+        );
+    }
+
+    /// Regression (issue #831): a `./` component between a symlink
+    /// and a following `..`/child must not disarm the symlink walk
+    /// flags — OS semantics for a directory link (#569) and the
+    /// NotFound refusal through a file link (#804) must hold for
+    /// `./` spellings exactly as for plain spellings.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_curdir_after_symlink_keeps_walk_flags() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        root.write("secret.txt", b"ROOT-SECRET");
+        root.write("sub/secret.txt", b"SUB-SECRET");
+        root.write("outside/keep.txt", b"keep");
+        root.write("sub/real.txt", b"real");
+        symlink(root.0.join("outside"), root.0.join("sub/linkout")).unwrap();
+        symlink(root.0.join("sub/real.txt"), root.0.join("link.txt")).unwrap();
+
+        let fs = daemon(&root);
+        let base = root.path_string();
+
+        // Directory link + `./..`: OS semantics, root secret, and
+        // the result matches std::fs on the identical path
+        // (macOS /var -> /private/var handled by comparing reads,
+        // not lexical paths).
+        let resolved = fs
+            .resolve(&format!("{base}/sub/linkout/./../secret.txt"))
+            .unwrap();
+        assert_eq!(std::fs::read(&resolved).unwrap(), b"ROOT-SECRET");
+        assert_eq!(
+            std::fs::read(root.0.join("sub/linkout/./../secret.txt")).unwrap(),
+            b"ROOT-SECRET"
+        );
+        let remote_fs = remote(&root);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("sub/linkout/./../secret.txt"))).unwrap(),
+            b"ROOT-SECRET"
+        );
+
+        // File link + `./..` or `./child`: refusal from #804.
+        for spelling in [
+            format!("{base}/link.txt/./../secret.txt"),
+            format!("{base}/link.txt/./child.txt"),
+        ] {
+            let (code, _) = fs.resolve(&spelling).unwrap_err();
+            assert_eq!(code, ErrorCode::NotFound, "{spelling}");
+        }
+        let (code, _) = fs.resolve("link.txt/./../secret.txt").unwrap_err();
+        assert_eq!(code, ErrorCode::NotFound);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("link.txt/./../secret.txt")))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        // Decoys never served.
         assert_eq!(
             std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
             b"SUB-SECRET"
