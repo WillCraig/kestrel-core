@@ -184,6 +184,9 @@ pub fn apply_motion_folded(
     if hidden.is_empty() {
         return apply_motion(text, pos, motion, goal_column);
     }
+    // Normalise a hidden origin to its enclosing header before any motion
+    // runs (class A and class C alike); visible origins are unchanged.
+    let pos = snap_hidden_landing(text, pos, hidden);
     match motion {
         Motion::Up => move_up_folded(text, pos, goal_column, hidden),
         Motion::Down => move_down_folded(text, pos, goal_column, hidden),
@@ -1726,6 +1729,14 @@ mod tests {
         assert_eq!(
             apply_motion_folded(crlf, 13, Motion::Up, Some(1), &hidden_crlf),
             (1, Some(1))
+        );
+        // A hidden origin normalises to the header before a class-C
+        // motion too: LineEnd from inside lines 1..=2 ends the header.
+        let t_class_c = "header\nab\ncd\ntail";
+        let hidden_class_c = [hidden_range(1, 3)];
+        assert_eq!(
+            apply_motion_folded(t_class_c, 9, Motion::LineEnd, None, &hidden_class_c),
+            (6, None)
         );
     }
 
