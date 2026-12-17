@@ -48,6 +48,8 @@
 //! assert_eq!(next_word_start(text, 0, WordKind::Word), 6);
 //! ```
 
+use std::ops::Range;
+
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 /// How word movement treats identifiers: Vim-style words, or subwords
@@ -137,6 +139,303 @@ pub fn apply_motion(
         Motion::Up => move_up(text, pos, goal_column),
         Motion::Down => move_down(text, pos, goal_column),
     }
+}
+
+/// Applies a [`Motion`] with editor-owned folds closed (`hidden_lines`).
+///
+/// `hidden` is the sorted, disjoint list of hidden logical-line ranges
+/// from [`FoldState::hidden_lines`](crate::fold::FoldState::hidden_lines)
+/// (`docs/vim-folds.md` §4). With an empty slice this is exactly
+/// [`apply_motion`] (bit-for-bit, no extra work).
+///
+/// - [`Motion::Up`] / [`Motion::Down`] are class A *visible-line*
+///   stepping: a closed fold counts as one step, jumped over as a single
+///   hidden-range skip (never line-by-line), with the goal column
+///   threaded exactly like [`move_up`]/[`move_down`]. On the first/last
+///   visible line they keep today's edge behaviour (document start /
+///   current line end) and preserve the goal.
+/// - Every other motion is class C: it computes its logical target with
+///   [`apply_motion`], then snaps a landing on a hidden line to the
+///   enclosing closed fold's header line start (§3.4/§4.1), leaving the
+///   fold closed.
+///
+/// A starting position on a hidden line (unreachable through the
+/// `Editor` cursor invariant but possible for a direct caller) snaps to
+/// its enclosing header before the motion runs.
+///
+/// ```
+/// use kestrel_editor::movement::{apply_motion_folded, Motion};
+///
+/// // Lines 1 and 2 are hidden by a closed fold headed at line 0.
+/// let text = "header\nhidden a\nhidden b\ntail";
+/// let hidden = [1usize..3];
+/// let (down, goal) = apply_motion_folded(text, 0, Motion::Down, None, &hidden);
+/// assert_eq!(down, 25); // line 3 "tail"
+/// let (up, _) = apply_motion_folded(text, down, Motion::Up, goal, &hidden);
+/// assert_eq!(up, 0); // back to the fold header
+/// ```
+pub fn apply_motion_folded(
+    text: &str,
+    pos: usize,
+    motion: Motion,
+    goal_column: Option<usize>,
+    hidden: &[Range<usize>],
+) -> (usize, Option<usize>) {
+    if hidden.is_empty() {
+        return apply_motion(text, pos, motion, goal_column);
+    }
+    match motion {
+        Motion::Up => move_up_folded(text, pos, goal_column, hidden),
+        Motion::Down => move_down_folded(text, pos, goal_column, hidden),
+        _ => {
+            let (landed, goal) = apply_motion(text, pos, motion, goal_column);
+            (snap_hidden_landing(text, landed, hidden), goal)
+        }
+    }
+}
+
+/// Moves one visible line up, skipping closed folds in one range jump.
+fn move_up_folded(
+    text: &str,
+    pos: usize,
+    goal_column: Option<usize>,
+    hidden: &[Range<usize>],
+) -> (usize, Option<usize>) {
+    let (byte, ls, line) = visible_start(text, pos, hidden);
+    let goal = goal_column.unwrap_or_else(|| grapheme_count(&text[ls..byte]));
+    let Some(mut target) = line.checked_sub(1) else {
+        // First visible line: today's move_up goes to document start.
+        return (0, Some(goal));
+    };
+    while let Some(range) = hidden_range_containing(hidden, target) {
+        if range.start == 0 {
+            return (0, Some(goal));
+        }
+        let prev = range.start - 1;
+        if prev >= line {
+            return (0, Some(goal));
+        }
+        target = prev;
+    }
+    let tls = if target == 0 {
+        0
+    } else {
+        match retreat_lines(text, ls, line, target) {
+            Some(start) => start,
+            None => return (0, Some(goal)),
+        }
+    };
+    let landed = byte_at_grapheme_column(text, tls, line_end_byte(text, tls), goal);
+    (byte_to_char(text, landed), Some(goal))
+}
+
+/// Moves one visible line down, skipping closed folds in one range jump.
+fn move_down_folded(
+    text: &str,
+    pos: usize,
+    goal_column: Option<usize>,
+    hidden: &[Range<usize>],
+) -> (usize, Option<usize>) {
+    let (byte, ls, line) = visible_start(text, pos, hidden);
+    let goal = goal_column.unwrap_or_else(|| grapheme_count(&text[ls..byte]));
+    let target_line = next_visible_line(hidden, line);
+    if target_line > line {
+        if let Some(tls) = advance_lines(text, ls, target_line - line) {
+            let landed = byte_at_grapheme_column(text, tls, line_end_byte(text, tls), goal);
+            return (byte_to_char(text, landed), Some(goal));
+        }
+    }
+    // On the last visible line (including a fold header whose hidden
+    // lines run to the end of the buffer): today's move_down edge
+    // behaviour returns the current line end with the goal preserved.
+    (byte_to_char(text, line_end_byte(text, ls)), Some(goal))
+}
+
+/// Snapped `(byte, line_start_byte, line_index)` for a vertical motion
+/// origin; a hidden origin snaps to its enclosing header first.
+fn visible_start(text: &str, pos: usize, hidden: &[Range<usize>]) -> (usize, usize, usize) {
+    let mut byte = snap_down_byte(text, char_to_byte(text, pos));
+    let mut ls = line_start_byte(text, byte);
+    let mut line = line_index_at_line_start(text, ls);
+    if hidden_range_containing(hidden, line).is_some() {
+        let header = header_line_for_hidden(hidden, line);
+        if header != line {
+            let hls = line_start_for_header(text, ls, line, header);
+            byte = hls;
+            ls = hls;
+            line = header;
+        }
+    }
+    (byte, ls, line)
+}
+
+/// Class-C landing snap: a hidden line snaps to its enclosing header's
+/// line start; a visible landing is returned unchanged.
+fn snap_hidden_landing(text: &str, pos: usize, hidden: &[Range<usize>]) -> usize {
+    let byte = snap_down_byte(text, char_to_byte(text, pos));
+    let ls = line_start_byte(text, byte);
+    let line = line_index_at_line_start(text, ls);
+    if hidden_range_containing(hidden, line).is_none() {
+        return pos;
+    }
+    let header = header_line_for_hidden(hidden, line);
+    let hls = line_start_for_header(text, ls, line, header);
+    byte_to_char(text, hls)
+}
+
+/// Byte offset of a visible header line's start, retreating from `ls`
+/// (the hidden target line's start) in one byte scan.
+fn line_start_for_header(text: &str, ls: usize, line: usize, header: usize) -> usize {
+    if header == 0 {
+        0
+    } else if header < line {
+        retreat_lines(text, ls, line, header).unwrap_or(0)
+    } else {
+        ls
+    }
+}
+
+fn hidden_range_containing(hidden: &[Range<usize>], line: usize) -> Option<&Range<usize>> {
+    let index = hidden.partition_point(|range| range.end <= line);
+    hidden
+        .get(index)
+        .filter(|range| range.start <= line && line < range.end)
+}
+
+/// Header line (the visible line immediately before the outermost
+/// hidden range; loops for adjacent/nested caller-supplied ranges).
+fn header_line_for_hidden(hidden: &[Range<usize>], mut line: usize) -> usize {
+    loop {
+        match hidden_range_containing(hidden, line) {
+            Some(range) => {
+                if range.start == 0 {
+                    return 0;
+                }
+                let next = range.start - 1;
+                if next == line {
+                    return line;
+                }
+                line = next;
+            }
+            None => return line,
+        }
+    }
+}
+
+/// Next visible line after `line` (the line after any hidden range).
+fn next_visible_line(hidden: &[Range<usize>], line: usize) -> usize {
+    let mut next = line.saturating_add(1);
+    loop {
+        match hidden_range_containing(hidden, next) {
+            Some(range) if range.end > next => next = range.end,
+            _ => return next,
+        }
+    }
+}
+
+/// Number of logical lines before the line starting at `ls`: counts
+/// CRLF, CR and LF line breaks as one each.
+fn line_index_at_line_start(text: &str, ls: usize) -> usize {
+    let bytes = text.as_bytes();
+    let end = ls.min(bytes.len());
+    let mut lines = 0usize;
+    let mut i = 0usize;
+    while i < end {
+        match bytes[i] {
+            b'\r' => {
+                lines += 1;
+                if i + 1 < end && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                lines += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    lines
+}
+
+/// Start byte of the line `delta` lines below the line starting at
+/// `start_ls`, in one forward byte scan. `None` when fewer lines exist.
+fn advance_lines(text: &str, start_ls: usize, delta: usize) -> Option<usize> {
+    if delta == 0 {
+        return Some(start_ls);
+    }
+    let bytes = text.as_bytes();
+    let mut i = start_ls.min(bytes.len());
+    let mut crossed = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                crossed += 1;
+            }
+            b'\n' => {
+                i += 1;
+                crossed += 1;
+            }
+            _ => i += 1,
+        }
+        if crossed == delta {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Start byte of `target_line` (which must be `<= current_line`) given
+/// the start byte `current_ls` of `current_line`, in one backward scan.
+fn retreat_lines(
+    text: &str,
+    current_ls: usize,
+    current_line: usize,
+    target_line: usize,
+) -> Option<usize> {
+    if target_line > current_line {
+        return None;
+    }
+    if target_line == current_line {
+        return Some(current_ls);
+    }
+    if target_line == 0 {
+        return Some(0);
+    }
+    let bytes = text.as_bytes();
+    let needed = current_line - target_line + 1;
+    let mut seen = 0usize;
+    let mut i = current_ls.min(bytes.len());
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'\n' => {
+                let after = i + 1;
+                if i > 0 && bytes[i - 1] == b'\r' {
+                    i -= 1;
+                }
+                seen += 1;
+                if seen == needed {
+                    return Some(after);
+                }
+            }
+            b'\r' => {
+                seen += 1;
+                if seen == needed {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Returns `true` if the char offset `pos` lies on a grapheme boundary
@@ -930,6 +1229,10 @@ mod tests {
     use super::*;
     use crate::Selection;
 
+    fn hidden_range(start: usize, end: usize) -> Range<usize> {
+        start..end
+    }
+
     /// Family emoji: 👨 ZWJ 👩 ZWJ 👧 ZWJ 👦 — 7 scalars, 1 grapheme.
     const FAMILY: &str = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
 
@@ -1346,6 +1649,119 @@ mod tests {
         }
     }
 
+    // --- fold-aware movement (issue #741 slice 4) ----------------------
+
+    #[test]
+    fn apply_motion_folded_steps_visible_lines_with_goal_column() {
+        // Lines 1..=3 are hidden by a closed fold headed at line 0.
+        let t = "long line here\nhidden1\nhidden2\nhidden3\nx\nanother line";
+        let hidden = [hidden_range(1, 4)];
+        // Down skips the whole fold in one step, clamping the goal to "x".
+        let (pos, goal) = apply_motion_folded(t, 4, Motion::Down, None, &hidden);
+        assert_eq!((pos, goal), (40, Some(4))); // "x" line end
+                                                // Goal column is restored on the longer line after the fold.
+        let (pos, goal) = apply_motion_folded(t, pos, Motion::Down, goal, &hidden);
+        assert_eq!((pos, goal), (45, Some(4))); // column 4 of "another line"
+                                                // Up walks back through the same visible lines.
+        let (pos, goal) = apply_motion_folded(t, pos, Motion::Up, goal, &hidden);
+        assert_eq!((pos, goal), (40, Some(4)));
+        let (pos, goal) = apply_motion_folded(t, pos, Motion::Up, goal, &hidden);
+        assert_eq!((pos, goal), (4, Some(4)));
+        // First visible line: today's move_up document-start edge.
+        assert_eq!(
+            apply_motion_folded(t, pos, Motion::Up, goal, &hidden),
+            (0, Some(4))
+        );
+        // An explicit goal wins over the current column.
+        assert_eq!(
+            apply_motion_folded(t, 0, Motion::Down, Some(3), &hidden),
+            (40, Some(3))
+        );
+        // Immediate neighbours (no fold between) step one line as today.
+        let no_fold_here = [hidden_range(5, 6)];
+        assert_eq!(
+            apply_motion_folded(t, 0, Motion::Down, None, &no_fold_here),
+            (15, Some(0))
+        );
+    }
+
+    #[test]
+    fn apply_motion_folded_edges_and_range_jumps() {
+        let t = "a\nb\nc\nd";
+        // Hidden lines 1 and 2: visible lines are 0 and 3.
+        let hidden = [hidden_range(1, 3)];
+        assert_eq!(
+            apply_motion_folded(t, 0, Motion::Down, None, &hidden),
+            (6, Some(0))
+        );
+        assert_eq!(
+            apply_motion_folded(t, 6, Motion::Up, None, &hidden),
+            (0, Some(0))
+        );
+        // A fold whose hidden lines run to the end of the buffer: the
+        // header is the last visible line, so Down keeps today's
+        // last-line edge (current line end) with the goal preserved.
+        let t_end = "header\nh1\nh2";
+        let hidden_end = [hidden_range(1, 3)];
+        assert_eq!(
+            apply_motion_folded(t_end, 3, Motion::Down, None, &hidden_end),
+            (6, Some(3))
+        );
+        // Hidden starting position normalises to the header first.
+        assert_eq!(
+            apply_motion_folded(t, 2, Motion::Down, None, &hidden),
+            (6, Some(0))
+        );
+        assert_eq!(
+            apply_motion_folded(t, 2, Motion::Up, None, &hidden),
+            (0, Some(0))
+        );
+        // CRLF lines count as one break per line.
+        let crlf = "ab\r\ncd\r\nef\r\ngh";
+        let hidden_crlf = [hidden_range(1, 3)];
+        assert_eq!(
+            apply_motion_folded(crlf, 1, Motion::Down, None, &hidden_crlf),
+            (13, Some(1)) // line 3 "gh" starts at char 12
+        );
+        assert_eq!(
+            apply_motion_folded(crlf, 13, Motion::Up, Some(1), &hidden_crlf),
+            (1, Some(1))
+        );
+    }
+
+    #[test]
+    fn apply_motion_folded_class_c_snaps_hidden_landings() {
+        // Hidden lines 2 and 3 (including the final line): DocumentEnd
+        // snaps to the enclosing fold's header line start.
+        let t = "a\nb\nc\nd";
+        let hidden = [hidden_range(2, 4)];
+        assert_eq!(
+            apply_motion_folded(t, 0, Motion::DocumentEnd, None, &hidden),
+            (2, None)
+        );
+        // WordForward from a header whose next logical word lies in the
+        // hidden line snaps back onto the header line start (fold stays
+        // closed).
+        let w = "ab\ncd\nef";
+        let hidden_mid = [hidden_range(1, 2)];
+        assert_eq!(
+            apply_motion_folded(w, 0, Motion::WordForward(WordKind::Word), None, &hidden_mid),
+            (0, None)
+        );
+        // A visible class-C landing is unchanged.
+        assert_eq!(
+            apply_motion_folded(w, 6, Motion::LineEnd, None, &hidden_mid),
+            (8, None)
+        );
+        // Indented header: snap is the header line start (column 0).
+        let indented = "  head\nhidden";
+        let hidden_indent = [hidden_range(1, 2)];
+        assert_eq!(
+            apply_motion_folded(indented, 0, Motion::DocumentEnd, None, &hidden_indent),
+            (0, None)
+        );
+    }
+
     // --- property tests -------------------------------------------------
 
     mod properties {
@@ -1388,6 +1804,26 @@ mod tests {
                 .prop_map(|(ps, pos)| (ps.concat(), pos))
         }
 
+        fn any_motion() -> impl Strategy<Value = Motion> {
+            let word_kind = prop_oneof![Just(WordKind::Word), Just(WordKind::Subword)];
+            prop_oneof![
+                Just(Motion::GraphemeLeft),
+                Just(Motion::GraphemeRight),
+                word_kind.clone().prop_map(Motion::WordForward),
+                word_kind.clone().prop_map(Motion::WordBackward),
+                word_kind.prop_map(Motion::WordEnd),
+                Just(Motion::LineStart),
+                Just(Motion::SmartLineStart),
+                Just(Motion::LineEnd),
+                Just(Motion::ParagraphForward),
+                Just(Motion::ParagraphBackward),
+                Just(Motion::DocumentStart),
+                Just(Motion::DocumentEnd),
+                Just(Motion::Up),
+                Just(Motion::Down),
+            ]
+        }
+
         fn clamp_pos(text: &str, pos: usize) -> usize {
             pos.min(text.chars().count())
         }
@@ -1404,6 +1840,57 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn apply_motion_folded_no_hidden_equals_apply_motion(
+                (text, pos) in text_and_pos(),
+                motion in any_motion(),
+                goal in prop::option::of(0..32usize),
+            ) {
+                let expected = apply_motion(&text, pos, motion, goal);
+                let actual = apply_motion_folded(&text, pos, motion, goal, &[]);
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn apply_motion_folded_never_lands_on_hidden_lines(
+                (text, pos) in text_and_pos(),
+                motion in any_motion(),
+                goal in prop::option::of(0..32usize),
+                raw_ranges in prop::collection::vec((0..64usize, 1..16usize), 0..4),
+            ) {
+                let line_count = line_index_at_line_start(&text, text.len()) + 1;
+                let mut hidden: Vec<Range<usize>> = Vec::new();
+                for (raw_start, len) in raw_ranges {
+                    // A valid hidden range never starts at line 0 (a fold
+                    // header is always visible).
+                    if line_count <= 1 {
+                        continue;
+                    }
+                    let start = 1 + raw_start % (line_count - 1);
+                    let end = (start + len).min(line_count);
+                    if end > start {
+                        hidden.push(start..end);
+                    }
+                }
+                hidden.sort_by_key(|r| (r.start, r.end));
+                // Merge overlapping ranges so the sorted/disjoint contract holds.
+                let mut merged: Vec<Range<usize>> = Vec::new();
+                for range in hidden {
+                    match merged.last_mut() {
+                        Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                        _ => merged.push(range),
+                    }
+                }
+                let (landed, _) = apply_motion_folded(&text, pos, motion, goal, &merged);
+                let landed = landed.min(text.chars().count());
+                let byte = text.char_indices().nth(landed).map_or(text.len(), |(b, _)| b);
+                let line = line_index_at_line_start(&text, line_start_byte(&text, byte));
+                prop_assert!(
+                    !merged.iter().any(|r| r.start <= line && line < r.end),
+                    "landed on hidden line {line}: {landed} in {text:?} hidden {merged:?} motion {motion:?}"
+                );
+            }
 
             #[test]
             fn grapheme_moves_are_bounded_boundaries_and_roundtrip(

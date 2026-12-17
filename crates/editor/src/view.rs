@@ -59,7 +59,7 @@ use crate::edit;
 use crate::find::{FindError, FindMatch, FindOptions};
 use crate::fold::{FoldAction, FoldKey, FoldState, InstalledFold};
 use crate::frame::HighlightSpan;
-use crate::movement::{apply_motion, Motion};
+use crate::movement::{apply_motion, apply_motion_folded, Motion};
 use crate::undo::{RecordOptions, UndoConfig, UndoTree};
 use crate::{Buffer, EditError, Selection, SelectionSet};
 
@@ -941,8 +941,12 @@ impl Editor {
     }
 
     /// Selects exactly `found` (forward range), replacing every
-    /// current selection.
+    /// current selection. Find landings are class B (`foldopen=search`):
+    /// folds enclosing the match line open before the selection is
+    /// installed (`docs/vim-folds.md` §4.3).
     fn select_found_match(&mut self, found: &FindMatch) -> Result<(), FindError> {
+        let match_line = self.buffer.line_of_char(found.start());
+        self.reveal_line(match_line);
         let mut set = SelectionSet::default();
         set.add(Selection {
             anchor: found.start(),
@@ -987,6 +991,11 @@ impl Editor {
         else {
             return Ok(0);
         };
+        // Replace-next is a moving find landing (class B): reveal the
+        // match line's folds before applying the replacement, so the
+        // landing is never hidden (`docs/vim-folds.md` §4.3).
+        let match_line = self.buffer.line_of_char(found.start());
+        self.reveal_line(match_line);
         let span = (found.start(), found.end());
         let pattern = pattern.to_owned();
         let replacement = replacement.to_owned();
@@ -1317,10 +1326,16 @@ impl Editor {
         };
         let len_chars = self.buffer.len_chars();
         let incoming_goal = self.goal_column;
+        let hidden = self.fold_state.hidden_lines();
+        let has_hidden = !hidden.is_empty();
         let mut set = SelectionSet::default();
         let mut goal = incoming_goal;
         for sel in self.selections.as_slice() {
-            let (pos, new_goal) = apply_motion(text, sel.head, motion, incoming_goal);
+            let (pos, new_goal) = if has_hidden {
+                apply_motion_folded(text, sel.head, motion, incoming_goal, hidden)
+            } else {
+                apply_motion(text, sel.head, motion, incoming_goal)
+            };
             goal = new_goal;
             set.add(Selection::cursor(pos.min(len_chars)));
         }
@@ -1328,14 +1343,12 @@ impl Editor {
             set.add(Selection::cursor(0));
         }
         self.goal_column = goal;
-        // Fold visibility invariant (§3.4): a motion that lands on a
-        // hidden line snaps to the enclosing closed fold's header. The
-        // fold-aware motion model replaces this in slice 4.
-        self.selections = if self.fold_state.hidden_lines().is_empty() {
-            set
-        } else {
-            self.clamped(set)
-        };
+        // Fold visibility invariant (§3.4): with folds closed,
+        // `apply_motion_folded` already stepped visible lines and
+        // snapped class-C landings; `clamped` is the belt-and-braces
+        // guard for any remaining endpoint. The no-fold path stays
+        // exactly today's behaviour.
+        self.selections = if has_hidden { self.clamped(set) } else { set };
         self.moved_since_edit = true;
         HandleOutcome {
             selections: self.selections.clone(),
@@ -2813,15 +2826,18 @@ mod tests {
         editor.apply_fold_action(FoldAction::Close, 2, None);
         assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
 
+        // Slice 4: Down from a closed header steps to the next visible
+        // line after the fold (never onto hidden text).
         let mut at_header = SelectionSet::default();
         at_header.add(Selection::cursor(0));
         editor
             .handle(EditorCommand::SetSelections(at_header))
             .unwrap();
         editor.handle(EditorCommand::Move(Motion::Down)).unwrap();
-        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(0)]);
+        assert_eq!(editor.selections().as_slice(), &[Selection::cursor(23)]);
         assert_cursors_visible(&editor);
 
+        // Up from just below the fold steps back onto its header.
         let mut below = SelectionSet::default();
         below.add(Selection::cursor(23)); // line 4 start, just below fold A
         editor.handle(EditorCommand::SetSelections(below)).unwrap();
@@ -2989,6 +3005,128 @@ mod tests {
         assert_eq!(editor.buffer().text(), "Xabc");
         assert_eq!(editor.fold_state().version(), 0);
         assert!(editor.fold_ranges().is_empty());
+    }
+
+    #[test]
+    fn editor_movement_steps_visible_lines_and_preserves_goal() {
+        let mut editor = fold_editor();
+        let key_a = editor.fold_ranges()[0].key;
+        let key_b = editor.fold_ranges()[1].key;
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        editor.apply_fold_action(FoldAction::Close, 4, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4), (5, 7)]);
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&true));
+        assert_eq!(editor.fold_state().manual().get(&key_b), Some(&true));
+
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(5)); // line 0, column 5
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        let down = editor.handle(EditorCommand::Move(Motion::Down)).unwrap();
+        assert_eq!(down.selections.as_slice(), &[Selection::cursor(28)]); // line 4 col 5
+        assert_eq!(editor.goal_column, Some(5));
+        let down = editor.handle(EditorCommand::Move(Motion::Down)).unwrap();
+        // Line 7 is the empty line after the trailing newline.
+        assert_eq!(down.selections.as_slice(), &[Selection::cursor(42)]);
+        let up = editor.handle(EditorCommand::Move(Motion::Up)).unwrap();
+        assert_eq!(up.selections.as_slice(), &[Selection::cursor(28)]);
+        let up = editor.handle(EditorCommand::Move(Motion::Up)).unwrap();
+        assert_eq!(up.selections.as_slice(), &[Selection::cursor(5)]);
+        let up = editor.handle(EditorCommand::Move(Motion::Up)).unwrap();
+        assert_eq!(up.selections.as_slice(), &[Selection::cursor(0)]);
+        assert_cursors_visible(&editor);
+        // Folds stay closed through visible-line stepping.
+        assert_eq!(hidden_lines(&editor), vec![(1, 4), (5, 7)]);
+
+        // Class C: logical DocumentEnd lands on a hidden last line and
+        // snaps to the enclosing fold's header line start.
+        let mut logical = Editor::from_text("ab\ncd\nef\ngh");
+        logical.set_fold_ranges(&[fold_lines("ab\ncd\nef\ngh", 0, 3)]);
+        logical.apply_fold_action(FoldAction::Close, 0, None);
+        assert_eq!(hidden_lines(&logical), vec![(1, 4)]);
+        let outcome = logical
+            .handle(EditorCommand::Move(Motion::DocumentEnd))
+            .unwrap();
+        assert_eq!(outcome.selections.as_slice(), &[Selection::cursor(0)]);
+        assert_cursors_visible(&logical);
+    }
+
+    #[test]
+    fn editor_find_reveals_folds_on_moving_landings() {
+        let mut editor = fold_editor();
+        let key_a = editor.fold_ranges()[0].key;
+        editor.apply_fold_action(FoldAction::Close, 1, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+
+        // Count/all-style queries are non-moving: they never reveal.
+        assert_eq!(
+            editor
+                .find_match_count("one", &FindOptions::default())
+                .unwrap(),
+            1
+        );
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        // A failed find leaves folds untouched too.
+        assert!(editor
+            .find_next_match("zzz", &FindOptions::default(), false)
+            .unwrap()
+            .is_none());
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+
+        // find-next lands in the hidden fold: reveals it before selecting.
+        let found = editor
+            .find_next_match("one", &FindOptions::default(), false)
+            .unwrap()
+            .expect("match on hidden line");
+        assert_eq!((found.start(), found.end()), (11, 14));
+        assert!(hidden_lines(&editor).is_empty());
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&false));
+        assert_eq!(
+            editor.selections().as_slice(),
+            &[Selection {
+                anchor: 11,
+                head: 14
+            }]
+        );
+        assert_cursors_visible(&editor);
+
+        // find-prev (wrapping) likewise reveals a hidden match line.
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(0));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.apply_fold_action(FoldAction::Close, 1, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        let found = editor
+            .find_prev_match("two", &FindOptions::default(), true)
+            .unwrap()
+            .expect("wrapped match on hidden line");
+        assert_eq!((found.start(), found.end()), (17, 20));
+        assert!(hidden_lines(&editor).is_empty());
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&false));
+        assert_eq!(
+            editor.selections().as_slice(),
+            &[Selection {
+                anchor: 17,
+                head: 20
+            }]
+        );
+        assert_cursors_visible(&editor);
+
+        // replace-next reveals its hidden match line before replacing.
+        let mut set = SelectionSet::default();
+        set.add(Selection::cursor(0));
+        editor.handle(EditorCommand::SetSelections(set)).unwrap();
+        editor.apply_fold_action(FoldAction::Close, 1, None);
+        assert_eq!(hidden_lines(&editor), vec![(1, 4)]);
+        assert_eq!(
+            editor
+                .replace_next_match("two", &FindOptions::default(), "TWO", false)
+                .unwrap(),
+            1
+        );
+        assert!(editor.buffer().line(2).contains("TWO"));
+        assert!(hidden_lines(&editor).is_empty());
+        assert_eq!(editor.fold_state().manual().get(&key_a), Some(&false));
+        assert_cursors_visible(&editor);
     }
 
     mod proptest_folds {

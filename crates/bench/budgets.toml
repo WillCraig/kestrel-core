@@ -154,6 +154,13 @@ max_ns_per_iter = 100_000 # measured 5.7 µs after ASCII fast paths (was 157 µs
 name = "movement/prev_grapheme_100k_doc_end"
 max_ns_per_iter = 2_000_000 # measured 127 µs after ASCII fast paths (was 3.05 ms); now bounded by one is_ascii scan of the document
 
+# Issue #741 slice 4: fold-closed Up/Down sweep over 5k closed folds on
+# the 10k-line fixture. Developer-machine mean (criterion, revised
+# Dec 17): 218 µs for one Down-across-fold + Up-back pair.
+[[bench]]
+name = "movement/fold_closed_down_up_sweep_10k"
+max_ns_per_iter = 3_000_000
+
 [[bench]]
 name = "render/encode_60_line_viewport"
 # Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.

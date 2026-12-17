@@ -10,7 +10,8 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use kestrel_bench::sample_text;
 use kestrel_editor::movement::{
-    move_down, next_grapheme, next_word_start, prev_grapheme, smart_line_start, WordKind,
+    apply_motion_folded, move_down, next_grapheme, next_word_start, prev_grapheme,
+    smart_line_start, Motion, WordKind,
 };
 
 fn movement_benches(c: &mut Criterion) {
@@ -69,6 +70,44 @@ fn movement_benches(c: &mut Criterion) {
     let end_100k = doc_100k.chars().count();
     c.bench_function("movement/prev_grapheme_100k_doc_end", |b| {
         b.iter(|| black_box(prev_grapheme(black_box(&doc_100k), black_box(end_100k))))
+    });
+
+    // Fold-closed motion sweep (issue #741 slice 4): Up/Down over a
+    // closed fold on the 10k-line fixture (one fold per 20 lines,
+    // 9 hidden lines each), alternating Down across the fold and Up
+    // back onto its header. Exercises the visible-line range skip and
+    // goal-column threading with hidden lines present.
+    let hidden: Vec<std::ops::Range<usize>> = (0..10_000usize)
+        .step_by(20)
+        .filter(|start| start + 10 <= 10_000)
+        .map(|start| (start + 1)..(start + 10))
+        .collect();
+    let mut header_pos = 0usize;
+    for (idx, piece) in doc_10k.split_inclusive('\n').enumerate() {
+        if idx == 5_000 {
+            break;
+        }
+        header_pos += piece.chars().count();
+    }
+    header_pos += 4;
+    c.bench_function("movement/fold_closed_down_up_sweep_10k", |b| {
+        b.iter(|| {
+            let (down, goal) = apply_motion_folded(
+                black_box(&doc_10k),
+                black_box(header_pos),
+                Motion::Down,
+                None,
+                black_box(&hidden),
+            );
+            let (up, _) = apply_motion_folded(
+                black_box(&doc_10k),
+                black_box(down),
+                Motion::Up,
+                goal,
+                black_box(&hidden),
+            );
+            black_box(up)
+        })
     });
 }
 
