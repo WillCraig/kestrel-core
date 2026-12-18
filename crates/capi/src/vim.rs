@@ -61,15 +61,15 @@
 //! not consume — an unmapped Insert-mode Ctrl key, #352 — which
 //! the shell may handle itself; `key` is its notation, e.g.
 //! `"<C-N>"`), and
-//! `{"kind":"fold","action":string,"line":number}` (a `z…` fold
-//! command, #741 core slice: `action` is one of `close` (`zc`),
-//! `open` (`zo`), `toggle` (`za`), `close_recursive` (`zC`),
-//! `open_recursive` (`zO`), `toggle_recursive` (`zA`),
-//! `open_at_cursor` (`zv`), `update` (`zx`), `reset` (`zX`),
-//! `fold_more` (`zm`), `fold_less` (`zr`), `close_all` (`zM`) or
-//! `open_all` (`zR`); `line` is the 0-based cursor line. The engine
-//! emits the request only — editor fold state/rendering is the
-//! shell follow-up half of #741).
+//! `{"kind":"fold","action":string,"line":number,"count":number|null}` (a `z…` fold
+//! command, #741: `action` is one of `close` (`zc`), `open` (`zo`),
+//! `toggle` (`za`), `close_recursive` (`zC`), `open_recursive` (`zO`),
+//! `toggle_recursive` (`zA`), `open_at_cursor` (`zv`), `update`
+//! (`zx`), `reset` (`zX`), `fold_more` (`zm`), `fold_less` (`zr`),
+//! `close_all` (`zM`) or `open_all` (`zR`); `line` is the 0-based
+//! cursor line and `count` the typed count, additive and null when
+//! absent). The engine applies the action to its fold snapshot and
+//! still emits the effect for the shell.
 //!
 //! # Status JSON
 //!
@@ -388,8 +388,15 @@ pub(crate) fn effects_value(effects: &[VimEffect]) -> serde_json::Value {
                     .map(|(start, end)| serde_json::json!([start, end]))
                     .collect::<Vec<_>>(),
             }),
-            VimEffect::Fold { action, line } => serde_json::json!({
-                "kind": "fold", "action": action.as_str(), "line": line,
+            VimEffect::Fold {
+                action,
+                line,
+                count,
+            } => serde_json::json!({
+                "kind": "fold",
+                "action": action.as_str(),
+                "line": line,
+                "count": count.map(|n| n.get()),
             }),
         })
         .collect::<Vec<_>>())
@@ -1588,9 +1595,10 @@ mod tests {
 
     #[test]
     fn fold_commands_emit_fold_effect_through_c_abi() {
-        // #741 (core slice): every `z…` fold command surfaces as a
-        // `fold` effect carrying the action spelling and the
-        // 0-based cursor line; the scroll commands emit nothing.
+        // #741 (slice 5): every `z…` fold command surfaces as a
+        // `fold` effect carrying the action spelling, the 0-based
+        // cursor line and the additive count (null when absent); the
+        // scroll commands emit nothing.
         let vim = unsafe { kestrel_vim_new(c"fn a() {\n    x();\n}".as_ptr()) };
         assert!(!vim.is_null());
         unsafe {
@@ -1614,11 +1622,18 @@ mod tests {
                 assert_eq!(
                     feed_json(vim, keys),
                     serde_json::json!([{
-                        "kind": "fold", "action": action, "line": 1,
+                        "kind": "fold", "action": action, "line": 1, "count": null,
                     }]),
                     "{keys} must encode as a fold effect at the cursor line"
                 );
             }
+            assert_eq!(
+                feed_json(vim, "2zc"),
+                serde_json::json!([{
+                    "kind": "fold", "action": "close", "line": 1, "count": 2,
+                }]),
+                "a counted fold command carries its count additively"
+            );
             assert_eq!(feed_json(vim, "zt"), serde_json::json!([]));
             assert_eq!(feed_json(vim, "zz"), serde_json::json!([]));
             assert_eq!(feed_json(vim, "zb"), serde_json::json!([]));

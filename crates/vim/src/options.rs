@@ -11,6 +11,7 @@
 //! by `J` (#527).
 
 use crate::search::SearchOptions;
+use kestrel_editor::FOLD_LEVEL_ALL_OPEN;
 
 /// Editor options settable from `:set` lines (see module docs).
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +93,11 @@ pub struct VimOptions {
     pub shiftwidth_explicit: bool,
     /// `tabstop` — stored for the shell; the text engine uses chars.
     pub tabstop: usize,
+    /// `foldenable` — whether installed folds hide lines (#741).
+    pub foldenable: bool,
+    /// `foldlevel` — folds with `level > foldlevel` are closed (#741);
+    /// clamped to `0..=99`, default 99 (everything open on open).
+    pub foldlevel: i32,
 }
 
 impl Default for VimOptions {
@@ -127,6 +133,8 @@ impl Default for VimOptions {
             shiftwidth: 8,
             shiftwidth_explicit: false,
             tabstop: 8,
+            foldenable: true,
+            foldlevel: FOLD_LEVEL_ALL_OPEN,
         }
     }
 }
@@ -158,6 +166,7 @@ fn bool_option(options: &VimOptions, name: &str) -> Option<bool> {
         "easymotion" => options.easymotion,
         "which-key" => options.which_key,
         "highlightedyank" => options.highlightedyank,
+        "foldenable" => options.foldenable,
         _ => return None,
     })
 }
@@ -180,6 +189,8 @@ pub fn canonical(name: &str) -> &str {
         "ttm" => "timeoutlen",
         "sw" => "shiftwidth",
         "ts" => "tabstop",
+        "fen" => "foldenable",
+        "fdl" => "foldlevel",
         "nrformats" | "complete" => "",
         "NERDTree" => "nerdtree",
         other => other,
@@ -203,6 +214,7 @@ pub fn is_known_option(name: &str) -> bool {
                 | "idearefactormode"
                 | "shiftwidth"
                 | "tabstop"
+                | "foldlevel"
         )
 }
 
@@ -256,6 +268,7 @@ impl VimOptions {
             "tabstop" => format!("tabstop={}", self.tabstop),
             "clipboard" => format!("clipboard={}", self.clipboard_value()),
             "idearefactormode" => format!("idearefactormode={}", self.idearefactormode),
+            "foldlevel" => format!("foldlevel={}", self.foldlevel),
             _ => return None,
         })
     }
@@ -288,7 +301,7 @@ impl VimOptions {
     /// when off; `unnamedplus`/`ideaput` appear only inside the
     /// `clipboard=` line, as in Vim.
     pub fn list_lines(&self) -> Vec<String> {
-        const BOOLS: [&str; 20] = [
+        const BOOLS: [&str; 21] = [
             "number",
             "relativenumber",
             "wrap",
@@ -309,8 +322,9 @@ impl VimOptions {
             "sneak",
             "which-key",
             "highlightedyank",
+            "foldenable",
         ];
-        const VALUES: [&str; 7] = [
+        const VALUES: [&str; 8] = [
             "scrolloff",
             "sidescrolloff",
             "timeoutlen",
@@ -318,6 +332,7 @@ impl VimOptions {
             "tabstop",
             "clipboard",
             "idearefactormode",
+            "foldlevel",
         ];
         let mut lines: Vec<(&str, String)> = BOOLS
             .iter()
@@ -399,6 +414,12 @@ impl VimOptions {
                 self.shiftwidth_explicit = true;
             }
             "tabstop" => self.tabstop = num(value)?.max(1),
+            "foldlevel" => {
+                self.foldlevel = value
+                    .parse::<i32>()
+                    .map_err(|_| format!("Invalid number for option {name}: {value:?}"))?
+                    .clamp(0, FOLD_LEVEL_ALL_OPEN);
+            }
             "clipboard" => self.apply_clipboard(op, value),
             "idearefactormode" => self.idearefactormode = value.to_string(),
             _ if self.bool_value(canon).is_some() => {
@@ -452,6 +473,7 @@ impl VimOptions {
             "easymotion" => self.easymotion = on,
             "which-key" => self.which_key = on,
             "highlightedyank" => self.highlightedyank = on,
+            "foldenable" => self.foldenable = on,
             other => return Err(format!("E518: Unknown option: {other}")),
         }
         Ok(())
@@ -582,7 +604,7 @@ mod tests {
         o.apply_token("scrolloff=3").unwrap();
         let all = o.describe_all();
         let lines: Vec<&str> = all.lines().collect();
-        assert_eq!(lines.len(), 27, "one line per known option: {lines:?}");
+        assert_eq!(lines.len(), 29, "one line per known option: {lines:?}");
         assert!(lines.contains(&"nohighlightedyank"));
         assert!(lines.contains(&"number"));
         assert!(lines.contains(&"wrap"));
@@ -602,5 +624,50 @@ mod tests {
         o.apply_token("incsearch").unwrap();
         let s = o.search_options();
         assert!(s.ignorecase && s.smartcase && s.hlsearch && s.incsearch && s.wrapscan);
+    }
+
+    #[test]
+    fn fold_options_parse_query_describe_and_clamp() {
+        let mut o = VimOptions::default();
+        assert!(o.foldenable);
+        assert_eq!(o.foldlevel, 99, "everything open by default");
+        assert_eq!(o.query_token("foldenable?").unwrap(), "foldenable");
+        assert_eq!(o.query_token("fen?").unwrap(), "foldenable");
+        assert_eq!(o.query_token("foldlevel?").unwrap(), "foldlevel=99");
+        assert_eq!(o.query_token("fdl?").unwrap(), "foldlevel=99");
+        assert!(is_known_option("foldenable"));
+        assert!(is_known_option("fdl"));
+
+        o.apply_token("nofoldenable").unwrap();
+        assert!(!o.foldenable);
+        assert_eq!(o.query_token("foldenable?").unwrap(), "nofoldenable");
+        o.apply_token("foldenable!").unwrap();
+        assert!(o.foldenable);
+        o.apply_token("fen").unwrap();
+        assert!(o.foldenable);
+
+        o.apply_token("foldlevel=0").unwrap();
+        assert_eq!(o.foldlevel, 0);
+        assert_eq!(o.query_token("foldlevel?").unwrap(), "foldlevel=0");
+        o.apply_token("fdl=12").unwrap();
+        assert_eq!(o.foldlevel, 12);
+        o.apply_token("foldlevel=200").unwrap();
+        assert_eq!(o.foldlevel, 99, "clamped to the open-all ceiling");
+        o.apply_token("foldlevel=-3").unwrap();
+        assert_eq!(o.foldlevel, 0, "clamped to zero");
+
+        // Bad values and unknown options keep their errors.
+        assert!(o
+            .apply_token("foldlevel=loud")
+            .unwrap_err()
+            .contains("Invalid number"));
+        assert!(o.apply_token("foldenable=true").is_err());
+        assert!(o.apply_token("frobnicate").unwrap_err().contains("E518"));
+
+        let all = o.describe_all();
+        let lines: Vec<&str> = all.lines().collect();
+        assert!(lines.contains(&"foldenable"));
+        assert!(lines.contains(&"foldlevel=0"));
+        assert!(lines.contains(&"noargtextobj"));
     }
 }

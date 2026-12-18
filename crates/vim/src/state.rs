@@ -219,7 +219,18 @@ fn parse_angle(inner: &str) -> Option<Key> {
 
 // `FoldAction` lives with the editor's pure fold model so both engines
 // run one transition (issue #741); re-exported here for existing paths.
-pub use kestrel_editor::FoldAction;
+pub use kestrel_editor::{FoldAction, FoldState, FOLD_LEVEL_ALL_OPEN};
+
+/// Newlines in the byte span `range` of `text` (clamped); used to
+/// compute a fold-remap hunk's line delta.
+fn newline_count_in(text: &str, range: std::ops::Range<usize>) -> usize {
+    let start = range.start.min(text.len());
+    let end = range.end.min(text.len()).max(start);
+    text.as_bytes()[start..end]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+}
 
 /// The [`FoldAction`] for the second char of a `z…` fold command, or
 /// `None` when `c` is not a fold command char (`zt`/`zz`/`zb` scroll
@@ -356,20 +367,23 @@ pub enum VimEffect {
         /// Yanked char ranges.
         ranges: Vec<(usize, usize)>,
     },
-    /// A `z…` fold command (issue #741, core slice): the engine
-    /// consumed the command but owns no fold model, so it hands the
-    /// operation to the shell, which owns fold state and rendering
-    /// (the follow-up half of #741). Text, cursor and viewport are
-    /// unchanged. `line` is the 0-based cursor line when the command
-    /// dispatched — for the buffer-wide actions
-    /// ([`FoldAction::CloseAll`]/[`FoldAction::OpenAll`]/
-    /// [`FoldAction::FoldMore`]/[`FoldAction::FoldLess`]) it is
-    /// carried for uniformity and the shell may ignore it.
+    /// A `z…` fold command (issue #741): the engine applied the action
+    /// to its own fold snapshot immediately and still reports it to the
+    /// shell, which owns fold state and rendering (the follow-up half of
+    /// #741). Text, cursor and viewport are unchanged. `line` is the
+    /// 0-based cursor line when the command dispatched — for the
+    /// buffer-wide actions ([`FoldAction::CloseAll`]/
+    /// [`FoldAction::OpenAll`]/[`FoldAction::FoldMore`]/
+    /// [`FoldAction::FoldLess`]) it is carried for uniformity and the
+    /// shell may ignore it. `count` is the typed count (`count` before
+    /// the command), if any.
     Fold {
         /// The fold operation the typed command denotes.
         action: FoldAction,
         /// 0-based cursor line at dispatch.
         line: usize,
+        /// Typed count before the command, if any.
+        count: Option<NonZeroUsize>,
     },
 }
 
@@ -782,6 +796,10 @@ pub struct VimState {
     effects: Vec<VimEffect>,
     /// IdeaVim config layer (#96): options, mappings, which-key.
     options: VimOptions,
+    /// Snapshot of the editor-owned fold state (issue #741, slice 5).
+    /// Kept in sync by the bridge and updated immediately by `z…` fold
+    /// commands and text edits so one feed sees its own changes.
+    fold_state: FoldState,
     mapping_table: MappingTable,
     which_key_model: crate::whichkey::WhichKeyModel,
     /// Keys buffered as a possible mapping prefix.
@@ -1391,6 +1409,7 @@ impl VimState {
             take_op_motion_count: None,
             effects: Vec::new(),
             options: VimOptions::default(),
+            fold_state: FoldState::new(),
             mapping_table: MappingTable::new(),
             which_key_model: crate::whichkey::WhichKeyModel::default(),
             mapping_buffer: Vec::new(),
@@ -1435,17 +1454,96 @@ impl VimState {
         self.text_version = self.text_version.wrapping_add(1);
     }
 
-    /// Assigns new text, first adjusting every mark from the old
-    /// text's coordinates to the new text's (#575: marks track the
-    /// text they were set on, as in Vim — they used to be stale
-    /// `(line, col)` snapshots). The adjustment maps marks by line
-    /// structure (see `adjust_marks_between`, issue #634).
-    /// Callers keep their existing `bump_text_version` (some bump
-    /// unconditionally, some only on change) — this method only
-    /// owns the assignment.
+    /// Assigns new text, first remapping the fold snapshot and adjusting
+    /// every mark from the old text's coordinates to the new text's
+    /// (#575: marks track the text they were set on, as in Vim — they
+    /// used to be stale `(line, col)` snapshots). The mark adjustment
+    /// maps marks by line structure (see `adjust_marks_between`, issue
+    /// #634); folds use the §3.2 anchor/affinity rule against the Vim
+    /// text. Callers keep their existing `bump_text_version` (some bump
+    /// unconditionally, some only on change) — this method only owns
+    /// the assignment.
     fn assign_text(&mut self, new_text: String) {
+        Self::remap_fold_change(&mut self.fold_state, &self.text, &new_text);
         Self::adjust_marks_between(&mut self.motion_ctx.marks, &self.text, &new_text);
         self.text = new_text;
+    }
+
+    /// Remaps the fold snapshot through one applied replacement hunk:
+    /// the byte span `replaced_bytes` (pre-edit coordinates) was
+    /// replaced by `new_byte_len` bytes, and `old_newlines` is the
+    /// newline count of the replaced span. Call immediately after
+    /// mutating `self.text`. The §3.2 affinity rule is applied against
+    /// the current (post-edit) Vim text; skipped entirely when no fold
+    /// ranges are installed so the no-fold keystroke path is untouched.
+    fn remap_fold_edit(
+        &mut self,
+        replaced_bytes: std::ops::Range<usize>,
+        new_byte_len: usize,
+        old_newlines: usize,
+    ) {
+        if self.fold_state.ranges().is_empty() {
+            return;
+        }
+        let text = &self.text;
+        let a = replaced_bytes.start;
+        let replacement_end = a.saturating_add(new_byte_len).min(text.len());
+        let new_newlines = text
+            .as_bytes()
+            .get(a..replacement_end)
+            .map_or(0, |bytes| bytes.iter().filter(|&&b| b == b'\n').count());
+        let line_delta = new_newlines as isize - old_newlines as isize;
+        self.fold_state
+            .remap_edit(replaced_bytes, new_byte_len, line_delta, &|byte| {
+                let end = byte.min(text.len());
+                text.as_bytes()[..end]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+            });
+    }
+
+    /// Remaps the fold snapshot through a whole-buffer assignment:
+    /// `old_text` -> `new_text` is reduced to one minimal changed hunk
+    /// (common prefix/suffix at char boundaries) and remapped with the
+    /// §3.2 anchor/affinity rule against the new Vim text.
+    fn remap_fold_change(state: &mut FoldState, old_text: &str, new_text: &str) {
+        if state.ranges().is_empty() || old_text == new_text {
+            return;
+        }
+        let old = old_text.as_bytes();
+        let new = new_text.as_bytes();
+        let limit = old.len().min(new.len());
+        let mut prefix = 0usize;
+        while prefix < limit && old[prefix] == new[prefix] {
+            prefix += 1;
+        }
+        while prefix > 0
+            && !(old_text.is_char_boundary(prefix) && new_text.is_char_boundary(prefix))
+        {
+            prefix -= 1;
+        }
+        let max_suffix = limit - prefix;
+        let mut suffix = 0usize;
+        while suffix < max_suffix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+            suffix += 1;
+        }
+        while suffix > 0
+            && !(old_text.is_char_boundary(old.len() - suffix)
+                && new_text.is_char_boundary(new.len() - suffix))
+        {
+            suffix -= 1;
+        }
+        let old_end = old.len() - suffix;
+        let new_end = new.len() - suffix;
+        let new_byte_len = new_end - prefix;
+        let old_newlines = old[prefix..old_end].iter().filter(|&&b| b == b'\n').count();
+        let new_newlines = new[prefix..new_end].iter().filter(|&&b| b == b'\n').count();
+        let line_delta = new_newlines as isize - old_newlines as isize;
+        state.remap_edit(prefix..old_end, new_byte_len, line_delta, &|byte| {
+            let end = byte.min(new.len());
+            new[..end].iter().filter(|&&b| b == b'\n').count()
+        });
     }
 
     /// Adjusts marks from `old_text` coordinates to `new_text` by
@@ -2065,6 +2163,28 @@ impl VimState {
         &self.options
     }
 
+    /// The Vim-side fold-state snapshot (issue #741, slice 5): the
+    /// bridge installs the editor's authoritative state here, and
+    /// `z…` fold commands apply actions to it immediately.
+    pub fn fold_state(&self) -> &FoldState {
+        &self.fold_state
+    }
+
+    /// Replaces the fold-state snapshot and mirrors its `foldlevel` and
+    /// `foldenable` into the option record.
+    pub fn set_fold_state(&mut self, state: FoldState) {
+        self.fold_state = state;
+        self.options.foldlevel = self.fold_state.foldlevel();
+        self.options.foldenable = self.fold_state.enabled();
+    }
+
+    /// Sorted, disjoint hidden logical-line ranges from the fold
+    /// snapshot (empty when folds are disabled or no fold is closed).
+    /// Slice 6 copies this into `MotionContext.hidden_lines`.
+    pub fn fold_hidden_lines(&self) -> &[std::ops::Range<usize>] {
+        self.fold_state.hidden_lines()
+    }
+
     /// The mapping table currently in force.
     pub fn mappings(&self) -> &MappingTable {
         &self.mapping_table
@@ -2193,6 +2313,26 @@ impl VimState {
         self.registers.set_unnamedplus(unnamedplus);
         // `set sneak` gates the two-char motion engine (#209).
         self.set_sneak(self.options.sneak);
+        // Option-level fold changes reach the snapshot here; `z…`
+        // actions update the option mirrors themselves so unrelated
+        // `:set` calls see no difference and keep manual folds.
+        self.sync_fold_option_mirrors(false);
+    }
+
+    /// Pushes option-level fold changes into the snapshot: a changed
+    /// `foldlevel` clears manual overrides (`:set foldlevel` semantics)
+    /// and `foldenable` toggles visibility without clearing manual state.
+    /// `level_assigned` forces the level re-apply even when numerically
+    /// unchanged, because Vim clears manual folds on `:set foldlevel=`.
+    fn sync_fold_option_mirrors(&mut self, level_assigned: bool) {
+        let level = self.options.foldlevel.clamp(0, FOLD_LEVEL_ALL_OPEN);
+        self.options.foldlevel = level;
+        if level_assigned || self.fold_state.foldlevel() != level {
+            self.fold_state.set_foldlevel_clear_manual(level);
+        }
+        if self.fold_state.enabled() != self.options.foldenable {
+            self.fold_state.set_enabled(self.options.foldenable);
+        }
     }
 
     /// Sets the soft-wrap width (columns) used by `gj`/`gk`; 0 (the
@@ -2890,9 +3030,10 @@ impl VimState {
             // `z{char}`: `zt`/`zz`/`zb` scroll the viewport (#528);
             // the fold commands (`zc`/`zo`/`za`/`zC`/`zO`/`zA`/`zx`/
             // `zX`/`zm`/`zr`/`zM`/`zR`/`zv`, #741) emit
-            // [`VimEffect::Fold`] at the cursor line for the shell,
-            // which owns the fold model — previously they were
-            // consumed no-ops. Anything else is consumed silently.
+            // [`VimEffect::Fold`] at the cursor line: the action is
+            // applied to the fold snapshot immediately and reported to
+            // the shell — previously they were consumed no-ops. Anything
+            // else is consumed silently.
             self.pending_z = false;
             if let Key::Char(c) = key {
                 if matches!(c, 't' | 'z' | 'b') {
@@ -3401,6 +3542,7 @@ impl VimState {
                         .push(VimEffect::Message(self.options.describe_all()));
                     return true;
                 }
+                let mut foldlevel_assigned = false;
                 for token in args.split_whitespace() {
                     if token.ends_with('?') {
                         // `:set opt?` query (#353): report the value,
@@ -3419,6 +3561,13 @@ impl VimState {
                         self.effects.push(VimEffect::Message(e));
                         return true;
                     }
+                    if ["+=", "-=", "="].iter().any(|op| {
+                        token.split_once(op).is_some_and(|(name, _)| {
+                            crate::options::canonical(name.trim()) == "foldlevel"
+                        })
+                    }) {
+                        foldlevel_assigned = true;
+                    }
                     if toggling {
                         let base = token.strip_suffix('!').unwrap_or(token);
                         let canon = crate::options::canonical(base);
@@ -3434,6 +3583,9 @@ impl VimState {
                     }
                 }
                 self.sync_options();
+                if foldlevel_assigned {
+                    self.sync_fold_option_mirrors(true);
+                }
                 true
             }
             "history" => {
@@ -4720,7 +4872,9 @@ impl VimState {
                 (prev_start, 1)
             };
             let mapped = self.mapped_marks_for_edit(self.cursor - delete_chars, delete_chars, 0);
+            let old_newlines = newline_count_in(&self.text, start..end);
             self.text.drain(start..end);
+            self.remap_fold_edit(start..end, 0, old_newlines);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
             self.cursor -= delete_chars;
@@ -4754,6 +4908,7 @@ impl VimState {
             let at = byte_of_char(&self.text, ls);
             let mapped = self.mapped_marks_for_edit(ls, 0, sw);
             self.text.insert_str(at, &indent);
+            self.remap_fold_edit(at..at, indent.len(), 0);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
             if self.cursor >= first_nb {
@@ -4783,7 +4938,9 @@ impl VimState {
             let mapped = self.mapped_marks_for_edit(ls, removed, 0);
             let bs = byte_of_char(&self.text, ls);
             let be = byte_of_char(&self.text, remove_end);
+            let old_newlines = newline_count_in(&self.text, bs..be);
             self.text.drain(bs..be);
+            self.remap_fold_edit(bs..be, 0, old_newlines);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
             if self.cursor >= first_nb {
@@ -4817,7 +4974,9 @@ impl VimState {
             let end = byte_of_char(&self.text, self.cursor);
             let begin = byte_of_char(&self.text, start);
             let mapped = self.mapped_marks_for_edit(start, self.cursor - start, 0);
+            let old_newlines = newline_count_in(&self.text, begin..end);
             self.text.drain(begin..end);
+            self.remap_fold_edit(begin..end, 0, old_newlines);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
             self.cursor = start;
@@ -4849,7 +5008,9 @@ impl VimState {
             let end = byte_of_char(&self.text, self.cursor);
             let begin = byte_of_char(&self.text, start);
             let mapped = self.mapped_marks_for_edit(start, self.cursor - start, 0);
+            let old_newlines = newline_count_in(&self.text, begin..end);
             self.text.drain(begin..end);
+            self.remap_fold_edit(begin..end, 0, old_newlines);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
             self.cursor = start;
@@ -4976,6 +5137,7 @@ impl VimState {
                 let at = byte_of_char(&self.text, self.cursor);
                 let mapped = self.mapped_marks_for_edit(self.cursor, 0, 2);
                 self.text.insert_str(at, "\r\n");
+                self.remap_fold_edit(at..at, 2, 0);
                 self.bump_text_version();
                 self.install_marks_for_edit(mapped);
                 self.cursor += 2;
@@ -4996,6 +5158,7 @@ impl VimState {
         let mapped = self.mapped_marks_for_edit(self.cursor, 0, new_len);
         self.text.insert_str(at, term);
         self.text.insert_str(at + term.len(), &indent);
+        self.remap_fold_edit(at..at, term.len() + indent.len(), 0);
         self.bump_text_version();
         self.install_marks_for_edit(mapped);
         self.cursor += new_len;
@@ -5030,10 +5193,13 @@ impl VimState {
                     .chars()
                     .next()
                     .map_or(0, |old| old.len_utf8());
+                let old_newlines = newline_count_in(&self.text, byte..byte + old_len);
                 self.text.drain(byte..byte + old_len);
                 self.text.insert(byte, c);
+                self.remap_fold_edit(byte..byte + old_len, c.len_utf8(), old_newlines);
             } else {
                 self.text.push(c);
+                self.remap_fold_edit(byte..byte, c.len_utf8(), 0);
             }
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
@@ -5046,6 +5212,7 @@ impl VimState {
         let at = byte_of_char(&self.text, self.cursor);
         let mapped = self.mapped_marks_for_edit(self.cursor, 0, 1);
         self.text.insert(at, c);
+        self.remap_fold_edit(at..at, c.len_utf8(), 0);
         self.bump_text_version();
         self.install_marks_for_edit(mapped);
         self.cursor += 1;
@@ -5130,6 +5297,7 @@ impl VimState {
                 self.text.insert_str(at, &extra);
                 self.install_marks_for_edit(mapped);
                 if !extra.is_empty() {
+                    self.remap_fold_edit(at..at, extra.len(), 0);
                     self.bump_text_version();
                 }
                 self.cursor += extra_len;
@@ -5180,6 +5348,7 @@ impl VimState {
                 let mapped = self.mapped_marks_for_edit(le, 0, char_len(&pad));
                 let at_byte = byte_of_char(&self.text, le);
                 self.text.insert_str(at_byte, &pad);
+                self.remap_fold_edit(at_byte..at_byte, pad.len(), 0);
                 self.bump_text_version();
                 self.install_marks_for_edit(mapped);
                 at = ls + block.column;
@@ -5187,6 +5356,7 @@ impl VimState {
             let mapped = self.mapped_marks_for_edit(at, 0, char_len(&block.typed));
             let at_byte = byte_of_char(&self.text, at);
             self.text.insert_str(at_byte, &block.typed);
+            self.remap_fold_edit(at_byte..at_byte, block.typed.len(), 0);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
         }
@@ -5636,16 +5806,23 @@ impl VimState {
             }
         }
     }
-    /// `z…` fold commands (#741, core slice): emit
-    /// [`VimEffect::Fold`] at the cursor line; the engine changes no
-    /// text, cursor or viewport. A typed count is consumed as part
-    /// of the command (Vim folds `count` levels deep / adjusts
-    /// `foldlevel` by it — carrying the count to the shell's fold
-    /// model is follow-up work, so it is not in the effect yet).
+    /// `z…` fold commands (#741, slice 5): apply the action to the
+    /// fold snapshot immediately (so later keys in the same feed see
+    /// the change), mirror `foldlevel`/`foldenable` into the option
+    /// record, and emit [`VimEffect::Fold`] at the cursor line carrying
+    /// the consumed count. The engine changes no text, cursor or
+    /// viewport.
     fn do_z_fold(&mut self, action: FoldAction) {
-        self.count = None;
+        let count = self.count.take().and_then(NonZeroUsize::new);
         let line = line_of_char(&self.text, self.cursor);
-        self.effects.push(VimEffect::Fold { action, line });
+        self.fold_state.apply_action(action, line, count);
+        self.options.foldlevel = self.fold_state.foldlevel();
+        self.options.foldenable = self.fold_state.enabled();
+        self.effects.push(VimEffect::Fold {
+            action,
+            line,
+            count,
+        });
     }
 
     /// `zt`/`zz`/`zb` (#528): put the cursor line at the top /
@@ -7598,10 +7775,11 @@ impl VimState {
         let changed = out.changed;
         if changed {
             self.bump_text_version();
-            // Marks track the text through the in-place edit
-            // (#575): diff the pre-edit snapshot against the
-            // mutated text and move every mark accordingly.
+            // Folds and marks track the text through the in-place edit
+            // (#575): diff the pre-edit snapshot against the mutated
+            // text and map both accordingly.
             if let Some((pre_text, _, _)) = &pre {
+                Self::remap_fold_change(&mut self.fold_state, pre_text, &self.text);
                 Self::adjust_marks_between(&mut self.motion_ctx.marks, pre_text, &self.text);
             }
         }
@@ -7831,7 +8009,9 @@ impl VimState {
         if changed {
             self.push_undo();
             let mapped = self.mapped_marks_for_edit(self.cursor, count, char_len(&mapped_text));
+            let old_newlines = newline_count_in(&self.text, bs..be);
             self.text.replace_range(bs..be, &mapped_text);
+            self.remap_fold_edit(bs..be, mapped_text.len(), old_newlines);
             self.bump_text_version();
             self.install_marks_for_edit(mapped);
             self.modified = true;
@@ -7867,7 +8047,9 @@ impl VimState {
         let be = byte_of_char(&self.text, end);
         let replacement: String = std::iter::repeat_n(c, count).collect();
         let mapped = self.mapped_marks_for_edit(self.cursor, count, count);
+        let old_newlines = newline_count_in(&self.text, bs..be);
         self.text.replace_range(bs..be, &replacement);
+        self.remap_fold_edit(bs..be, replacement.len(), old_newlines);
         self.bump_text_version();
         self.install_marks_for_edit(mapped);
         self.modified = true;
@@ -7907,7 +8089,9 @@ impl VimState {
         let bs = byte_of_char(&self.text, self.cursor);
         let be = byte_of_char(&self.text, end);
         let mapped = self.mapped_marks_for_edit(self.cursor, count, term_len);
+        let old_newlines = newline_count_in(&self.text, bs..be);
         self.text.replace_range(bs..be, term);
+        self.remap_fold_edit(bs..be, term.len(), old_newlines);
         self.bump_text_version();
         self.install_marks_for_edit(mapped);
         self.modified = true;
