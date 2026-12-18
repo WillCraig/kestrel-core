@@ -3889,6 +3889,16 @@ impl VimState {
             self.modified = true;
         }
         self.cursor = out.cursor;
+        // Ex goto (`:{line}`, bare address/pattern): class C landing —
+        // a hidden target rests on its enclosing closed fold's header
+        // (first non-blank, like `G`/`gg`), without opening the fold.
+        {
+            let line = line_of_char(&self.text, self.cursor);
+            if let Some(header) = hidden_header_line(self.fold_state.hidden_lines(), line) {
+                let range = line_range_by_index_char(&self.text, header);
+                self.cursor = first_nonblank_char(&self.text, range);
+            }
+        }
         self.sync_goal();
         if let Some((reg, deleted_text)) = &out.deleted {
             self.store_deleted_lines(*reg, deleted_text);
@@ -8679,8 +8689,13 @@ impl VimState {
 
     fn do_visual_put(&mut self) {
         // Replace selection with register content.
+        self.open_block_visual_folds();
         let Some(v) = self.visual else { return };
         let sel = v.selection(&self.text, self.cursor);
+        // A visual selection touching a closed fold replaces the whole
+        // fold linewise (§4.5), same as the visual operator path.
+        let sel =
+            expand_visual_selection_over_folds(&self.text, &sel, self.fold_state.hidden_lines());
         let (_, register) = self.take_register();
         let replaced = sel.content(&self.text);
         let action_large = matches!(sel.kind, VisualKind::Line) || replaced.is_large();
@@ -13222,6 +13237,16 @@ mod tests {
     }
 
     #[test]
+    fn fold_ex_goto_snaps_hidden_target_to_header_without_opening() {
+        let text = "alpha\n  HEADER\nhidden\ntail";
+        let mut s = with_folds(text, &[(1, 2)], true);
+        s.feed(":3<CR>");
+        assert_eq!(line_of_cursor(&s), 1);
+        assert_eq!(s.cursor(), line_off(text, 1) + 2); // header first non-blank
+        assert!(!s.fold_hidden_lines().is_empty());
+    }
+
+    #[test]
     fn fold_spanning_operators_expand_to_linewise() {
         let folded = FOLD_OP_TEXT;
         let removed = "above one\nbelow beta\ntail";
@@ -13279,6 +13304,20 @@ mod tests {
         s.set_cursor(line_off(folded, 1));
         s.feed("vd");
         assert_eq!(s.text(), "above one\nbelow beta\ntail");
+    }
+
+    #[test]
+    fn fold_visual_put_replaces_whole_fold() {
+        let folded = FOLD_OP_TEXT;
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.feed("yl"); // unnamed charwise register = "a"
+        s.set_cursor(line_off(folded, 1));
+        s.feed("vp");
+        // The charwise visual selection on the header expanded to the
+        // whole fold linewise, so no hidden fold line survives.
+        assert!(!s.text().contains("hidden"), "text was {:?}", s.text());
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(s.text(), "above one\nabelow beta\ntail");
     }
 
     #[test]
