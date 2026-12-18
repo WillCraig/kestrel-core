@@ -205,15 +205,15 @@ use std::sync::Arc;
 use kestrel_buffer::{Buffer, Encoding, LineEnding, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{
-    Editor, EditorCommand, ExternalChange, FindError, FindOptions,
+    Editor, EditorCommand, ExternalChange, FindError, FindOptions, FrameInfo,
     HighlightSpan as EditorHighlightSpan, SavedFingerprint, Selection, SelectionSet, Viewport,
 };
 use kestrel_project::fs::{block_on, Fs, FsErrorKind, LocalFs};
 use kestrel_remote_proto::{Response, Stream};
 use kestrel_syntax::indent::IndentOptions;
 use kestrel_syntax::{
-    ByteEdit, CancellationToken, CommitOutcome, IncrementalSession, Language, LanguageRegistry,
-    Parser, ReparseJob, ReparseResult,
+    ByteEdit, CancellationToken, CommitOutcome, Folder, IncrementalSession, Language,
+    LanguageRegistry, Parser, ReparseJob, ReparseResult,
 };
 use kestrel_tasks::problems::{MatcherKind, Problem, Severity as ProblemSeverity};
 use kestrel_tasks::RunSummary;
@@ -317,6 +317,19 @@ struct EditorState {
     /// Buffer text changed since `syntax_language` highlights were
     /// computed (or they never were); the next frame refreshes them.
     highlights_dirty: bool,
+    /// Programmatic fold ranges are installed (docs/vim-folds.md §2.2):
+    /// syntax fold refreshes are a no-op while true so manual ranges
+    /// survive edits until a grammar language is installed, a manual
+    /// clear (slice 9's `set_fold_ranges` with count 0), or reseed.
+    manual_folds: bool,
+    /// Compiled fold query cached per installed language; reset on
+    /// language changes and reseed.
+    syntax_folder: Option<Folder>,
+    /// Fold ranges need a refresh from the committed syntax tree.
+    folds_dirty: bool,
+    /// Committed syntax-tree buffer version the installed fold ranges
+    /// describe (`None` before the first install/reset).
+    folds_version: Option<u64>,
     /// Fingerprint of the buffer at the last
     /// [`kestrel_editor_save_bytes`] capture (issue #642). The shell
     /// writes those bytes asynchronously and then calls
@@ -1495,6 +1508,72 @@ fn refresh_syntax_highlights(state: &mut EditorState, viewport_lines: Range<usiz
     state.highlights_dirty = false;
 }
 
+/// Refreshes installed syntax fold ranges from the committed syntax
+/// tree (docs/vim-folds.md §2.2).
+///
+/// Runs immediately after [`refresh_syntax_highlights`] so the highlight
+/// path's `poll_syntax_job` commit is visible here. Folds are
+/// whole-document state (no viewport margin or coverage bookkeeping) and
+/// are recomputed only from a committed tree at the live buffer version:
+/// a stale commit (its target version behind the buffer) keeps the
+/// previously installed, edit-remapped ranges and leaves `folds_dirty`
+/// set so a later current commit installs. Manual ranges take precedence
+/// (refresh is a no-op while `manual_folds` is set); Blood lexical folds
+/// are deliberately out of v1.
+fn refresh_syntax_folds(state: &mut EditorState) {
+    if state.manual_folds {
+        return;
+    }
+    let Some(language) = state.syntax_language else {
+        return;
+    };
+    let version = state.editor.buffer().version();
+    // Never install ranges from a committed tree that lags the live
+    // buffer: its byte coordinates predate edits the editor's remap has
+    // already applied, and installing them would corrupt fold anchors.
+    if state.syntax_version != Some(version) {
+        state.folds_dirty = true;
+        return;
+    }
+    if !state.folds_dirty && state.folds_version == Some(version) {
+        return;
+    }
+    if state.syntax_folder.is_none() {
+        let registry = LanguageRegistry::builtin();
+        match registry.folder(language) {
+            Ok(folder) => state.syntax_folder = Some(folder),
+            Err(_) => {
+                // A fold-query compile failure degrades to no syntax
+                // folds (never a frame error); remember the version so
+                // it is not retried every frame until language reset.
+                state.editor.clear_fold_ranges();
+                state.folds_version = Some(version);
+                state.folds_dirty = false;
+                return;
+            }
+        }
+    }
+    let ranges = match state.syntax_session.as_ref() {
+        Some(session) => match (session.committed_tree(), session.committed_source()) {
+            (Some(tree), Some(source)) => {
+                let folder = state.syntax_folder.as_ref().expect("folder cached above");
+                Some(folder.fold_ranges(tree, source))
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    let Some(ranges) = ranges else {
+        // Keep the last remapped ranges until a committed tree is
+        // available; leave the fold dirty so the next frame retries.
+        state.folds_dirty = true;
+        return;
+    };
+    state.editor.set_fold_ranges(&ranges);
+    state.folds_version = Some(version);
+    state.folds_dirty = false;
+}
+
 /// The single byte edit that turns `old` into `new`: common
 /// prefix/suffix trimmed, both ends rounded down to char boundaries
 /// valid in both texts (a shared lead byte of differing multi-byte
@@ -1567,15 +1646,29 @@ fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     k
 }
 
+/// Drops syntax-driven fold bookkeeping and clears installed ranges
+/// unless programmatic manual ranges are active (`docs/vim-folds.md`
+/// §2.2): manual ranges survive language clears and manual highlights.
+fn clear_syntax_folds(state: &mut EditorState) {
+    if !state.manual_folds {
+        state.editor.clear_fold_ranges();
+    }
+    state.syntax_folder = None;
+    state.folds_version = None;
+    state.folds_dirty = false;
+}
+
 /// Clears any installed language to plain text (issue #469): the
 /// syntax session (and any background reparse) is dropped, installed
-/// highlights — language or manual — are removed, and language-aware
+/// highlights — language or manual — are removed, syntax-driven folds
+/// are cleared (manual ranges are left alone), and language-aware
 /// newline indent is disabled, mirroring
 /// [`kestrel_editor_set_indent_language`] with `-1`.
 fn clear_syntax_language(state: &mut EditorState) {
     state.syntax_language = None;
     drop_syntax_session(state);
     state.highlights_dirty = false;
+    clear_syntax_folds(state);
     state.editor.clear_highlights();
     state.editor.set_indent_language(None);
 }
@@ -1631,6 +1724,14 @@ fn set_language_impl(ed: *mut KestrelEditor, language: *const c_char) -> Kestrel
     state.syntax_head_version = None;
     state.syntax_cache_version = None;
     state.highlights_dirty = true;
+    // A grammar install resets manual fold precedence, clears the
+    // previous language's ranges (manual or syntax), and marks folds
+    // dirty so the next frame installs the new language's folds.
+    state.manual_folds = false;
+    state.syntax_folder = None;
+    state.folds_version = None;
+    state.folds_dirty = true;
+    state.editor.clear_fold_ranges();
     state.editor.set_indent_language(Some(resolved));
     KestrelStatus::Ok
 }
@@ -1649,6 +1750,7 @@ fn set_highlights_impl(
         state.syntax_language = None;
         drop_syntax_session(state);
         state.highlights_dirty = false;
+        clear_syntax_folds(state);
         state.editor.clear_highlights();
         return KestrelStatus::Ok;
     }
@@ -1674,6 +1776,7 @@ fn set_highlights_impl(
     state.syntax_language = None;
     drop_syntax_session(state);
     state.highlights_dirty = false;
+    clear_syntax_folds(state);
     state.editor.set_highlights(converted);
     KestrelStatus::Ok
 }
@@ -1949,6 +2052,10 @@ fn editor_handle(editor: Editor) -> *mut KestrelEditor {
             syntax_head_version: None,
             syntax_cache_version: None,
             highlights_dirty: false,
+            manual_folds: false,
+            syntax_folder: None,
+            folds_dirty: false,
+            folds_version: None,
             pending_save: None,
         },
     }))
@@ -2195,6 +2302,21 @@ fn set_marked_text(
     KestrelStatus::Ok
 }
 
+/// Number of distinct visible logical lines represented by a frame's
+/// rows: wrapped continuation rows repeat their logical line, and hidden
+/// gaps never appear in `rows` (docs/vim-folds.md §1.6).
+fn visible_logical_line_count(info: &FrameInfo) -> usize {
+    let mut count = 0usize;
+    let mut previous = None;
+    for row in &info.rows {
+        if previous != Some(row.logical_line) {
+            count += 1;
+            previous = Some(row.logical_line);
+        }
+    }
+    count
+}
+
 fn frame_impl(
     ed: *mut KestrelEditor,
     first_row: usize,
@@ -2212,20 +2334,21 @@ fn frame_impl(
         return KestrelStatus::NullHandle;
     };
     let viewport = Viewport::new(first_row, row_count, width_points);
-    // Highlight refresh runs against this frame's viewport (issue
-    // #407): first frame after install parses once, edits reparse
-    // incrementally, scrolls re-highlight from the cached tree.
-    refresh_syntax_highlights(
-        state,
-        viewport.first_row..viewport.first_row.saturating_add(viewport.row_count),
-    );
-    if let Some(bridge) = state.vim.as_mut() {
-        // The shell's viewport is the truth for `H`/`M`/`L` (#528):
-        // rows are lines when wrap is off; with wrap on the sync
-        // is approximate until the shell sends an explicit
-        // `kestrel_editor_vim_set_viewport_top`.
-        bridge.vim_mut().set_viewport_top(viewport.first_row);
-        bridge.vim_mut().set_page_lines(viewport.row_count);
+    // Highlight refresh runs against the logical lines covered by this
+    // display-row viewport (issues #407/#741): with folds closed above
+    // the viewport, `first_row` is a display row, not a logical line.
+    let logical_viewport = state.editor.viewport_logical_lines(&viewport);
+    refresh_syntax_highlights(state, logical_viewport.clone());
+    // Folds read the committed tree the highlight path just polled and
+    // may install closed folds, changing the display-row mapping in the
+    // same frame (docs/vim-folds.md §2.2).
+    refresh_syntax_folds(state);
+    let mapped_viewport = state.editor.viewport_logical_lines(&viewport);
+    if mapped_viewport != logical_viewport {
+        // Fold installation changed which logical lines this frame
+        // draws; re-run the (idempotent) highlight refresh so the first
+        // folded frame highlights the lines it actually paints.
+        refresh_syntax_highlights(state, mapped_viewport);
     }
     if state
         .editor
@@ -2233,6 +2356,22 @@ fn frame_impl(
         .is_err()
     {
         return KestrelStatus::InvalidArgument;
+    }
+    if let Some(bridge) = state.vim.as_mut() {
+        // Sync `H`/`M`/`L` from the frame actually produced (docs §1.6):
+        // `viewport_top` is the first produced logical line, and
+        // `page_lines` is the distinct visible logical-line count, not
+        // `row_count` or a span that hidden gaps would inflate. Before
+        // the first frame this falls back to the shell viewport.
+        let (viewport_top, page_lines) = match state.editor.last_frame_info() {
+            Some(info) => (
+                info.first_logical_line.unwrap_or(0),
+                visible_logical_line_count(info),
+            ),
+            None => (viewport.first_row, viewport.row_count),
+        };
+        bridge.vim_mut().set_viewport_top(viewport_top);
+        bridge.vim_mut().set_page_lines(page_lines);
     }
     let blob = owned_string(&state.frame_blob);
     // SAFETY: `out` checked non-null above and writable per the contract.
@@ -2330,12 +2469,21 @@ fn replace_bytes_impl(ed: *mut KestrelEditor, data: *const u8, len: usize) -> Ke
             bridge.sync_modified_from_editor(&state.editor);
         }
     }
+    // Folds are per-buffer state (docs/vim-folds.md §2.2): reseed clears
+    // installed ranges and manual overrides and resets the syntax-fold
+    // bookkeeping regardless of which language was installed.
+    state.editor.clear_fold_ranges();
+    state.manual_folds = false;
+    state.syntax_folder = None;
+    state.folds_version = None;
+    state.folds_dirty = false;
     if state.syntax_language.is_some() {
         // #407: the cached tree/source describe the pre-reseed text;
         // drop them so the next frame re-parses the reseeded buffer
         // instead of chaining an edit onto the old document.
         drop_syntax_session(state);
         state.highlights_dirty = true;
+        state.folds_dirty = true;
     }
     KestrelStatus::Ok
 }
@@ -2772,6 +2920,32 @@ fn set_indent_options_impl(
     }
 }
 
+/// Pushes fold options loaded by an ideavimrc into the editor
+/// (`docs/vim-folds.md` §2.2/§5.2): a `foldlevel=0` in the config must
+/// close syntax folds installed on the first frame. Ranges stay
+/// editor-authoritative; `adopt_fold_closed_state` intersects incoming
+/// manual keys with the installed ranges.
+fn adopt_vim_fold_state(state: &mut EditorState) {
+    let Some(bridge) = state.vim.as_ref() else {
+        return;
+    };
+    let vim_fold = bridge.vim().fold_state();
+    let manual = vim_fold.manual().clone();
+    let foldlevel = vim_fold.foldlevel();
+    let enabled = vim_fold.enabled();
+    let differs = {
+        let editor_fold = state.editor.fold_state();
+        &manual != editor_fold.manual()
+            || foldlevel != editor_fold.foldlevel()
+            || enabled != editor_fold.enabled()
+    };
+    if differs {
+        state
+            .editor
+            .adopt_fold_closed_state(manual, foldlevel, enabled);
+    }
+}
+
 fn vim_load_ideavimrc_impl(
     ed: *mut KestrelEditor,
     text: *const c_char,
@@ -2799,6 +2973,7 @@ fn vim_load_ideavimrc_impl(
     };
     let diagnostics = bridge.vim_mut().load_ideavimrc(&text);
     bridge.sync_display_options(&mut state.editor);
+    adopt_vim_fold_state(state);
     let value = crate::vim::diagnostics_value(&diagnostics);
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { json_out(out, &value) }
@@ -2822,6 +2997,7 @@ fn vim_load_shipped_ideavimrc_impl(
     };
     let diagnostics = bridge.vim_mut().load_shipped_ideavimrc();
     bridge.sync_display_options(&mut state.editor);
+    adopt_vim_fold_state(state);
     let value = crate::vim::diagnostics_value(&diagnostics);
     // SAFETY: checked non-null above and writable per the contract.
     unsafe { json_out(out, &value) }
@@ -8011,6 +8187,123 @@ BUILD FAILED in 2s\n";
         (u32::from(c.0) << 24) | (u32::from(c.1) << 16) | (u32::from(c.2) << 8) | u32::from(c.3)
     }
 
+    /// Frames through the C ABI at a specific display-row viewport.
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn ffi_frame_at(
+        ed: *mut KestrelEditor,
+        first_row: usize,
+        row_count: usize,
+        width_points: f32,
+    ) -> kestrel_render::encode::EncodedFrame {
+        let mut blob = KestrelString::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_frame(ed, first_row, row_count, width_points, &mut blob) },
+            KestrelStatus::Ok
+        );
+        let bytes = unsafe { std::slice::from_raw_parts(blob.ptr.cast::<u8>(), blob.len) };
+        let frame = decode(bytes).expect("frame blob decodes");
+        assert_eq!(unsafe { kestrel_string_free(&blob) }, KestrelStatus::Ok);
+        frame
+    }
+
+    /// Sets the primary selection to `anchor..head` (char offsets).
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn set_selection_chars(ed: *mut KestrelEditor, anchor: usize, head: usize) {
+        let state = unsafe { &mut (*ed).inner };
+        let mut set = SelectionSet::default();
+        set.add(Selection { anchor, head });
+        state
+            .editor
+            .handle(EditorCommand::SetSelections(set))
+            .unwrap();
+    }
+
+    /// Puts a single cursor at char offset `pos`.
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn set_cursor_char(ed: *mut KestrelEditor, pos: usize) {
+        unsafe { set_selection_chars(ed, pos, pos) };
+    }
+
+    /// Reads the primary selection head's logical line (ASCII fixtures).
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn ffi_head_line(ed: *mut KestrelEditor) -> usize {
+        let (mut anchor, mut head) = (0usize, 0usize);
+        assert_eq!(
+            unsafe { kestrel_editor_selection_utf16(ed, &mut anchor, &mut head) },
+            KestrelStatus::Ok
+        );
+        let text = unsafe { ffi_editor_text(ed) };
+        text[..head.min(text.len())].matches('\n').count()
+    }
+
+    /// Builds a `FoldRange` spanning lines `start_row..=end_row` (byte
+    /// fields derived from `text`; row fields deliberately left 0 so
+    /// `Editor::set_fold_ranges` must recompute them from bytes).
+    fn fold_range_for_lines(
+        text: &str,
+        start_row: usize,
+        end_row: usize,
+    ) -> kestrel_syntax::FoldRange {
+        let mut starts = vec![0usize];
+        for (i, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        let start_byte = starts[start_row];
+        let next_start = starts.get(end_row + 1).copied().unwrap_or(text.len());
+        let end_byte =
+            if next_start > start_byte && text.as_bytes().get(next_start - 1) == Some(&b'\n') {
+                next_start - 1
+            } else {
+                next_start
+            };
+        kestrel_syntax::FoldRange {
+            start_byte,
+            end_byte,
+            start_row: 0,
+            end_row: 0,
+        }
+    }
+
+    /// Waits for the background syntax reparse to finish without
+    /// polling the frame (which would commit it).
+    /// # Safety-caller: `ed` must be live.
+    unsafe fn wait_syntax_job_finished(ed: *mut KestrelEditor) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let done = unsafe { &*ed }
+                .inner
+                .syntax_inflight
+                .as_ref()
+                .and_then(|job| job.handle.as_ref())
+                .is_some_and(|handle| handle.is_finished());
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background syntax job did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Large Java document whose first method body folds away ~240 lines
+    /// while 200 field lines stay visible below it.
+    fn java_big_fold_source() -> String {
+        let mut source = String::from("public class Big {\n    void work() {\n");
+        for i in 0..240 {
+            source.push_str(&format!("        int v{i} = {i};\n"));
+        }
+        source.push_str("    }\n");
+        for i in 0..200 {
+            source.push_str(&format!("    public final int f{i} = {i};\n"));
+        }
+        source.push_str("}\n");
+        source
+    }
+
     const JAVA_SOURCE: &str = "package aoc.day01;\n\
         \n\
         public final class Day01 {\n\
@@ -8797,6 +9090,640 @@ BUILD FAILED in 2s\n";
             // Drained: a second call is empty.
             assert_eq!(kestrel_editor_vim_effects(ed, &mut out), KestrelStatus::Ok);
             assert_eq!(take_ffi_string(&out), "[]");
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn first_frame_with_ideavimrc_foldlevel_zero_highlights_visible_folded_lines() {
+        // #741 slice 8: a `foldlevel=0` ideavimrc applied before the
+        // first frame reaches the editor, so the first syntax fold
+        // install closes folds and the frame highlights the folded
+        // headers it actually draws.
+        let ed = unsafe { kestrel_editor_open(CString::new(JAVA_SOURCE).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_editor_vim_load_ideavimrc(ed, c"set foldlevel=0\n".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(take_ffi_string(&out), "[]");
+            assert_eq!(
+                (*ed).inner.editor.fold_state().foldlevel(),
+                0,
+                "ideavimrc foldlevel reached the editor before the first frame"
+            );
+            let frame = ffi_frame_at(ed, 0, 64, 800.0);
+            assert!(
+                glyphs_with_rgba(&frame, keyword_rgba()) > 0,
+                "visible folded headers stay highlighted"
+            );
+            let state = &(*ed).inner;
+            assert!(!state.editor.fold_ranges().is_empty());
+            assert!(!state.editor.fold_state().hidden_lines().is_empty());
+            let info = state
+                .editor
+                .last_frame_info()
+                .expect("frame recorded")
+                .clone();
+            let lines: Vec<usize> = info.rows.iter().map(|r| r.logical_line).collect();
+            assert_eq!(
+                lines,
+                vec![0, 1, 2, 7],
+                "class-body fold hides lines 3..=6; trailing line 7 stays visible"
+            );
+            assert_eq!(state.folds_version, Some(state.editor.buffer().version()));
+            assert!(!state.folds_dirty);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn fold_install_rehighlights_changed_mapping_and_scroll_uses_logical_lines() {
+        // #741 slice 8: installing folds at foldlevel=1 on the first
+        // frame changes the display-row mapping (a 240-line method body
+        // collapses); the same frame re-highlights the logical lines it
+        // now draws, and scrolling with folds closed highlights the
+        // correct logical lines.
+        let source = java_big_fold_source();
+        let ed = unsafe { kestrel_editor_open(CString::new(source).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            (*ed).inner.editor.set_foldlevel(1);
+            let top = ffi_frame_at(ed, 0, 5, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert!(state.editor.fold_ranges().len() >= 2);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![2..243]
+                );
+                let info = state.editor.last_frame_info().unwrap();
+                let lines: Vec<usize> = info.rows.iter().map(|r| r.logical_line).collect();
+                assert_eq!(lines, vec![0, 1, 243, 244, 245]);
+                assert!(
+                    state.syntax_covered_lines.end >= 246,
+                    "same-frame fold install re-highlighted the mapped 0..246 range, got {:?}",
+                    state.syntax_covered_lines
+                );
+            }
+            assert!(glyphs_with_rgba(&top, keyword_rgba()) > 0);
+            // Display row 150 maps past the collapsed body to logical
+            // line 391 (row 0 -> line 0, row 1 -> line 1, row 2 -> 243).
+            let scrolled = ffi_frame_at(ed, 150, 10, 800.0);
+            {
+                let state = &(*ed).inner;
+                let info = state.editor.last_frame_info().unwrap();
+                assert_eq!(info.first_logical_line, Some(391));
+                let lines: Vec<usize> = info.rows.iter().map(|r| r.logical_line).collect();
+                assert_eq!(lines, (391..401).collect::<Vec<_>>());
+                assert!(
+                    state.syntax_covered_lines.start <= 391
+                        && state.syntax_covered_lines.end >= 401,
+                    "scrolled folded viewport highlighted its logical lines: {:?}",
+                    state.syntax_covered_lines
+                );
+                assert_eq!(state.editor.fold_state().foldlevel(), 1);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![2..243]
+                );
+            }
+            assert!(
+                glyphs_with_rgba(&scrolled, keyword_rgba()) > 0,
+                "scrolled folded frame highlights the lines it draws"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn syntax_folds_skip_stale_commit_and_keep_remapped_ranges() {
+        // #741 slice 8: commit of a tree whose target version lags the
+        // live buffer must never install old-coordinate ranges; the
+        // previously installed ranges stay remapped and manual closed.
+        let ed = unsafe { kestrel_editor_open(c"class A {\n    int x = 1;\n}\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            let (key0, version0) = {
+                let state = &mut (*ed).inner;
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                let key = state.editor.fold_ranges()[0].key;
+                state
+                    .editor
+                    .apply_fold_action(kestrel_editor::FoldAction::Close, 0, None);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..3]
+                );
+                (key, state.editor.buffer().version())
+            };
+            // First prefix edit at v1, frame dispatches the background job.
+            set_cursor_char(ed, 0);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"// a\n".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            wait_syntax_job_finished(ed);
+            let key1 = {
+                let state = &(*ed).inner;
+                let folds = state.editor.fold_ranges();
+                assert_eq!(folds[0].key.start_byte, key0.start_byte + 5);
+                assert_eq!(folds[0].start_row, 1);
+                assert_eq!(folds[0].end_row, 3);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![2..4]
+                );
+                assert_eq!(state.folds_version, Some(version0));
+                assert!(state.folds_dirty);
+                folds[0].key
+            };
+            // Second prefix edit at v2 while the v1 result is waiting.
+            set_cursor_char(ed, 0);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"// b\n".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                let version2 = state.editor.buffer().version();
+                assert!(version2 > version0 + 1);
+                assert_ne!(state.syntax_version, Some(version2));
+                assert_eq!(state.syntax_version, Some(version2 - 1));
+                assert_eq!(
+                    state.folds_version,
+                    Some(version0),
+                    "stale commit did not install"
+                );
+                assert!(state.folds_dirty);
+                let folds = state.editor.fold_ranges();
+                assert_eq!(folds.len(), 1);
+                assert_eq!(folds[0].key.start_byte, key1.start_byte + 5);
+                assert_eq!(folds[0].key.end_byte, key1.end_byte + 5);
+                assert_eq!(folds[0].start_row, 2);
+                assert_eq!(folds[0].end_row, 4);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![3..5]
+                );
+                assert_eq!(
+                    state.editor.fold_state().manual().get(&folds[0].key),
+                    Some(&true)
+                );
+            }
+            wait_syntax_job_finished(ed);
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                let version2 = state.editor.buffer().version();
+                assert_eq!(state.syntax_version, Some(version2));
+                assert_eq!(state.folds_version, Some(version2));
+                assert!(!state.folds_dirty);
+                let folds = state.editor.fold_ranges();
+                assert_eq!(folds.len(), 1);
+                assert_eq!(folds[0].key.start_byte, key0.start_byte + 10);
+                assert_eq!(folds[0].key.end_byte, key0.end_byte + 10);
+                assert_eq!(folds[0].start_row, 2);
+                assert_eq!(folds[0].end_row, 4);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![3..5]
+                );
+                assert_eq!(
+                    state.editor.fold_state().manual().get(&folds[0].key),
+                    Some(&true)
+                );
+            }
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn syntax_folds_net_zero_edit_and_parse_failure_keep_remapped_state() {
+        // #741 slice 8: a net-zero edit catches folds up through the
+        // committed-source match path, and a failed background parse
+        // keeps the last remapped closed ranges then retries cleanly.
+        let ed = unsafe { kestrel_editor_open(c"class A {\n    int x = 1;\n}\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            let (key0, version0) = {
+                let state = &mut (*ed).inner;
+                let key = state.editor.fold_ranges()[0].key;
+                state
+                    .editor
+                    .apply_fold_action(kestrel_editor::FoldAction::Close, 0, None);
+                (key, state.editor.buffer().version())
+            };
+            // Insert then delete a prefix: text returns to the committed
+            // source, but the buffer version moved.
+            set_cursor_char(ed, 0);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"// p\n".as_ptr()),
+                KestrelStatus::Ok
+            );
+            set_selection_chars(ed, 0, 5);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_editor_text(ed), "class A {\n    int x = 1;\n}\n");
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            let version2 = {
+                let state = &(*ed).inner;
+                let version = state.editor.buffer().version();
+                assert!(version > version0);
+                assert_eq!(state.syntax_version, Some(version));
+                assert_eq!(state.folds_version, Some(version));
+                assert!(!state.folds_dirty);
+                assert_eq!(state.editor.fold_ranges()[0].key, key0);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..3]
+                );
+                assert_eq!(state.editor.fold_state().manual().get(&key0), Some(&true));
+                version
+            };
+            // Failed background job: session dropped, last remapped
+            // ranges kept, and folds left dirty for the retry.
+            let failed = std::thread::spawn(|| None::<ReparseResult>);
+            (*ed).inner.syntax_inflight = Some(SyntaxInflight {
+                handle: Some(failed),
+                token: CancellationToken::new(),
+            });
+            wait_syntax_job_finished(ed);
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert_eq!(state.syntax_version, None);
+                assert!(state.syntax_session.is_none());
+                assert_eq!(state.folds_version, Some(version2));
+                assert!(state.folds_dirty);
+                assert_eq!(state.editor.fold_ranges()[0].key, key0);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..3]
+                );
+                assert_eq!(state.editor.fold_state().manual().get(&key0), Some(&true));
+            }
+            // Next frame does a clean initial parse and reinstalls folds.
+            let frame = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert_eq!(state.syntax_version, Some(version2));
+                assert_eq!(state.folds_version, Some(version2));
+                assert!(!state.folds_dirty);
+                assert_eq!(state.editor.fold_ranges()[0].key, key0);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..3]
+                );
+                assert_eq!(state.editor.fold_state().manual().get(&key0), Some(&true));
+            }
+            assert!(glyphs_with_rgba(&frame, keyword_rgba()) > 0);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn manual_highlights_and_language_changes_reset_syntax_fold_lifecycle() {
+        // #741 slice 8: manual highlights clear syntax-driven folds and
+        // set_language("none")/reinstall reset the fold bookkeeping.
+        let ed = unsafe { kestrel_editor_open(c"public class A {\n    int x = 1;\n}".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &mut (*ed).inner;
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert!(state.editor.fold_state().hidden_lines().is_empty());
+                assert_eq!(state.folds_version, Some(state.editor.buffer().version()));
+                assert!(!state.folds_dirty);
+                state
+                    .editor
+                    .apply_fold_action(kestrel_editor::FoldAction::Close, 0, None);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..3]
+                );
+            }
+            let spans = [KestrelHighlightSpan {
+                start_byte: 0,
+                end_byte: 6,
+                rgba: 0x1122_3344,
+            }];
+            assert_eq!(
+                kestrel_editor_set_highlights(ed, spans.as_ptr(), spans.len()),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert_eq!(state.syntax_language, None);
+                assert!(!state.manual_folds);
+                assert!(state.editor.fold_ranges().is_empty());
+                assert!(state.editor.fold_state().manual().is_empty());
+                assert!(state.editor.fold_state().hidden_lines().is_empty());
+                assert!(state.syntax_folder.is_none());
+                assert_eq!(state.folds_version, None);
+                assert!(!state.folds_dirty);
+            }
+            let manual_frame = ffi_frame_at(ed, 0, 16, 800.0);
+            assert_eq!(glyphs_with_rgba(&manual_frame, 0x1122_3344), 6);
+            // Reinstalling the grammar brings syntax folds back.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let lang_frame = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert!(state.editor.fold_state().hidden_lines().is_empty());
+                assert!(state.syntax_folder.is_some());
+                assert_eq!(state.folds_version, Some(state.editor.buffer().version()));
+                assert!(!state.folds_dirty);
+            }
+            assert!(glyphs_with_rgba(&lang_frame, keyword_rgba()) > 0);
+            // Clearing the language removes syntax folds and resets fields.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"none".as_ptr()),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert_eq!(state.syntax_language, None);
+                assert!(state.editor.fold_ranges().is_empty());
+                assert!(state.syntax_folder.is_none());
+                assert_eq!(state.folds_version, None);
+                assert!(!state.folds_dirty);
+            }
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let info = (*ed).inner.editor.last_frame_info().unwrap().clone();
+                let lines: Vec<usize> = info.rows.iter().map(|r| r.logical_line).collect();
+                assert_eq!(lines, vec![0, 1, 2]);
+            }
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn manual_fold_ranges_take_precedence_and_reseed_resets_lifecycle() {
+        // #741 slice 8: manual_folds makes syntax refresh a no-op;
+        // manual ranges survive edits, manual highlights, and language
+        // clear, are reset by a grammar install, and reseed clears all
+        // fold state and bookkeeping.
+        let ed = unsafe { kestrel_editor_open(c"public class A {\n    int x = 1;\n}".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            let text = ffi_editor_text(ed);
+            // A manual range hiding line 1 only (the syntax class-body
+            // fold would hide lines 1..=2).
+            let manual = fold_range_for_lines(&text, 0, 1);
+            {
+                let state = &mut (*ed).inner;
+                state.manual_folds = true;
+                state.editor.set_fold_ranges(&[manual]);
+                state
+                    .editor
+                    .apply_fold_action(kestrel_editor::FoldAction::Close, 0, None);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..2]
+                );
+            }
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert!(state.manual_folds);
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert_eq!(state.editor.fold_ranges()[0].end_row, 1);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..2]
+                );
+                assert_eq!(state.editor.fold_state().manual().len(), 1);
+            }
+            // Manual ranges survive an edit under manual_folds precedence.
+            set_cursor_char(ed, 0);
+            assert_eq!(
+                kestrel_editor_insert_text(ed, c"// p\n".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert!(state.manual_folds);
+                assert_eq!(state.editor.fold_ranges()[0].start_row, 1);
+                assert_eq!(state.editor.fold_ranges()[0].end_row, 2);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![2..3]
+                );
+                assert_eq!(state.editor.fold_state().manual().len(), 1);
+            }
+            // Manual highlights leave manual ranges installed.
+            let spans = [KestrelHighlightSpan {
+                start_byte: 0,
+                end_byte: 2,
+                rgba: 0x1122_3344,
+            }];
+            assert_eq!(
+                kestrel_editor_set_highlights(ed, spans.as_ptr(), spans.len()),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert!(state.manual_folds);
+                assert_eq!(state.syntax_language, None);
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![2..3]
+                );
+                assert!(state.syntax_folder.is_none());
+                assert_eq!(state.folds_version, None);
+                assert!(!state.folds_dirty);
+            }
+            let manual_frame = ffi_frame_at(ed, 0, 16, 800.0);
+            assert_eq!(glyphs_with_rgba(&manual_frame, 0x1122_3344), 2);
+            {
+                let info = (*ed).inner.editor.last_frame_info().unwrap().clone();
+                let lines: Vec<usize> = info.rows.iter().map(|r| r.logical_line).collect();
+                assert_eq!(lines, vec![0, 1, 3], "manual fold still hides line 2");
+            }
+            // Clearing the language leaves manual ranges installed.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"none".as_ptr()),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert!(state.manual_folds);
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![2..3]
+                );
+                assert!(state.syntax_folder.is_none());
+                assert_eq!(state.folds_version, None);
+                assert!(!state.folds_dirty);
+            }
+            // Grammar install resets manual_folds and installs its folds.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert!(!state.manual_folds);
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert_ne!(state.editor.fold_ranges()[0].end_row, 2);
+                assert!(state.editor.fold_state().hidden_lines().is_empty());
+                assert_eq!(state.folds_version, Some(state.editor.buffer().version()));
+                assert!(!state.folds_dirty);
+            }
+            // Reseed clears every fold range/override and all bookkeeping.
+            let reseeded = b"public class B {\n    int y = 2;\n}\n";
+            assert_eq!(
+                kestrel_editor_replace_bytes(ed, reseeded.as_ptr(), reseeded.len()),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert!(!state.manual_folds);
+                assert!(state.editor.fold_ranges().is_empty());
+                assert!(state.syntax_folder.is_none());
+                assert_eq!(state.folds_version, None);
+                assert!(state.syntax_session.is_none());
+                assert!(state.folds_dirty);
+            }
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert!(state.editor.fold_state().hidden_lines().is_empty());
+                assert_eq!(state.folds_version, Some(state.editor.buffer().version()));
+                assert!(!state.folds_dirty);
+            }
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn folded_frame_syncs_vim_viewport_top_and_distinct_visible_page_lines() {
+        // #741 slice 8: Vim viewport sync happens after encode from
+        // FrameInfo — first produced logical line for viewport_top and
+        // distinct visible logical lines for page_lines (hidden gaps
+        // don't inflate it), driving H/M/L across closed folds.
+        let source = "public class A {\n    void one() {\n        int a = 1;\n    }\n    void two() {\n        int b = 2;\n    }\n    void three() {\n        int c = 3;\n    }\n}";
+        let ed = unsafe { kestrel_editor_open(CString::new(source).unwrap().as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            // Drop the shipped H/L remaps (`gT`/`gt`) and scrolloff so
+            // H/M/L directly exercise the synced viewport.
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_editor_vim_load_ideavimrc(ed, c"set scrolloff=0\n".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(take_ffi_string(&out), "[]");
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            (*ed).inner.editor.set_foldlevel(1);
+            let _ = ffi_frame_at(ed, 0, 8, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![2..4, 5..7, 8..10]
+                );
+                let info = state.editor.last_frame_info().unwrap();
+                let lines: Vec<usize> = info.rows.iter().map(|r| r.logical_line).collect();
+                assert_eq!(lines, vec![0, 1, 4, 7, 10]);
+                let bridge = state.vim.as_ref().unwrap();
+                assert_eq!(bridge.vim().viewport_top(), 0);
+                assert_eq!(
+                    bridge.vim().page_lines(),
+                    5,
+                    "distinct visible logical lines, not row_count 8 or span 11"
+                );
+            }
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"M".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_head_line(ed), 4, "M lands on middle visible line");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"L".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_head_line(ed), 10, "L lands on bottom visible line");
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"H".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(ffi_head_line(ed), 0, "H lands on top visible line");
+            // Frame from display row 2 produces logical lines 4 and 7.
+            let _ = ffi_frame_at(ed, 2, 2, 800.0);
+            {
+                let state = &(*ed).inner;
+                let info = state.editor.last_frame_info().unwrap();
+                assert_eq!(info.first_logical_line, Some(4));
+                let lines: Vec<usize> = info.rows.iter().map(|r| r.logical_line).collect();
+                assert_eq!(lines, vec![4, 7]);
+                let bridge = state.vim.as_ref().unwrap();
+                assert_eq!(
+                    bridge.vim().viewport_top(),
+                    4,
+                    "viewport_top is FrameInfo.first_logical_line, not display row 2"
+                );
+                assert_eq!(bridge.vim().page_lines(), 2);
+            }
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"M".as_ptr()),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                ffi_head_line(ed),
+                7,
+                "M uses viewport_top 4 and page_lines 2 across closed folds"
+            );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
