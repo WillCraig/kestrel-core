@@ -763,3 +763,30 @@ fn snapshot_remap_through_delete_operator_and_multi_edit_feed() {
     assert_eq!((fold.start_row, fold.end_row), (1, 2));
     assert_eq!(hidden(&s), vec![(2, 3)]);
 }
+
+#[test]
+fn set_error_after_fold_options_keeps_mirrors_synced() {
+    // A malformed later token still reports E518, but tokens already
+    // applied in the same `:set` must reach the snapshot/mirrors too.
+    let mut s = nested_state(close_both);
+    let fx = s.feed(":set foldlevel=0 frobnicate<CR>");
+    assert!(
+        matches!(&fx[..], [VimEffect::Message(m)] if m.contains("E518")),
+        "expected E518 message, got {fx:?}"
+    );
+    assert_eq!(s.options().foldlevel, 0);
+    assert_eq!(s.fold_state().foldlevel(), 0);
+    assert!(s.fold_state().manual().is_empty());
+    assert_eq!(hidden(&s), vec![(1, 4)]);
+
+    let mut s = nested_state(close_both);
+    let fx = s.feed(":set nofoldenable frobnicate<CR>");
+    assert!(
+        matches!(&fx[..], [VimEffect::Message(m)] if m.contains("E518")),
+        "expected E518 message, got {fx:?}"
+    );
+    assert!(!s.options().foldenable);
+    assert!(!s.fold_state().enabled());
+    assert!(s.fold_state().hidden_lines().is_empty());
+    assert_eq!(s.fold_state().manual().len(), 2, "manual state is kept");
+}

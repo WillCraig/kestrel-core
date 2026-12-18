@@ -3558,7 +3558,14 @@ impl VimState {
                     }
                     let toggling = token.ends_with('!');
                     if let Err(e) = self.options.apply_token(token) {
+                        // Tokens before the failing one already changed the
+                        // option record; sync the derived state and fold
+                        // mirrors before returning so they never drift.
                         self.effects.push(VimEffect::Message(e));
+                        self.sync_options();
+                        if foldlevel_assigned {
+                            self.sync_fold_option_mirrors(true);
+                        }
                         return true;
                     }
                     if ["+=", "-=", "="].iter().any(|op| {
