@@ -562,7 +562,7 @@ impl EditLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     // ---- hand-computed semantics -------------------------------------
     // Every expectation below is derived from the Bias documentation by
@@ -1063,16 +1063,17 @@ mod tests {
         Delete { start: usize, len: usize },
     }
 
-    fn small_char() -> impl Strategy<Value = char> {
-        (0u8..3).prop_map(|b| (b'a' + b) as char)
+    fn small_char() -> Gen<char> {
+        gens::char_range('a'..='c')
     }
 
-    fn op_strategy() -> impl Strategy<Value = Op> {
-        prop_oneof![
-            (0..30usize, prop::collection::vec(small_char(), 0..=3))
-                .prop_map(|(at, text)| Op::Insert { at, text }),
-            (0..30usize, 0..10usize).prop_map(|(start, len)| Op::Delete { start, len }),
-        ]
+    fn op_strategy() -> Gen<Op> {
+        gens::one_of(vec![
+            gens::tuple((gens::usize_range(0..=29), gens::vec(small_char(), 0..=3)))
+                .map(|(at, text)| Op::Insert { at, text }),
+            gens::tuple((gens::usize_range(0..=29), gens::usize_range(0..=9)))
+                .map(|(start, len)| Op::Delete { start, len }),
+        ])
     }
 
     fn apply_op(buffer: &mut Buffer, model: &mut NaiveModel, op: &Op) {
@@ -1092,26 +1093,57 @@ mod tests {
         }
     }
 
-    proptest! {
-        /// Random edit sequences with anchors created at random points in
-        /// the history must resolve exactly as the identity model predicts.
-        #[test]
-        fn anchors_track_naive_model(
-            initial in prop::collection::vec(small_char(), 0..20),
-            ops in prop::collection::vec(op_strategy(), 0..40),
-            specs in prop::collection::vec((0..45usize, 0..30usize, any::<bool>()), 0..10),
-        ) {
-            let initial_text: String = initial.iter().collect();
-            let mut buffer = Buffer::from_text(&initial_text);
-            let mut model = NaiveModel::new(&initial);
-            let mut created: Vec<(Anchor, ModelAnchor)> = Vec::new();
+    type AnchorTrackCase = (Vec<char>, Vec<Op>, Vec<(usize, usize, bool)>);
 
-            let create_due = |step: usize,
-                                  buffer: &Buffer,
-                                  model: &NaiveModel,
-                                  created: &mut Vec<(Anchor, ModelAnchor)>| {
+    /// Random edit sequences with anchors created at random points in
+    /// the history must resolve exactly as the identity model predicts.
+    #[test]
+    fn anchors_track_naive_model() {
+        property(
+            gens::tuple((
+                gens::vec(small_char(), 0..20),
+                gens::vec(op_strategy(), 0..40),
+                gens::vec(
+                    gens::tuple((
+                        gens::usize_range(0..=44),
+                        gens::usize_range(0..=29),
+                        gens::bool(),
+                    )),
+                    0..10,
+                ),
+            )),
+            |_cx, (initial, ops, specs): AnchorTrackCase| {
+                let initial_text: String = initial.iter().collect();
+                let mut buffer = Buffer::from_text(&initial_text);
+                let mut model = NaiveModel::new(&initial);
+                let mut created: Vec<(Anchor, ModelAnchor)> = Vec::new();
+
+                let create_due =
+                    |step: usize,
+                     buffer: &Buffer,
+                     model: &NaiveModel,
+                     created: &mut Vec<(Anchor, ModelAnchor)>| {
+                        for &(after, offset, right_bias) in &specs {
+                            if after == step {
+                                let bias = if right_bias { Bias::Right } else { Bias::Left };
+                                let offset = offset.min(model.live_len);
+                                created.push((
+                                    buffer.anchor_at(offset, bias),
+                                    model.anchor_at(offset, bias),
+                                ));
+                            }
+                        }
+                    };
+
+                for (step, op) in ops.iter().enumerate() {
+                    create_due(step, &buffer, &model, &mut created);
+                    apply_op(&mut buffer, &mut model, op);
+                    prop_assert_eq!(buffer.len_chars(), model.live_len);
+                    prop_assert_eq!(buffer.text(), model.text());
+                }
+                // Anchors scheduled at or past the end are created at the end.
                 for &(after, offset, right_bias) in &specs {
-                    if after == step {
+                    if after >= ops.len() {
                         let bias = if right_bias { Bias::Right } else { Bias::Left };
                         let offset = offset.min(model.live_len);
                         created.push((
@@ -1120,98 +1152,144 @@ mod tests {
                         ));
                     }
                 }
-            };
 
-            for (step, op) in ops.iter().enumerate() {
-                create_due(step, &buffer, &model, &mut created);
-                apply_op(&mut buffer, &mut model, op);
-                prop_assert_eq!(buffer.len_chars(), model.live_len);
+                for (anchor, model_anchor) in &created {
+                    prop_assert_eq!(anchor.resolve(&buffer), model.resolve(model_anchor));
+                }
                 prop_assert_eq!(buffer.text(), model.text());
-            }
-            // Anchors scheduled at or past the end are created at the end.
-            for &(after, offset, right_bias) in &specs {
-                if after >= ops.len() {
-                    let bias = if right_bias { Bias::Right } else { Bias::Left };
-                    let offset = offset.min(model.live_len);
-                    created.push((
-                        buffer.anchor_at(offset, bias),
-                        model.anchor_at(offset, bias),
-                    ));
-                }
-            }
+            },
+        )
+        .example((
+            Vec::<char>::new(),
+            vec![
+                Op::Insert {
+                    at: 0,
+                    text: vec!['a', 'a'],
+                },
+                Op::Insert {
+                    at: 0,
+                    text: vec!['a', 'a', 'a'],
+                },
+                Op::Insert {
+                    at: 0,
+                    text: vec!['a', 'a'],
+                },
+                Op::Insert {
+                    at: 0,
+                    text: vec![],
+                },
+                Op::Insert {
+                    at: 0,
+                    text: vec![],
+                },
+                Op::Delete { start: 7, len: 0 },
+                Op::Delete { start: 0, len: 0 },
+                Op::Delete { start: 0, len: 0 },
+                Op::Insert {
+                    at: 0,
+                    text: vec![],
+                },
+                Op::Delete { start: 0, len: 7 },
+                Op::Insert {
+                    at: 0,
+                    text: vec!['a'],
+                },
+                Op::Insert {
+                    at: 1,
+                    text: vec!['a'],
+                },
+            ],
+            Vec::<(usize, usize, bool)>::new(),
+        ))
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-            for (anchor, model_anchor) in &created {
-                prop_assert_eq!(anchor.resolve(&buffer), model.resolve(model_anchor));
-            }
-            prop_assert_eq!(buffer.text(), model.text());
-        }
+    /// Resolution is monotone: anchors created at increasing offsets
+    /// (same bias, same version) resolve to non-decreasing offsets and
+    /// always stay in bounds, whatever edits follow.
+    #[test]
+    fn resolution_is_monotone_and_bounded() {
+        property(
+            gens::tuple((
+                gens::vec(small_char(), 0..20),
+                gens::vec(op_strategy(), 0..40),
+            )),
+            |_cx, (initial, ops): (Vec<char>, Vec<Op>)| {
+                let initial_text: String = initial.iter().collect();
+                let mut buffer = Buffer::from_text(&initial_text);
+                let len = buffer.len_chars();
+                let lefts: Vec<Anchor> =
+                    (0..=len).map(|o| buffer.anchor_at(o, Bias::Left)).collect();
+                let rights: Vec<Anchor> = (0..=len)
+                    .map(|o| buffer.anchor_at(o, Bias::Right))
+                    .collect();
+                let mut model = NaiveModel::new(&initial);
+                for op in &ops {
+                    apply_op(&mut buffer, &mut model, op);
+                }
+                for anchors in [&lefts, &rights] {
+                    let resolved: Vec<usize> = anchors.iter().map(|a| a.resolve(&buffer)).collect();
+                    for pair in resolved.windows(2) {
+                        prop_assert!(pair[0] <= pair[1]);
+                    }
+                    for &r in &resolved {
+                        prop_assert!(r <= buffer.len_chars());
+                    }
+                }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Resolution is monotone: anchors created at increasing offsets
-        /// (same bias, same version) resolve to non-decreasing offsets and
-        /// always stay in bounds, whatever edits follow.
-        #[test]
-        fn resolution_is_monotone_and_bounded(
-            initial in prop::collection::vec(small_char(), 0..20),
-            ops in prop::collection::vec(op_strategy(), 0..40),
-        ) {
-            let initial_text: String = initial.iter().collect();
-            let mut buffer = Buffer::from_text(&initial_text);
-            let len = buffer.len_chars();
-            let lefts: Vec<Anchor> = (0..=len).map(|o| buffer.anchor_at(o, Bias::Left)).collect();
-            let rights: Vec<Anchor> = (0..=len).map(|o| buffer.anchor_at(o, Bias::Right)).collect();
-            let mut model = NaiveModel::new(&initial);
-            for op in &ops {
-                apply_op(&mut buffer, &mut model, op);
-            }
-            for anchors in [&lefts, &rights] {
-                let resolved: Vec<usize> = anchors.iter().map(|a| a.resolve(&buffer)).collect();
-                for pair in resolved.windows(2) {
-                    prop_assert!(pair[0] <= pair[1]);
+    /// Batch resolution must agree with per-anchor replay for
+    /// every anchor, across mixed versions and biases. The
+    /// anchor count (every offset, both biases, at two history
+    /// points) exceeds the sweep threshold on most cases.
+    #[test]
+    fn batch_resolve_matches_individual_resolve() {
+        property(
+            gens::tuple((
+                gens::vec(small_char(), 0..20),
+                gens::vec(op_strategy(), 0..40),
+            )),
+            |_cx, (initial, ops): (Vec<char>, Vec<Op>)| {
+                let initial_text: String = initial.iter().collect();
+                let mut buffer = Buffer::from_text(&initial_text);
+                let len0 = buffer.len_chars();
+                // Repeat each anchor so both version groups clear the
+                // batch sweep's size threshold and take the sweep path.
+                let mut anchors: Vec<Anchor> = Vec::new();
+                for _ in 0..4 {
+                    for offset in 0..=len0 {
+                        anchors.push(buffer.anchor_at(offset, Bias::Left));
+                        anchors.push(buffer.anchor_at(offset, Bias::Right));
+                    }
                 }
-                for &r in &resolved {
-                    prop_assert!(r <= buffer.len_chars());
+                let half = ops.len() / 2;
+                let mut model = NaiveModel::new(&initial);
+                for op in &ops[..half] {
+                    apply_op(&mut buffer, &mut model, op);
                 }
-            }
-        }
-
-        /// Batch resolution must agree with per-anchor replay for
-        /// every anchor, across mixed versions and biases. The
-        /// anchor count (every offset, both biases, at two history
-        /// points) exceeds the sweep threshold on most cases.
-        #[test]
-        fn batch_resolve_matches_individual_resolve(
-            initial in prop::collection::vec(small_char(), 0..20),
-            ops in prop::collection::vec(op_strategy(), 0..40),
-        ) {
-            let initial_text: String = initial.iter().collect();
-            let mut buffer = Buffer::from_text(&initial_text);
-            let len0 = buffer.len_chars();
-            // Repeat each anchor so both version groups clear the
-            // batch sweep's size threshold and take the sweep path.
-            let mut anchors: Vec<Anchor> = Vec::new();
-            for _ in 0..4 {
-                for offset in 0..=len0 {
-                    anchors.push(buffer.anchor_at(offset, Bias::Left));
-                    anchors.push(buffer.anchor_at(offset, Bias::Right));
+                let len_mid = buffer.len_chars();
+                for _ in 0..4 {
+                    for offset in 0..=len_mid {
+                        anchors.push(buffer.anchor_at(offset, Bias::Left));
+                        anchors.push(buffer.anchor_at(offset, Bias::Right));
+                    }
                 }
-            }
-            let half = ops.len() / 2;
-            let mut model = NaiveModel::new(&initial);
-            for op in &ops[..half] {
-                apply_op(&mut buffer, &mut model, op);
-            }
-            let len_mid = buffer.len_chars();
-            for _ in 0..4 {
-                for offset in 0..=len_mid {
-                    anchors.push(buffer.anchor_at(offset, Bias::Left));
-                    anchors.push(buffer.anchor_at(offset, Bias::Right));
+                for op in &ops[half..] {
+                    apply_op(&mut buffer, &mut model, op);
                 }
-            }
-            for op in &ops[half..] {
-                apply_op(&mut buffer, &mut model, op);
-            }
-            let expected: Vec<usize> = anchors.iter().map(|a| a.resolve(&buffer)).collect();
-            prop_assert_eq!(buffer.resolve_anchors(&anchors), expected);
-        }
+                let expected: Vec<usize> = anchors.iter().map(|a| a.resolve(&buffer)).collect();
+                prop_assert_eq!(buffer.resolve_anchors(&anchors), expected);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

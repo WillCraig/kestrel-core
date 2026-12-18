@@ -1,18 +1,18 @@
-//! tear pilot, property 2: random Vim key sequences never panic and keep
+//! tear replacement property: random Vim key sequences never panic and keep
 //! cursor/text invariants on random buffers.
 //!
-//! Manual/nightly only — NOT a merge gate. Every test here is `#[ignore]`d,
-//! so the normal workspace gate compiles but never runs them.
+//! Runs in the normal workspace gate with bounded runs; raise the profile
+//! with `PBT_PROFILE=nightly` for a deeper search.
 //!
 //! Run:
-//!   cargo test -p kestrel-vim --test vim_sequence_tear -- --ignored
+//!   cargo test -p kestrel-vim --test vim_sequence_tear
 //!
 //! Drives only the stable public entry points of [`VimState`]: `new`,
 //! `feed`, `text`, `cursor`. The key alphabet includes motions, operators,
 //! counts, insert/normal transitions, text objects, visual mode,
 //! undo/redo/dot, search entry, and the `z…` fold keys present on main
 //! (issue #741 slice 5). `@`/`q` macro record/playback are excluded, as in
-//! the existing bridge proptest, so bounded sequences stay bounded.
+//! the existing bridge property test, so bounded sequences stay bounded.
 //!
 //! After every single key: cursor is a char offset within the current text
 //! length (and thus names a UTF-8 char boundary or the end), and the text
@@ -194,7 +194,6 @@ struct VimCase {
     failure_dir = "none",
     id = "kestrel-vim/tear/vim_sequence_never_panics"
 )]
-#[ignore = "manual/nightly tear pilot (not a merge gate); run with -- --ignored"]
 fn random_vim_key_sequences_never_panic(cx: &mut PropCx, case: VimCase) {
     cx.collect(format!("keys:{}", case.keys.len() / 8));
     let mut vim = VimState::new(&case.initial);

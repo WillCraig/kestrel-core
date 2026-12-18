@@ -525,13 +525,11 @@ mod tests {
 
     mod proptest_cases {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(64))]
-
-            #[test]
-            fn arbitrary_bytes_keep_fold_invariants(data in proptest::collection::vec(any::<u8>(), 0..256)) {
+        #[test]
+        fn arbitrary_bytes_keep_fold_invariants() {
+            property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
                 for language in Language::ALL {
                     let folds = fold_ranges_best_effort(language, None, &data);
                     let mut prev: Option<FoldRange> = None;
@@ -553,7 +551,10 @@ mod tests {
                     prop_assert!(fold.end_row > fold.start_row);
                     prop_assert!(fold.end_byte <= data.len());
                 }
-            }
+            })
+            .runs(64)
+            .failure_dir("none")
+            .check();
         }
     }
 }

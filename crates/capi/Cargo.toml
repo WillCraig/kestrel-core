@@ -67,8 +67,7 @@ serde_json = { workspace = true }
 lsp-types = { workspace = true }
 
 [dev-dependencies]
-# Property tests for the FFI error/round-trip invariants (MIT/Apache-2.0).
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 # Test-only: decode KDL1 frame blobs produced through the C ABI.
 kestrel-render = { path = "../render" }
 # Test-only: shuttle builder frames through a real in-process daemon

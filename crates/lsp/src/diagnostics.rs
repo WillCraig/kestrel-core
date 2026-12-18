@@ -1378,154 +1378,191 @@ mod tests {
 
     mod proptests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            /// Overlap is symmetric, and a non-empty range always
-            /// overlaps itself.
-            #[test]
-            fn overlap_is_symmetric_and_reflexive(
-                a_start in 0usize..50, a_len in 0usize..50,
-                b_start in 0usize..50, b_len in 0usize..50,
-            ) {
-                let (a_end, b_end) = (a_start + a_len, b_start + b_len);
-                prop_assert_eq!(
-                    ranges_overlap(a_start, a_end, b_start, b_end),
-                    ranges_overlap(b_start, b_end, a_start, a_end)
-                );
-                if a_len > 0 {
-                    prop_assert!(ranges_overlap(a_start, a_end, a_start, a_end));
-                }
-                if a_len == 0 {
-                    prop_assert!(ranges_overlap(a_start, a_end, a_start, a_end));
-                }
-            }
+        /// Overlap is symmetric, and a non-empty range always
+        /// overlaps itself.
+        #[test]
+        fn overlap_is_symmetric_and_reflexive() {
+            property(
+                gens::tuple((
+                    gens::usize_range(0..=49),
+                    gens::usize_range(0..=49),
+                    gens::usize_range(0..=49),
+                    gens::usize_range(0..=49),
+                )),
+                |_cx, (a_start, a_len, b_start, b_len): (usize, usize, usize, usize)| {
+                    let (a_end, b_end) = (a_start + a_len, b_start + b_len);
+                    prop_assert_eq!(
+                        ranges_overlap(a_start, a_end, b_start, b_end),
+                        ranges_overlap(b_start, b_end, a_start, a_end)
+                    );
+                    if a_len > 0 {
+                        prop_assert!(ranges_overlap(a_start, a_end, a_start, a_end));
+                    }
+                    if a_len == 0 {
+                        prop_assert!(ranges_overlap(a_start, a_end, a_start, a_end));
+                    }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Any sequence of publishes leaves the store at the
-            /// maximum version ever offered (or unversioned), holding
-            /// the diagnostics of the last accepted publish. The
-            /// oracle is a two-variable fold written directly from
-            /// the versioning contract.
-            #[test]
-            fn stored_version_is_the_max_accepted(
-                versions in prop::collection::vec(0i32..5, 0..12),
-                unversioned in prop::collection::vec(any::<bool>(), 0..12),
-            ) {
-                let buffer = Buffer::from_text("abcd");
-                let mut store = DiagnosticsStore::new();
-                let uri = "file:///a.txt";
-                let mut oracle_version: Option<i32> = None;
-                let mut oracle_message: Option<String> = None;
-                let steps = versions.len().max(unversioned.len());
-                for i in 0..steps {
-                    let version = if unversioned.get(i).copied().unwrap_or(false) {
-                        None
-                    } else {
-                        versions.get(i).copied()
-                    };
-                    let message = format!("step{i}");
-                    let stale =
-                        matches!((version, oracle_version), (Some(v), Some(cur)) if v < cur);
-                    let outcome = store.publish(
-                        uri,
-                        version,
-                        vec![diag(0, 0, 0, 1, None, &message)],
+        /// Any sequence of publishes leaves the store at the
+        /// maximum version ever offered (or unversioned), holding
+        /// the diagnostics of the last accepted publish. The
+        /// oracle is a two-variable fold written directly from
+        /// the versioning contract.
+        #[test]
+        fn stored_version_is_the_max_accepted() {
+            property(
+                gens::tuple((
+                    gens::vec(gens::i32_range(0..=4), 0..12),
+                    gens::vec(gens::bool(), 0..12),
+                )),
+                |_cx, (versions, unversioned): (Vec<i32>, Vec<bool>)| {
+                    let buffer = Buffer::from_text("abcd");
+                    let mut store = DiagnosticsStore::new();
+                    let uri = "file:///a.txt";
+                    let mut oracle_version: Option<i32> = None;
+                    let mut oracle_message: Option<String> = None;
+                    let steps = versions.len().max(unversioned.len());
+                    for i in 0..steps {
+                        let version = if unversioned.get(i).copied().unwrap_or(false) {
+                            None
+                        } else {
+                            versions.get(i).copied()
+                        };
+                        let message = format!("step{i}");
+                        let stale =
+                            matches!((version, oracle_version), (Some(v), Some(cur)) if v < cur);
+                        let outcome = store.publish(
+                            uri,
+                            version,
+                            vec![diag(0, 0, 0, 1, None, &message)],
+                            &buffer,
+                        );
+                        if stale {
+                            let is_stale = matches!(outcome, ApplyOutcome::Stale { .. });
+                            prop_assert!(is_stale);
+                            prop_assert_eq!(store.diagnostic_count(uri), 1);
+                        } else {
+                            prop_assert_eq!(outcome, ApplyOutcome::Applied { count: 1 });
+                            if version.is_some() {
+                                oracle_version = version;
+                            }
+                            oracle_message = Some(message);
+                        }
+                        prop_assert_eq!(store.version_of(uri), oracle_version);
+                        if let Some(expected) = &oracle_message {
+                            let resolved = store.document(uri, &buffer);
+                            prop_assert_eq!(resolved.len(), 1);
+                            prop_assert_eq!(&resolved[0].diagnostic.message, expected);
+                        }
+                    }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
+
+        /// Severity counts always sum to the stored diagnostic
+        /// count, per file and for the project.
+        #[test]
+        fn counts_sum_to_stored_total() {
+            property(
+                gens::vec(gens::u8_range(0..=5), 0..20),
+                |_cx, severities: Vec<u8>| {
+                    let buffer = Buffer::from_text("abcdefghijklmnopqrst");
+                    let mut store = DiagnosticsStore::new();
+                    let diagnostics: Vec<Diagnostic> = severities
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let severity = match s {
+                                0 => None,
+                                1 => Some(DiagnosticSeverity::ERROR),
+                                2 => Some(DiagnosticSeverity::WARNING),
+                                3 => Some(DiagnosticSeverity::INFORMATION),
+                                4 => Some(DiagnosticSeverity::HINT),
+                                _ => serde_json::from_value(serde_json::json!(42)).ok(),
+                            };
+                            diag(0, i as u32, 0, (i + 1) as u32, severity, "m")
+                        })
+                        .collect();
+                    let expected = diagnostics.len();
+                    store.publish("file:///a.txt", None, diagnostics, &buffer);
+                    prop_assert_eq!(store.diagnostic_count("file:///a.txt"), expected);
+                    prop_assert_eq!(store.counts_for("file:///a.txt").total() as usize, expected);
+                    prop_assert_eq!(store.project_counts().total() as usize, expected);
+                    // Every diagnostic resolves inside the buffer.
+                    for r in store.document("file:///a.txt", &buffer) {
+                        prop_assert!(r.range.start <= r.range.end);
+                        prop_assert!(r.range.end <= buffer.len_chars());
+                    }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
+
+        /// Diagnostics published before a burst of random edits
+        /// still resolve to valid, ordered ranges inside the
+        /// edited buffer, and navigation queries never panic.
+        #[test]
+        fn diagnostics_survive_random_edits() {
+            property(
+                gens::tuple((
+                    gens::vec(gens::u8_range(0..=3), 1..24),
+                    gens::vec(
+                        gens::tuple((
+                            gens::usize_range(0..=23),
+                            gens::usize_range(0..=3),
+                            gens::bool(),
+                        )),
+                        0..16,
+                    ),
+                )),
+                |_cx, (text, edits): (Vec<u8>, Vec<(usize, usize, bool)>)| {
+                    let alphabet = ['a', 'b', 'c', 'd'];
+                    let initial: String = text.iter().map(|&i| alphabet[i as usize]).collect();
+                    let len = initial.chars().count();
+                    let mut buffer = Buffer::from_text(&initial);
+                    let mut store = DiagnosticsStore::new();
+                    // One diagnostic over the middle of the initial text.
+                    let mid = len / 2;
+                    store.publish(
+                        "file:///a.txt",
+                        Some(1),
+                        vec![diag(0, (mid / 2) as u32, 0, len as u32, None, "span")],
                         &buffer,
                     );
-                    if stale {
-                        let is_stale = matches!(outcome, ApplyOutcome::Stale { .. });
-                        prop_assert!(is_stale);
-                        prop_assert_eq!(store.diagnostic_count(uri), 1);
-                    } else {
-                        prop_assert_eq!(outcome, ApplyOutcome::Applied { count: 1 });
-                        if version.is_some() {
-                            oracle_version = version;
+                    for &(at, delete_len, insert) in &edits {
+                        let at = at.min(buffer.len_chars());
+                        if insert {
+                            buffer.insert(at, "xy");
+                        } else {
+                            let end = (at + delete_len).min(buffer.len_chars());
+                            buffer.delete(at..end);
                         }
-                        oracle_message = Some(message);
-                    }
-                    prop_assert_eq!(store.version_of(uri), oracle_version);
-                    if let Some(expected) = &oracle_message {
-                        let resolved = store.document(uri, &buffer);
+                        let resolved = store.document("file:///a.txt", &buffer);
                         prop_assert_eq!(resolved.len(), 1);
-                        prop_assert_eq!(&resolved[0].diagnostic.message, expected);
+                        prop_assert!(resolved[0].range.start <= resolved[0].range.end);
+                        prop_assert!(resolved[0].range.end <= buffer.len_chars());
+                        // Queries stay total under every edit state.
+                        let _ = store.in_range("file:///a.txt", &buffer, 0..buffer.len_chars());
+                        let _ = store.next("file:///a.txt", &buffer, 0);
+                        let _ = store.previous("file:///a.txt", &buffer, usize::MAX);
                     }
-                }
-            }
-
-            /// Severity counts always sum to the stored diagnostic
-            /// count, per file and for the project.
-            #[test]
-            fn counts_sum_to_stored_total(
-                severities in prop::collection::vec(0u8..6, 0..20),
-            ) {
-                let buffer = Buffer::from_text("abcdefghijklmnopqrst");
-                let mut store = DiagnosticsStore::new();
-                let diagnostics: Vec<Diagnostic> = severities
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        let severity = match s {
-                            0 => None,
-                            1 => Some(DiagnosticSeverity::ERROR),
-                            2 => Some(DiagnosticSeverity::WARNING),
-                            3 => Some(DiagnosticSeverity::INFORMATION),
-                            4 => Some(DiagnosticSeverity::HINT),
-                            _ => serde_json::from_value(serde_json::json!(42)).ok(),
-                        };
-                        diag(0, i as u32, 0, (i + 1) as u32, severity, "m")
-                    })
-                    .collect();
-                let expected = diagnostics.len();
-                store.publish("file:///a.txt", None, diagnostics, &buffer);
-                prop_assert_eq!(store.diagnostic_count("file:///a.txt"), expected);
-                prop_assert_eq!(store.counts_for("file:///a.txt").total() as usize, expected);
-                prop_assert_eq!(store.project_counts().total() as usize, expected);
-                // Every diagnostic resolves inside the buffer.
-                for r in store.document("file:///a.txt", &buffer) {
-                    prop_assert!(r.range.start <= r.range.end);
-                    prop_assert!(r.range.end <= buffer.len_chars());
-                }
-            }
-
-            /// Diagnostics published before a burst of random edits
-            /// still resolve to valid, ordered ranges inside the
-            /// edited buffer, and navigation queries never panic.
-            #[test]
-            fn diagnostics_survive_random_edits(
-                text in prop::collection::vec(0u8..4, 1..24),
-                edits in prop::collection::vec((0usize..24, 0usize..4, any::<bool>()), 0..16),
-            ) {
-                let alphabet = ['a', 'b', 'c', 'd'];
-                let initial: String = text.iter().map(|&i| alphabet[i as usize]).collect();
-                let len = initial.chars().count();
-                let mut buffer = Buffer::from_text(&initial);
-                let mut store = DiagnosticsStore::new();
-                // One diagnostic over the middle of the initial text.
-                let mid = len / 2;
-                store.publish(
-                    "file:///a.txt",
-                    Some(1),
-                    vec![diag(0, (mid / 2) as u32, 0, len as u32, None, "span")],
-                    &buffer,
-                );
-                for &(at, delete_len, insert) in &edits {
-                    let at = at.min(buffer.len_chars());
-                    if insert {
-                        buffer.insert(at, "xy");
-                    } else {
-                        let end = (at + delete_len).min(buffer.len_chars());
-                        buffer.delete(at..end);
-                    }
-                    let resolved = store.document("file:///a.txt", &buffer);
-                    prop_assert_eq!(resolved.len(), 1);
-                    prop_assert!(resolved[0].range.start <= resolved[0].range.end);
-                    prop_assert!(resolved[0].range.end <= buffer.len_chars());
-                    // Queries stay total under every edit state.
-                    let _ = store.in_range("file:///a.txt", &buffer, 0..buffer.len_chars());
-                    let _ = store.next("file:///a.txt", &buffer, 0);
-                    let _ = store.previous("file:///a.txt", &buffer, usize::MAX);
-                }
-            }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

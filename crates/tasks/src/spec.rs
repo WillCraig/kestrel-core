@@ -553,50 +553,50 @@ mod tests {
         // Explicit imports (no `super::*` glob): a glob would also pull in
         // this module itself and make `prop::` ambiguous.
         use super::{parse_tasks_file, substitute, TaskContext, TaskGroup, TaskSpec, TasksFile};
-        use proptest::prelude::*;
         use std::collections::HashMap;
+        use tear_pbt::prelude::*;
 
-        fn any_string() -> impl Strategy<Value = String> {
-            prop::collection::vec(any::<char>(), 0..48).prop_map(|cs| cs.into_iter().collect())
+        fn any_string() -> Gen<String> {
+            gens::vec(gens::char(), 0..48).map(|cs| cs.into_iter().collect())
         }
 
-        fn var_name() -> impl Strategy<Value = String> {
+        fn var_name() -> Gen<String> {
             const CHARS: &[char] = &[
                 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
                 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '_',
             ];
-            prop::collection::vec(prop::sample::select(CHARS.to_vec()), 1..6)
-                .prop_map(|cs| cs.into_iter().collect())
+            gens::vec(gens::constant_from(CHARS.iter().copied()), 1..6)
+                .map(|cs| cs.into_iter().collect())
         }
 
         /// Values with no '$', so expansion cannot reintroduce tokens.
-        fn dollar_free() -> impl Strategy<Value = String> {
+        fn dollar_free() -> Gen<String> {
             const CHARS: &[char] = &['a', 'b', 'c', 'x', 'y', 'z', '0', '1', '/', '.', '-', '_'];
-            prop::collection::vec(prop::sample::select(CHARS.to_vec()), 0..12)
-                .prop_map(|cs| cs.into_iter().collect())
+            gens::vec(gens::constant_from(CHARS.iter().copied()), 0..12)
+                .map(|cs| cs.into_iter().collect())
         }
 
-        fn task_spec() -> impl Strategy<Value = TaskSpec> {
-            (
+        fn task_spec() -> Gen<TaskSpec> {
+            gens::tuple((
                 any_string(),
                 any_string(),
-                prop::collection::vec(any_string(), 0..3),
-                prop::option::of(any_string()),
-                prop::collection::btree_map(var_name(), any_string(), 0..2),
-                prop::option::of(prop::sample::select(vec![
+                gens::vec(any_string(), 0..3),
+                gens::option(any_string()),
+                gens::btree_map(var_name(), any_string(), 0..2),
+                gens::option(gens::constant_from(vec![
                     TaskGroup::Build,
                     TaskGroup::Run,
                     TaskGroup::Test,
                 ])),
-            )
-                .prop_map(|(label, command, args, cwd, env, group)| TaskSpec {
-                    label,
-                    command,
-                    args,
-                    cwd,
-                    env,
-                    group,
-                })
+            ))
+            .map(|(label, command, args, cwd, env, group)| TaskSpec {
+                label,
+                command,
+                args,
+                cwd,
+                env,
+                group,
+            })
         }
 
         /// Templates composed of whole variables and literals, the way
@@ -604,80 +604,98 @@ mod tests {
         /// legitimately contain e.g. `$FILEX`, an unknown variable that
         /// stays verbatim, so "no `$FILE` substring" is only an invariant
         /// for well-formed templates.)
-        fn well_formed_template() -> impl Strategy<Value = String> {
-            prop::collection::vec(
-                prop::sample::select(vec![
+        fn well_formed_template() -> Gen<String> {
+            gens::vec(
+                gens::constant_from(vec![
                     "$FILE", "$ROOT", "$LINE", "${FILE}", "${ROOT}", "${LINE}", "$NOPE", "$", "x",
                     "/", " ", "abc", "}",
                 ]),
                 0..8,
             )
-            .prop_map(|parts| parts.concat())
+            .map(|parts| parts.concat())
         }
 
-        proptest! {
-            #[test]
-            fn substitute_never_panics(
-                template in any_string(),
-                vars in prop::collection::hash_map(var_name(), any_string(), 0..4),
-            ) {
-                let map: HashMap<&str, &str> = vars
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                let _ = substitute(&template, &map);
-            }
+        #[test]
+        fn substitute_never_panics() {
+            property(
+                gens::tuple((any_string(), gens::hash_map(var_name(), any_string(), 0..4))),
+                |_cx, (template, vars): (String, HashMap<String, String>)| {
+                    let map: HashMap<&str, &str> =
+                        vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let _ = substitute(&template, &map);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn substitute_is_identity_without_dollar(
-                template in prop::collection::vec(
-                    any::<char>().prop_filter("not a dollar sign", |c| *c != '$'),
-                    0..48,
-                ),
-            ) {
-                let template: String = template.into_iter().collect();
-                prop_assert_eq!(substitute(&template, &HashMap::new()), template);
-            }
+        #[test]
+        fn substitute_is_identity_without_dollar() {
+            property(
+                gens::vec(gens::char().filter(|c| *c != '$'), 0..48),
+                |_cx, template: Vec<char>| {
+                    let template: String = template.into_iter().collect();
+                    prop_assert_eq!(substitute(&template, &HashMap::new()), template);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn expand_eliminates_known_vars(
-                template in well_formed_template(),
-                file in dollar_free(),
-                root in dollar_free(),
-                line in any::<u32>(),
-            ) {
-                let ctx = TaskContext {
-                    file: Some(&file),
-                    root: &root,
-                    line: Some(line),
-                };
-                let mut spec = TaskSpec::new("t", "c");
-                spec.args = vec![template];
-                let out = &spec.expand(&ctx).args[0];
-                for token in ["$FILE", "$ROOT", "$LINE", "${FILE}", "${ROOT}", "${LINE}"] {
-                    prop_assert!(
-                        !out.contains(token),
-                        "expanded {out:?} still contains {token}"
-                    );
-                }
-            }
+        #[test]
+        fn expand_eliminates_known_vars() {
+            property(
+                gens::tuple((
+                    well_formed_template(),
+                    dollar_free(),
+                    dollar_free(),
+                    gens::u32_range(u32::MIN..=u32::MAX),
+                )),
+                |_cx, (template, file, root, line): (String, String, String, u32)| {
+                    let ctx = TaskContext {
+                        file: Some(&file),
+                        root: &root,
+                        line: Some(line),
+                    };
+                    let mut spec = TaskSpec::new("t", "c");
+                    spec.args = vec![template];
+                    let out = &spec.expand(&ctx).args[0];
+                    for token in ["$FILE", "$ROOT", "$LINE", "${FILE}", "${ROOT}", "${LINE}"] {
+                        prop_assert!(
+                            !out.contains(token),
+                            "expanded {out:?} still contains {token}"
+                        );
+                    }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn tasks_file_json_roundtrip(
-                tasks in prop::collection::vec(task_spec(), 0..6),
-            ) {
+        #[test]
+        fn tasks_file_json_roundtrip() {
+            property(gens::vec(task_spec(), 0..6), |_cx, tasks: Vec<TaskSpec>| {
                 let file = TasksFile::new(tasks);
                 let json = file.to_json();
                 prop_assert_eq!(parse_tasks_file(&json).unwrap(), file);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn parse_arbitrary_bytes_never_panics(
-                data in prop::collection::vec(any::<u8>(), 0..256),
-            ) {
+        #[test]
+        fn parse_arbitrary_bytes_never_panics() {
+            property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
                 let text = String::from_utf8_lossy(&data);
                 let _ = parse_tasks_file(&text);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

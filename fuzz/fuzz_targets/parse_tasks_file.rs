@@ -7,7 +7,7 @@ use std::collections::HashMap;
 /// Tasks files come from disk — potentially from a cloned, untrusted
 /// repository — so the parser and expander must never panic on arbitrary
 /// bytes. The same no-panic property is covered for stable CI by the
-/// proptest cases in `crates/tasks/src/spec.rs`.
+/// tear-pbt cases in `crates/tasks/src/spec.rs`.
 fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);
     if let Ok(file) = parse_tasks_file(&text) {

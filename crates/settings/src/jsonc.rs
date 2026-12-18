@@ -1085,7 +1085,7 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     #[derive(Debug, Clone, PartialEq)]
     enum Simple {
@@ -1098,23 +1098,23 @@ mod property_tests {
         Object(Vec<(String, Simple)>),
     }
 
-    fn text_strategy() -> impl Strategy<Value = String> {
-        prop::collection::vec(any::<char>(), 0..12).prop_map(|chars| chars.into_iter().collect())
+    fn text_strategy() -> Gen<String> {
+        gens::vec(gens::char(), 0..12).map(|chars| chars.into_iter().collect())
     }
 
-    fn simple_strategy() -> impl Strategy<Value = Simple> {
-        let leaf = prop_oneof![
-            Just(Simple::Null),
-            any::<bool>().prop_map(Simple::Bool),
-            (-1_000_000_000_000i64..1_000_000_000_000).prop_map(Simple::Int),
+    fn simple_strategy() -> Gen<Simple> {
+        let leaf = gens::one_of(vec![
+            gens::constant(Simple::Null),
+            gens::bool().map(Simple::Bool),
+            gens::i64_range(-1_000_000_000_000..=999_999_999_999).map(Simple::Int),
             // Binary fractions render exactly and round-trip through ryu.
-            (-100_000i32..100_000).prop_map(|i| Simple::Frac(f64::from(i) / 16.0)),
-            text_strategy().prop_map(Simple::Str),
-        ];
-        leaf.prop_recursive(3, 32, 4, |inner| {
-            prop_oneof![
-                prop::collection::vec(inner.clone(), 0..4).prop_map(Simple::Array),
-                prop::collection::vec((text_strategy(), inner), 0..4).prop_map(|pairs| {
+            gens::i32_range(-100_000..=99_999).map(|i| Simple::Frac(f64::from(i) / 16.0)),
+            text_strategy().map(Simple::Str),
+        ]);
+        gens::recursive_with_depth(leaf, 3, |inner| {
+            gens::one_of(vec![
+                gens::vec(inner.clone(), 0..4).map(Simple::Array),
+                gens::vec(gens::tuple((text_strategy(), inner)), 0..4).map(|pairs| {
                     // The parser rejects duplicate keys, so keep first wins.
                     let mut seen = std::collections::BTreeSet::new();
                     Simple::Object(
@@ -1124,9 +1124,8 @@ mod property_tests {
                             .collect(),
                     )
                 }),
-            ]
+            ])
         })
-        .boxed()
     }
 
     fn to_serde(value: &Simple) -> serde_json::Value {
@@ -1189,11 +1188,11 @@ mod property_tests {
         }
     }
 
-    proptest! {
-        /// Every generated value survives render → parse, with or without
-        /// surrounding comments.
-        #[test]
-        fn generated_values_roundtrip(value in simple_strategy()) {
+    /// Every generated value survives render → parse, with or without
+    /// surrounding comments.
+    #[test]
+    fn generated_values_roundtrip() {
+        property(simple_strategy(), |_cx, value: Simple| {
             let text = serde_json::to_string(&to_serde(&value)).unwrap();
             let expected = canonical(value);
             let parsed = parse(&text).unwrap();
@@ -1202,29 +1201,40 @@ mod property_tests {
             let commented = format!("// heading\n/* block */ {text} // tail\n");
             let parsed = parse(&commented).unwrap();
             prop_assert_eq!(canonical(normalize(&parsed.value)), expected);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary text must yield Ok or Err, never a panic.
-        #[test]
-        fn parsing_arbitrary_text_never_panics(
-            text in prop::collection::vec(any::<char>(), 0..200)
-                .prop_map(|chars| chars.into_iter().collect::<String>())
-        ) {
+    /// Arbitrary text must yield Ok or Err, never a panic.
+    #[test]
+    fn parsing_arbitrary_text_never_panics() {
+        property(gens::string().max_len(199), |_cx, text: String| {
             let _ = parse(&text);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary JSON-ish token soup must also never panic.
-        #[test]
-        fn parsing_token_soup_never_panics(
-            tokens in prop::collection::vec(
-                prop::sample::select(vec![
-                    "{", "}", "[", "]", ",", ":", "\"key\"", "\"str\"", "01", "-",
-                    "1.5e", "\\u00zz", "\\ud800", "true", "nul", "// c\n", "/*", "*/",
+    /// Arbitrary JSON-ish token soup must also never panic.
+    #[test]
+    fn parsing_token_soup_never_panics() {
+        property(
+            gens::vec(
+                gens::constant_from(vec![
+                    "{", "}", "[", "]", ",", ":", "\"key\"", "\"str\"", "01", "-", "1.5e",
+                    "\\u00zz", "\\ud800", "true", "nul", "// c\n", "/*", "*/",
                 ]),
                 0..40,
-            )
-        ) {
-            let _ = parse(&tokens.concat());
-        }
+            ),
+            |_cx, tokens: Vec<&'static str>| {
+                let _ = parse(&tokens.concat());
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

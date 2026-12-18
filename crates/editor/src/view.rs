@@ -3143,10 +3143,13 @@ mod tests {
 
     mod proptest_folds {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        fn line_text() -> impl Strategy<Value = String> {
-            prop::collection::vec("[a-z]{0,5}", 1..8).prop_map(|lines| lines.join("\n"))
+        type FoldOpCase = (String, Vec<(usize, usize)>, Vec<(u8, usize, usize, i8)>);
+
+        fn line_text() -> Gen<String> {
+            gens::vec(gens::string_of(gens::char_range('a'..='z'), 0..=5), 1..8)
+                .map(|lines| lines.join("\n"))
         }
 
         fn visible(editor: &Editor) -> bool {
@@ -3165,7 +3168,7 @@ mod tests {
             true
         }
 
-        fn invariants(editor: &Editor) -> Result<(), TestCaseError> {
+        fn invariants(editor: &Editor) -> Result<(), String> {
             prop_assert!(visible(editor));
             let hidden = editor.fold_state().hidden_lines();
             for range in hidden {
@@ -3191,109 +3194,122 @@ mod tests {
             Ok(())
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(96))]
-
-            #[test]
-            fn random_fold_operations_keep_cursor_visible_and_anchors_current(
-                text in line_text(),
-                raw_folds in prop::collection::vec((0usize..7, 0usize..7), 0..5),
-                ops in prop::collection::vec(
-                    (0u8..7, 0usize..13, 0usize..4, 0i8..4), 0..30),
-            ) {
-                let mut editor = Editor::from_text(&text);
-                let line_count = editor.buffer().line_count();
-                let ranges: Vec<FoldRange> = raw_folds
-                    .into_iter()
-                    .filter_map(|(a, b)| {
-                        let s = a % line_count;
-                        let e = b % line_count;
-                        if s >= e {
-                            return None;
-                        }
-                        let start_char = editor.buffer().line_start_char(s);
-                        let end_char = if e + 1 < line_count {
-                            editor.buffer().line_start_char(e + 1).saturating_sub(1)
-                        } else {
-                            editor.buffer().len_chars()
-                        };
-                        Some(FoldRange {
-                            start_byte: editor.buffer().char_to_byte(start_char),
-                            end_byte: editor.buffer().char_to_byte(end_char),
-                            start_row: 0,
-                            end_row: 0,
-                        })
-                    })
-                    .collect();
-                editor.set_fold_ranges(&ranges);
-                invariants(&editor)?;
-
-                let actions = [
-                    FoldAction::Close,
-                    FoldAction::Open,
-                    FoldAction::Toggle,
-                    FoldAction::CloseRecursive,
-                    FoldAction::OpenRecursive,
-                    FoldAction::ToggleRecursive,
-                    FoldAction::OpenAtCursor,
-                    FoldAction::Update,
-                    FoldAction::Reset,
-                    FoldAction::FoldMore,
-                    FoldAction::FoldLess,
-                    FoldAction::CloseAll,
-                    FoldAction::OpenAll,
-                ];
-                for (kind, a, b, delta) in ops {
-                    let len = editor.buffer().len_chars();
-                    match kind {
-                        0 => {
-                            let action = actions[a % actions.len()];
-                            let line = b % editor.buffer().line_count();
-                            let count = if a % 2 == 0 {
-                                None
+        #[test]
+        fn random_fold_operations_keep_cursor_visible_and_anchors_current() {
+            property(
+                gens::tuple((
+                    line_text(),
+                    gens::vec(
+                        gens::tuple((gens::usize_range(0..=6), gens::usize_range(0..=6))),
+                        0..5,
+                    ),
+                    gens::vec(
+                        gens::tuple((
+                            gens::u8_range(0..=6),
+                            gens::usize_range(0..=12),
+                            gens::usize_range(0..=3),
+                            gens::i8_range(0..=3),
+                        )),
+                        0..30,
+                    ),
+                )),
+                |_cx, (text, raw_folds, ops): FoldOpCase| -> Result<(), String> {
+                    let mut editor = Editor::from_text(&text);
+                    let line_count = editor.buffer().line_count();
+                    let ranges: Vec<FoldRange> = raw_folds
+                        .into_iter()
+                        .filter_map(|(a, b)| {
+                            let s = a % line_count;
+                            let e = b % line_count;
+                            if s >= e {
+                                return None;
+                            }
+                            let start_char = editor.buffer().line_start_char(s);
+                            let end_char = if e + 1 < line_count {
+                                editor.buffer().line_start_char(e + 1).saturating_sub(1)
                             } else {
-                                NonZeroUsize::new((b % 4) + 1)
+                                editor.buffer().len_chars()
                             };
-                            editor.apply_fold_action(action, line, count);
-                        }
-                        1 => editor.set_fold_enabled(a % 2 == 0),
-                        2 => editor.set_foldlevel(i32::from(delta)),
-                        3 => {
-                            let mut set = SelectionSet::default();
-                            let count = (b % 3) + 1;
-                            for k in 0..count {
-                                let off = (b * 7 + k * 3 + a) % (len + 1);
-                                set.add(Selection::cursor(off));
-                            }
-                            editor
-                                .handle(EditorCommand::SetSelections(set))
-                                .unwrap();
-                        }
-                        4 => {
-                            let text = ["a", "\n", "é"][b % 3];
-                            editor
-                                .handle(EditorCommand::InsertText(text.to_owned()))
-                                .unwrap();
-                        }
-                        5 => {
-                            if b % 2 == 0 {
-                                editor.handle(EditorCommand::Undo).unwrap();
-                            } else {
-                                editor.handle(EditorCommand::Redo).unwrap();
-                            }
-                        }
-                        _ => {
-                            let range = 0..0;
-                            let mut after = SelectionSet::default();
-                            after.add(Selection::cursor(0));
-                            editor
-                                .apply_replace_range(range, ["x", "\n"][b % 2], after, false)
-                                .unwrap();
-                        }
-                    }
+                            Some(FoldRange {
+                                start_byte: editor.buffer().char_to_byte(start_char),
+                                end_byte: editor.buffer().char_to_byte(end_char),
+                                start_row: 0,
+                                end_row: 0,
+                            })
+                        })
+                        .collect();
+                    editor.set_fold_ranges(&ranges);
                     invariants(&editor)?;
-                }
-            }
+
+                    let actions = [
+                        FoldAction::Close,
+                        FoldAction::Open,
+                        FoldAction::Toggle,
+                        FoldAction::CloseRecursive,
+                        FoldAction::OpenRecursive,
+                        FoldAction::ToggleRecursive,
+                        FoldAction::OpenAtCursor,
+                        FoldAction::Update,
+                        FoldAction::Reset,
+                        FoldAction::FoldMore,
+                        FoldAction::FoldLess,
+                        FoldAction::CloseAll,
+                        FoldAction::OpenAll,
+                    ];
+                    for (kind, a, b, delta) in ops {
+                        let len = editor.buffer().len_chars();
+                        match kind {
+                            0 => {
+                                let action = actions[a % actions.len()];
+                                let line = b % editor.buffer().line_count();
+                                let count = if a % 2 == 0 {
+                                    None
+                                } else {
+                                    NonZeroUsize::new((b % 4) + 1)
+                                };
+                                editor.apply_fold_action(action, line, count);
+                            }
+                            1 => editor.set_fold_enabled(a % 2 == 0),
+                            2 => editor.set_foldlevel(i32::from(delta)),
+                            3 => {
+                                let mut set = SelectionSet::default();
+                                let count = (b % 3) + 1;
+                                for k in 0..count {
+                                    let off = (b * 7 + k * 3 + a) % (len + 1);
+                                    set.add(Selection::cursor(off));
+                                }
+                                editor.handle(EditorCommand::SetSelections(set)).unwrap();
+                            }
+                            4 => {
+                                let text = ["a", "\n", "é"][b % 3];
+                                editor
+                                    .handle(EditorCommand::InsertText(text.to_owned()))
+                                    .unwrap();
+                            }
+                            5 => {
+                                if b % 2 == 0 {
+                                    editor.handle(EditorCommand::Undo).unwrap();
+                                } else {
+                                    editor.handle(EditorCommand::Redo).unwrap();
+                                }
+                            }
+                            _ => {
+                                let range = 0..0;
+                                let mut after = SelectionSet::default();
+                                after.add(Selection::cursor(0));
+                                editor
+                                    .apply_replace_range(range, ["x", "\n"][b % 2], after, false)
+                                    .unwrap();
+                            }
+                        }
+                        invariants(&editor)?;
+                    }
+                    Ok(())
+                },
+            )
+            .runs(96)
+            .failure_dir("none")
+            .check();
         }
     }
 }

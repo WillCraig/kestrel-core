@@ -703,7 +703,7 @@ impl Theme {
 mod tests {
     use super::*;
     use crate::color::parse_hex;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     fn hex(s: &str) -> Rgba {
         parse_hex(s).unwrap()
@@ -1158,28 +1158,38 @@ mod tests {
         }
     }
 
-    proptest! {
-        // The loader must be total: arbitrary text/bytes yield Ok or Err,
-        // never a panic (this is the same property the fuzz target hammers).
-        #[test]
-        fn loader_and_resolver_never_panic_on_arbitrary_text(s: String) {
+    // The loader must be total: arbitrary text/bytes yield Ok or Err,
+    // never a panic (this is the same property the fuzz target hammers).
+    #[test]
+    fn loader_and_resolver_never_panic_on_arbitrary_text() {
+        property(gens::string().max_len(128), |_cx, s: String| {
             if let Ok(theme) = Theme::from_json_str(&s) {
                 let _ = theme.style_for(&s);
                 let _ = theme.contrast_violations(4.5);
                 let _ = theme.to_json_string();
             }
             let _ = Theme::from_json_bytes(s.as_bytes());
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn loader_never_panics_on_arbitrary_bytes(b: Vec<u8>) {
+    #[test]
+    fn loader_never_panics_on_arbitrary_bytes() {
+        property(gens::bytes_len(0..256), |_cx, b: Vec<u8>| {
             let _ = Theme::from_json_bytes(&b);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        // Any scope resolves deterministically, and a scope that cannot
-        // match a rule prefix falls back to the editor foreground.
-        #[test]
-        fn style_for_is_deterministic(scope: String) {
+    // Any scope resolves deterministically, and a scope that cannot
+    // match a rule prefix falls back to the editor foreground.
+    #[test]
+    fn style_for_is_deterministic() {
+        property(gens::string().max_len(128), |_cx, scope: String| {
             let theme = Theme::kestrel_night();
             prop_assert_eq!(theme.style_for(&scope), theme.style_for(&scope));
             // Trimming/casing the query must not change the answer.
@@ -1187,11 +1197,16 @@ mod tests {
                 theme.style_for(&scope),
                 theme.style_for(&format!("  {}  ", scope.to_uppercase()))
             );
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        // A theme with no rules paints everything in the editor foreground.
-        #[test]
-        fn rule_less_theme_always_falls_back(scope: String) {
+    // A theme with no rules paints everything in the editor foreground.
+    #[test]
+    fn rule_less_theme_always_falls_back() {
+        property(gens::string().max_len(128), |_cx, scope: String| {
             let theme = Theme {
                 rules: Vec::new(),
                 ..Theme::default()
@@ -1200,6 +1215,9 @@ mod tests {
                 theme.style_for(&scope),
                 ResolvedStyle::plain(theme.ui.foreground)
             );
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

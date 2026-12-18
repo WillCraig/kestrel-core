@@ -64,7 +64,7 @@ Rules:
 
 `typing_session(seed, n)` uses a 20-line SplitMix64-style PRNG defined in
 `workloads.rs`, so the harness needs no RNG dependency and every seed is
-reproducible forever. Property tests (proptest, dev-only) assert the
+reproducible forever. Property tests (tear-pbt, dev-only) assert the
 invariants that matter: fixture line/byte counts at any size, and that
 replaying a session through `Buffer` always lands on exactly the text a
 naive `Vec<char>` model produces.

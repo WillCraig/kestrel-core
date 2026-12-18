@@ -2060,7 +2060,7 @@ mod tests {
     fn matched_text_rejects_non_boundary_out_of_bounds_and_reversed_ranges() {
         // Documented: `matched_text` returns Some only when the range
         // lands on char boundaries of the line. Real search ranges are
-        // always valid (covered by the proptest below); these are the
+        // always valid (covered by the tear property below); these are the
         // hand-built neighbours.
         let matched = SearchMatch {
             path: PathBuf::from("f.txt"),
@@ -2337,86 +2337,123 @@ mod tests {
 
     mod proptests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #[test]
-            fn smart_case_property(pattern in any::<String>()) {
+        #[test]
+        fn smart_case_property() {
+            property(gens::string().max_len(128), |_cx, pattern: String| {
                 let smart = CaseSensitivity::Smart.is_insensitive_for(&pattern);
                 prop_assert_eq!(smart, !pattern.chars().any(char::is_uppercase));
                 prop_assert!(!CaseSensitivity::Sensitive.is_insensitive_for(&pattern));
                 prop_assert!(CaseSensitivity::Insensitive.is_insensitive_for(&pattern));
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn match_range_len_property(start in 0usize..1000, len in 0usize..1000) {
-                let range = MatchRange::new(start, start + len);
-                prop_assert_eq!(range.len(), len);
-                prop_assert_eq!(range.is_empty(), len == 0);
-            }
+        #[test]
+        fn match_range_len_property() {
+            property(
+                gens::tuple((gens::usize_range(0..=999), gens::usize_range(0..=999))),
+                |_cx, (start, len): (usize, usize)| {
+                    let range = MatchRange::new(start, start + len);
+                    prop_assert_eq!(range.len(), len);
+                    prop_assert_eq!(range.is_empty(), len == 0);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn preview_replace_splices_ranges_property(
-                segments in prop::collection::vec(("[a-z ]{0,5}", any::<bool>()), 0..8),
-                replacement in "[x$]{0,4}",
-            ) {
-                let line: String = segments.iter().map(|(s, _)| s.as_str()).collect();
-                let mut ranges = Vec::new();
-                let mut offset = 0usize;
-                for (segment, take) in &segments {
-                    if *take {
-                        ranges.push(MatchRange::new(offset, offset + segment.len()));
+        #[test]
+        fn preview_replace_splices_ranges_property() {
+            const SEG_CHARS: &[char] = &[
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+                'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', ' ',
+            ];
+            let segment = gens::string_of(gens::constant_from(SEG_CHARS.iter().copied()), 0..=5);
+            property(
+                gens::tuple((
+                    gens::vec(gens::tuple((segment, gens::bool())), 0..8),
+                    gens::string_of(gens::constant_from(vec!['x', '$']), 0..=4),
+                )),
+                |_cx, (segments, replacement): (Vec<(String, bool)>, String)| {
+                    let line: String = segments.iter().map(|(s, _)| s.as_str()).collect();
+                    let mut ranges = Vec::new();
+                    let mut offset = 0usize;
+                    for (segment, take) in &segments {
+                        if *take {
+                            ranges.push(MatchRange::new(offset, offset + segment.len()));
+                        }
+                        offset += segment.len();
                     }
-                    offset += segment.len();
-                }
-                let matches = vec![SearchMatch {
-                    path: PathBuf::from("f.txt"),
-                    line_number: 1,
-                    line: line.clone(),
-                    ranges: ranges.clone(),
-                }];
-                let preview = preview_replace(&matches, &replacement);
-                // Independently splice the expected result.
-                let mut expected = String::new();
-                let mut cursor = 0usize;
-                for range in &ranges {
-                    expected.push_str(&line[cursor..range.start]);
-                    expected.push_str(&replacement);
-                    cursor = range.end;
-                }
-                expected.push_str(&line[cursor..]);
-                prop_assert_eq!(
-                    preview.files[0].lines[0].replaced.as_str(),
-                    expected.as_str()
-                );
-                prop_assert_eq!(preview.total_matches, ranges.len());
-            }
-
-            #[test]
-            fn search_ranges_always_slice_to_the_pattern_property(
-                words in prop::collection::vec(prop::sample::select(vec!["alpha", "beta", "needle", "x"]), 1..12),
-            ) {
-                let fx = Fixture::new();
-                let line = words.join(" ");
-                fx.write("f.txt", &format!("{line}\n"));
-                let (matches, _) = collect_matches(
-                    &fx.root,
-                    &SearchOptions::literal("needle")
-                        .with_case(CaseSensitivity::Sensitive),
-                    &CancellationToken::new(),
-                ).unwrap();
-                for m in &matches {
-                    prop_assert_eq!(m.line_number, 1);
-                    let mut prev_end = 0usize;
-                    for range in &m.ranges {
-                        prop_assert!(range.start >= prev_end);
-                        prop_assert_eq!(m.line.get(range.start..range.end), Some("needle"));
-                        prev_end = range.end;
+                    let matches = vec![SearchMatch {
+                        path: PathBuf::from("f.txt"),
+                        line_number: 1,
+                        line: line.clone(),
+                        ranges: ranges.clone(),
+                    }];
+                    let preview = preview_replace(&matches, &replacement);
+                    // Independently splice the expected result.
+                    let mut expected = String::new();
+                    let mut cursor = 0usize;
+                    for range in &ranges {
+                        expected.push_str(&line[cursor..range.start]);
+                        expected.push_str(&replacement);
+                        cursor = range.end;
                     }
-                }
-                let expected = words.iter().filter(|w| **w == "needle").count();
-                prop_assert_eq!(matches.iter().map(|m| m.ranges.len()).sum::<usize>(), expected);
-            }
+                    expected.push_str(&line[cursor..]);
+                    prop_assert_eq!(
+                        preview.files[0].lines[0].replaced.as_str(),
+                        expected.as_str()
+                    );
+                    prop_assert_eq!(preview.total_matches, ranges.len());
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
+
+        #[test]
+        fn search_ranges_always_slice_to_the_pattern_property() {
+            property(
+                gens::vec(
+                    gens::constant_from(vec!["alpha", "beta", "needle", "x"]),
+                    1..12,
+                ),
+                |_cx, words: Vec<&'static str>| {
+                    let fx = Fixture::new();
+                    let line = words.join(" ");
+                    fx.write("f.txt", &format!("{line}\n"));
+                    let (matches, _) = collect_matches(
+                        &fx.root,
+                        &SearchOptions::literal("needle").with_case(CaseSensitivity::Sensitive),
+                        &CancellationToken::new(),
+                    )
+                    .unwrap();
+                    for m in &matches {
+                        prop_assert_eq!(m.line_number, 1);
+                        let mut prev_end = 0usize;
+                        for range in &m.ranges {
+                            prop_assert!(range.start >= prev_end);
+                            prop_assert_eq!(m.line.get(range.start..range.end), Some("needle"));
+                            prev_end = range.end;
+                        }
+                    }
+                    let expected = words.iter().filter(|w| **w == "needle").count();
+                    prop_assert_eq!(
+                        matches.iter().map(|m| m.ranges.len()).sum::<usize>(),
+                        expected
+                    );
+                },
+            )
+            .example(vec!["alpha"])
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

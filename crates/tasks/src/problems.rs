@@ -4295,17 +4295,13 @@ BUILD FAILED in 3s
 
     mod prop {
         use super::{parse_problems, strip_ansi, ProblemParser};
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            /// Arbitrary text never panics, and every emitted problem
-            /// obeys the field invariants the UI relies on.
-            #[test]
-            fn arbitrary_text_never_panics_and_problems_are_well_formed(
-                text in any::<String>(),
-            ) {
-                // Bound the size like a fuzz corpus entry would.
-                let text: String = text.chars().take(4096).collect();
+        /// Arbitrary text never panics, and every emitted problem
+        /// obeys the field invariants the UI relies on.
+        #[test]
+        fn arbitrary_text_never_panics_and_problems_are_well_formed() {
+            property(gens::string().max_len(4096), |_cx, text: String| {
                 let problems = parse_problems(&text);
                 for p in &problems {
                     prop_assert!(p.line.is_none_or(|n| n > 0), "line {p:?}");
@@ -4317,14 +4313,25 @@ BUILD FAILED in 3s
                     prop_assert!(!p.message.contains('\n'), "message newline {p:?}");
                     prop_assert!(p.context.len() <= 16, "context cap {p:?}");
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Chunked feeding (any split points on char boundaries)
-            /// yields exactly the one-shot result, context included.
-            #[test]
-            fn chunked_feed_equals_one_shot(
-                parts in proptest::collection::vec("[a-zA-Z0-9 :,.\\-\\[\\]()'\"/\\n\\t]{1,12}", 0..24),
-            ) {
+        /// Chunked feeding (any split points on char boundaries)
+        /// yields exactly the one-shot result, context included.
+        #[test]
+        fn chunked_feed_equals_one_shot() {
+            const CHARS: &[char] = &[
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+                'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'A', 'B', 'C', 'D', 'E', 'F',
+                'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V',
+                'W', 'X', 'Y', 'Z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ', ':',
+                ',', '.', '-', '[', ']', '(', ')', '\'', '"', '/', '\n', '\t',
+            ];
+            let part = gens::string_of(gens::constant_from(CHARS.iter().copied()), 1..=12);
+            property(gens::vec(part, 0..24), |_cx, parts: Vec<String>| {
                 let text: String = parts.concat();
                 let expected = parse_problems(&text);
                 let mut parser = ProblemParser::default();
@@ -4333,16 +4340,23 @@ BUILD FAILED in 3s
                 }
                 parser.finish();
                 prop_assert_eq!(parser.problems(), expected.as_slice());
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// strip_ansi output never contains ESC and is a fixed point.
-            #[test]
-            fn strip_ansi_total_and_idempotent(text in any::<String>()) {
-                let text: String = text.chars().take(512).collect();
+        /// strip_ansi output never contains ESC and is a fixed point.
+        #[test]
+        fn strip_ansi_total_and_idempotent() {
+            property(gens::string().max_len(512), |_cx, text: String| {
                 let once = strip_ansi(&text);
                 prop_assert!(!once.contains('\u{1b}'), "ESC survived: {once:?}");
                 prop_assert_eq!(strip_ansi(&once), once);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

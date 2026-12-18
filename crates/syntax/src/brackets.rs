@@ -1492,11 +1492,11 @@ x = (1)
 
     mod proptest_cases {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        fn soup() -> impl Strategy<Value = Vec<u8>> {
-            prop::collection::vec(
-                prop::sample::select(vec![
+        fn soup() -> Gen<Vec<u8>> {
+            gens::vec(
+                gens::constant_from(vec![
                     b'(', b')', b'[', b']', b'{', b'}', b'"', b'\'', b'`', b'#', b'/', b'*', b'a',
                     b' ', b'\n', b'\\', b'$', b'<', b'>', b'=', b';', b'r', b'0',
                 ]),
@@ -1504,19 +1504,22 @@ x = (1)
             )
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(128))]
-
-            #[test]
-            fn arbitrary_bytes_keep_invariants(data in proptest::collection::vec(any::<u8>(), 0..256)) {
+        #[test]
+        fn arbitrary_bytes_keep_invariants() {
+            property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
                 for language in Language::ALL {
                     let idx = BracketIndex::build(&data, language);
                     assert_invariants(&data, language, &idx);
                 }
-            }
+            })
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn soup_pairs_are_well_formed(data in soup()) {
+        #[test]
+        fn soup_pairs_are_well_formed() {
+            property(soup(), |_cx, data: Vec<u8>| {
                 for language in Language::ALL {
                     let idx = BracketIndex::build(&data, language);
                     assert_invariants(&data, language, &idx);
@@ -1526,32 +1529,37 @@ x = (1)
                         assert!((d as usize) <= idx.open_events().len());
                     }
                 }
-            }
+            })
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn balanced_soup_matches_fully(
-                opens in prop::collection::vec(prop::sample::select(vec![b'(', b'[', b'{']), 0..40)
-            ) {
-                // Build a balanced sequence by wrapping: start from
-                // "x", repeatedly wrap in a random pair (properly
-                // nested => every pair matched, depths 0..n).
-                let mut text = String::from("x");
-                for &open in &opens {
-                    let kind = BracketKind::from_open(open).unwrap();
-                    text = format!(
-                        "{}{}{}",
-                        open as char, text,
-                        kind.close_byte() as char
-                    );
-                }
-                let idx = BracketIndex::build(text.as_bytes(), Language::Rust);
-                prop_assert_eq!(idx.pairs().len(), opens.len());
-                prop_assert_eq!(idx.open_events().len(), opens.len());
-                for (i, pair) in idx.pairs().iter().enumerate() {
-                    // Pairs sorted by opener: outermost first.
-                    prop_assert_eq!(pair.depth, i as u32);
-                }
-            }
+        #[test]
+        fn balanced_soup_matches_fully() {
+            property(
+                gens::vec(gens::constant_from(vec![b'(', b'[', b'{']), 0..40),
+                |_cx, opens: Vec<u8>| {
+                    // Build a balanced sequence by wrapping: start from
+                    // "x", repeatedly wrap in a random pair (properly
+                    // nested => every pair matched, depths 0..n).
+                    let mut text = String::from("x");
+                    for &open in &opens {
+                        let kind = BracketKind::from_open(open).unwrap();
+                        text = format!("{}{}{}", open as char, text, kind.close_byte() as char);
+                    }
+                    let idx = BracketIndex::build(text.as_bytes(), Language::Rust);
+                    prop_assert_eq!(idx.pairs().len(), opens.len());
+                    prop_assert_eq!(idx.open_events().len(), opens.len());
+                    for (i, pair) in idx.pairs().iter().enumerate() {
+                        // Pairs sorted by opener: outermost first.
+                        prop_assert_eq!(pair.depth, i as u32);
+                    }
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
         }
     }
 }

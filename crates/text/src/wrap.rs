@@ -783,7 +783,7 @@ fn wrap_line_into<P: WidthProvider>(line: &str, config: &WrapConfig<P>, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     fn cols(width: f64) -> WrapConfig<ColumnWidth> {
         WrapConfig::new(width, ColumnWidth::new(4))
@@ -1429,75 +1429,106 @@ mod tests {
         assert_eq!(map.segments_for_line(0), None);
     }
 
-    fn line_strategy() -> impl Strategy<Value = String> {
-        prop::collection::vec(
-            prop_oneof![
-                " ",
-                "  ",
-                "\t",
-                "a",
-                "bb",
-                "hello",
-                "x_foo",
-                "compute(input, 42);",
-                "é",
-                "中",
-                "e\u{301}",
-                "👨‍👩‍👧‍👦",
-                "🇺🇸",
-                "aaaaaaaa",
-            ],
+    fn line_strategy() -> Gen<String> {
+        gens::vec(
+            gens::one_of(vec![
+                gens::constant(" "),
+                gens::constant("  "),
+                gens::constant("\t"),
+                gens::constant("a"),
+                gens::constant("bb"),
+                gens::constant("hello"),
+                gens::constant("x_foo"),
+                gens::constant("compute(input, 42);"),
+                gens::constant("é"),
+                gens::constant("中"),
+                gens::constant("e\u{301}"),
+                gens::constant("👨‍👩‍👧‍👦"),
+                gens::constant("🇺🇸"),
+                gens::constant("aaaaaaaa"),
+            ]),
             0..14,
         )
-        .prop_map(|tokens| tokens.concat())
+        .map(|tokens| tokens.concat())
     }
 
-    fn lines_strategy() -> impl Strategy<Value = Vec<String>> {
-        prop::collection::vec(line_strategy(), 0..12)
+    fn lines_strategy() -> Gen<Vec<String>> {
+        gens::vec(line_strategy(), 0..12)
     }
 
-    proptest! {
-        #[test]
-        fn prop_partition_and_mapping(
-            lines in lines_strategy(),
-            width in 1..=20usize,
-            tab in 2..=8usize,
-            preserve in any::<bool>(),
-        ) {
-            let config = WrapConfig::new(width as f64, ColumnWidth::new(tab))
-                .with_preserve_indent(preserve);
-            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-            let map = WrapMap::new(config, refs.iter().copied());
-            assert_invariants(&map, &refs, true);
-        }
+    #[test]
+    fn prop_partition_and_mapping() {
+        property(
+            gens::tuple((
+                lines_strategy(),
+                gens::usize_range(1..=20),
+                gens::usize_range(2..=8),
+                gens::bool(),
+            )),
+            |_cx, (lines, width, tab, preserve): (Vec<String>, usize, usize, bool)| {
+                let config = WrapConfig::new(width as f64, ColumnWidth::new(tab))
+                    .with_preserve_indent(preserve);
+                let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                let map = WrapMap::new(config, refs.iter().copied());
+                assert_invariants(&map, &refs, true);
+            },
+        )
+        .example((vec!["\t".to_string()], 1usize, 2usize, false))
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn prop_incremental_edit_matches_rebuild(
-            lines in lines_strategy(),
-            replacement in lines_strategy(),
-            first in 0..8usize,
-            removed in 0..4usize,
-            width in 2..=20usize,
-            tab in 2..=8usize,
-        ) {
-            let first = first.min(lines.len());
-            let removed = removed.min(lines.len() - first);
-            let mut mutated = lines.clone();
-            mutated.splice(first..first + removed, replacement.clone());
+    #[test]
+    fn prop_incremental_edit_matches_rebuild() {
+        property(
+            gens::tuple((
+                lines_strategy(),
+                lines_strategy(),
+                gens::usize_range(0..=7),
+                gens::usize_range(0..=3),
+                gens::usize_range(2..=20),
+                gens::usize_range(2..=8),
+            )),
+            |_cx,
+             (lines, replacement, first, removed, width, tab): (
+                Vec<String>,
+                Vec<String>,
+                usize,
+                usize,
+                usize,
+                usize,
+            )| {
+                let first = first.min(lines.len());
+                let removed = removed.min(lines.len() - first);
+                let mut mutated = lines.clone();
+                mutated.splice(first..first + removed, replacement.clone());
 
-            let mut map = WrapMap::new(
-                WrapConfig::new(width as f64, ColumnWidth::new(tab)),
-                lines.iter().map(String::as_str),
-            );
-            map.apply_edit(first, removed, replacement.iter().map(String::as_str));
+                let mut map = WrapMap::new(
+                    WrapConfig::new(width as f64, ColumnWidth::new(tab)),
+                    lines.iter().map(String::as_str),
+                );
+                map.apply_edit(first, removed, replacement.iter().map(String::as_str));
 
-            let fresh = WrapMap::new(
-                WrapConfig::new(width as f64, ColumnWidth::new(tab)),
-                mutated.iter().map(String::as_str),
-            );
-            assert_maps_equal(&map, &fresh);
-            let refs: Vec<&str> = mutated.iter().map(String::as_str).collect();
-            assert_invariants(&map, &refs, true);
-        }
+                let fresh = WrapMap::new(
+                    WrapConfig::new(width as f64, ColumnWidth::new(tab)),
+                    mutated.iter().map(String::as_str),
+                );
+                assert_maps_equal(&map, &fresh);
+                let refs: Vec<&str> = mutated.iter().map(String::as_str).collect();
+                assert_invariants(&map, &refs, true);
+            },
+        )
+        .example((
+            vec!["\t".to_string()],
+            Vec::<String>::new(),
+            0usize,
+            0usize,
+            2usize,
+            3usize,
+        ))
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

@@ -149,7 +149,7 @@ pub fn contrast_ratio(a: Rgba, b: Rgba) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn parses_opaque_and_translucent_hex() {
@@ -264,29 +264,37 @@ mod tests {
         assert!(err.to_string().contains("invalid color"), "{err}");
     }
 
-    proptest! {
-        #[test]
-        fn hex_round_trips_for_any_color(r: u8, g: u8, b: u8, a: u8) {
-            let c = Rgba(r, g, b, a);
-            prop_assert_eq!(parse_hex(&c.to_hex()), Some(c));
-        }
+    #[tear_pbt::test(runs = 256, failure_dir = "none")]
+    fn hex_round_trips_for_any_color(r: u8, g: u8, b: u8, a: u8) {
+        let c = Rgba(r, g, b, a);
+        prop_assert_eq!(parse_hex(&c.to_hex()), Some(c));
+    }
 
-        #[test]
-        fn contrast_is_symmetric_bounded_and_self_is_one(
-            r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8,
-        ) {
-            let (x, y) = (Rgba::rgb(r1, g1, b1), Rgba::rgb(r2, g2, b2));
-            let ratio = contrast_ratio(x, y);
-            prop_assert!((ratio - contrast_ratio(y, x)).abs() < 1e-9);
-            prop_assert!((1.0..=21.0 + 1e-9).contains(&ratio), "ratio={ratio}");
-            prop_assert!((contrast_ratio(x, x) - 1.0).abs() < 1e-9);
-            prop_assert!((relative_luminance(x) - x.luminance()).abs() < 1e-12);
-        }
+    #[tear_pbt::test(runs = 256, failure_dir = "none")]
+    fn contrast_is_symmetric_bounded_and_self_is_one(
+        r1: u8,
+        g1: u8,
+        b1: u8,
+        r2: u8,
+        g2: u8,
+        b2: u8,
+    ) {
+        let (x, y) = (Rgba::rgb(r1, g1, b1), Rgba::rgb(r2, g2, b2));
+        let ratio = contrast_ratio(x, y);
+        prop_assert!((ratio - contrast_ratio(y, x)).abs() < 1e-9);
+        prop_assert!((1.0..=21.0 + 1e-9).contains(&ratio), "ratio={ratio}");
+        prop_assert!((contrast_ratio(x, x) - 1.0).abs() < 1e-9);
+        prop_assert!((relative_luminance(x) - x.luminance()).abs() < 1e-12);
+    }
 
-        #[test]
-        fn parse_hex_never_panics(s: String) {
+    #[test]
+    fn parse_hex_never_panics() {
+        property(gens::string().max_len(128), |_cx, s: String| {
             let _ = parse_hex(&s);
             let _ = Rgba::parse(&s);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

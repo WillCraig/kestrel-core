@@ -987,7 +987,7 @@ loads live in `crates/bench`.
 ## Testing strategy
 
 - Every crate has unit tests; behaviour-level tests over implementation tests.
-- Property tests (proptest) for rope, selections and undo invariants.
+- Property tests (tear-pbt, pinned dev-only git dependency; `docs/tear.md`) for rope, selections, undo, framing, parser and Vim-bridge invariants. They run in `cargo test --workspace` with bounded runs; `PBT_PROFILE=nightly` deepens them.
 - cargo-fuzz targets for the rope, LSP framing and remote framing.
 - Criterion benches for anything on the frame path; CI runs a bench smoke (`cargo test --benches`).
 - Vim conformance corpus (`tests/vim-corpus`, issue #97): 592 data-driven

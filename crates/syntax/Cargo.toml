@@ -35,8 +35,7 @@ tree-sitter-java = "0.23"
 streaming-iterator = "0.1"
 
 [dev-dependencies]
-# MIT OR Apache-2.0; property tests for parse/highlight invariants.
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 # MIT; tests drive real Buffer edits through the incremental session.
 kestrel-buffer = { path = "../buffer" }
 

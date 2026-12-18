@@ -797,7 +797,7 @@ mod tests {
     use crate::Mode;
     use kestrel_editor::{Buffer, EditorCommand, FoldAction, FoldKey};
     use kestrel_syntax::FoldRange;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     fn fold_lines(text: &str, start_row: usize, end_row: usize) -> FoldRange {
         let mut starts = vec![0usize];
@@ -1463,31 +1463,37 @@ mod tests {
         }
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
-
-        /// Arbitrary multibyte docs + notation sequences: after
-        /// every feed the editor text equals the Vim text (the
-        /// byte-diff in apply_vim_to_editor is exact, #326).
-        #[test]
-        fn feeds_keep_editor_and_vim_texts_equal(
-            doc in prop::collection::vec(any::<u8>(), 0..24).prop_map(|bs| {
-                bs.iter()
-                    .map(|b| ['a', 'b', 'é', '€', ' '][(*b % 5) as usize])
-                    .collect::<String>()
-            }),
-            keys in prop::collection::vec(
-                prop::sample::select(vec!["dw", "x", "w", "b", "i", "<Esc>", "A", "é", "u", "$", "0"]),
-                1..12,
-            ),
-        ) {
-            let mut editor = Editor::from_text(&doc);
-            let mut bridge = VimBridge::new(&editor);
-            for k in &keys {
-                bridge.feed(&mut editor, k);
-                prop_assert_eq!(editor.buffer().text(), bridge.vim().text());
-            }
-        }
+    /// Arbitrary multibyte docs + notation sequences: after
+    /// every feed the editor text equals the Vim text (the
+    /// byte-diff in apply_vim_to_editor is exact, #326).
+    #[test]
+    fn feeds_keep_editor_and_vim_texts_equal() {
+        property(
+            gens::tuple((
+                gens::vec(gens::u8_range(u8::MIN..=u8::MAX), 0..24).map(|bs| {
+                    bs.iter()
+                        .map(|b| ['a', 'b', 'é', '€', ' '][(*b % 5) as usize])
+                        .collect::<String>()
+                }),
+                gens::vec(
+                    gens::constant_from(vec![
+                        "dw", "x", "w", "b", "i", "<Esc>", "A", "é", "u", "$", "0",
+                    ]),
+                    1..12,
+                ),
+            )),
+            |_cx, (doc, keys): (String, Vec<&'static str>)| {
+                let mut editor = Editor::from_text(&doc);
+                let mut bridge = VimBridge::new(&editor);
+                for k in &keys {
+                    bridge.feed(&mut editor, k);
+                    prop_assert_eq!(editor.buffer().text(), bridge.vim().text());
+                }
+            },
+        )
+        .runs(64)
+        .failure_dir("none")
+        .check();
     }
 
     #[test]
@@ -2000,47 +2006,60 @@ mod tests {
         assert_eq!(editor.fold_state().manual(), vim.fold_state().manual());
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
-
-        /// Issue #741 slice 7 (§4.2): after any feed touching text and
-        /// folds, the Vim snapshot's manual keys are installed in the
-        /// editor and carry the same closed state.
-        #[test]
-        fn feeds_keep_fold_snapshot_keys_in_lockstep(
-            lines in prop::collection::vec(
-                prop::sample::select(vec!["foo", "bar", "fn x() {", "  body", "}", "zz"]),
-                5..9usize,
-            ),
-            keys in prop::collection::vec(
-                prop::sample::select(vec![
-                    "zc", "zo", "za", "gg", "j", "x", "dd", "u", "A!<Esc>",
-                    ":%s/foo/bar/g<CR>", "zz",
-                ]),
-                1..8usize,
-            ),
-        ) {
-            let text = format!("{}\n", lines.join("\n"));
-            let mut editor = Editor::from_text(&text);
-            editor.set_fold_ranges(&[fold_lines(&text, 0, 2)]);
-            let mut bridge = VimBridge::new(&editor);
-            for keys in &keys {
-                bridge.feed(&mut editor, keys);
-                prop_assert_eq!(editor.buffer().text(), bridge.vim().text());
-                let vim_fs = bridge.vim().fold_state();
-                let ed_fs = editor.fold_state();
-                for (key, closed) in vim_fs.manual() {
-                    prop_assert!(
-                        ed_fs.ranges().iter().any(|fold| fold.key == *key),
-                        "stale manual key {:?} after {:?}",
-                        key,
-                        keys
-                    );
-                    prop_assert_eq!(ed_fs.manual().get(key), Some(closed));
+    /// Issue #741 slice 7 (§4.2): after any feed touching text and
+    /// folds, the Vim snapshot's manual keys are installed in the
+    /// editor and carry the same closed state.
+    #[test]
+    fn feeds_keep_fold_snapshot_keys_in_lockstep() {
+        property(
+            gens::tuple((
+                gens::vec(
+                    gens::constant_from(vec!["foo", "bar", "fn x() {", "  body", "}", "zz"]),
+                    5..9,
+                ),
+                gens::vec(
+                    gens::constant_from(vec![
+                        "zc",
+                        "zo",
+                        "za",
+                        "gg",
+                        "j",
+                        "x",
+                        "dd",
+                        "u",
+                        "A!<Esc>",
+                        ":%s/foo/bar/g<CR>",
+                        "zz",
+                    ]),
+                    1..8,
+                ),
+            )),
+            |_cx, (lines, keys): (Vec<&'static str>, Vec<&'static str>)| {
+                let text = format!("{}\n", lines.join("\n"));
+                let mut editor = Editor::from_text(&text);
+                editor.set_fold_ranges(&[fold_lines(&text, 0, 2)]);
+                let mut bridge = VimBridge::new(&editor);
+                for keys in &keys {
+                    bridge.feed(&mut editor, keys);
+                    prop_assert_eq!(editor.buffer().text(), bridge.vim().text());
+                    let vim_fs = bridge.vim().fold_state();
+                    let ed_fs = editor.fold_state();
+                    for (key, closed) in vim_fs.manual() {
+                        prop_assert!(
+                            ed_fs.ranges().iter().any(|fold| fold.key == *key),
+                            "stale manual key {:?} after {:?}",
+                            key,
+                            keys
+                        );
+                        prop_assert_eq!(ed_fs.manual().get(key), Some(closed));
+                    }
+                    prop_assert_eq!(vim_fs.manual(), ed_fs.manual());
                 }
-                prop_assert_eq!(vim_fs.manual(), ed_fs.manual());
-            }
-        }
+            },
+        )
+        .runs(32)
+        .failure_dir("none")
+        .check();
     }
 
     #[test]

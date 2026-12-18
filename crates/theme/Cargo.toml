@@ -12,9 +12,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-# Pinned to the 1.5 series for MSRV headroom (newer proptest/rand raise
 # their minimum rustc / edition).
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 
 [lints]
 workspace = true

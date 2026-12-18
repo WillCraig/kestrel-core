@@ -9,7 +9,7 @@
 //! Run with: `cargo +nightly fuzz run capi_insert` from the repo root
 //! (cargo-fuzz: https://github.com/rust-fuzz/cargo-fuzz). Not run in CI:
 //! fuzzing needs nightly sanitizer support; CI covers the same logic with
-//! the proptest invariants in crates/capi.
+//! the tear-pbt invariants in crates/capi.
 
 #![no_main]
 

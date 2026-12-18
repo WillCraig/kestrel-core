@@ -549,11 +549,11 @@ mod tests {
 
     mod prop_tests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #[test]
-            fn arbitrary_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+        #[test]
+        fn arbitrary_bytes_never_panic() {
+            property(gens::bytes_len(0..512), |_cx, data: Vec<u8>| {
                 let mut s = FrameStream::new();
                 let mut rest = data.as_slice();
                 // Feed in odd-sized chunks, draining as we go.
@@ -564,24 +564,35 @@ mod tests {
                     let _ = s.next_message::<Response>();
                 }
                 let _ = s.next_message::<Response>();
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn split_frames_decode_identically(
-                id in any::<u64>(),
-                split in 0usize..64,
-            ) {
-                let bytes = encode(&pong(id));
-                let split = split.min(bytes.len());
-                let mut s = FrameStream::new();
-                s.push(&bytes[..split]);
-                let early = s.next_message::<Response>().unwrap();
-                if split < bytes.len() {
-                    prop_assert!(early.is_none());
-                }
-                s.push(&bytes[split..]);
-                prop_assert_eq!(s.next_message::<Response>().unwrap(), Some(pong(id)));
-            }
+        #[test]
+        fn split_frames_decode_identically() {
+            property(
+                gens::tuple((
+                    gens::u64_range(u64::MIN..=u64::MAX),
+                    gens::usize_range(0..=63),
+                )),
+                |_cx, (id, split): (u64, usize)| {
+                    let bytes = encode(&pong(id));
+                    let split = split.min(bytes.len());
+                    let mut s = FrameStream::new();
+                    s.push(&bytes[..split]);
+                    let early = s.next_message::<Response>().unwrap();
+                    if split < bytes.len() {
+                        prop_assert!(early.is_none());
+                    }
+                    s.push(&bytes[split..]);
+                    prop_assert_eq!(s.next_message::<Response>().unwrap(), Some(pong(id)));
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

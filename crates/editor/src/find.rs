@@ -1153,7 +1153,7 @@ pub fn replace_next(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     fn ranges(matches: &[FindMatch]) -> Vec<(usize, usize)> {
         matches.iter().map(|m| (m.start(), m.end())).collect()
@@ -1751,26 +1751,23 @@ mod tests {
 
     /// Pieces whose lowercase folding is single-char, so the naive
     /// per-char oracle below coincides with the folded-string matcher.
-    fn arb_pieces() -> impl Strategy<Value = &'static str> {
-        prop::sample::select(vec![
+    fn arb_pieces() -> Gen<&'static str> {
+        gens::constant_from(vec![
             "a", "A", "b", "B", " ", "_", "é", "É", "ß", "\n", "1", ".",
         ])
     }
 
-    fn arb_text() -> impl Strategy<Value = String> {
-        prop::collection::vec(arb_pieces(), 0..28usize).prop_map(|pieces| pieces.concat())
+    fn arb_text() -> Gen<String> {
+        gens::vec(arb_pieces(), 0..28).map(|pieces| pieces.concat())
     }
 
-    fn arb_needle() -> impl Strategy<Value = String> {
-        prop::collection::vec(arb_pieces(), 1..4usize).prop_map(|pieces| pieces.concat())
+    fn arb_needle() -> Gen<String> {
+        gens::vec(arb_pieces(), 1..4).map(|pieces| pieces.concat())
     }
 
-    fn arb_replacement() -> impl Strategy<Value = String> {
-        prop::collection::vec(
-            prop_oneof![Just('x'), Just('y'), Just(' '), Just('é')],
-            0..5usize,
-        )
-        .prop_map(|chars| chars.into_iter().collect())
+    fn arb_replacement() -> Gen<String> {
+        gens::vec(gens::constant_from(vec!['x', 'y', ' ', 'é']), 0..5)
+            .map(|chars| chars.into_iter().collect())
     }
 
     /// Independent O(n·m) reference scan on `Vec<char>`: leftmost
@@ -1826,98 +1823,117 @@ mod tests {
         merged
     }
 
-    proptest! {
-        #[test]
-        fn literal_matches_naive_reference_across_windows(
-            text in arb_text(),
-            needle in arb_needle(),
-            case_sensitive in any::<bool>(),
-            whole_word in any::<bool>(),
-        ) {
-            let options = FindOptions::default()
-                .with_case_sensitive(case_sensitive)
-                .with_whole_word(whole_word);
-            let expected = naive_literal(&text, &needle, case_sensitive, whole_word);
-            let buffer = Buffer::from_text(&text);
-            prop_assert_eq!(
-                ranges(&find_all(&buffer, &needle, &options).unwrap()),
-                expected.clone()
-            );
-            prop_assert_eq!(
-                find_all_small_window(&text, &needle, &options, 3).unwrap(),
-                expected.clone()
-            );
-            prop_assert_eq!(find_all_small_window(&text, &needle, &options, 8).unwrap(), expected);
-        }
+    #[test]
+    fn literal_matches_naive_reference_across_windows() {
+        property(
+            gens::tuple((arb_text(), arb_needle(), gens::bool(), gens::bool())),
+            |_cx, (text, needle, case_sensitive, whole_word): (String, String, bool, bool)| {
+                let options = FindOptions::default()
+                    .with_case_sensitive(case_sensitive)
+                    .with_whole_word(whole_word);
+                let expected = naive_literal(&text, &needle, case_sensitive, whole_word);
+                let buffer = Buffer::from_text(&text);
+                prop_assert_eq!(
+                    ranges(&find_all(&buffer, &needle, &options).unwrap()),
+                    expected.clone()
+                );
+                prop_assert_eq!(
+                    find_all_small_window(&text, &needle, &options, 3).unwrap(),
+                    expected.clone()
+                );
+                prop_assert_eq!(
+                    find_all_small_window(&text, &needle, &options, 8).unwrap(),
+                    expected
+                );
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn replace_all_literal_matches_str_replace_and_undoes(
-            text in arb_text(),
-            needle in arb_needle(),
-            replacement in arb_replacement(),
-        ) {
-            prop_assume!(!needle.is_empty());
-            let mut buffer = Buffer::from_text(&text);
-            let outcome = replace_all(&mut buffer, &needle, &options(), &replacement).unwrap();
-            prop_assert_eq!(buffer.text(), text.replace(&needle, &replacement));
-            prop_assert_eq!(outcome.replacements, text.matches(&needle).count());
-            prop_assert_eq!(
-                outcome.outcome.transaction.edits().len(),
-                text.matches(&needle).count()
-            );
+    #[test]
+    fn replace_all_literal_matches_str_replace_and_undoes() {
+        property(
+            gens::tuple((arb_text(), arb_needle(), arb_replacement())),
+            |_cx, (text, needle, replacement): (String, String, String)| {
+                assume!(!needle.is_empty());
+                let mut buffer = Buffer::from_text(&text);
+                let outcome = replace_all(&mut buffer, &needle, &options(), &replacement).unwrap();
+                prop_assert_eq!(buffer.text(), text.replace(&needle, &replacement));
+                prop_assert_eq!(outcome.replacements, text.matches(&needle).count());
+                prop_assert_eq!(
+                    outcome.outcome.transaction.edits().len(),
+                    text.matches(&needle).count()
+                );
 
-            let mut undone = Buffer::from_text(&buffer.text());
-            outcome.outcome.transaction.apply_inverse(&mut undone);
-            prop_assert_eq!(undone.text(), text.clone());
+                let mut undone = Buffer::from_text(&buffer.text());
+                outcome.outcome.transaction.apply_inverse(&mut undone);
+                prop_assert_eq!(undone.text(), text.clone());
 
-            let mut redone = Buffer::from_text(&text);
-            outcome.outcome.transaction.apply(&mut redone);
-            prop_assert_eq!(redone.text(), buffer.text());
-        }
+                let mut redone = Buffer::from_text(&text);
+                outcome.outcome.transaction.apply(&mut redone);
+                prop_assert_eq!(redone.text(), buffer.text());
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn regex_matches_crate_oracle_on_small_texts(
-            text in prop::collection::vec(
-                prop::sample::select(vec!["a", "b", "A", "1", " ", "\n", "é"]),
-                0..24usize,
-            ).prop_map(|pieces| pieces.concat()),
-            pattern_index in 0..6usize,
-            case_sensitive in any::<bool>(),
-        ) {
-            let pattern = ["a+", "[ab]+", "^a", "b$", "a|b", "[0-9]*"][pattern_index];
-            let options = FindOptions::default()
-                .with_regex(true)
-                .with_case_sensitive(case_sensitive);
-            let oracle = build_regex(pattern, case_sensitive).unwrap();
-            let expected: Vec<(usize, usize)> = oracle
-                .find_iter(&text)
-                .map(|m| {
-                    let start = text[..m.start()].chars().count();
-                    let end = start + text[m.start()..m.end()].chars().count();
-                    (start, end)
-                })
-                .collect();
-            let buffer = Buffer::from_text(&text);
-            prop_assert_eq!(ranges(&find_all(&buffer, pattern, &options).unwrap()), expected);
+    #[test]
+    fn regex_matches_crate_oracle_on_small_texts() {
+        let text_gen = gens::vec(
+            gens::constant_from(vec!["a", "b", "A", "1", " ", "\n", "é"]),
+            0..24,
+        )
+        .map(|pieces| pieces.concat());
+        property(
+            gens::tuple((text_gen, gens::usize_range(0..=5), gens::bool())),
+            |_cx, (text, pattern_index, case_sensitive): (String, usize, bool)| {
+                let pattern = ["a+", "[ab]+", "^a", "b$", "a|b", "[0-9]*"][pattern_index];
+                let options = FindOptions::default()
+                    .with_regex(true)
+                    .with_case_sensitive(case_sensitive);
+                let oracle = build_regex(pattern, case_sensitive).unwrap();
+                let expected: Vec<(usize, usize)> = oracle
+                    .find_iter(&text)
+                    .map(|m| {
+                        let start = text[..m.start()].chars().count();
+                        let end = start + text[m.start()..m.end()].chars().count();
+                        (start, end)
+                    })
+                    .collect();
+                let buffer = Buffer::from_text(&text);
+                prop_assert_eq!(
+                    ranges(&find_all(&buffer, pattern, &options).unwrap()),
+                    expected
+                );
 
-            // Small windows: matches must stay ordered, non-overlapping
-            // and in bounds (exact equivalence is bounded by the regex
-            // overlap; see module docs).
-            let small = find_all_small_window(&text, pattern, &options, 4).unwrap();
-            let len_chars = text.chars().count();
-            for (s, e) in &small {
-                prop_assert!(s <= e && *e <= len_chars);
-            }
-            for window in small.windows(2) {
-                prop_assert!(window[0].1 <= window[1].0);
-            }
-        }
+                // Small windows: matches must stay ordered, non-overlapping
+                // and in bounds (exact equivalence is bounded by the regex
+                // overlap; see module docs).
+                let small = find_all_small_window(&text, pattern, &options, 4).unwrap();
+                let len_chars = text.chars().count();
+                for (s, e) in &small {
+                    prop_assert!(s <= e && *e <= len_chars);
+                }
+                for window in small.windows(2) {
+                    prop_assert!(window[0].1 <= window[1].0);
+                }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn add_next_cycles_through_all_occurrences(text in arb_text()) {
+    #[test]
+    fn add_next_cycles_through_all_occurrences() {
+        property(arb_text(), |_cx, text: String| {
             let buffer = Buffer::from_text(&text);
             let all = find_all(&buffer, "a", &options()).unwrap();
-            prop_assume!(!all.is_empty());
+            assume!(!all.is_empty());
             let mut current = SelectionSet::default();
             current.add(Selection {
                 anchor: all[0].start(),
@@ -1927,28 +1943,42 @@ mod tests {
             while let Some(set) = add_next_occurrence(&buffer, "a", &options(), &current).unwrap() {
                 current = set;
                 steps += 1;
-                prop_assert!(steps <= all.len(), "add_next must terminate within match count");
+                prop_assert!(
+                    steps <= all.len(),
+                    "add_next must terminate within match count"
+                );
             }
             prop_assert_eq!(sel_ranges(&current), merge_touching(ranges(&all)));
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn find_results_are_valid_ranges(text in arb_text(), needle in arb_needle()) {
-            for regex_mode in [false, true] {
-                let options = FindOptions::default().with_regex(regex_mode);
-                let buffer = Buffer::from_text(&text);
-                let Ok(found) = find_all(&buffer, &needle, &options) else {
-                    continue; // needle-as-regex may not compile; error path is covered elsewhere
-                };
-                let len_chars = text.chars().count();
-                for found_match in &found {
-                    prop_assert!(found_match.start() <= found_match.end());
-                    prop_assert!(found_match.end() <= len_chars);
+    #[test]
+    fn find_results_are_valid_ranges() {
+        property(
+            gens::tuple((arb_text(), arb_needle())),
+            |_cx, (text, needle): (String, String)| {
+                for regex_mode in [false, true] {
+                    let options = FindOptions::default().with_regex(regex_mode);
+                    let buffer = Buffer::from_text(&text);
+                    let Ok(found) = find_all(&buffer, &needle, &options) else {
+                        continue; // needle-as-regex may not compile; error path is covered elsewhere
+                    };
+                    let len_chars = text.chars().count();
+                    for found_match in &found {
+                        prop_assert!(found_match.start() <= found_match.end());
+                        prop_assert!(found_match.end() <= len_chars);
+                    }
+                    for window in found.windows(2) {
+                        prop_assert!(window[0].end() <= window[1].start());
+                    }
                 }
-                for window in found.windows(2) {
-                    prop_assert!(window[0].end() <= window[1].start());
-                }
-            }
-        }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

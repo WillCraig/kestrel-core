@@ -1241,14 +1241,13 @@ BUILD FAILED in 2s
 
     mod prop {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            /// Arbitrary text: XML parsing never panics, and any
-            /// suite it accepts obeys the UI invariants.
-            #[test]
-            fn junit_xml_arbitrary_never_panics(xml in any::<String>()) {
-                let xml: String = xml.chars().take(4096).collect();
+        /// Arbitrary text: XML parsing never panics, and any
+        /// suite it accepts obeys the UI invariants.
+        #[test]
+        fn junit_xml_arbitrary_never_panics() {
+            property(gens::string().max_len(4096), |_cx, xml: String| {
                 if let Ok(suites) = parse_junit_xml(&xml) {
                     prop_assert!(!suites.is_empty());
                     for suite in &suites {
@@ -1271,13 +1270,17 @@ BUILD FAILED in 2s
                         }
                     }
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Arbitrary text: console parsing never panics and
-            /// every result is well-formed.
-            #[test]
-            fn console_arbitrary_never_panics(text in any::<String>()) {
-                let text: String = text.chars().take(4096).collect();
+        /// Arbitrary text: console parsing never panics and
+        /// every result is well-formed.
+        #[test]
+        fn console_arbitrary_never_panics() {
+            property(gens::string().max_len(4096), |_cx, text: String| {
                 for r in parse_gradle_console_tests(&text) {
                     prop_assert!(!r.name.is_empty(), "{r:?}");
                     if let Some(f) = &r.failure {
@@ -1285,17 +1288,24 @@ BUILD FAILED in 2s
                         prop_assert!(f.line.is_none_or(|n| n > 0), "{f:?}");
                     }
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Entity decoding never panics and is a no-op without `&`.
-            #[test]
-            fn decode_entities_total(text in any::<String>()) {
-                let text: String = text.chars().take(512).collect();
+        /// Entity decoding never panics and is a no-op without `&`.
+        #[test]
+        fn decode_entities_total() {
+            property(gens::string().max_len(512), |_cx, text: String| {
                 let once = decode_entities(&text);
                 if !text.contains('&') {
                     prop_assert_eq!(&once, &text);
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

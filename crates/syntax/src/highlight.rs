@@ -857,11 +857,11 @@ mod tests {
 
     mod proptest_cases {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        fn soup() -> impl Strategy<Value = Vec<u8>> {
-            prop::collection::vec(
-                prop::sample::select(vec![
+        fn soup() -> Gen<Vec<u8>> {
+            gens::vec(
+                gens::constant_from(vec![
                     b'f', b'n', b'l', b'e', b't', b' ', b'(', b')', b'{', b'}', b';', b'"', b'0',
                     b'1', b'\n', b'x', b'=', b'/', b'#', b'[', b']',
                 ]),
@@ -869,37 +869,47 @@ mod tests {
             )
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(96))]
-
-            #[test]
-            fn arbitrary_bytes_keep_span_invariants(data in proptest::collection::vec(any::<u8>(), 0..256)) {
+        #[test]
+        fn arbitrary_bytes_keep_span_invariants() {
+            property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
                 let registry = LanguageRegistry::builtin();
                 let mut parser = registry.parser(Language::Rust).unwrap();
                 let highlighter = registry.highlighter(Language::Rust).unwrap();
                 let tree = parser.parse(&data, None).unwrap();
                 let spans = highlighter.highlight_all(&tree, &data);
                 assert_invariants(data.len(), 0..data.len(), &spans);
-            }
+            })
+            .runs(96)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn arbitrary_subranges_stay_clipped(
-                data in soup(),
-                start in 0..220usize,
-                end in 0..220usize,
-            ) {
-                // ASCII soup is valid UTF-8; parse it as Rust-ish text.
-                let source: Vec<u8> = data;
-                let registry = LanguageRegistry::builtin();
-                let mut parser = registry.parser(Language::Rust).unwrap();
-                let highlighter = registry.highlighter(Language::Rust).unwrap();
-                let tree = parser.parse(&source, None).unwrap();
-                let spans = highlighter.highlight(&tree, &source, start..end);
-                assert_invariants(source.len(), start..end, &spans);
-            }
+        #[test]
+        fn arbitrary_subranges_stay_clipped() {
+            property(
+                gens::tuple((
+                    soup(),
+                    gens::usize_range(0..=219),
+                    gens::usize_range(0..=219),
+                )),
+                |_cx, (source, start, end): (Vec<u8>, usize, usize)| {
+                    // ASCII soup is valid UTF-8; parse it as Rust-ish text.
+                    let registry = LanguageRegistry::builtin();
+                    let mut parser = registry.parser(Language::Rust).unwrap();
+                    let highlighter = registry.highlighter(Language::Rust).unwrap();
+                    let tree = parser.parse(&source, None).unwrap();
+                    let spans = highlighter.highlight(&tree, &source, start..end);
+                    assert_invariants(source.len(), start..end, &spans);
+                },
+            )
+            .runs(96)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn ascii_soup_keeps_span_invariants(data in soup()) {
+        #[test]
+        fn ascii_soup_keeps_span_invariants() {
+            property(soup(), |_cx, data: Vec<u8>| {
                 let source = String::from_utf8(data).unwrap();
                 let registry = LanguageRegistry::builtin();
                 let mut parser = registry.parser(Language::Rust).unwrap();
@@ -907,7 +917,10 @@ mod tests {
                 let tree = parser.parse_str(&source, None).unwrap();
                 let spans = highlighter.highlight_all(&tree, source.as_bytes());
                 assert_invariants(source.len(), 0..source.len(), &spans);
-            }
+            })
+            .runs(96)
+            .failure_dir("none")
+            .check();
         }
     }
 }

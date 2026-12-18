@@ -397,13 +397,11 @@ mod tests {
 
     mod proptest_cases {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(64))]
-
-            #[test]
-            fn arbitrary_java_soup_keeps_invariants(data in proptest::collection::vec(any::<u8>(), 0..256)) {
+        #[test]
+        fn arbitrary_java_soup_keeps_invariants() {
+            property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
                 let registry = LanguageRegistry::builtin();
                 let outliner = registry.outliner(Language::Java).unwrap();
                 let mut parser = registry.parser(Language::Java).unwrap();
@@ -419,7 +417,10 @@ mod tests {
                     }
                     prev = Some((symbol.name_start_byte, symbol.start_byte));
                 }
-            }
+            })
+            .runs(64)
+            .failure_dir("none")
+            .check();
         }
     }
 }

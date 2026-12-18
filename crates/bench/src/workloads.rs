@@ -495,8 +495,8 @@ pub fn lines_containing(text: &str, needle: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
     use std::collections::HashSet;
+    use tear_pbt::prelude::*;
 
     /// Naive `Vec<char>` model of [`replay_typing`] semantics.
     fn model_replay(script: &[Keystroke], start: usize) -> (String, ReplayOutcome) {
@@ -535,38 +535,60 @@ mod tests {
         (chars.into_iter().collect(), ReplayOutcome { cursor, edits })
     }
 
-    proptest! {
-        #[test]
-        fn code_fixture_has_requested_lines(
-            kind in prop_oneof![
-                Just(CodeFileKind::Rust),
-                Just(CodeFileKind::Swift),
-                Just(CodeFileKind::TypeScript),
-            ],
-            lines in 0usize..600,
-        ) {
-            let fixture = code_fixture(kind, lines);
-            prop_assert_eq!(fixture.lines().count(), lines);
-            prop_assert_eq!(code_fixture(kind, lines), fixture, "must be deterministic");
-        }
+    #[test]
+    fn code_fixture_has_requested_lines() {
+        property(
+            gens::tuple((
+                gens::constant_from(vec![
+                    CodeFileKind::Rust,
+                    CodeFileKind::Swift,
+                    CodeFileKind::TypeScript,
+                ]),
+                gens::usize_range(0..=599),
+            )),
+            |_cx, (kind, lines): (CodeFileKind, usize)| {
+                let fixture = code_fixture(kind, lines);
+                prop_assert_eq!(fixture.lines().count(), lines);
+                prop_assert_eq!(code_fixture(kind, lines), fixture, "must be deterministic");
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn log_fixture_covers_requested_bytes(bytes in 0usize..200_000) {
+    #[test]
+    fn log_fixture_covers_requested_bytes() {
+        property(gens::usize_range(0..=199_999), |_cx, bytes: usize| {
             let fixture = log_fixture(bytes);
             prop_assert!(fixture.len() >= bytes);
             prop_assert!(fixture.len() < bytes + 512, "overshoot is at most one line");
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn replay_matches_string_model(seed in any::<u64>(), n in 0usize..400) {
-            let script = typing_session(seed, n);
-            prop_assert_eq!(script.len(), n);
-            let mut buffer = Buffer::new();
-            let outcome = replay_typing(&mut buffer, &script, 0);
-            let (model_text, model_outcome) = model_replay(&script, 0);
-            prop_assert_eq!(buffer.text(), model_text);
-            prop_assert_eq!(outcome, model_outcome);
-        }
+    #[test]
+    fn replay_matches_string_model() {
+        property(
+            gens::tuple((
+                gens::u64_range(u64::MIN..=u64::MAX),
+                gens::usize_range(0..=399),
+            )),
+            |_cx, (seed, n): (u64, usize)| {
+                let script = typing_session(seed, n);
+                prop_assert_eq!(script.len(), n);
+                let mut buffer = Buffer::new();
+                let outcome = replay_typing(&mut buffer, &script, 0);
+                let (model_text, model_outcome) = model_replay(&script, 0);
+                prop_assert_eq!(buffer.text(), model_text);
+                prop_assert_eq!(outcome, model_outcome);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 
     #[test]

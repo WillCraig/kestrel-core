@@ -149,8 +149,8 @@ mod tests {
     /// Deterministic property sweep over the pure helpers: classification
     /// must match an independently written spec for thousands of
     /// pseudo-random inputs, and must never panic. A fixed-seed xorshift
-    /// generator is used instead of a proptest dependency (see the note
-    /// in Cargo.toml).
+    /// generator keeps this standalone sweep independent of the tear-pbt
+    /// dependency.
     #[test]
     fn transport_and_gutter_property_sweep() {
         let mut state: u64 = 0x1234_5678_9abc_def1;

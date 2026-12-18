@@ -1804,76 +1804,104 @@ mod tests {
 
     mod proptests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #[test]
-            fn goto_normalization_preserves_order_and_count(
-                name in "[a-z0-9]{1,8}",
-                n in 0usize..6,
-            ) {
-                let locs: Vec<Location> = (0..n)
-                    .map(|i| {
-                        let uri: Uri = format!("file:///ws/{name}{i}.rs").parse().unwrap();
-                        Location::new(uri, range(i as u32, 0, i as u32, 3))
-                    })
-                    .collect();
-                let normalized = normalize_goto_response(GotoDefinitionResponse::Array(locs.clone()));
-                prop_assert_eq!(normalized.len(), locs.len());
-                for (got, want) in normalized.iter().zip(&locs) {
-                    prop_assert_eq!(got.uri.as_str(), want.uri.as_str());
-                    prop_assert_eq!(got.target_selection_range, want.range);
-                    prop_assert_eq!(got.origin_selection_range, None);
-                }
-            }
+        #[test]
+        fn goto_normalization_preserves_order_and_count() {
+            const NAME_CHARS: &[char] = &[
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+                'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5',
+                '6', '7', '8', '9',
+            ];
+            property(
+                gens::tuple((
+                    gens::string_of(gens::constant_from(NAME_CHARS.iter().copied()), 1..=8),
+                    gens::usize_range(0..=5),
+                )),
+                |_cx, (name, n): (String, usize)| {
+                    let locs: Vec<Location> = (0..n)
+                        .map(|i| {
+                            let uri: Uri = format!("file:///ws/{name}{i}.rs").parse().unwrap();
+                            Location::new(uri, range(i as u32, 0, i as u32, 3))
+                        })
+                        .collect();
+                    let normalized =
+                        normalize_goto_response(GotoDefinitionResponse::Array(locs.clone()));
+                    prop_assert_eq!(normalized.len(), locs.len());
+                    for (got, want) in normalized.iter().zip(&locs) {
+                        prop_assert_eq!(got.uri.as_str(), want.uri.as_str());
+                        prop_assert_eq!(got.target_selection_range, want.range);
+                        prop_assert_eq!(got.origin_selection_range, None);
+                    }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn arbitrary_changes_yield_descending_nonoverlapping_plans_or_rejection(
-                edits in prop::collection::vec((0u32..20, 0u32..20, "[a-z]{0,3}"), 0..8),
-            ) {
-                let text_edits: Vec<TextEdit> = edits
-                    .iter()
-                    .map(|(s, e, t)| TextEdit {
-                        range: range(0, *s, 0, *e),
-                        new_text: t.clone(),
-                    })
-                    .collect();
-                let edit_values: Vec<Value> = text_edits
-                    .iter()
-                    .map(|e| {
-                        json!({"range": serde_json::to_value(e.range).unwrap(), "newText": e.new_text})
-                    })
-                    .collect();
-                let edit = json!({"changes": {test_uri().as_str(): edit_values}});
-                match WorkspaceEditPlan::from_workspace_edit_value(edit) {
-                    Ok(plan) => {
-                        prop_assert_eq!(plan.operations.len(), 1);
-                        let planned = match &plan.operations[0] {
-                            PlannedOperation::Edit(doc) => &doc.edits,
-                            other => {
-                                prop_assert!(false, "not an edit op: {other:?}");
-                                return Ok(());
+        #[test]
+        fn arbitrary_changes_yield_descending_nonoverlapping_plans_or_rejection() {
+            const TEXT_CHARS: &[char] = &[
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+                'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+            ];
+            property(
+                gens::vec(
+                    gens::tuple((
+                        gens::u32_range(0..=19),
+                        gens::u32_range(0..=19),
+                        gens::string_of(gens::constant_from(TEXT_CHARS.iter().copied()), 0..=3),
+                    )),
+                    0..8,
+                ),
+                |_cx, edits: Vec<(u32, u32, String)>| {
+                    let text_edits: Vec<TextEdit> = edits
+                        .iter()
+                        .map(|(s, e, t)| TextEdit {
+                            range: range(0, *s, 0, *e),
+                            new_text: t.clone(),
+                        })
+                        .collect();
+                    let edit_values: Vec<Value> = text_edits
+                        .iter()
+                        .map(|e| {
+                            json!({"range": serde_json::to_value(e.range).unwrap(), "newText": e.new_text})
+                        })
+                        .collect();
+                    let edit = json!({"changes": {test_uri().as_str(): edit_values}});
+                    match WorkspaceEditPlan::from_workspace_edit_value(edit) {
+                        Ok(plan) => {
+                            prop_assert_eq!(plan.operations.len(), 1);
+                            let planned = match &plan.operations[0] {
+                                PlannedOperation::Edit(doc) => &doc.edits,
+                                other => {
+                                    panic!("not an edit op: {other:?}");
+                                }
+                            };
+                            prop_assert_eq!(planned.len(), text_edits.len());
+                            for pair in planned.windows(2) {
+                                prop_assert!(pair[0].range.start > pair[1].range.start);
+                                prop_assert!(pair[0].range.start >= pair[1].range.end);
                             }
-                        };
-                        prop_assert_eq!(planned.len(), text_edits.len());
-                        for pair in planned.windows(2) {
-                            prop_assert!(pair[0].range.start > pair[1].range.start);
-                            prop_assert!(pair[0].range.start >= pair[1].range.end);
+                            let mut got: Vec<String> =
+                                planned.iter().map(|e| e.new_text.clone()).collect();
+                            got.sort();
+                            let mut want: Vec<String> =
+                                text_edits.iter().map(|e| e.new_text.clone()).collect();
+                            want.sort();
+                            prop_assert_eq!(got, want);
                         }
-                        let mut got: Vec<String> =
-                            planned.iter().map(|e| e.new_text.clone()).collect();
-                        got.sort();
-                        let mut want: Vec<String> =
-                            text_edits.iter().map(|e| e.new_text.clone()).collect();
-                        want.sort();
-                        prop_assert_eq!(got, want);
+                        Err(NavigationError::InvalidWorkspaceEdit(_)) => {}
+                        Err(other) => {
+                            panic!("unexpected error: {other:?}");
+                        }
                     }
-                    Err(NavigationError::InvalidWorkspaceEdit(_)) => {}
-                    Err(other) => {
-                        prop_assert!(false, "unexpected error: {other:?}");
-                    }
-                }
-            }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 

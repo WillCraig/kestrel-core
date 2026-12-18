@@ -624,7 +624,7 @@ impl Buffer {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     use super::*;
 
@@ -773,7 +773,7 @@ mod tests {
 
     /// The chunk-local conversions must agree with the oracle across
     /// rope chunk boundaries (chunks are ~512 bytes), including breaks
-    /// that land exactly on a boundary. The proptest oracle above only
+    /// that land exactly on a boundary. The property oracle above only
     /// builds single-chunk texts, so exercise many pads here.
     #[test]
     fn conversions_match_oracle_across_chunks() {
@@ -936,33 +936,26 @@ mod tests {
         }
     }
 
-    fn interesting_text() -> impl Strategy<Value = String> {
-        prop::collection::vec(
-            prop_oneof![
-                Just('a'),
-                Just('b'),
-                Just('\n'),
-                Just('\r'),
-                Just('\t'),
-                Just('😀'),
-                Just('𝄞'),       // astral, 4 bytes / 2 UTF-16 units
-                Just('é'),       // precomposed, 2 bytes / 1 unit
-                Just('\u{301}'), // combining acute: own char / column
-                Just('ß'),
-                Just('\u{2028}'), // not a line break under LSP rules
-                Just('\u{b}'),
-            ],
+    fn interesting_text() -> Gen<String> {
+        gens::vec(
+            gens::constant_from(vec![
+                'a', 'b', '\n', '\r', '\t', '😀', '𝄞',       // astral, 4 bytes / 2 UTF-16 units
+                'é',       // precomposed, 2 bytes / 1 unit
+                '\u{301}', // combining acute: own char / column
+                'ß', '\u{2028}', // not a line break under LSP rules
+                '\u{b}',
+            ]),
             0..=48,
         )
-        .prop_map(|chars| chars.into_iter().collect())
+        .map(|chars| chars.into_iter().collect())
     }
 
-    proptest! {
-        /// Every conversion agrees with the scanning oracle for every
-        /// char offset, and round-tripping any valid offset through any
-        /// other unit is the identity.
-        #[test]
-        fn conversions_match_oracle_for_every_offset(text in interesting_text()) {
+    /// Every conversion agrees with the scanning oracle for every
+    /// char offset, and round-tripping any valid offset through any
+    /// other unit is the identity.
+    #[test]
+    fn conversions_match_oracle_for_every_offset() {
+        property(interesting_text(), |_cx, text: String| {
             let buf = Buffer::from_text(&text);
             let model = Model::new(&text);
             prop_assert_eq!(buf.len_chars(), model.len_chars);
@@ -998,44 +991,56 @@ mod tests {
                 };
                 prop_assert_eq!(buf.line_range_char(line), model.line_starts[line]..end);
             }
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary byte/UTF-16 offsets (including mid-char ones and
-        /// values past the end) snap/clamp exactly as the oracle says,
-        /// and arbitrary points clamp to the oracle's clamped point.
-        #[test]
-        fn arbitrary_offsets_snap_and_clamp_like_oracle(
-            text in interesting_text(),
-            byte in any::<usize>(),
-            utf16 in any::<usize>(),
-            line in any::<usize>(),
-            col in any::<usize>(),
-        ) {
-            let buf = Buffer::from_text(&text);
-            let model = Model::new(&text);
+    /// Arbitrary byte/UTF-16 offsets (including mid-char ones and
+    /// values past the end) snap/clamp exactly as the oracle says,
+    /// and arbitrary points clamp to the oracle's clamped point.
+    #[test]
+    fn arbitrary_offsets_snap_and_clamp_like_oracle() {
+        let any_usize = || gens::usize_range(usize::MIN..=usize::MAX);
+        property(
+            gens::tuple((
+                interesting_text(),
+                any_usize(),
+                any_usize(),
+                any_usize(),
+                any_usize(),
+            )),
+            |_cx, (text, byte, utf16, line, col): (String, usize, usize, usize, usize)| {
+                let buf = Buffer::from_text(&text);
+                let model = Model::new(&text);
 
-            let b = byte.min(model.len_bytes());
-            prop_assert_eq!(buf.byte_to_char(byte), model.byte_to_char(b));
-            prop_assert_eq!(buf.clamp_byte_offset(byte), b);
+                let b = byte.min(model.len_bytes());
+                prop_assert_eq!(buf.byte_to_char(byte), model.byte_to_char(b));
+                prop_assert_eq!(buf.clamp_byte_offset(byte), b);
 
-            let u = utf16.min(model.len_utf16());
-            prop_assert_eq!(buf.utf16_to_char(utf16), model.utf16_to_char(u));
-            prop_assert_eq!(buf.clamp_utf16_offset(utf16), u);
+                let u = utf16.min(model.len_utf16());
+                prop_assert_eq!(buf.utf16_to_char(utf16), model.utf16_to_char(u));
+                prop_assert_eq!(buf.clamp_utf16_offset(utf16), u);
 
-            let point = Point::new(line, col);
-            prop_assert_eq!(buf.clamp_point(point), model.clamp_point(point));
-            prop_assert_eq!(buf.point_to_char(point), model.point_to_char(point));
-            // Clamping after converting must agree: a normalised point
-            // is a fixed point of clamp_point ∘ char_to_point.
-            let normalised = buf.char_to_point(buf.point_to_char(point));
-            prop_assert_eq!(buf.clamp_point(normalised), normalised);
+                let point = Point::new(line, col);
+                prop_assert_eq!(buf.clamp_point(point), model.clamp_point(point));
+                prop_assert_eq!(buf.point_to_char(point), model.point_to_char(point));
+                // Clamping after converting must agree: a normalised point
+                // is a fixed point of clamp_point ∘ char_to_point.
+                let normalised = buf.char_to_point(buf.point_to_char(point));
+                prop_assert_eq!(buf.clamp_point(normalised), normalised);
 
-            // No conversion on arbitrary input ever exceeds the buffer.
-            prop_assert!(buf.point_to_char(point) <= model.len_chars);
-            prop_assert!(buf.byte_to_char(byte) <= model.len_chars);
-            prop_assert!(buf.utf16_to_char(utf16) <= model.len_chars);
-            prop_assert!(buf.char_to_byte(byte) <= model.len_bytes());
-            prop_assert!(buf.char_to_utf16(utf16) <= model.len_utf16());
-        }
+                // No conversion on arbitrary input ever exceeds the buffer.
+                prop_assert!(buf.point_to_char(point) <= model.len_chars);
+                prop_assert!(buf.byte_to_char(byte) <= model.len_chars);
+                prop_assert!(buf.utf16_to_char(utf16) <= model.len_chars);
+                prop_assert!(buf.char_to_byte(byte) <= model.len_bytes());
+                prop_assert!(buf.char_to_utf16(utf16) <= model.len_utf16());
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

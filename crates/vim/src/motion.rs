@@ -2573,62 +2573,50 @@ mod tests {
 
     // -- property tests -----------------------------------------------------
 
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
-    fn text_strategy() -> impl Strategy<Value = String> {
-        prop::collection::vec(
-            prop_oneof![
-                Just('a'),
-                Just('b'),
-                Just(' '),
-                Just('\t'),
-                Just('\n'),
-                Just('.'),
-                Just('('),
-                Just(')'),
-                Just('_'),
-                Just('é'),
-                Just('你'),
-                Just('😀'),
-                Just('\u{301}'),
-            ],
+    fn text_strategy() -> Gen<String> {
+        gens::vec(
+            gens::constant_from(vec![
+                'a', 'b', ' ', '\t', '\n', '.', '(', ')', '_', 'é', '你', '😀', '\u{301}',
+            ]),
             0..48,
         )
-        .prop_map(|v| v.into_iter().collect())
+        .map(|v| v.into_iter().collect())
     }
 
-    fn motion_strategy() -> impl Strategy<Value = Motion> {
-        prop_oneof![
-            Just(Motion::Left),
-            Just(Motion::Down),
-            Just(Motion::Up),
-            Just(Motion::Right),
-            Just(Motion::WordForward),
-            Just(Motion::WordForwardBig),
-            Just(Motion::WordBackward),
-            Just(Motion::WordBackwardBig),
-            Just(Motion::WordEndForward),
-            Just(Motion::WordEndForwardBig),
-            Just(Motion::WordEndBackward),
-            Just(Motion::WordEndBackwardBig),
-            Just(Motion::LineStart),
-            Just(Motion::FirstNonBlank),
-            Just(Motion::LineEnd),
-            Just(Motion::LastNonBlank),
-            Just(Motion::FirstLine),
-            Just(Motion::LastLine),
-            Just(Motion::RepeatFind),
-            Just(Motion::RepeatFindReverse),
-            Just(Motion::Percent),
-            Just(Motion::ParagraphForward),
-            Just(Motion::ParagraphBackward),
-            Just(Motion::MarkToLine('a')),
-            Just(Motion::MarkToExact('b')),
-            any::<char>().prop_map(Motion::FindChar),
-            any::<char>().prop_map(Motion::FindCharBackward),
-            any::<char>().prop_map(Motion::TillChar),
-            any::<char>().prop_map(Motion::TillCharBackward),
-        ]
+    fn motion_strategy() -> Gen<Motion> {
+        gens::one_of(vec![
+            gens::constant(Motion::Left),
+            gens::constant(Motion::Down),
+            gens::constant(Motion::Up),
+            gens::constant(Motion::Right),
+            gens::constant(Motion::WordForward),
+            gens::constant(Motion::WordForwardBig),
+            gens::constant(Motion::WordBackward),
+            gens::constant(Motion::WordBackwardBig),
+            gens::constant(Motion::WordEndForward),
+            gens::constant(Motion::WordEndForwardBig),
+            gens::constant(Motion::WordEndBackward),
+            gens::constant(Motion::WordEndBackwardBig),
+            gens::constant(Motion::LineStart),
+            gens::constant(Motion::FirstNonBlank),
+            gens::constant(Motion::LineEnd),
+            gens::constant(Motion::LastNonBlank),
+            gens::constant(Motion::FirstLine),
+            gens::constant(Motion::LastLine),
+            gens::constant(Motion::RepeatFind),
+            gens::constant(Motion::RepeatFindReverse),
+            gens::constant(Motion::Percent),
+            gens::constant(Motion::ParagraphForward),
+            gens::constant(Motion::ParagraphBackward),
+            gens::constant(Motion::MarkToLine('a')),
+            gens::constant(Motion::MarkToExact('b')),
+            gens::char().map(Motion::FindChar),
+            gens::char().map(Motion::FindCharBackward),
+            gens::char().map(Motion::TillChar),
+            gens::char().map(Motion::TillCharBackward),
+        ])
     }
 
     #[test]
@@ -2859,48 +2847,54 @@ mod tests {
         }
     }
 
-    proptest! {
-        #[test]
-        fn apply_never_panics_and_stays_in_bounds(
-            text in text_strategy(),
-            raw_cursor in 0..64usize,
-            motion in motion_strategy(),
-            count in 0..6usize,
-            goal in 0..8usize,
-        ) {
-            let len_chars = text.chars().count();
-            let cursor = raw_cursor.min(len_chars);
-            let mut ctx = MotionContext::new(GoalColumn::Column(goal));
-            if count % 3 == 0 {
-                ctx.last_find = Some(LastFind {
-                    ch: 'a',
-                    kind: FindKind::Till,
-                    backward: count % 2 == 0,
-                });
-            }
-            let spec = MotionSpec::new(motion, NonZeroUsize::new(count));
-            if let Some(next) = apply_motion(&text, cursor, spec, &mut ctx) {
-                prop_assert!(next <= len_chars, "result {} out of bounds (len {})", next, len_chars);
-                match motion {
-                    Motion::Left | Motion::Right | Motion::LineStart
-                    | Motion::FirstNonBlank => {
-                        prop_assert_eq!(line_of(&text, next), line_of(&text, cursor));
-                    }
-                    Motion::LineEnd | Motion::LastNonBlank => {
-                        // $ / g_ land on the cursor's line, or count-1 below it.
-                        let extra = NonZeroUsize::new(count).map_or(0, |n| n.get() - 1);
-                        prop_assert!(line_of(&text, next) >= line_of(&text, cursor));
-                        prop_assert!(line_of(&text, next) <= line_of(&text, cursor) + extra);
-                    }
-                    Motion::Down => {
-                        prop_assert!(line_of(&text, next) >= line_of(&text, cursor));
-                    }
-                    Motion::Up => {
-                        prop_assert!(line_of(&text, next) <= line_of(&text, cursor));
-                    }
-                    _ => {}
+    #[test]
+    fn apply_never_panics_and_stays_in_bounds() {
+        property(
+            gens::tuple((
+                text_strategy(),
+                gens::usize_range(0..=63),
+                motion_strategy(),
+                gens::usize_range(0..=5),
+                gens::usize_range(0..=7),
+            )),
+            |_cx, (text, raw_cursor, motion, count, goal): (String, usize, Motion, usize, usize)| {
+                let len_chars = text.chars().count();
+                let cursor = raw_cursor.min(len_chars);
+                let mut ctx = MotionContext::new(GoalColumn::Column(goal));
+                if count % 3 == 0 {
+                    ctx.last_find = Some(LastFind {
+                        ch: 'a',
+                        kind: FindKind::Till,
+                        backward: count % 2 == 0,
+                    });
                 }
-            }
-        }
+                let spec = MotionSpec::new(motion, NonZeroUsize::new(count));
+                if let Some(next) = apply_motion(&text, cursor, spec, &mut ctx) {
+                    prop_assert!(next <= len_chars, "result {} out of bounds (len {})", next, len_chars);
+                    match motion {
+                        Motion::Left | Motion::Right | Motion::LineStart
+                        | Motion::FirstNonBlank => {
+                            prop_assert_eq!(line_of(&text, next), line_of(&text, cursor));
+                        }
+                        Motion::LineEnd | Motion::LastNonBlank => {
+                            // $ / g_ land on the cursor's line, or count-1 below it.
+                            let extra = NonZeroUsize::new(count).map_or(0, |n| n.get() - 1);
+                            prop_assert!(line_of(&text, next) >= line_of(&text, cursor));
+                            prop_assert!(line_of(&text, next) <= line_of(&text, cursor) + extra);
+                        }
+                        Motion::Down => {
+                            prop_assert!(line_of(&text, next) >= line_of(&text, cursor));
+                        }
+                        Motion::Up => {
+                            prop_assert!(line_of(&text, next) <= line_of(&text, cursor));
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

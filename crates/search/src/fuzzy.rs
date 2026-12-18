@@ -792,7 +792,7 @@ fn dp_match<U: Unit>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     fn score(query: &str, candidate: &str) -> i32 {
         fuzzy_match(query, candidate).expect("should match").score
@@ -1151,24 +1151,12 @@ mod tests {
         best
     }
 
-    fn small_string() -> impl Strategy<Value = String> {
-        prop::collection::vec(
-            prop_oneof![
-                Just('a'),
-                Just('b'),
-                Just('m'),
-                Just('r'),
-                Just('s'),
-                Just('A'),
-                Just('M'),
-                Just('/'),
-                Just('_'),
-                Just('.'),
-                Just(' '),
-            ],
-            0..=9usize,
+    fn small_string() -> Gen<String> {
+        gens::vec(
+            gens::constant_from(vec!['a', 'b', 'm', 'r', 's', 'A', 'M', '/', '_', '.', ' ']),
+            0..=9,
         )
-        .prop_map(|chars| chars.into_iter().collect())
+        .map(|chars| chars.into_iter().collect())
     }
 
     fn selected_chars(candidate: &str, indices: &[u32]) -> String {
@@ -1180,117 +1168,139 @@ mod tests {
             .collect()
     }
 
-    proptest! {
-        /// Invariants of any returned match: one increasing, in-bounds
-        /// index per query character, selecting a smart-case-equal char.
-        #[test]
-        fn match_indices_form_subsequence(
-            query in small_string(),
-            candidate in small_string(),
-        ) {
-            let case_sensitive = is_case_sensitive(&query);
-            if let Some(m) = fuzzy_match(&query, &candidate) {
-                prop_assert_eq!(m.indices.len(), query.chars().count());
-                prop_assert!(m.indices.windows(2).all(|w| w[0] < w[1]));
-                let cand_chars: Vec<char> = candidate.chars().collect();
-                prop_assert!(m.indices.iter().all(|&i| (i as usize) < cand_chars.len()));
-                for (qi, &ci) in query.chars().zip(&m.indices) {
-                    let cc = cand_chars[ci as usize];
-                    prop_assert!(cc.fuzzy_eq(qi, case_sensitive),
-                        "selected {:?} does not match query {:?}", cc, qi);
+    /// Invariants of any returned match: one increasing, in-bounds
+    /// index per query character, selecting a smart-case-equal char.
+    #[test]
+    fn match_indices_form_subsequence() {
+        property(
+            gens::tuple((small_string(), small_string())),
+            |_cx, (query, candidate): (String, String)| {
+                let case_sensitive = is_case_sensitive(&query);
+                if let Some(m) = fuzzy_match(&query, &candidate) {
+                    prop_assert_eq!(m.indices.len(), query.chars().count());
+                    prop_assert!(m.indices.windows(2).all(|w| w[0] < w[1]));
+                    let cand_chars: Vec<char> = candidate.chars().collect();
+                    prop_assert!(m.indices.iter().all(|&i| (i as usize) < cand_chars.len()));
+                    for (qi, &ci) in query.chars().zip(&m.indices) {
+                        let cc = cand_chars[ci as usize];
+                        prop_assert!(
+                            cc.fuzzy_eq(qi, case_sensitive),
+                            "selected {:?} does not match query {:?}",
+                            cc,
+                            qi
+                        );
+                    }
+                    // Reported indices really achieve the reported score.
+                    let positions: Vec<usize> = m.indices.iter().map(|&i| i as usize).collect();
+                    let q_chars: Vec<char> = query.chars().collect();
+                    if !query.is_empty() {
+                        prop_assert_eq!(
+                            alignment_score(&q_chars, &cand_chars, &positions),
+                            m.score
+                        );
+                    }
                 }
-                // Reported indices really achieve the reported score.
-                let positions: Vec<usize> =
-                    m.indices.iter().map(|&i| i as usize).collect();
-                let q_chars: Vec<char> = query.chars().collect();
-                if !query.is_empty() {
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
+
+    /// A match exists iff the query is a smart-case subsequence.
+    #[test]
+    fn match_iff_subsequence() {
+        property(
+            gens::tuple((small_string(), small_string())),
+            |_cx, (query, candidate): (String, String)| {
+                let case_sensitive = is_case_sensitive(&query);
+                let q: Vec<char> = query.chars().collect();
+                let c: Vec<char> = candidate.chars().collect();
+                prop_assert_eq!(
+                    fuzzy_match(&query, &candidate).is_some(),
+                    is_subsequence(&q, &c, case_sensitive)
+                );
+                prop_assert_eq!(
+                    score_only(&query, &candidate),
+                    fuzzy_match(&query, &candidate).map(|m| m.score)
+                );
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
+
+    /// The DP alignment is optimal: it scores at least every other
+    /// alignment, checked by brute force over all alignments.
+    #[test]
+    fn match_is_optimal() {
+        property(
+            gens::tuple((small_string(), small_string())),
+            |_cx, (query, candidate): (String, String)| {
+                prop_assert_eq!(
+                    fuzzy_match(&query, &candidate).map(|m| m.score),
+                    brute_best(&query, &candidate)
+                );
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
+
+    /// Top-k results are sorted, bounded, and only contain matches.
+    #[test]
+    fn top_k_invariants() {
+        property(
+            gens::tuple((
+                small_string(),
+                gens::vec(small_string(), 0..=8),
+                gens::usize_range(0..=4),
+            )),
+            |_cx, (query, candidates, k): (String, Vec<String>, usize)| {
+                let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                let hits = fuzzy_top_k(&query, &refs, k);
+                prop_assert!(hits.len() <= k);
+                let ordered = hits.windows(2).all(|w| {
+                    w[0].score > w[1].score || (w[0].score == w[1].score && w[0].index < w[1].index)
+                });
+                prop_assert!(ordered);
+                for hit in &hits {
+                    prop_assert_eq!(hit.candidate, candidates[hit.index].as_str());
                     prop_assert_eq!(
-                        alignment_score(&q_chars, &cand_chars, &positions),
-                        m.score
+                        Some(hit.score),
+                        fuzzy_match(&query, hit.candidate).map(|m| m.score)
+                    );
+                    prop_assert_eq!(
+                        selected_chars(hit.candidate, &hit.indices).chars().count(),
+                        query.chars().count()
                     );
                 }
-            }
-        }
-
-        /// A match exists iff the query is a smart-case subsequence.
-        #[test]
-        fn match_iff_subsequence(
-            query in small_string(),
-            candidate in small_string(),
-        ) {
-            let case_sensitive = is_case_sensitive(&query);
-            let q: Vec<char> = query.chars().collect();
-            let c: Vec<char> = candidate.chars().collect();
-            prop_assert_eq!(
-                fuzzy_match(&query, &candidate).is_some(),
-                is_subsequence(&q, &c, case_sensitive)
-            );
-            prop_assert_eq!(
-                score_only(&query, &candidate),
-                fuzzy_match(&query, &candidate).map(|m| m.score)
-            );
-        }
-
-        /// The DP alignment is optimal: it scores at least every other
-        /// alignment, checked by brute force over all alignments.
-        #[test]
-        fn match_is_optimal(
-            query in small_string(),
-            candidate in small_string(),
-        ) {
-            prop_assert_eq!(
-                fuzzy_match(&query, &candidate).map(|m| m.score),
-                brute_best(&query, &candidate)
-            );
-        }
-
-        /// Top-k results are sorted, bounded, and only contain matches.
-        #[test]
-        fn top_k_invariants(
-            query in small_string(),
-            candidates in prop::collection::vec(small_string(), 0..=8usize),
-            k in 0..=4usize,
-        ) {
-            let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-            let hits = fuzzy_top_k(&query, &refs, k);
-            prop_assert!(hits.len() <= k);
-            let ordered = hits.windows(2).all(|w| {
-                w[0].score > w[1].score
-                    || (w[0].score == w[1].score && w[0].index < w[1].index)
-            });
-            prop_assert!(ordered);
-            for hit in &hits {
-                prop_assert_eq!(hit.candidate, candidates[hit.index].as_str());
-                prop_assert_eq!(
-                    Some(hit.score),
-                    fuzzy_match(&query, hit.candidate).map(|m| m.score)
-                );
-                prop_assert_eq!(
-                    selected_chars(hit.candidate, &hit.indices).chars().count(),
-                    query.chars().count()
-                );
-            }
-            // Every non-returned match scores no better than the worst hit.
-            if hits.len() == k && k > 0 {
-                let worst = hits.last().expect("k > 0").score;
-                let returned: std::collections::HashSet<usize> =
-                    hits.iter().map(|h| h.index).collect();
-                let worst_index = hits.last().expect("k > 0").index;
-                for (i, cand) in candidates.iter().enumerate() {
-                    if !returned.contains(&i) {
-                        if let Some(m) = fuzzy_match(&query, cand) {
-                            // A strictly better non-returned candidate
-                            // would have displaced the worst hit.
-                            prop_assert!(
-                                m.score < worst
-                                    || (m.score == worst && i > worst_index),
-                                "non-returned {cand:?} score {} beats worst hit",
-                                m.score
-                            );
+                // Every non-returned match scores no better than the worst hit.
+                if hits.len() == k && k > 0 {
+                    let worst = hits.last().expect("k > 0").score;
+                    let returned: std::collections::HashSet<usize> =
+                        hits.iter().map(|h| h.index).collect();
+                    let worst_index = hits.last().expect("k > 0").index;
+                    for (i, cand) in candidates.iter().enumerate() {
+                        if !returned.contains(&i) {
+                            if let Some(m) = fuzzy_match(&query, cand) {
+                                // A strictly better non-returned candidate
+                                // would have displaced the worst hit.
+                                prop_assert!(
+                                    m.score < worst || (m.score == worst && i > worst_index),
+                                    "non-returned {cand:?} score {} beats worst hit",
+                                    m.score
+                                );
+                            }
                         }
                     }
                 }
-            }
-        }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

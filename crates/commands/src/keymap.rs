@@ -2100,29 +2100,22 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
-    fn keystroke_strategy() -> impl Strategy<Value = Keystroke> {
-        let keys = prop_oneof![
-            Just("a"),
-            Just("b"),
-            Just("k"),
-            Just("s"),
-            Just("p"),
-            Just("f5"),
-            Just("enter"),
-            Just("escape"),
-            Just("space"),
-            Just("["),
-        ];
-        (
-            prop::bool::ANY,
-            prop::bool::ANY,
-            prop::bool::ANY,
-            prop::bool::ANY,
-            keys,
-        )
-            .prop_map(|(cmd, ctrl, alt, shift, key)| Keystroke {
+    fn any_string() -> Gen<String> {
+        gens::string().max_len(128)
+    }
+
+    fn no_newline_text() -> Gen<String> {
+        any_string().filter(|s| !s.contains('\n'))
+    }
+
+    fn keystroke_strategy() -> Gen<Keystroke> {
+        let keys = gens::constant_from(vec![
+            "a", "b", "k", "s", "p", "f5", "enter", "escape", "space", "[",
+        ]);
+        gens::tuple((gens::bool(), gens::bool(), gens::bool(), gens::bool(), keys)).map(
+            |(cmd, ctrl, alt, shift, key)| Keystroke {
                 modifiers: crate::Modifiers {
                     cmd,
                     ctrl,
@@ -2130,79 +2123,113 @@ mod property_tests {
                     shift,
                 },
                 key: key.to_string(),
-            })
+            },
+        )
     }
 
-    proptest! {
-        /// Display -> parse is the identity on canonical keystrokes.
-        #[test]
-        fn keystroke_display_parse_roundtrip(k in keystroke_strategy()) {
+    /// Display -> parse is the identity on canonical keystrokes.
+    #[test]
+    fn keystroke_display_parse_roundtrip() {
+        property(keystroke_strategy(), |_cx, k: Keystroke| {
             let parsed = Keystroke::parse(&k.to_string()).unwrap();
             prop_assert_eq!(parsed, k);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary text never panics the sequence parser, and anything
-        /// that parses round-trips through Display.
-        #[test]
-        fn sequence_parse_never_panics_and_roundtrips(s in ".*") {
+    /// Arbitrary text never panics the sequence parser, and anything
+    /// that parses round-trips through Display.
+    #[test]
+    fn sequence_parse_never_panics_and_roundtrips() {
+        property(no_newline_text(), |_cx, s: String| {
             if let Ok(seq) = KeySequence::parse(&s) {
                 let reparsed = KeySequence::parse(&seq.to_string()).unwrap();
                 prop_assert_eq!(&reparsed, &seq);
                 prop_assert!(!seq.is_empty());
                 prop_assert!(seq.len() <= MAX_SEQUENCE_LEN);
             }
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary text never panics the predicate parser; parsed
-        /// predicates round-trip through Display and evaluate stably.
-        #[test]
-        fn predicate_parse_never_panics_and_roundtrips(s in any::<String>()) {
+    /// Arbitrary text never panics the predicate parser; parsed
+    /// predicates round-trip through Display and evaluate stably.
+    #[test]
+    fn predicate_parse_never_panics_and_roundtrips() {
+        property(any_string(), |_cx, s: String| {
             if let Ok(p) = Predicate::parse(&s) {
                 let reparsed = Predicate::parse(&p.to_string()).unwrap();
                 prop_assert_eq!(&reparsed, &p);
                 let ctx = Context::from_names(["editor", "a", "b"]);
                 prop_assert_eq!(p.evaluate(&ctx), p.evaluate(&ctx));
             }
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary JSON-ish text never panics the loader, and the
-        /// added/removed accounting stays consistent with the keymap.
-        #[test]
-        fn json_load_never_panics(s in any::<String>()) {
+    /// Arbitrary JSON-ish text never panics the loader, and the
+    /// added/removed accounting stays consistent with the keymap.
+    #[test]
+    fn json_load_never_panics() {
+        property(any_string(), |_cx, s: String| {
             let mut km = Keymap::new();
             if let Ok(report) = km.load_user_json(&s) {
                 prop_assert_eq!(km.binding_count() + report.removed, report.added);
             } else {
                 prop_assert_eq!(km.binding_count(), 0, "failed loads are atomic");
             }
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Random stroke streams keep the dispatcher invariant: the
-        /// pending strokes are always a proper prefix of some binding.
-        #[test]
-        fn dispatcher_pending_is_always_a_prefix(
-            strokes in prop::collection::vec(keystroke_strategy(), 0..40),
-        ) {
-            let mut km = Keymap::new();
-            km.bind(Binding::new(KeySequence::parse("cmd-k cmd-s").unwrap(), "chord.one"));
-            km.bind(Binding::new(KeySequence::parse("cmd-k cmd-s cmd-p").unwrap(), "chord.two"));
-            km.bind(Binding::new(KeySequence::parse("cmd-shift-p").unwrap(), "palette"));
-            let sequences: Vec<KeySequence> =
-                km.bindings().iter().map(|b| b.sequence().clone()).collect();
-            let ctx = Context::new();
-            let mut d = km.dispatcher();
-            let t0 = Instant::now();
-            for (i, stroke) in strokes.iter().enumerate() {
-                let _ = d.dispatch_at(stroke, &ctx, t0 + Duration::from_millis(i as u64));
-                if !d.pending().is_empty() {
-                    let pending = KeySequence::new(d.pending().to_vec()).unwrap();
-                    prop_assert!(
-                        sequences.iter().any(|s| pending.is_proper_prefix_of(s)),
-                        "pending {:?} is not a prefix of any binding",
-                        pending
-                    );
+    /// Random stroke streams keep the dispatcher invariant: the
+    /// pending strokes are always a proper prefix of some binding.
+    #[test]
+    fn dispatcher_pending_is_always_a_prefix() {
+        property(
+            gens::vec(keystroke_strategy(), 0..40),
+            |_cx, strokes: Vec<Keystroke>| {
+                let mut km = Keymap::new();
+                km.bind(Binding::new(
+                    KeySequence::parse("cmd-k cmd-s").unwrap(),
+                    "chord.one",
+                ));
+                km.bind(Binding::new(
+                    KeySequence::parse("cmd-k cmd-s cmd-p").unwrap(),
+                    "chord.two",
+                ));
+                km.bind(Binding::new(
+                    KeySequence::parse("cmd-shift-p").unwrap(),
+                    "palette",
+                ));
+                let sequences: Vec<KeySequence> =
+                    km.bindings().iter().map(|b| b.sequence().clone()).collect();
+                let ctx = Context::new();
+                let mut d = km.dispatcher();
+                let t0 = Instant::now();
+                for (i, stroke) in strokes.iter().enumerate() {
+                    let _ = d.dispatch_at(stroke, &ctx, t0 + Duration::from_millis(i as u64));
+                    if !d.pending().is_empty() {
+                        let pending = KeySequence::new(d.pending().to_vec()).unwrap();
+                        prop_assert!(
+                            sequences.iter().any(|s| pending.is_proper_prefix_of(s)),
+                            "pending {:?} is not a prefix of any binding",
+                            pending
+                        );
+                    }
                 }
-            }
-        }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

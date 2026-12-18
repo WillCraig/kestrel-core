@@ -906,7 +906,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     #[allow(clippy::reversed_empty_ranges)] // the reversed range is the point
@@ -1405,37 +1405,27 @@ mod tests {
         Newline,
     }
 
-    fn arb_text() -> impl Strategy<Value = String> {
-        prop::collection::vec(
-            prop_oneof![
-                Just('a'),
-                Just('b'),
-                Just('c'),
-                Just(' '),
-                Just('\n'),
-                Just('é')
-            ],
-            0..40usize,
+    fn arb_text() -> Gen<String> {
+        gens::vec(
+            gens::constant_from(vec!['a', 'b', 'c', ' ', '\n', 'é']),
+            0..40,
         )
-        .prop_map(|chars| chars.into_iter().collect())
+        .map(|chars| chars.into_iter().collect())
     }
 
-    fn arb_short_text() -> impl Strategy<Value = String> {
-        prop::collection::vec(
-            prop_oneof![Just('x'), Just('y'), Just('\n'), Just('\r')],
-            0..10usize,
-        )
-        .prop_map(|chars| chars.into_iter().collect())
+    fn arb_short_text() -> Gen<String> {
+        gens::vec(gens::constant_from(vec!['x', 'y', '\n', '\r']), 0..10)
+            .map(|chars| chars.into_iter().collect())
     }
 
-    fn arb_op() -> impl Strategy<Value = Op> {
-        prop_oneof![
-            arb_short_text().prop_map(Op::Insert),
-            Just(Op::Backspace),
-            Just(Op::DeleteForward),
-            arb_short_text().prop_map(Op::Paste),
-            Just(Op::Newline),
-        ]
+    fn arb_op() -> Gen<Op> {
+        gens::one_of(vec![
+            arb_short_text().map(Op::Insert),
+            gens::constant(Op::Backspace),
+            gens::constant(Op::DeleteForward),
+            arb_short_text().map(Op::Paste),
+            gens::constant(Op::Newline),
+        ])
     }
 
     /// Oracle clipboard splitter: CRLF/LF/CR breaks, trailing break is a
@@ -1562,47 +1552,56 @@ mod tests {
         .unwrap()
     }
 
-    proptest! {
-        #[test]
-        fn batch_matches_applying_from_end_and_undo_roundtrips(
-            text in arb_text(),
-            op in arb_op(),
-            raw_selections in prop::collection::vec((0u16..=255, 0u16..=255), 0..5usize),
-        ) {
-            let len_chars = text.chars().count();
-            let mut selections = SelectionSet::default();
-            for (anchor, head) in raw_selections {
-                selections.add(Selection {
-                    anchor: (anchor % (len_chars as u16 + 1)) as usize,
-                    head: (head % (len_chars as u16 + 1)) as usize,
-                });
-            }
-            let normalized: Vec<Selection> = selections.as_slice().to_vec();
-            let (expected_text, expected_cursors) =
-                naive_applied_from_end(&text, &normalized, &op);
+    #[test]
+    fn batch_matches_applying_from_end_and_undo_roundtrips() {
+        property(
+            gens::tuple((
+                arb_text(),
+                arb_op(),
+                gens::vec(
+                    gens::tuple((gens::u16_range(0..=255), gens::u16_range(0..=255))),
+                    0..5,
+                ),
+            )),
+            |_cx, (text, op, raw_selections): (String, Op, Vec<(u16, u16)>)| {
+                let len_chars = text.chars().count();
+                let mut selections = SelectionSet::default();
+                for (anchor, head) in raw_selections {
+                    selections.add(Selection {
+                        anchor: (anchor % (len_chars as u16 + 1)) as usize,
+                        head: (head % (len_chars as u16 + 1)) as usize,
+                    });
+                }
+                let normalized: Vec<Selection> = selections.as_slice().to_vec();
+                let (expected_text, expected_cursors) =
+                    naive_applied_from_end(&text, &normalized, &op);
 
-            let mut buffer = Buffer::from_text(&text);
-            let outcome = run_op(&mut buffer, &selections, &op);
+                let mut buffer = Buffer::from_text(&text);
+                let outcome = run_op(&mut buffer, &selections, &op);
 
-            prop_assert_eq!(buffer.text(), expected_text);
-            prop_assert_eq!(cursor_positions(&outcome.selections), expected_cursors);
-            prop_assert_eq!(
-                outcome.transaction.selections_before().as_slice(),
-                normalized.as_slice()
-            );
-            prop_assert_eq!(
-                outcome.transaction.selections_after().as_slice(),
-                outcome.selections.as_slice()
-            );
+                prop_assert_eq!(buffer.text(), expected_text);
+                prop_assert_eq!(cursor_positions(&outcome.selections), expected_cursors);
+                prop_assert_eq!(
+                    outcome.transaction.selections_before().as_slice(),
+                    normalized.as_slice()
+                );
+                prop_assert_eq!(
+                    outcome.transaction.selections_after().as_slice(),
+                    outcome.selections.as_slice()
+                );
 
-            // Undo restores the original text; redo reproduces the result.
-            let mut undone = Buffer::from_text(&buffer.text());
-            outcome.transaction.apply_inverse(&mut undone);
-            prop_assert_eq!(undone.text(), text.clone());
+                // Undo restores the original text; redo reproduces the result.
+                let mut undone = Buffer::from_text(&buffer.text());
+                outcome.transaction.apply_inverse(&mut undone);
+                prop_assert_eq!(undone.text(), text.clone());
 
-            let mut redone = Buffer::from_text(&text);
-            outcome.transaction.apply(&mut redone);
-            prop_assert_eq!(redone.text(), buffer.text());
-        }
+                let mut redone = Buffer::from_text(&text);
+                outcome.transaction.apply(&mut redone);
+                prop_assert_eq!(redone.text(), buffer.text());
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

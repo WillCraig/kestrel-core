@@ -1,0 +1,41 @@
+name: tear properties (manual)
+
+# MANUAL ONLY — NOT A MERGE GATE.
+# CI is paused until Will re-enables it. There are deliberately no push,
+# pull_request, or schedule triggers here. Normal local `cargo test --workspace`
+# already runs every tear property with its historical bounded case count;
+# this workflow re-runs the whole workspace on explicit workflow_dispatch with
+# PBT_PROFILE=nightly (1000 runs per property) when a deeper search is wanted.
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "bounded = per-property historical case counts; nightly = 1000 runs/property"
+        required: false
+        default: "bounded"
+        type: choice
+        options:
+          - bounded
+          - nightly
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  tear-properties:
+    name: tear properties (${{ inputs.profile }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test --workspace
+        env:
+          PBT_PROFILE: ${{ inputs.profile == 'nightly' && 'nightly' || '' }}
+          PBT_FAILURE_DIR: none
+        run: cargo test --workspace

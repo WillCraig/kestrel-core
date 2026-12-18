@@ -794,46 +794,61 @@ mod tests {
 
     mod proptest_cases {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            /// Random insert/delete/replace sequences over a CR/LF-heavy
-            /// alphabet keep the live counts equal to an independent
-            /// whole-text recount after every single edit (#346).
-            #[test]
-            fn line_ending_counts_survive_random_edits(
-                initial in "[a\\r\\n]{0,24}",
-                ops in prop::collection::vec(
-                    (0u8..3, 0u32..24, 0u32..8, "[a\\r\\n]{0,6}"),
-                    1..24,
-                ),
-            ) {
-                let mut b = Buffer::from_text(&initial);
-                prop_assert_eq!(
-                    b.load_metadata().line_ending_counts,
-                    oracle_counts(&b.text())
-                );
-                for (kind, pos, len, text) in ops {
-                    let n = b.len_chars() as u32;
-                    let start = pos.min(n) as usize;
-                    match kind {
-                        0 => b.insert(start, &text),
-                        1 => {
-                            let end = (start as u32 + len).min(n) as usize;
-                            b.delete(start..end);
-                        }
-                        _ => {
-                            let end = (start as u32 + len).min(n) as usize;
-                            b.replace(start..end, &text);
-                        }
-                    }
+        /// Random insert/delete/replace sequences over a CR/LF-heavy
+        /// alphabet keep the live counts equal to an independent
+        /// whole-text recount after every single edit (#346).
+        #[test]
+        fn line_ending_counts_survive_random_edits() {
+            const CHARS: &[char] = &['a', '\r', '\n'];
+            let text = |max_len: usize| {
+                gens::string_of(gens::constant_from(CHARS.iter().copied()), 0..=max_len)
+            };
+            property(
+                gens::tuple((
+                    text(24),
+                    gens::vec(
+                        gens::tuple((
+                            gens::u8_range(0..=2),
+                            gens::u32_range(0..=23),
+                            gens::u32_range(0..=7),
+                            text(6),
+                        )),
+                        1..24,
+                    ),
+                )),
+                |_cx, (initial, ops): (String, Vec<(u8, u32, u32, String)>)| {
+                    let mut b = Buffer::from_text(&initial);
                     prop_assert_eq!(
                         b.load_metadata().line_ending_counts,
                         oracle_counts(&b.text())
                     );
-                    prop_assert_eq!(b.line_ending(), detect_line_endings(&b.text()));
-                }
-            }
+                    for (kind, pos, len, text) in ops {
+                        let n = b.len_chars() as u32;
+                        let start = pos.min(n) as usize;
+                        match kind {
+                            0 => b.insert(start, &text),
+                            1 => {
+                                let end = (start as u32 + len).min(n) as usize;
+                                b.delete(start..end);
+                            }
+                            _ => {
+                                let end = (start as u32 + len).min(n) as usize;
+                                b.replace(start..end, &text);
+                            }
+                        }
+                        prop_assert_eq!(
+                            b.load_metadata().line_ending_counts,
+                            oracle_counts(&b.text())
+                        );
+                        prop_assert_eq!(b.line_ending(), detect_line_endings(&b.text()));
+                    }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

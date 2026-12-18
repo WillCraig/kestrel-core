@@ -1221,13 +1221,15 @@ mod tests {
 
     mod prop_tests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #[test]
-            fn uri_mapping_roundtrips_any_suffix_under_root(
-                suffix in "[ -~]{0,40}",
-            ) {
+        fn printable_string(max_len: usize) -> Gen<String> {
+            gens::string_of(gens::char_range(' '..='~'), 0..=max_len)
+        }
+
+        #[test]
+        fn uri_mapping_roundtrips_any_suffix_under_root() {
+            property(printable_string(40), |_cx, suffix: String| {
                 // Spaces and friends are fine: URI *values* here are
                 // already-encoded strings; mapping is pure prefix work.
                 let mapping = UriMapping::new("file:///client/ws", "/remote/host/ws");
@@ -1235,28 +1237,45 @@ mod tests {
                 let remote_uri = mapping.to_remote_uri(&client_uri);
                 prop_assert_eq!(&remote_uri, &format!("file:///remote/host/ws/{suffix}"));
                 prop_assert_eq!(mapping.to_client_uri(&remote_uri), client_uri);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn uri_mapping_leaves_foreign_values_unchanged(
-                text in "[ -~]{0,60}",
-            ) {
+        #[test]
+        fn uri_mapping_leaves_foreign_values_unchanged() {
+            property(printable_string(60), |_cx, text: String| {
                 let mapping = UriMapping::new("file:///client/ws", "/remote/ws");
                 // Values not starting at a root boundary never change.
-                if !text.starts_with("file:///client/ws") && !text.starts_with("file:///remote/ws") {
+                if !text.starts_with("file:///client/ws") && !text.starts_with("file:///remote/ws")
+                {
                     prop_assert_eq!(mapping.to_remote_uri(&text), text.clone());
                     prop_assert_eq!(mapping.to_client_uri(&text), text);
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn path_roundtrips_through_file_uri(path in "[ -~]{1,40}") {
-                let full = format!("/{path}");
-                prop_assert_eq!(file_uri_to_path(&path_to_file_uri(&full)), Some(full));
-            }
+        #[test]
+        fn path_roundtrips_through_file_uri() {
+            property(
+                gens::string_of(gens::char_range(' '..='~'), 1..=40),
+                |_cx, path: String| {
+                    let full = format!("/{path}");
+                    prop_assert_eq!(file_uri_to_path(&path_to_file_uri(&full)), Some(full));
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn json_mapping_outbound_is_idempotent(text in "[ -~]{0,120}") {
+        #[test]
+        fn json_mapping_outbound_is_idempotent() {
+            property(printable_string(120), |_cx, text: String| {
                 // `serde_json::Value` has no `Arbitrary` impl; parsed
                 // text is the value generator (most inputs fail to
                 // parse and trivially satisfy the property).
@@ -1269,29 +1288,40 @@ mod tests {
                     let twice_in = mapping.map_remote_to_client_json(&once_in);
                     prop_assert_eq!(&once_in, &twice_in);
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn encoder_matches_lossy_for_any_split(
-                bytes in proptest::collection::vec(any::<u8>(), 0..256),
-                splits in proptest::collection::vec(0usize..256, 0..8),
-            ) {
-                let mut points: Vec<usize> =
-                    splits.into_iter().map(|p| p.min(bytes.len())).collect();
-                points.sort_unstable();
-                points.dedup();
-                let mut encoder = Utf8ChunkEncoder::new();
-                let mut out = String::new();
-                let mut last = 0;
-                for point in points {
-                    out.push_str(&encoder.push(&bytes[last..point]));
-                    last = point;
-                }
-                out.push_str(&encoder.push(&bytes[last..]));
-                out.push_str(&encoder.finish());
-                prop_assert_eq!(out, String::from_utf8_lossy(&bytes).into_owned());
-                prop_assert_eq!(encoder.buffered_len(), 0);
-            }
+        #[test]
+        fn encoder_matches_lossy_for_any_split() {
+            property(
+                gens::tuple((
+                    gens::bytes_len(0..256),
+                    gens::vec(gens::usize_range(0..=255), 0..8),
+                )),
+                |_cx, (bytes, splits): (Vec<u8>, Vec<usize>)| {
+                    let mut points: Vec<usize> =
+                        splits.into_iter().map(|p| p.min(bytes.len())).collect();
+                    points.sort_unstable();
+                    points.dedup();
+                    let mut encoder = Utf8ChunkEncoder::new();
+                    let mut out = String::new();
+                    let mut last = 0;
+                    for point in points {
+                        out.push_str(&encoder.push(&bytes[last..point]));
+                        last = point;
+                    }
+                    out.push_str(&encoder.push(&bytes[last..]));
+                    out.push_str(&encoder.finish());
+                    prop_assert_eq!(out, String::from_utf8_lossy(&bytes).into_owned());
+                    prop_assert_eq!(encoder.buffered_len(), 0);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 

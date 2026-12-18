@@ -211,38 +211,57 @@ mod tests {
 
     mod prop_tests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #[test]
-            fn delay_never_exceeds_max(
-                attempt in 0u32..10_000,
-                frac in any::<f64>(),
-                initial_ms in 0u64..10_000,
-                max_ms in 1u64..100_000,
-                mult in 0.5f64..4.0,
-                jitter in 0.0f64..2.0,
-            ) {
-                // Skip zero-max policies: the cap is then 0 and trivially holds;
-                // keep the property meaningful instead.
-                prop_assume!(max_ms > 0);
-                let p = BackoffPolicy {
-                    initial: Duration::from_millis(initial_ms),
-                    max: Duration::from_millis(max_ms),
-                    multiplier: mult,
-                    jitter,
-                };
-                let d = p.delay(attempt, frac);
-                prop_assert!(d <= p.max, "delay {d:?} exceeded max {:?}", p.max);
-            }
+        #[test]
+        fn delay_never_exceeds_max() {
+            property(
+                gens::tuple((
+                    gens::u32_range(0..=9_999),
+                    gens::f64().allow_nan(true).allow_infinity(true),
+                    gens::u64_range(0..=9_999),
+                    gens::u64_range(1..=99_999),
+                    gens::f64_range(0.5..=4.0),
+                    gens::f64_range(0.0..=2.0),
+                )),
+                |_cx,
+                 (attempt, frac, initial_ms, max_ms, mult, jitter): (
+                    u32,
+                    f64,
+                    u64,
+                    u64,
+                    f64,
+                    f64,
+                )| {
+                    // Skip zero-max policies: the cap is then 0 and trivially holds;
+                    // keep the property meaningful instead.
+                    assume!(max_ms > 0);
+                    let p = BackoffPolicy {
+                        initial: Duration::from_millis(initial_ms),
+                        max: Duration::from_millis(max_ms),
+                        multiplier: mult,
+                        jitter,
+                    };
+                    let d = p.delay(attempt, frac);
+                    prop_assert!(d <= p.max, "delay {d:?} exceeded max {:?}", p.max);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn next_delay_never_panics(seed in any::<u64>()) {
+        #[test]
+        fn next_delay_never_panics() {
+            property(gens::u64_range(u64::MIN..=u64::MAX), |_cx, seed: u64| {
                 let mut b = Backoff::with_seed(BackoffPolicy::default(), seed);
                 for _ in 0..32 {
                     let _ = b.next_delay();
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

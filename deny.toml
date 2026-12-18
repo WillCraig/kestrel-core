@@ -16,8 +16,8 @@
 # here, and expect review scrutiny -- an exception is a deliberate act, not
 # a way to smuggle a copyleft dependency past review.
 #
-# Dual-licensed crates such as criterion and proptest
-# (`MIT OR Apache-2.0`) pass because both of their licences are allowed.
+# Dual-licensed crates such as criterion (`MIT OR Apache-2.0`) pass
+# because both of their licences are allowed.
 #
 # Docs: <https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html>
 
@@ -51,7 +51,7 @@ allow = [
     "Unicode-3.0",
 ]
 
-# Check dev-dependencies too (proptest, criterion in this repo): a licence
+# Check dev-dependencies too (tear-pbt, criterion in this repo): a licence
 # problem must not become acceptable just because the crate is test-only,
 # and the weekly run covers the dev graph even between PRs.
 include-dev = true
@@ -97,7 +97,7 @@ exceptions = [
 # Duplicate versions are a binary-size and audit-surface problem worth
 # seeing on every PR, but duplicates pulled in transitively (e.g. two syn
 # majors via different proc-macro crates) are not always ours to fix, so
-# they warn rather than block. Include the dev graph (proptest/criterion
+# they warn rather than block. Include the dev graph (tear/criterion
 # trees) in that warning.
 multiple-versions = "warn"
 multiple-versions-include-dev = true
@@ -117,4 +117,17 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Explicit, reviewed exception for tear (Will's decision, Dec 18 2026):
+# tear-pbt is the property-testing replacement for proptest and is a
+# dev-dependency only (crates/* [dev-dependencies]), MIT licensed. cargo-deny
+# matches allow-git by exact repository URL, not by commit; required-git-spec
+# = "rev" below forces every git source to name a rev (no branch/tag), and
+# Cargo.lock pins the only allowed rev exactly:
+#   f9bddf967ee934732c6a7ea195ea71b1dd962e3a
+# No other git source is allowed (unknown-git stays "deny"; no blanket allow).
+# Revisit when tear publishes to crates.io (drop this git exception), when
+# bumping the rev (re-review licence/source/API and update the pin and this
+# comment), or if any non-rev git source is ever proposed (revisit
+# required-git-spec deliberately).
+required-git-spec = "rev"
+allow-git = ["https://github.com/anomalyco/tear"]

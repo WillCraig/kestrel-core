@@ -1,3 +1,5 @@
+> Historical design record for issue #741 slices. Mentions of "proptest" below refer to the property tests that now run under tear-pbt; see [docs/tear.md](tear.md).
+
 # Vim folds: editor-owned fold state (issue #741)
 
 Status: **ACCEPTED DESIGN** (2026-12-17) — reviewed against current

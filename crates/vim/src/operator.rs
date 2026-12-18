@@ -2484,66 +2484,73 @@ mod tests {
 
     // -- property tests -----------------------------------------------------
 
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
-    proptest! {
-        /// Any `OpRange` — reversed, out of bounds, either kind —
-        /// normalizes to ordered clamped bounds: `content`/`is_large`
-        /// agree with the ordered slice, and applying any operator
-        /// over it never panics and lands the cursor in bounds.
-        #[test]
-        fn op_range_arbitrary_bounds_normalize_without_panicking(
-            text_chars in prop::collection::vec(
-                prop_oneof![Just('a'), Just('b'), Just('F'), Just(' '), Just('\n')],
-                0..32,
-            ),
-            a in 0..64usize,
-            b in 0..64usize,
-            linewise in any::<bool>(),
-            op_pick in 0..4usize,
-        ) {
-            let text: String = text_chars.iter().collect();
-            let chars = &text_chars;
-            let len = chars.len();
-            let kind = if linewise {
-                RangeKind::Linewise
-            } else {
-                RangeKind::Charwise
-            };
-            let range = OpRange { start: a, end: b, kind };
-            let lo = a.min(b).min(len);
-            let hi = a.max(b).min(len).max(lo);
-            let slice: String = chars[lo..hi].iter().collect();
+    /// Any `OpRange` — reversed, out of bounds, either kind —
+    /// normalizes to ordered clamped bounds: `content`/`is_large`
+    /// agree with the ordered slice, and applying any operator
+    /// over it never panics and lands the cursor in bounds.
+    #[test]
+    fn op_range_arbitrary_bounds_normalize_without_panicking() {
+        property(
+            gens::tuple((
+                gens::vec(gens::constant_from(vec!['a', 'b', 'F', ' ', '\n']), 0..32),
+                gens::usize_range(0..=63),
+                gens::usize_range(0..=63),
+                gens::bool(),
+                gens::usize_range(0..=3),
+            )),
+            |_cx, (text_chars, a, b, linewise, op_pick): (Vec<char>, usize, usize, bool, usize)| {
+                let text: String = text_chars.iter().collect();
+                let chars = &text_chars;
+                let len = chars.len();
+                let kind = if linewise {
+                    RangeKind::Linewise
+                } else {
+                    RangeKind::Charwise
+                };
+                let range = OpRange {
+                    start: a,
+                    end: b,
+                    kind,
+                };
+                let lo = a.min(b).min(len);
+                let hi = a.max(b).min(len).max(lo);
+                let slice: String = chars[lo..hi].iter().collect();
 
-            let normalized = range.normalized();
-            prop_assert!(normalized.start <= normalized.end);
-            prop_assert_eq!(normalized.start, a.min(b));
-            prop_assert_eq!(normalized.end, a.max(b));
-            prop_assert_eq!(range.content(chars).text, slice.clone());
-            prop_assert_eq!(range.is_large(chars), linewise || slice.contains('\n'));
-            let (first, last) = range.lines(chars);
-            prop_assert!(first <= last);
-            prop_assert_eq!(first, line_of(chars, lo));
-            let last_pos = if hi > lo { hi - 1 } else { lo };
-            prop_assert_eq!(last, line_of(chars, last_pos));
+                let normalized = range.normalized();
+                prop_assert!(normalized.start <= normalized.end);
+                prop_assert_eq!(normalized.start, a.min(b));
+                prop_assert_eq!(normalized.end, a.max(b));
+                prop_assert_eq!(range.content(chars).text, slice.clone());
+                prop_assert_eq!(range.is_large(chars), linewise || slice.contains('\n'));
+                let (first, last) = range.lines(chars);
+                prop_assert!(first <= last);
+                prop_assert_eq!(first, line_of(chars, lo));
+                let last_pos = if hi > lo { hi - 1 } else { lo };
+                prop_assert_eq!(last, line_of(chars, last_pos));
 
-            let op = match op_pick {
-                0 => Operator::Delete,
-                1 => Operator::Yank,
-                2 => Operator::Uppercase,
-                _ => Operator::ToggleCase,
-            };
-            let out = apply_operator(&text, a.min(len), op, range, 4);
-            let out_len = out.text.chars().count();
-            prop_assert!(out.cursor <= out_len);
-            if op == Operator::Yank {
-                prop_assert_eq!(out.text.clone(), text);
-            }
-            if op == Operator::Delete && !linewise {
-                let mut expected: Vec<char> = chars[..lo].to_vec();
-                expected.extend_from_slice(&chars[hi..]);
-                prop_assert_eq!(out.text, expected.iter().collect::<String>());
-            }
-        }
+                let op = match op_pick {
+                    0 => Operator::Delete,
+                    1 => Operator::Yank,
+                    2 => Operator::Uppercase,
+                    _ => Operator::ToggleCase,
+                };
+                let out = apply_operator(&text, a.min(len), op, range, 4);
+                let out_len = out.text.chars().count();
+                prop_assert!(out.cursor <= out_len);
+                if op == Operator::Yank {
+                    prop_assert_eq!(out.text.clone(), text);
+                }
+                if op == Operator::Delete && !linewise {
+                    let mut expected: Vec<char> = chars[..lo].to_vec();
+                    expected.extend_from_slice(&chars[hi..]);
+                    prop_assert_eq!(out.text, expected.iter().collect::<String>());
+                }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

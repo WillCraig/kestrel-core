@@ -225,7 +225,7 @@ pub fn format_elapsed(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn lifecycle_output_exit_and_timing() {
@@ -303,28 +303,40 @@ mod tests {
         }
     }
 
-    proptest! {
-        /// Arbitrary chunk splits never panic, and once finished the
-        /// capture is immutable under further frames.
-        #[test]
-        fn capture_never_panics_and_freezes_on_finish(
-            chunks in proptest::collection::vec("[a-z0-9 \n]{0,20}", 0..12),
-            code in any::<i32>(),
-        ) {
-            let mut cap = RunCapture::new(3, 100, 4);
-            for chunk in &chunks {
-                cap.on_output(Stream::Stdout, chunk);
-                cap.on_output(Stream::Stderr, chunk);
-            }
-            cap.on_exit(code, 200);
-            let frozen = (cap.line_count(), cap.summary(200));
-            for chunk in &chunks {
-                cap.on_output(Stream::Stdout, chunk);
-            }
-            cap.on_exit(code.wrapping_add(1), 300);
-            prop_assert_eq!(cap.outcome(), Some(&RunOutcome::Exited(code)));
-            prop_assert_eq!((cap.line_count(), cap.summary(200)), frozen);
-            prop_assert_eq!(cap.elapsed_ms(9_999), 100);
-        }
+    /// Arbitrary chunk splits never panic, and once finished the
+    /// capture is immutable under further frames.
+    #[test]
+    fn capture_never_panics_and_freezes_on_finish() {
+        const CHARS: &[char] = &[
+            'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q',
+            'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7',
+            '8', '9', ' ', '\n',
+        ];
+        let chunk_gen = gens::string_of(gens::constant_from(CHARS.iter().copied()), 0..=20);
+        property(
+            gens::tuple((
+                gens::vec(chunk_gen, 0..12),
+                gens::i32_range(i32::MIN..=i32::MAX),
+            )),
+            |_cx, (chunks, code): (Vec<String>, i32)| {
+                let mut cap = RunCapture::new(3, 100, 4);
+                for chunk in &chunks {
+                    cap.on_output(Stream::Stdout, chunk);
+                    cap.on_output(Stream::Stderr, chunk);
+                }
+                cap.on_exit(code, 200);
+                let frozen = (cap.line_count(), cap.summary(200));
+                for chunk in &chunks {
+                    cap.on_output(Stream::Stdout, chunk);
+                }
+                cap.on_exit(code.wrapping_add(1), 300);
+                prop_assert_eq!(cap.outcome(), Some(&RunOutcome::Exited(code)));
+                prop_assert_eq!((cap.line_count(), cap.summary(200)), frozen);
+                prop_assert_eq!(cap.elapsed_ms(9_999), 100);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

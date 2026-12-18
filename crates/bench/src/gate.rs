@@ -63,7 +63,7 @@
 //! per-bench files degrade to warnings in [`load_criterion_dir`](crate::gate::load_criterion_dir). There is
 //! deliberately no cargo-fuzz target: these files are generated inside CI
 //! by the bench binary itself rather than arriving as external bytes, and
-//! the never-panic property is covered by proptests over arbitrary bytes
+//! the never-panic property is covered by tear-pbt properties over arbitrary bytes
 //! (see the tests in this module). Revisit if the gate ever accepts
 //! uploaded results.
 //!
@@ -1203,7 +1203,7 @@ fn write_fixture_bench(root: &Path, bench_id: &str, mean_ns: f64) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     fn estimate(mean_ns: f64, half_width_ns: f64) -> Estimate {
         Estimate {
@@ -1771,67 +1771,85 @@ mod tests {
         assert!(load_criterion_dir(Path::new("/nonexistent/kestrel-criterion")).is_err());
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-
-        /// Arbitrary bytes fed to either parser must error or succeed —
-        /// never panic.
-        #[test]
-        fn parsers_never_panic_on_arbitrary_bytes(bytes: Vec<u8>) {
+    /// Arbitrary bytes fed to either parser must error or succeed —
+    /// never panic.
+    #[test]
+    fn parsers_never_panic_on_arbitrary_bytes() {
+        property(gens::bytes_len(0..256), |_cx, bytes: Vec<u8>| {
             let as_text = String::from_utf8_lossy(&bytes);
             let _ = Budgets::from_toml_str(&as_text);
             let _ = Estimate::parse(&bytes);
             let _ = parse_threshold_arg(&as_text);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// compare() invariants over randomised base/head estimates:
-        /// a Regression verdict implies a >threshold significant move on a
-        /// frame-path bench, and passed() agrees with the row verdicts.
-        #[test]
-        fn compare_invariants_hold(
-            base_raw in 1u64..1_000_000,
-            head_raw in 1u64..1_000_000,
-            base_half_pct in 0u64..20,
-            head_half_pct in 0u64..20,
-            frame in any::<bool>(),
-        ) {
-            let base_mean = base_raw as f64;
-            let head_mean = head_raw as f64;
-            let base_half = base_mean * base_half_pct as f64 / 100.0;
-            let head_half = head_mean * head_half_pct as f64 / 100.0;
-            let budgets = one_budget("a/b", 1_000.0, Some(frame));
-            let base = map_of(vec![result("a/b", base_mean, base_half)]);
-            let head = map_of(vec![result("a/b", head_mean, head_half)]);
-            let report = compare(&base, &head, &budgets, DEFAULT_THRESHOLD).unwrap();
-            let row = &report.rows[0];
-            prop_assert_eq!(
-                report.passed(),
-                !row.verdict.is_failure(),
-                "passed() must agree with verdicts when no override applies"
-            );
-            if row.verdict == Verdict::Regression {
-                prop_assert!(frame, "only frame-path benches regress");
-                prop_assert!(row.change.unwrap() > DEFAULT_THRESHOLD);
-                prop_assert!(head_mean - head_half > base_mean + base_half);
-                // Proven past the threshold *and* past the absolute floor.
-                prop_assert!(
-                    (head_mean - head_half - (base_mean + base_half)) / base_mean
-                        > DEFAULT_THRESHOLD
+    /// compare() invariants over randomised base/head estimates:
+    /// a Regression verdict implies a >threshold significant move on a
+    /// frame-path bench, and passed() agrees with the row verdicts.
+    #[test]
+    fn compare_invariants_hold() {
+        property(
+            gens::tuple((
+                gens::u64_range(1..=999_999),
+                gens::u64_range(1..=999_999),
+                gens::u64_range(0..=19),
+                gens::u64_range(0..=19),
+                gens::bool(),
+            )),
+            |_cx,
+             (base_raw, head_raw, base_half_pct, head_half_pct, frame): (
+                u64,
+                u64,
+                u64,
+                u64,
+                bool,
+            )| {
+                let base_mean = base_raw as f64;
+                let head_mean = head_raw as f64;
+                let base_half = base_mean * base_half_pct as f64 / 100.0;
+                let head_half = head_mean * head_half_pct as f64 / 100.0;
+                let budgets = one_budget("a/b", 1_000.0, Some(frame));
+                let base = map_of(vec![result("a/b", base_mean, base_half)]);
+                let head = map_of(vec![result("a/b", head_mean, head_half)]);
+                let report = compare(&base, &head, &budgets, DEFAULT_THRESHOLD).unwrap();
+                let row = &report.rows[0];
+                prop_assert_eq!(
+                    report.passed(),
+                    !row.verdict.is_failure(),
+                    "passed() must agree with verdicts when no override applies"
                 );
-                prop_assert!(head_mean - head_half - (base_mean + base_half) > MIN_REGRESSION_DELTA_NS);
-            }
-            if row.verdict == Verdict::WithinNoise {
-                prop_assert!(frame);
-                prop_assert!(row.change.unwrap() > DEFAULT_THRESHOLD);
-                // Not proven past the threshold: either the noise-adjusted
-                // lower bound of the change stays at or under it, or the
-                // adjusted delta is at or under the absolute floor.
-                let adjusted = (head_mean - head_half - (base_mean + base_half)) / base_mean;
-                let delta = head_mean - head_half - (base_mean + base_half);
-                prop_assert!(adjusted <= DEFAULT_THRESHOLD || delta <= MIN_REGRESSION_DELTA_NS);
-            }
-            // Deterministic and total: formatting never panics.
-            let _ = report.to_markdown();
-        }
+                if row.verdict == Verdict::Regression {
+                    prop_assert!(frame, "only frame-path benches regress");
+                    prop_assert!(row.change.unwrap() > DEFAULT_THRESHOLD);
+                    prop_assert!(head_mean - head_half > base_mean + base_half);
+                    // Proven past the threshold *and* past the absolute floor.
+                    prop_assert!(
+                        (head_mean - head_half - (base_mean + base_half)) / base_mean
+                            > DEFAULT_THRESHOLD
+                    );
+                    prop_assert!(
+                        head_mean - head_half - (base_mean + base_half) > MIN_REGRESSION_DELTA_NS
+                    );
+                }
+                if row.verdict == Verdict::WithinNoise {
+                    prop_assert!(frame);
+                    prop_assert!(row.change.unwrap() > DEFAULT_THRESHOLD);
+                    // Not proven past the threshold: either the noise-adjusted
+                    // lower bound of the change stays at or under it, or the
+                    // adjusted delta is at or under the absolute floor.
+                    let adjusted = (head_mean - head_half - (base_mean + base_half)) / base_mean;
+                    let delta = head_mean - head_half - (base_mean + base_half);
+                    prop_assert!(adjusted <= DEFAULT_THRESHOLD || delta <= MIN_REGRESSION_DELTA_NS);
+                }
+                // Deterministic and total: formatting never panics.
+                let _ = report.to_markdown();
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

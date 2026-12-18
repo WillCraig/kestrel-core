@@ -1491,36 +1491,24 @@ mod tests {
 
     mod proptest_invariants {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        fn snippetish() -> impl Strategy<Value = String> {
-            prop::collection::vec(
-                prop_oneof![
-                    Just('$'),
-                    Just('{'),
-                    Just('}'),
-                    Just(':'),
-                    Just(','),
-                    Just('|'),
-                    Just('\\'),
-                    Just('1'),
-                    Just('a'),
-                    Just('_'),
-                    Just('/'),
-                    Just('é'),
-                ],
-                0..=48usize,
+        fn snippetish() -> Gen<String> {
+            gens::string_of(
+                gens::constant_from(vec![
+                    '$', '{', '}', ':', ',', '|', '\\', '1', 'a', '_', '/', 'é',
+                ]),
+                0..=48,
             )
-            .prop_map(|chars| chars.into_iter().collect())
         }
 
-        proptest! {
-            /// Expansion is total: never panics, tabstops are in-bounds
-            /// char-boundary byte ranges in tab order (1..n then 0),
-            /// and an implicit/explicit $0 always exists exactly once
-            /// as the last stop for index 0 purposes.
-            #[test]
-            fn expansion_invariants(input in snippetish()) {
+        /// Expansion is total: never panics, tabstops are in-bounds
+        /// char-boundary byte ranges in tab order (1..n then 0),
+        /// and an implicit/explicit $0 always exists exactly once
+        /// as the last stop for index 0 purposes.
+        #[test]
+        fn expansion_invariants() {
+            property(snippetish(), |_cx, input: String| {
                 let e = expand_snippet(&input);
                 for stop in &e.tabstops {
                     prop_assert!(stop.start <= stop.end);
@@ -1540,56 +1528,67 @@ mod tests {
                 // Exactly one effective final stop when listed; the
                 // parser appends one if the snippet lacks $0.
                 prop_assert!(e.tabstops.iter().any(|t| t.index == 0));
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Re-filter invariants: every hit fuzzy-matches the query,
-            /// hits are score-descending with server-order tie-breaks,
-            /// and indices are unique.
-            #[test]
-            fn refilter_invariants(
-                labels in prop::collection::vec(snippetish(), 0..=12usize),
-                query in snippetish(),
-            ) {
-                let items: Vec<CompletionItem> = labels
-                    .iter()
-                    .map(|label| CompletionItem {
-                        label: label.clone(),
-                        ..Default::default()
-                    })
-                    .collect();
-                let session = CompletionSession::from_items(
-                    TriggerPolicy::default(),
-                    items,
-                    false,
-                );
-                let hits = session.refilter(&query, 100);
-                let mut seen = std::collections::HashSet::new();
-                for hit in &hits {
-                    prop_assert!(seen.insert(hit.index));
-                    // The stored score is fuzzy_score's non-negative
-                    // clamp of the matcher's score.
-                    prop_assert_eq!(
-                        Some(hit.score),
-                        kestrel_search::fuzzy_score(&query, filter_text(hit.item))
-                            .map(|s| i32::try_from(s).unwrap_or(i32::MAX))
-                    );
-                    prop_assert_eq!(hit.matched_indices.len(), query.chars().count().min(
-                        // Empty query yields no indices; otherwise one
-                        // index per query char.
-                        if query.is_empty() { 0 } else { query.chars().count() }
-                    ));
-                }
-                for pair in hits.windows(2) {
-                    let (a, b) = (&pair[0], &pair[1]);
-                    prop_assert!(
-                        a.score > b.score
-                            || (a.score == b.score && a.index < b.index),
-                        "order violated: {:?} before {:?}",
-                        (a.score, a.index),
-                        (b.score, b.index)
-                    );
-                }
-            }
+        /// Re-filter invariants: every hit fuzzy-matches the query,
+        /// hits are score-descending with server-order tie-breaks,
+        /// and indices are unique.
+        #[test]
+        fn refilter_invariants() {
+            property(
+                gens::tuple((gens::vec(snippetish(), 0..=12), snippetish())),
+                |_cx, (labels, query): (Vec<String>, String)| {
+                    let items: Vec<CompletionItem> = labels
+                        .iter()
+                        .map(|label| CompletionItem {
+                            label: label.clone(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let session =
+                        CompletionSession::from_items(TriggerPolicy::default(), items, false);
+                    let hits = session.refilter(&query, 100);
+                    let mut seen = std::collections::HashSet::new();
+                    for hit in &hits {
+                        prop_assert!(seen.insert(hit.index));
+                        // The stored score is fuzzy_score's non-negative
+                        // clamp of the matcher's score.
+                        prop_assert_eq!(
+                            Some(hit.score),
+                            kestrel_search::fuzzy_score(&query, filter_text(hit.item))
+                                .map(|s| i32::try_from(s).unwrap_or(i32::MAX))
+                        );
+                        prop_assert_eq!(
+                            hit.matched_indices.len(),
+                            query.chars().count().min(
+                                // Empty query yields no indices; otherwise one
+                                // index per query char.
+                                if query.is_empty() {
+                                    0
+                                } else {
+                                    query.chars().count()
+                                }
+                            )
+                        );
+                    }
+                    for pair in hits.windows(2) {
+                        let (a, b) = (&pair[0], &pair[1]);
+                        prop_assert!(
+                            a.score > b.score || (a.score == b.score && a.index < b.index),
+                            "order violated: {:?} before {:?}",
+                            (a.score, a.index),
+                            (b.score, b.index)
+                        );
+                    }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 

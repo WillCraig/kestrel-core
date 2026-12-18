@@ -2352,87 +2352,106 @@ mod tests {
 
     mod proptests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            /// Backoff never exceeds the cap, whatever the inputs.
-            #[test]
-            fn backoff_never_exceeds_cap(
-                base_ms in 0u64..10_000,
-                max_ms in 0u64..10_000,
-                attempt in 0u32..64,
-            ) {
-                let policy = RestartPolicy {
-                    max_restarts: 3,
-                    window: Duration::from_secs(60),
-                    backoff_base: Duration::from_millis(base_ms),
-                    backoff_max: Duration::from_millis(max_ms),
-                    stable_after: Duration::from_secs(60),
-                };
-                prop_assert!(policy.backoff_delay(attempt) <= policy.backoff_max);
-            }
+        /// Backoff never exceeds the cap, whatever the inputs.
+        #[test]
+        fn backoff_never_exceeds_cap() {
+            property(
+                gens::tuple((
+                    gens::u64_range(0..=9_999),
+                    gens::u64_range(0..=9_999),
+                    gens::u32_range(0..=63),
+                )),
+                |_cx, (base_ms, max_ms, attempt): (u64, u64, u32)| {
+                    let policy = RestartPolicy {
+                        max_restarts: 3,
+                        window: Duration::from_secs(60),
+                        backoff_base: Duration::from_millis(base_ms),
+                        backoff_max: Duration::from_millis(max_ms),
+                        stable_after: Duration::from_secs(60),
+                    };
+                    prop_assert!(policy.backoff_delay(attempt) <= policy.backoff_max);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// With a sane policy (base <= cap) backoff is
-            /// non-decreasing in the attempt and reaches the cap.
-            #[test]
-            fn backoff_is_monotone_and_reaches_cap(
-                base_ms in 1u64..100,
-                extra_ms in 0u64..10_000,
-                max_attempt in 0u32..32,
-            ) {
-                let cap_ms = base_ms + extra_ms;
-                let policy = RestartPolicy {
-                    max_restarts: 3,
-                    window: Duration::from_secs(60),
-                    backoff_base: Duration::from_millis(base_ms),
-                    backoff_max: Duration::from_millis(cap_ms),
-                    stable_after: Duration::from_secs(60),
-                };
-                let mut previous = Duration::ZERO;
-                for attempt in 0..max_attempt {
-                    let delay = policy.backoff_delay(attempt);
-                    prop_assert!(delay >= previous);
-                    prop_assert!(delay <= policy.backoff_max);
-                    previous = delay;
-                }
-                prop_assert_eq!(policy.backoff_delay(40), policy.backoff_max);
-            }
-
-            /// find_root always returns the start directory or one of
-            /// its ancestors, and when the result carries a language
-            /// marker, no nearer ancestor carried one.
-            #[test]
-            fn find_root_is_always_an_ancestor(
-                marker_levels in prop::collection::vec(any::<bool>(), 4),
-                start_depth in 0usize..4,
-            ) {
-                // Tree: /a (level 0), /a/b (1), /a/b/c (2), /a/b/c/d (3).
-                let dirs = ["/a", "/a/b", "/a/b/c", "/a/b/c/d"];
-                let mut present: HashSet<PathBuf> = HashSet::new();
-                for (i, &has) in marker_levels.iter().enumerate() {
-                    if has {
-                        present.insert(PathBuf::from(dirs[i]).join("Cargo.toml"));
+        /// With a sane policy (base <= cap) backoff is
+        /// non-decreasing in the attempt and reaches the cap.
+        #[test]
+        fn backoff_is_monotone_and_reaches_cap() {
+            property(
+                gens::tuple((
+                    gens::u64_range(1..=99),
+                    gens::u64_range(0..=9_999),
+                    gens::u32_range(0..=31),
+                )),
+                |_cx, (base_ms, extra_ms, max_attempt): (u64, u64, u32)| {
+                    let cap_ms = base_ms + extra_ms;
+                    let policy = RestartPolicy {
+                        max_restarts: 3,
+                        window: Duration::from_secs(60),
+                        backoff_base: Duration::from_millis(base_ms),
+                        backoff_max: Duration::from_millis(cap_ms),
+                        stable_after: Duration::from_secs(60),
+                    };
+                    let mut previous = Duration::ZERO;
+                    for attempt in 0..max_attempt {
+                        let delay = policy.backoff_delay(attempt);
+                        prop_assert!(delay >= previous);
+                        prop_assert!(delay <= policy.backoff_max);
+                        previous = delay;
                     }
-                }
-                let exists = |p: &Path| present.contains(p);
-                let start = Path::new(dirs[start_depth]);
-                let root = find_root(start, &["Cargo.toml"], &exists);
-                prop_assert!(start.ancestors().any(|a| a == root.as_path()));
-                // Nearest marker wins: no directory strictly below the
-                // root (down to the start) contains the marker.
-                if present.contains(&root.join("Cargo.toml")) {
-                    for ancestor in start.ancestors() {
-                        prop_assert!(
-                            ancestor == root.as_path()
-                                || !present.contains(&ancestor.join("Cargo.toml")),
-                            "nearer marker at {ancestor:?} than root {root:?}"
-                        );
-                        if ancestor == root.as_path() {
-                            break;
+                    prop_assert_eq!(policy.backoff_delay(40), policy.backoff_max);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
+
+        /// find_root always returns the start directory or one of
+        /// its ancestors, and when the result carries a language
+        /// marker, no nearer ancestor carried one.
+        #[test]
+        fn find_root_is_always_an_ancestor() {
+            property(
+                gens::tuple((gens::vec(gens::bool(), 4), gens::usize_range(0..=3))),
+                |_cx, (marker_levels, start_depth): (Vec<bool>, usize)| {
+                    // Tree: /a (level 0), /a/b (1), /a/b/c (2), /a/b/c/d (3).
+                    let dirs = ["/a", "/a/b", "/a/b/c", "/a/b/c/d"];
+                    let mut present: HashSet<PathBuf> = HashSet::new();
+                    for (i, &has) in marker_levels.iter().enumerate() {
+                        if has {
+                            present.insert(PathBuf::from(dirs[i]).join("Cargo.toml"));
                         }
                     }
-                }
-            }
+                    let exists = |p: &Path| present.contains(p);
+                    let start = Path::new(dirs[start_depth]);
+                    let root = find_root(start, &["Cargo.toml"], &exists);
+                    prop_assert!(start.ancestors().any(|a| a == root.as_path()));
+                    // Nearest marker wins: no directory strictly below the
+                    // root (down to the start) contains the marker.
+                    if present.contains(&root.join("Cargo.toml")) {
+                        for ancestor in start.ancestors() {
+                            prop_assert!(
+                                ancestor == root.as_path()
+                                    || !present.contains(&ancestor.join("Cargo.toml")),
+                                "nearer marker at {ancestor:?} than root {root:?}"
+                            );
+                            if ancestor == root.as_path() {
+                                break;
+                            }
+                        }
+                    }
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

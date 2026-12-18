@@ -1621,33 +1621,41 @@ mod tests {
 
     mod proptest_model {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        fn gen_text() -> impl Strategy<Value = String> {
-            prop::collection::vec("[a-z]{1,8}", 1..7)
-                .prop_map(|lines| format!("{}\n", lines.join("\n")))
+        type RawRanges = Vec<(usize, usize, usize, usize)>;
+        type ActionCases = Vec<(FoldAction, usize, usize)>;
+
+        fn gen_text() -> Gen<String> {
+            let line = gens::string_of(gens::char_range('a'..='z'), 1..=8);
+            gens::vec(line, 1..7).map(|lines| format!("{}\n", lines.join("\n")))
         }
 
-        fn gen_range() -> impl Strategy<Value = (usize, usize, usize, usize)> {
-            (0usize..500, 0usize..500, 0usize..50, 0usize..60)
+        fn gen_range() -> Gen<(usize, usize, usize, usize)> {
+            gens::tuple((
+                gens::usize_range(0..=499),
+                gens::usize_range(0..=499),
+                gens::usize_range(0..=49),
+                gens::usize_range(0..=59),
+            ))
         }
 
-        fn gen_action() -> impl Strategy<Value = FoldAction> {
-            prop_oneof![
-                Just(FoldAction::Close),
-                Just(FoldAction::Open),
-                Just(FoldAction::Toggle),
-                Just(FoldAction::CloseRecursive),
-                Just(FoldAction::OpenRecursive),
-                Just(FoldAction::ToggleRecursive),
-                Just(FoldAction::OpenAtCursor),
-                Just(FoldAction::Update),
-                Just(FoldAction::Reset),
-                Just(FoldAction::FoldMore),
-                Just(FoldAction::FoldLess),
-                Just(FoldAction::CloseAll),
-                Just(FoldAction::OpenAll),
-            ]
+        fn gen_action() -> Gen<FoldAction> {
+            gens::constant_from(vec![
+                FoldAction::Close,
+                FoldAction::Open,
+                FoldAction::Toggle,
+                FoldAction::CloseRecursive,
+                FoldAction::OpenRecursive,
+                FoldAction::ToggleRecursive,
+                FoldAction::OpenAtCursor,
+                FoldAction::Update,
+                FoldAction::Reset,
+                FoldAction::FoldMore,
+                FoldAction::FoldLess,
+                FoldAction::CloseAll,
+                FoldAction::OpenAll,
+            ])
         }
 
         fn assert_install_invariants(state: &FoldState) {
@@ -1700,57 +1708,218 @@ mod tests {
             }
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(128))]
+        #[test]
+        fn install_always_yields_laminar_sorted_leveled_folds() {
+            property(
+                gens::tuple((
+                    gens::vec(gen_range(), 0..40),
+                    gens::usize_range(0..=59),
+                    gens::usize_range(0..=4),
+                )),
+                |_cx, (raw, close_line, count): (RawRanges, usize, usize)| {
+                    let ranges: Vec<FoldRange> = raw
+                        .into_iter()
+                        .map(|(s, e, sr, er)| fr(s, e, sr, er))
+                        .collect();
+                    let mut state = FoldState::new();
+                    state.install(&ranges);
+                    assert_install_invariants(&state);
 
-            #[test]
-            fn install_always_yields_laminar_sorted_leveled_folds(
-                raw in prop::collection::vec(gen_range(), 0..40),
-                close_line in 0usize..60,
-                count in 0usize..5,
-            ) {
-                let ranges: Vec<FoldRange> = raw
-                    .into_iter()
-                    .map(|(s, e, sr, er)| fr(s, e, sr, er))
-                    .collect();
-                let mut state = FoldState::new();
-                state.install(&ranges);
-                assert_install_invariants(&state);
+                    // Close everything at foldlevel 0 / enabled true and
+                    // check hidden lines stay sorted and disjoint.
+                    state.set_foldlevel(0);
+                    state.set_enabled(true);
+                    assert_install_invariants(&state);
 
-                // Close everything at foldlevel 0 / enabled true and
-                // check hidden lines stay sorted and disjoint.
-                state.set_foldlevel(0);
-                state.set_enabled(true);
-                assert_install_invariants(&state);
+                    // Closing/revealing arbitrary lines preserves invariants.
+                    state.apply_action(FoldAction::Close, close_line, NonZeroUsize::new(count));
+                    assert_install_invariants(&state);
+                    state.apply_action(FoldAction::OpenAtCursor, close_line, None);
+                    assert_install_invariants(&state);
+                    state.set_enabled(false);
+                    assert!(state.hidden_lines().is_empty());
+                    state.set_enabled(true);
+                    assert_install_invariants(&state);
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-                // Closing/revealing arbitrary lines preserves invariants.
-                state.apply_action(
-                    FoldAction::Close,
-                    close_line,
-                    NonZeroUsize::new(count),
-                );
-                assert_install_invariants(&state);
-                state.apply_action(FoldAction::OpenAtCursor, close_line, None);
-                assert_install_invariants(&state);
-                state.set_enabled(false);
-                assert!(state.hidden_lines().is_empty());
-                state.set_enabled(true);
-                assert_install_invariants(&state);
-            }
+        #[test]
+        fn arbitrary_actions_keep_hidden_disjoint_and_deterministic() {
+            property(
+                gens::tuple((
+                    gens::vec(gen_range(), 0..20),
+                    gens::vec(
+                        gens::tuple((
+                            gen_action(),
+                            gens::usize_range(0..=49),
+                            gens::usize_range(0..=3),
+                        )),
+                        0..30,
+                    ),
+                )),
+                |_cx, (raw, actions): (RawRanges, ActionCases)| {
+                    let ranges: Vec<FoldRange> = raw
+                        .into_iter()
+                        .map(|(s, e, sr, er)| fr(s, e, sr, er))
+                        .collect();
+                    let mut state = FoldState::new();
+                    state.install(&ranges);
+                    for (action, line, count) in actions {
+                        state.apply_action(action, line, NonZeroUsize::new(count));
+                        let hidden = state.hidden_lines();
+                        for range in hidden {
+                            assert!(range.start < range.end);
+                        }
+                        for pair in hidden.windows(2) {
+                            assert!(pair[0].end <= pair[1].start);
+                        }
+                        if !state.enabled() {
+                            assert!(hidden.is_empty());
+                        }
+                    }
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn arbitrary_actions_keep_hidden_disjoint_and_deterministic(
-                raw in prop::collection::vec(gen_range(), 0..20),
-                actions in prop::collection::vec((gen_action(), 0usize..50, 0usize..4), 0..30),
-            ) {
-                let ranges: Vec<FoldRange> = raw
-                    .into_iter()
-                    .map(|(s, e, sr, er)| fr(s, e, sr, er))
-                    .collect();
-                let mut state = FoldState::new();
-                state.install(&ranges);
-                for (action, line, count) in actions {
-                    state.apply_action(action, line, NonZeroUsize::new(count));
+        #[test]
+        fn remap_matches_independent_model_on_ascii() {
+            let inserted_gen = gens::string_of(
+                gens::constant_from(vec![
+                    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+                    'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '\n',
+                ]),
+                0..=6,
+            );
+            property(
+                gens::tuple((
+                    gen_text(),
+                    gens::usize_range(0..=79),
+                    gens::usize_range(0..=79),
+                    inserted_gen,
+                    gens::vec(
+                        gens::tuple((gens::usize_range(0..=79), gens::usize_range(0..=79))),
+                        0..8,
+                    ),
+                    gens::bool(),
+                )),
+                |_cx,
+                 (text, edit_start, edit_end, inserted, raw_folds, manual_bit): (
+                    String,
+                    usize,
+                    usize,
+                    String,
+                    Vec<(usize, usize)>,
+                    bool,
+                )| {
+                    let a = edit_start.min(text.len());
+                    let b = edit_end.min(text.len());
+                    let (a, b) = (a.min(b), a.max(b));
+                    let new_text = format!("{}{}{}", &text[..a], inserted, &text[b..]);
+                    let removed_newlines = text[a..b].bytes().filter(|&c| c == b'\n').count();
+                    let inserted_newlines = inserted.bytes().filter(|&c| c == b'\n').count();
+                    let line_delta = inserted_newlines as isize - removed_newlines as isize;
+
+                    let old_line = |byte: usize| line_of_ascii(&text, byte);
+                    let new_line = |byte: usize| line_of_ascii(&new_text, byte);
+                    let ranges: Vec<FoldRange> = raw_folds
+                        .into_iter()
+                        .filter_map(|(s, e)| {
+                            let s = s.min(text.len());
+                            let e = e.min(text.len());
+                            if s >= e {
+                                return None;
+                            }
+                            let fold = fr(s, e, old_line(s), old_line(e));
+                            (fold.end_row > fold.start_row).then_some(fold)
+                        })
+                        .collect();
+                    let mut state = FoldState::new();
+                    state.install(&ranges);
+                    if let Some(fold) = state.ranges().first().copied() {
+                        if manual_bit {
+                            state.apply_action(FoldAction::Close, fold.start_row, None);
+                        } else {
+                            state.apply_action(FoldAction::Open, fold.start_row, None);
+                        }
+                    }
+
+                    let old_ranges = state.ranges().to_vec();
+                    let old_manual = state.manual().clone();
+                    state.remap_edit(a..b, inserted.len(), line_delta, &new_line);
+
+                    // Independent reference: endpoint affinity table plus
+                    // post-edit line lookup for rows.
+                    let ref_start = |p: usize| -> usize {
+                        if p < a {
+                            p
+                        } else if p == a {
+                            if a == b {
+                                a + inserted.len()
+                            } else {
+                                a
+                            }
+                        } else if p < b {
+                            a
+                        } else if p == b {
+                            a + inserted.len()
+                        } else {
+                            p - (b - a) + inserted.len()
+                        }
+                    };
+                    let ref_end = |p: usize| -> usize {
+                        if p < a {
+                            p
+                        } else if p == a {
+                            if a == b {
+                                a + inserted.len()
+                            } else {
+                                a
+                            }
+                        } else if p <= b {
+                            a + inserted.len()
+                        } else {
+                            p - (b - a) + inserted.len()
+                        }
+                    };
+
+                    let expected_ranges: Vec<InstalledFold> = old_ranges
+                        .iter()
+                        .map(|fold| {
+                            let start_byte = ref_start(fold.key.start_byte);
+                            let end_byte = ref_end(fold.key.end_byte);
+                            InstalledFold {
+                                key: FoldKey {
+                                    start_byte,
+                                    end_byte,
+                                },
+                                start_row: new_line(start_byte),
+                                end_row: new_line(end_byte),
+                                level: fold.level,
+                            }
+                        })
+                        .collect();
+                    assert_eq!(state.ranges(), expected_ranges.as_slice());
+
+                    let mut expected_manual = BTreeMap::new();
+                    for (&key, &closed) in &old_manual {
+                        expected_manual.insert(
+                            FoldKey {
+                                start_byte: ref_start(key.start_byte),
+                                end_byte: ref_end(key.end_byte),
+                            },
+                            closed,
+                        );
+                    }
+                    assert_eq!(state.manual(), &expected_manual);
+
+                    // Hidden lines remain sorted and disjoint.
                     let hidden = state.hidden_lines();
                     for range in hidden {
                         assert!(range.start < range.end);
@@ -1758,120 +1927,11 @@ mod tests {
                     for pair in hidden.windows(2) {
                         assert!(pair[0].end <= pair[1].start);
                     }
-                    if !state.enabled() {
-                        assert!(hidden.is_empty());
-                    }
-                }
-            }
-
-            #[test]
-            fn remap_matches_independent_model_on_ascii(
-                text in gen_text(),
-                edit_start in 0usize..80,
-                edit_end in 0usize..80,
-                inserted in "[a-z\\n]{0,6}",
-                raw_folds in prop::collection::vec((0usize..80, 0usize..80), 0..8),
-                manual_bit in any::<bool>(),
-            ) {
-                let a = edit_start.min(text.len());
-                let b = edit_end.min(text.len());
-                let (a, b) = (a.min(b), a.max(b));
-                let new_text = format!("{}{}{}", &text[..a], inserted, &text[b..]);
-                let removed_newlines = text[a..b].bytes().filter(|&c| c == b'\n').count();
-                let inserted_newlines = inserted.bytes().filter(|&c| c == b'\n').count();
-                let line_delta = inserted_newlines as isize - removed_newlines as isize;
-
-                let old_line = |byte: usize| line_of_ascii(&text, byte);
-                let new_line = |byte: usize| line_of_ascii(&new_text, byte);
-                let ranges: Vec<FoldRange> = raw_folds
-                    .into_iter()
-                    .filter_map(|(s, e)| {
-                        let s = s.min(text.len());
-                        let e = e.min(text.len());
-                        if s >= e {
-                            return None;
-                        }
-                        let fold = fr(s, e, old_line(s), old_line(e));
-                        (fold.end_row > fold.start_row).then_some(fold)
-                    })
-                    .collect();
-                let mut state = FoldState::new();
-                state.install(&ranges);
-                if let Some(fold) = state.ranges().first().copied() {
-                    if manual_bit {
-                        state.apply_action(FoldAction::Close, fold.start_row, None);
-                    } else {
-                        state.apply_action(FoldAction::Open, fold.start_row, None);
-                    }
-                }
-
-                let old_ranges = state.ranges().to_vec();
-                let old_manual = state.manual().clone();
-                state.remap_edit(a..b, inserted.len(), line_delta, &new_line);
-
-                // Independent reference: endpoint affinity table plus
-                // post-edit line lookup for rows.
-                let ref_start = |p: usize| -> usize {
-                    if p < a {
-                        p
-                    } else if p == a {
-                        if a == b { a + inserted.len() } else { a }
-                    } else if p < b {
-                        a
-                    } else if p == b {
-                        a + inserted.len()
-                    } else {
-                        p - (b - a) + inserted.len()
-                    }
-                };
-                let ref_end = |p: usize| -> usize {
-                    if p < a {
-                        p
-                    } else if p == a {
-                        if a == b { a + inserted.len() } else { a }
-                    } else if p <= b {
-                        a + inserted.len()
-                    } else {
-                        p - (b - a) + inserted.len()
-                    }
-                };
-
-                let expected_ranges: Vec<InstalledFold> = old_ranges
-                    .iter()
-                    .map(|fold| {
-                        let start_byte = ref_start(fold.key.start_byte);
-                        let end_byte = ref_end(fold.key.end_byte);
-                        InstalledFold {
-                            key: FoldKey { start_byte, end_byte },
-                            start_row: new_line(start_byte),
-                            end_row: new_line(end_byte),
-                            level: fold.level,
-                        }
-                    })
-                    .collect();
-                assert_eq!(state.ranges(), expected_ranges.as_slice());
-
-                let mut expected_manual = BTreeMap::new();
-                for (&key, &closed) in &old_manual {
-                    expected_manual.insert(
-                        FoldKey {
-                            start_byte: ref_start(key.start_byte),
-                            end_byte: ref_end(key.end_byte),
-                        },
-                        closed,
-                    );
-                }
-                assert_eq!(state.manual(), &expected_manual);
-
-                // Hidden lines remain sorted and disjoint.
-                let hidden = state.hidden_lines();
-                for range in hidden {
-                    assert!(range.start < range.end);
-                }
-                for pair in hidden.windows(2) {
-                    assert!(pair[0].end <= pair[1].start);
-                }
-            }
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
         }
     }
 }

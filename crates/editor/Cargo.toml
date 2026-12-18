@@ -27,12 +27,7 @@ regex = { workspace = true }
 imara-diff = { workspace = true }
 
 [dev-dependencies]
-# Property tests for edit and movement invariants (MIT/Apache-2.0).
-proptest = { workspace = true }
-# tear pilot (Dec 2026): pinned git dev-dependency, test-only. Tests are
-# #[ignore]d by default so the normal gate never runs them; see
-# tests/buffer_undo_tear.rs and the PR for the pilot report.
-tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "f9bddf967ee934732c6a7ea195ea71b1dd962e3a" }
+tear-pbt = { workspace = true }
 
 [lints]
 workspace = true

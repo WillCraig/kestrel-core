@@ -50,7 +50,7 @@ it ships, and records what exists in the meantime.
    flip `grammar_status()` to `Ready`, update the tests that assert
    Blood is unregistered (`parser.rs`, `languages/blood.rs`).
 5. **Tests:** golden fixture with *real* Blood code (regenerate and
-   review every span), proptest invariants already cover the
+   review every span), property-test invariants already cover the
    tree-sitter path via the shared harness.
 6. **Bench:** point the `syntax/blood/fallback_highlight_5k_lines`
    bench at the real parser (rename to `parse_highlight_5k_lines`

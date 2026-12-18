@@ -3295,7 +3295,7 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     fn strip_line_endings(data: &[u8]) -> Vec<u8> {
         data.iter()
@@ -3304,96 +3304,103 @@ mod property_tests {
             .collect()
     }
 
-    proptest! {
-        /// Converting line endings never alters the non-newline bytes, is
-        /// idempotent, and lands on the target convention whenever the
-        /// input had any line ending at all.
-        #[test]
-        fn convert_line_endings_invariants(
-            data in prop::collection::vec(any::<u8>(), 0..256),
-            target in prop::sample::select(vec![
-                LineEnding::Lf,
-                LineEnding::Crlf,
-                LineEnding::Cr,
-            ]),
-        ) {
-            let once = convert_line_endings(&data, target);
-            let twice = convert_line_endings(&once, target);
-            prop_assert_eq!(once.clone(), twice);
-            prop_assert_eq!(strip_line_endings(&data), strip_line_endings(&once));
-            if detect_line_ending(&data) != LineEnding::None {
-                prop_assert_eq!(detect_line_ending(&once), target);
-            }
-        }
+    /// Converting line endings never alters the non-newline bytes, is
+    /// idempotent, and lands on the target convention whenever the
+    /// input had any line ending at all.
+    #[test]
+    fn convert_line_endings_invariants() {
+        property(
+            gens::tuple((
+                gens::bytes_len(0..256),
+                gens::constant_from(vec![LineEnding::Lf, LineEnding::Crlf, LineEnding::Cr]),
+            )),
+            |_cx, (data, target): (Vec<u8>, LineEnding)| {
+                let once = convert_line_endings(&data, target);
+                let twice = convert_line_endings(&once, target);
+                prop_assert_eq!(once.clone(), twice);
+                prop_assert_eq!(strip_line_endings(&data), strip_line_endings(&once));
+                if detect_line_ending(&data) != LineEnding::None {
+                    prop_assert_eq!(detect_line_ending(&once), target);
+                }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Detection and conversion are total functions: arbitrary bytes
-        /// (including invalid UTF-8 and truncated CRLF pairs) never panic.
-        #[test]
-        fn detect_and_convert_are_total(data in prop::collection::vec(any::<u8>(), 0..256)) {
+    /// Detection and conversion are total functions: arbitrary bytes
+    /// (including invalid UTF-8 and truncated CRLF pairs) never panic.
+    #[test]
+    fn detect_and_convert_are_total() {
+        property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
             let detected = detect_line_ending(&data);
             prop_assert_eq!(detected, detect_line_ending(&data));
             for target in [LineEnding::Lf, LineEnding::Crlf, LineEnding::Cr] {
                 let converted = convert_line_endings(&data, target);
                 prop_assert_eq!(strip_line_endings(&data), strip_line_endings(&converted));
             }
-            prop_assert_eq!(
-                convert_line_endings(&data, LineEnding::Mixed),
-                data.clone()
-            );
-        }
+            prop_assert_eq!(convert_line_endings(&data, LineEnding::Mixed), data.clone());
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Model-based property: a random sequence of writes and removes
-        /// against FakeFs always agrees with a BTreeMap model of the flat
-        /// files in the root.
-        #[test]
-        fn fakefs_matches_flat_file_model(
-            ops in prop::collection::vec(
-                (0u8..3, prop::collection::vec(any::<u8>(), 0..32), any::<bool>()),
+    /// Model-based property: a random sequence of writes and removes
+    /// against FakeFs always agrees with a BTreeMap model of the flat
+    /// files in the root.
+    #[test]
+    fn fakefs_matches_flat_file_model() {
+        property(
+            gens::vec(
+                gens::tuple((gens::u8_range(0..=2), gens::bytes_len(0..32), gens::bool())),
                 0..24,
             ),
-        ) {
-            let fs = FakeFs::new();
-            let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-            for (idx, bytes, remove) in ops {
-                let name = format!("f{idx}.txt");
-                let path = PathBuf::from(&name);
-                if remove {
-                    let was_present = model.remove(&name).is_some();
-                    let result = block_on(fs.remove(&path));
-                    if was_present {
-                        prop_assert!(result.is_ok(), "remove of present file failed");
+            |_cx, ops: Vec<(u8, Vec<u8>, bool)>| {
+                let fs = FakeFs::new();
+                let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+                for (idx, bytes, remove) in ops {
+                    let name = format!("f{idx}.txt");
+                    let path = PathBuf::from(&name);
+                    if remove {
+                        let was_present = model.remove(&name).is_some();
+                        let result = block_on(fs.remove(&path));
+                        if was_present {
+                            prop_assert!(result.is_ok(), "remove of present file failed");
+                        } else {
+                            prop_assert_eq!(
+                                result.err().map(|e| e.kind()),
+                                Some(FsErrorKind::NotFound)
+                            );
+                        }
                     } else {
-                        prop_assert_eq!(
-                            result.err().map(|e| e.kind()),
-                            Some(FsErrorKind::NotFound)
-                        );
+                        prop_assert!(block_on(fs.write_atomic(&path, &bytes)).is_ok());
+                        model.insert(name.clone(), bytes);
                     }
-                } else {
-                    prop_assert!(block_on(fs.write_atomic(&path, &bytes)).is_ok());
-                    model.insert(name.clone(), bytes);
-                }
-                match model.get(&name) {
-                    Some(expected) => {
-                        prop_assert_eq!(
-                            block_on(fs.read(&path)).ok(),
-                            Some(expected.clone())
-                        );
-                    }
-                    None => {
-                        prop_assert_eq!(
-                            block_on(fs.read(&path)).err().map(|e| e.kind()),
-                            Some(FsErrorKind::NotFound)
-                        );
+                    match model.get(&name) {
+                        Some(expected) => {
+                            prop_assert_eq!(block_on(fs.read(&path)).ok(), Some(expected.clone()));
+                        }
+                        None => {
+                            prop_assert_eq!(
+                                block_on(fs.read(&path)).err().map(|e| e.kind()),
+                                Some(FsErrorKind::NotFound)
+                            );
+                        }
                     }
                 }
-            }
-            let listed: Vec<String> = block_on(fs.read_dir(Path::new(".")))
-                .expect("root listing")
-                .iter()
-                .map(|e| e.name.to_string_lossy().into_owned())
-                .collect();
-            let expected: Vec<String> = model.keys().cloned().collect();
-            prop_assert_eq!(listed, expected);
-        }
+                let listed: Vec<String> = block_on(fs.read_dir(Path::new(".")))
+                    .expect("root listing")
+                    .iter()
+                    .map(|e| e.name.to_string_lossy().into_owned())
+                    .collect();
+                let expected: Vec<String> = model.keys().cloned().collect();
+                prop_assert_eq!(listed, expected);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

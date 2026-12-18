@@ -553,13 +553,13 @@ mod tests {
         // Explicit imports (no `super::*` glob): a glob would also pull in
         // this module itself and make `prop::` ambiguous.
         use super::{detect_kinds, ProjectKind};
-        use proptest::prelude::*;
         use std::collections::BTreeSet;
         use std::path::PathBuf;
+        use tear_pbt::prelude::*;
 
-        fn any_path() -> impl Strategy<Value = PathBuf> {
+        fn any_path() -> Gen<PathBuf> {
             // Mostly markers and near-misses, so detection actually fires.
-            prop::sample::select(vec![
+            gens::constant_from(vec![
                 "Package.swift",
                 "Cargo.toml",
                 "CMakeLists.txt",
@@ -576,25 +576,26 @@ mod tests {
                 "deep/nested/Makefile",
                 "deep/nested/build.gradle.kts",
             ])
-            .prop_map(PathBuf::from)
+            .map(PathBuf::from)
         }
 
-        proptest! {
-            #[test]
-            fn detection_is_order_independent(
-                paths in prop::collection::vec(any_path(), 0..16),
-            ) {
+        #[test]
+        fn detection_is_order_independent() {
+            property(gens::vec(any_path(), 0..16), |_cx, paths: Vec<PathBuf>| {
                 let forward = detect_kinds(paths.iter().map(PathBuf::as_path));
                 let mut reversed = paths.clone();
                 reversed.reverse();
                 let backward = detect_kinds(reversed.iter().map(PathBuf::as_path));
                 prop_assert_eq!(forward, backward);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn detection_has_no_duplicates_and_is_sound(
-                paths in prop::collection::vec(any_path(), 0..16),
-            ) {
+        #[test]
+        fn detection_has_no_duplicates_and_is_sound() {
+            property(gens::vec(any_path(), 0..16), |_cx, paths: Vec<PathBuf>| {
                 let kinds = detect_kinds(paths.iter().map(PathBuf::as_path));
                 let deduped: BTreeSet<ProjectKind> = kinds.iter().copied().collect();
                 prop_assert_eq!(kinds.len(), deduped.len());
@@ -610,10 +611,12 @@ mod tests {
                 }
                 // CMake precedence holds for any input.
                 prop_assert!(
-                    !(kinds.contains(&ProjectKind::CMake)
-                        && kinds.contains(&ProjectKind::Make))
+                    !(kinds.contains(&ProjectKind::CMake) && kinds.contains(&ProjectKind::Make))
                 );
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

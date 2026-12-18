@@ -609,7 +609,7 @@ mod tests {
 
     mod props {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
         const TOKENS: &[&str] = &[
             "a",
@@ -631,19 +631,18 @@ mod tests {
             "\0",
         ];
 
-        fn line_strategy() -> impl Strategy<Value = String> {
-            prop::collection::vec(prop::sample::select(TOKENS), 0..16)
-                .prop_map(|tokens| tokens.join(""))
+        fn line_strategy() -> Gen<String> {
+            gens::vec(gens::constant_from(TOKENS.iter().copied()), 0..16)
+                .map(|tokens| tokens.concat())
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(256))]
+        fn line_and_tab() -> Gen<(String, usize)> {
+            gens::tuple((line_strategy(), gens::usize_range(1..=8)))
+        }
 
-            #[test]
-            fn end_of_line_maps_both_ways(
-                line in line_strategy(),
-                tab in 1usize..9,
-            ) {
+        #[test]
+        fn end_of_line_maps_both_ways() {
+            property(line_and_tab(), |_cx, (line, tab): (String, usize)| {
                 prop_assert_eq!(
                     char_offset_to_column(&line, usize::MAX, tab),
                     display_columns(&line, tab)
@@ -660,26 +659,33 @@ mod tests {
                     column_to_byte_offset(&line, display_columns(&line, tab), tab),
                     line.len()
                 );
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn char_to_column_is_monotonic(
-                line in line_strategy(),
-                tab in 1usize..9,
-            ) {
+        #[test]
+        fn char_to_column_is_monotonic() {
+            property(line_and_tab(), |_cx, (line, tab): (String, usize)| {
                 let n = line.chars().count();
                 let cols: Vec<usize> = (0..=n)
                     .map(|off| char_offset_to_column(&line, off, tab))
                     .collect();
                 prop_assert!(cols.windows(2).all(|w| w[0] <= w[1]));
-                prop_assert_eq!(cols.last().copied().unwrap_or(0), display_columns(&line, tab));
-            }
+                prop_assert_eq!(
+                    cols.last().copied().unwrap_or(0),
+                    display_columns(&line, tab)
+                );
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn column_to_char_is_monotonic_and_floors(
-                line in line_strategy(),
-                tab in 1usize..9,
-            ) {
+        #[test]
+        fn column_to_char_is_monotonic_and_floors() {
+            property(line_and_tab(), |_cx, (line, tab): (String, usize)| {
                 let total = display_columns(&line, tab);
                 let chars: Vec<usize> = (0..=total + 2)
                     .map(|col| column_to_char_offset(&line, col, tab))
@@ -691,13 +697,15 @@ mod tests {
                     // enumerate index is the column only for col <= total+2 range
                     prop_assert!(char_offset_to_column(&line, *ch, tab) <= col);
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn grapheme_boundaries_round_trip(
-                line in line_strategy(),
-                tab in 1usize..9,
-            ) {
+        #[test]
+        fn grapheme_boundaries_round_trip() {
+            property(line_and_tab(), |_cx, (line, tab): (String, usize)| {
                 let mut col = 0usize;
                 let mut ch = 0usize;
                 for (byte, grapheme) in line.grapheme_indices(true) {
@@ -711,13 +719,15 @@ mod tests {
                     col = col.saturating_add(w);
                     ch += grapheme.chars().count();
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn byte_view_floors_to_grapheme_start(
-                line in line_strategy(),
-                tab in 1usize..9,
-            ) {
+        #[test]
+        fn byte_view_floors_to_grapheme_start() {
+            property(line_and_tab(), |_cx, (line, tab): (String, usize)| {
                 let total_cols = display_columns(&line, tab);
                 for col in 0..=total_cols {
                     let byte = column_to_byte_offset(&line, col, tab);
@@ -729,7 +739,10 @@ mod tests {
                     prop_assert!(floored <= col);
                     prop_assert_eq!(column_to_byte_offset(&line, floored, tab), byte);
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

@@ -17,9 +17,7 @@ serde_json = { workspace = true }
 unicode-width = { workspace = true }
 
 [dev-dependencies]
-# Pinned: proptest 1.12+ needs Rust 1.88 (edition 2024); 1.5 is the newest
-# series compatible with the 1.83 toolchain used here and in CI images.
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 # AoC end-to-end journey (`tests/aoc_e2e.rs`): drive the neighbouring
 # public crate APIs exactly as the shell composes them. None of these
 # crates depend on kestrel-tasks, so there is no cycle.

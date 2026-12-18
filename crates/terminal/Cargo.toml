@@ -14,8 +14,7 @@ vte = "0.15"
 
 [dev-dependencies]
 # Property tests for parser/grid invariants (MIT OR Apache-2.0).
-# Version/features mirror kestrel-vim so Cargo unifies one proptest.
-proptest = { version = "1.6", default-features = false, features = ["std"] }
+tear-pbt = { workspace = true }
 
 [lints]
 workspace = true

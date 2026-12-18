@@ -1777,12 +1777,12 @@ mod tests {
 
     mod properties {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
         /// Pieces chosen to stress grapheme/word/line rules: ZWJ emoji,
         /// flags, combining marks, CRLF/CR/LF, camel humps, underscores.
-        fn pieces() -> impl Strategy<Value = &'static str> {
-            prop::sample::select(vec![
+        fn pieces() -> Gen<&'static str> {
+            gens::constant_from(vec![
                 "a",
                 "B",
                 "_",
@@ -1810,30 +1810,32 @@ mod tests {
             ])
         }
 
-        fn text_and_pos() -> impl Strategy<Value = (String, usize)> {
-            (prop::collection::vec(pieces(), 0..40), 0..64usize)
-                .prop_map(|(ps, pos)| (ps.concat(), pos))
+        fn text_and_pos() -> Gen<(String, usize)> {
+            gens::tuple((gens::vec(pieces(), 0..40), gens::usize_range(0..=63)))
+                .map(|(ps, pos)| (ps.concat(), pos))
         }
 
-        fn any_motion() -> impl Strategy<Value = Motion> {
-            let word_kind = prop_oneof![Just(WordKind::Word), Just(WordKind::Subword)];
-            prop_oneof![
-                Just(Motion::GraphemeLeft),
-                Just(Motion::GraphemeRight),
-                word_kind.clone().prop_map(Motion::WordForward),
-                word_kind.clone().prop_map(Motion::WordBackward),
-                word_kind.prop_map(Motion::WordEnd),
-                Just(Motion::LineStart),
-                Just(Motion::SmartLineStart),
-                Just(Motion::LineEnd),
-                Just(Motion::ParagraphForward),
-                Just(Motion::ParagraphBackward),
-                Just(Motion::DocumentStart),
-                Just(Motion::DocumentEnd),
-                Just(Motion::Up),
-                Just(Motion::Down),
-            ]
+        fn any_motion() -> Gen<Motion> {
+            let word_kind = gens::constant_from(vec![WordKind::Word, WordKind::Subword]);
+            gens::one_of(vec![
+                gens::constant(Motion::GraphemeLeft),
+                gens::constant(Motion::GraphemeRight),
+                word_kind.clone().map(Motion::WordForward),
+                word_kind.clone().map(Motion::WordBackward),
+                word_kind.map(Motion::WordEnd),
+                gens::constant(Motion::LineStart),
+                gens::constant(Motion::SmartLineStart),
+                gens::constant(Motion::LineEnd),
+                gens::constant(Motion::ParagraphForward),
+                gens::constant(Motion::ParagraphBackward),
+                gens::constant(Motion::DocumentStart),
+                gens::constant(Motion::DocumentEnd),
+                gens::constant(Motion::Up),
+                gens::constant(Motion::Down),
+            ])
         }
+
+        type HiddenCase = ((String, usize), Motion, Option<usize>, Vec<(usize, usize)>);
 
         fn clamp_pos(text: &str, pos: usize) -> usize {
             pos.min(text.chars().count())
@@ -1849,64 +1851,83 @@ mod tests {
             }
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn apply_motion_folded_no_hidden_equals_apply_motion() {
+            property(
+                gens::tuple((
+                    text_and_pos(),
+                    any_motion(),
+                    gens::option(gens::usize_range(0..=31)),
+                )),
+                |_cx, ((text, pos), motion, goal): ((String, usize), Motion, Option<usize>)| {
+                    let expected = apply_motion(&text, pos, motion, goal);
+                    let actual = apply_motion_folded(&text, pos, motion, goal, &[]);
+                    prop_assert_eq!(actual, expected);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn apply_motion_folded_no_hidden_equals_apply_motion(
-                (text, pos) in text_and_pos(),
-                motion in any_motion(),
-                goal in prop::option::of(0..32usize),
-            ) {
-                let expected = apply_motion(&text, pos, motion, goal);
-                let actual = apply_motion_folded(&text, pos, motion, goal, &[]);
-                prop_assert_eq!(actual, expected);
-            }
+        #[test]
+        fn apply_motion_folded_never_lands_on_hidden_lines() {
+            property(
+                gens::tuple((
+                    text_and_pos(),
+                    any_motion(),
+                    gens::option(gens::usize_range(0..=31)),
+                    gens::vec(
+                        gens::tuple((
+                            gens::usize_range(0..=63),
+                            gens::usize_range(1..=15),
+                        )),
+                        0..4,
+                    ),
+                )),
+                |_cx,
+                 ((text, pos), motion, goal, raw_ranges): HiddenCase| {
+                    let line_count = line_index_at_line_start(&text, text.len()) + 1;
+                    let mut hidden: Vec<Range<usize>> = Vec::new();
+                    for (raw_start, len) in raw_ranges {
+                        // A valid hidden range never starts at line 0 (a fold
+                        // header is always visible).
+                        if line_count <= 1 {
+                            continue;
+                        }
+                        let start = 1 + raw_start % (line_count - 1);
+                        let end = (start + len).min(line_count);
+                        if end > start {
+                            hidden.push(start..end);
+                        }
+                    }
+                    hidden.sort_by_key(|r| (r.start, r.end));
+                    // Merge overlapping ranges so the sorted/disjoint contract holds.
+                    let mut merged: Vec<Range<usize>> = Vec::new();
+                    for range in hidden {
+                        match merged.last_mut() {
+                            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                            _ => merged.push(range),
+                        }
+                    }
+                    let (landed, _) = apply_motion_folded(&text, pos, motion, goal, &merged);
+                    let landed = landed.min(text.chars().count());
+                    let byte = text.char_indices().nth(landed).map_or(text.len(), |(b, _)| b);
+                    let line = line_index_at_line_start(&text, line_start_byte(&text, byte));
+                    prop_assert!(
+                        !merged.iter().any(|r| r.start <= line && line < r.end),
+                        "landed on hidden line {line}: {landed} in {text:?} hidden {merged:?} motion {motion:?}"
+                    );
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn apply_motion_folded_never_lands_on_hidden_lines(
-                (text, pos) in text_and_pos(),
-                motion in any_motion(),
-                goal in prop::option::of(0..32usize),
-                raw_ranges in prop::collection::vec((0..64usize, 1..16usize), 0..4),
-            ) {
-                let line_count = line_index_at_line_start(&text, text.len()) + 1;
-                let mut hidden: Vec<Range<usize>> = Vec::new();
-                for (raw_start, len) in raw_ranges {
-                    // A valid hidden range never starts at line 0 (a fold
-                    // header is always visible).
-                    if line_count <= 1 {
-                        continue;
-                    }
-                    let start = 1 + raw_start % (line_count - 1);
-                    let end = (start + len).min(line_count);
-                    if end > start {
-                        hidden.push(start..end);
-                    }
-                }
-                hidden.sort_by_key(|r| (r.start, r.end));
-                // Merge overlapping ranges so the sorted/disjoint contract holds.
-                let mut merged: Vec<Range<usize>> = Vec::new();
-                for range in hidden {
-                    match merged.last_mut() {
-                        Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-                        _ => merged.push(range),
-                    }
-                }
-                let (landed, _) = apply_motion_folded(&text, pos, motion, goal, &merged);
-                let landed = landed.min(text.chars().count());
-                let byte = text.char_indices().nth(landed).map_or(text.len(), |(b, _)| b);
-                let line = line_index_at_line_start(&text, line_start_byte(&text, byte));
-                prop_assert!(
-                    !merged.iter().any(|r| r.start <= line && line < r.end),
-                    "landed on hidden line {line}: {landed} in {text:?} hidden {merged:?} motion {motion:?}"
-                );
-            }
-
-            #[test]
-            fn grapheme_moves_are_bounded_boundaries_and_roundtrip(
-                (text, raw) in text_and_pos()
-            ) {
+        #[test]
+        fn grapheme_moves_are_bounded_boundaries_and_roundtrip() {
+            property(text_and_pos(), |_cx, (text, raw): (String, usize)| {
                 let len = text.chars().count();
                 let pos = clamp_pos(&text, raw);
                 let next = next_grapheme(&text, pos);
@@ -1915,18 +1936,27 @@ mod tests {
                 prop_assert!(prev <= pos);
                 prop_assert!(is_grapheme_boundary(&text, next));
                 prop_assert!(is_grapheme_boundary(&text, prev));
-                if pos < len { prop_assert!(next > pos); }
-                if pos > 0 { prop_assert!(prev < pos); }
+                if pos < len {
+                    prop_assert!(next > pos);
+                }
+                if pos > 0 {
+                    prop_assert!(prev < pos);
+                }
                 if is_grapheme_boundary(&text, pos) && pos < len {
                     prop_assert_eq!(prev_grapheme(&text, next), pos);
                 }
                 if is_grapheme_boundary(&text, pos) && pos > 0 {
                     prop_assert_eq!(next_grapheme(&text, prev), pos);
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn line_moves_bracket_the_position((text, raw) in text_and_pos()) {
+        #[test]
+        fn line_moves_bracket_the_position() {
+            property(text_and_pos(), |_cx, (text, raw): (String, usize)| {
                 let pos = snap_up(&text, raw);
                 let ls = line_start(&text, pos);
                 let le = line_end(&text, pos);
@@ -1942,20 +1972,28 @@ mod tests {
                     smart_line_start(&text, smart_line_start(&text, smart_line_start(&text, pos))),
                     home
                 );
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn word_forward_always_advances_and_terminates(
-                (text, raw) in text_and_pos()
-            ) {
+        #[test]
+        fn word_forward_always_advances_and_terminates() {
+            property(text_and_pos(), |_cx, (text, raw): (String, usize)| {
                 let len = text.chars().count();
                 for kind in [WordKind::Word, WordKind::Subword] {
                     let mut pos = clamp_pos(&text, raw);
                     let mut steps = 0;
                     while pos < len {
                         let next = next_word_start(&text, pos, kind);
-                        prop_assert!(next > pos && next <= len,
-                            "kind {:?} pos {} next {}", kind, pos, next);
+                        prop_assert!(
+                            next > pos && next <= len,
+                            "kind {:?} pos {} next {}",
+                            kind,
+                            pos,
+                            next
+                        );
                         prop_assert!(is_grapheme_boundary(&text, next));
                         pos = next;
                         steps += 1;
@@ -1970,12 +2008,15 @@ mod tests {
                         prop_assert!(steps <= 2 * (len + 1));
                     }
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn word_backward_inverts_word_forward_on_starts(
-                (text, raw) in text_and_pos()
-            ) {
+        #[test]
+        fn word_backward_inverts_word_forward_on_starts() {
+            property(text_and_pos(), |_cx, (text, raw): (String, usize)| {
                 let len = text.chars().count();
                 for kind in [WordKind::Word, WordKind::Subword] {
                     let pos = clamp_pos(&text, raw);
@@ -1997,34 +2038,43 @@ mod tests {
                         prop_assert!(guard <= len + 1);
                     }
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn vertical_moves_keep_goal_and_stay_bounded(
-                ((text, raw), goal_in) in (text_and_pos(), 0..8usize)
-            ) {
-                let len = text.chars().count();
-                let pos = snap_up(&text, raw);
-                let (down, goal) = move_down(&text, pos, Some(goal_in));
-                prop_assert_eq!(goal, Some(goal_in));
-                prop_assert!(down <= len && is_grapheme_boundary(&text, down));
-                let (up, goal2) = move_up(&text, down, goal);
-                prop_assert_eq!(goal2, Some(goal_in));
-                prop_assert!(up <= len && is_grapheme_boundary(&text, up));
-                // If down actually changed lines, up returns to the
-                // original line (at the goal column).
-                if line_start(&text, down) > line_start(&text, pos) {
-                    prop_assert_eq!(line_start(&text, up), line_start(&text, pos));
-                }
-                // Fresh goal is taken from the current column.
-                let (_, fresh) = move_down(&text, pos, None);
-                prop_assert_eq!(fresh, Some(grapheme_column(&text, pos)));
-            }
+        #[test]
+        fn vertical_moves_keep_goal_and_stay_bounded() {
+            property(
+                gens::tuple((text_and_pos(), gens::usize_range(0..=7))),
+                |_cx, ((text, raw), goal_in): ((String, usize), usize)| {
+                    let len = text.chars().count();
+                    let pos = snap_up(&text, raw);
+                    let (down, goal) = move_down(&text, pos, Some(goal_in));
+                    prop_assert_eq!(goal, Some(goal_in));
+                    prop_assert!(down <= len && is_grapheme_boundary(&text, down));
+                    let (up, goal2) = move_up(&text, down, goal);
+                    prop_assert_eq!(goal2, Some(goal_in));
+                    prop_assert!(up <= len && is_grapheme_boundary(&text, up));
+                    // If down actually changed lines, up returns to the
+                    // original line (at the goal column).
+                    if line_start(&text, down) > line_start(&text, pos) {
+                        prop_assert_eq!(line_start(&text, up), line_start(&text, pos));
+                    }
+                    // Fresh goal is taken from the current column.
+                    let (_, fresh) = move_down(&text, pos, None);
+                    prop_assert_eq!(fresh, Some(grapheme_column(&text, pos)));
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn paragraph_moves_are_bounded_and_monotone(
-                (text, raw) in text_and_pos()
-            ) {
+        #[test]
+        fn paragraph_moves_are_bounded_and_monotone() {
+            property(text_and_pos(), |_cx, (text, raw): (String, usize)| {
                 let len = text.chars().count();
                 let pos = clamp_pos(&text, raw);
                 let fwd = next_paragraph_start(&text, pos);
@@ -2034,12 +2084,15 @@ mod tests {
                 prop_assert!(back <= pos);
                 prop_assert_eq!(document_start(&text, pos), 0);
                 prop_assert_eq!(document_end(&text, pos), len);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn movement_never_panics_on_arbitrary_positions(
-                (text, raw) in text_and_pos()
-            ) {
+        #[test]
+        fn movement_never_panics_on_arbitrary_positions() {
+            property(text_and_pos(), |_cx, (text, raw): (String, usize)| {
                 // The core robustness promise: clamp, never panic.
                 for p in [raw, usize::MAX, 0] {
                     let _ = next_grapheme(&text, p);
@@ -2057,7 +2110,10 @@ mod tests {
                     let _ = grapheme_column(&text, p);
                     let _ = is_grapheme_boundary(&text, p);
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

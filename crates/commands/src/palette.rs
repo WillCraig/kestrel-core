@@ -434,7 +434,7 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::registry::CommandRegistry;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     #[test]
     fn fuzzy_ranking_prefers_exact_title() {
@@ -734,103 +734,157 @@ mod tests {
         }
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
+    fn query_gen(chars: &'static [char], max_len: usize) -> Gen<String> {
+        gens::string_of(gens::constant_from(chars.iter().copied()), 0..=max_len)
+    }
 
-        /// Random use histories: queries stay sorted, score-honest and
-        /// complete (every match within the limit is returned).
-        #[test]
-        fn query_invariants(
-            ops in proptest::collection::vec((0..POOL.len()+1usize, 0..5u64), 0..10),
-            query in "[a-zA-Z .]{0,6}",
-            limit in 0..=8usize,
-        ) {
-            let registry = pool_registry();
-            let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
-            let mut counts = std::collections::HashMap::new();
-            for &(pick, t) in &ops {
-                if pick < POOL.len() {
-                    let id = CommandId::new(POOL[pick].0);
-                    prop_assert!(palette.record_use_at(&id, 1_000 + t*1_000));
-                    *counts.entry(POOL[pick].0).or_insert(0u64) += 1;
-                } else {
-                    // One past the pool: an unregistered id records nothing.
-                    prop_assert!(!palette.record_use_at(&CommandId::new("x.unknown"), 1_000));
+    /// Random use histories: queries stay sorted, score-honest and
+    /// complete (every match within the limit is returned).
+    #[test]
+    fn query_invariants() {
+        const QUERY_CHARS: &[char] = &[
+            'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q',
+            'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+            'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y',
+            'Z', ' ', '.',
+        ];
+        property(
+            gens::tuple((
+                gens::vec(
+                    gens::tuple((gens::usize_range(0..=POOL.len()), gens::u64_range(0..=4))),
+                    0..10,
+                ),
+                query_gen(QUERY_CHARS, 6),
+                gens::usize_range(0..=8),
+            )),
+            |_cx, (ops, query, limit): (Vec<(usize, u64)>, String, usize)| {
+                let registry = pool_registry();
+                let mut palette =
+                    CommandPalette::from_registry(&registry, PaletteConfig::default());
+                let mut counts = std::collections::HashMap::new();
+                for &(pick, t) in &ops {
+                    if pick < POOL.len() {
+                        let id = CommandId::new(POOL[pick].0);
+                        prop_assert!(palette.record_use_at(&id, 1_000 + t * 1_000));
+                        *counts.entry(POOL[pick].0).or_insert(0u64) += 1;
+                    } else {
+                        // One past the pool: an unregistered id records nothing.
+                        prop_assert!(!palette.record_use_at(&CommandId::new("x.unknown"), 1_000));
+                    }
                 }
-            }
-            let now = 6_000u64;
-            let hits = palette.query_at(&query, limit, now);
-            let trimmed = query.trim();
-            prop_assert!(hits.len() <= limit);
+                let now = 6_000u64;
+                let hits = palette.query_at(&query, limit, now);
+                let trimmed = query.trim();
+                prop_assert!(hits.len() <= limit);
 
-            // Completeness: all fuzzy matches (every command for an
-            // empty query), capped at the limit.
-            let matching = registry.iter().filter(|cmd| {
-                trimmed.is_empty()
-                    || [cmd.title.as_str(), cmd.id.as_str(), cmd.category.as_str(),
-                        cmd.description.as_deref().unwrap_or("")]
-                    .iter().any(|text| fuzzy_match(trimmed, text).is_some())
-            }).count();
-            prop_assert_eq!(hits.len(), limit.min(matching));
+                // Completeness: all fuzzy matches (every command for an
+                // empty query), capped at the limit.
+                let matching = registry
+                    .iter()
+                    .filter(|cmd| {
+                        trimmed.is_empty()
+                            || [
+                                cmd.title.as_str(),
+                                cmd.id.as_str(),
+                                cmd.category.as_str(),
+                                cmd.description.as_deref().unwrap_or(""),
+                            ]
+                            .iter()
+                            .any(|text| fuzzy_match(trimmed, text).is_some())
+                    })
+                    .count();
+                prop_assert_eq!(hits.len(), limit.min(matching));
 
-            for (i, hit) in hits.iter().enumerate() {
-                // Score composition and highlight honesty.
-                prop_assert_eq!(hit.score, hit.fuzzy_score.saturating_add(hit.boost));
-                let usage = palette.usage(&hit.command.id).copied().unwrap_or_default();
-                prop_assert_eq!(hit.boost, boost_for(&usage, &palette.config, now));
-                prop_assert_eq!(hit.use_count, usage.use_count);
-                prop_assert_eq!(hit.last_used_ms, usage.last_used_ms);
-                if trimmed.is_empty() {
-                    prop_assert_eq!(hit.fuzzy_score, 0);
-                    prop_assert!(hit.indices.is_empty());
-                } else {
-                    let text = field_text(hit, hit.matched_field);
-                    let matched = fuzzy_match(trimmed, text).expect("hit field must match");
-                    prop_assert_eq!(hit.fuzzy_score, matched.score);
-                    prop_assert_eq!(&hit.indices, &matched.indices);
+                for (i, hit) in hits.iter().enumerate() {
+                    // Score composition and highlight honesty.
+                    prop_assert_eq!(hit.score, hit.fuzzy_score.saturating_add(hit.boost));
+                    let usage = palette.usage(&hit.command.id).copied().unwrap_or_default();
+                    prop_assert_eq!(hit.boost, boost_for(&usage, &palette.config, now));
+                    prop_assert_eq!(hit.use_count, usage.use_count);
+                    prop_assert_eq!(hit.last_used_ms, usage.last_used_ms);
+                    if trimmed.is_empty() {
+                        prop_assert_eq!(hit.fuzzy_score, 0);
+                        prop_assert!(hit.indices.is_empty());
+                    } else {
+                        let text = field_text(hit, hit.matched_field);
+                        let matched = fuzzy_match(trimmed, text).expect("hit field must match");
+                        prop_assert_eq!(hit.fuzzy_score, matched.score);
+                        prop_assert_eq!(&hit.indices, &matched.indices);
+                    }
+                    // Order: no later hit outranks an earlier one.
+                    if i > 0 {
+                        let prev = &hits[i - 1];
+                        let prev_seq = palette.usage(&prev.command.id).map(|u| u.seq).unwrap_or(0);
+                        let seq = palette.usage(&hit.command.id).map(|u| u.seq).unwrap_or(0);
+                        prop_assert_eq!(
+                            rank_cmp(prev, prev_seq, hit, seq),
+                            Ordering::Less,
+                            "hits out of order at {}",
+                            i
+                        );
+                    }
                 }
-                // Order: no later hit outranks an earlier one.
-                if i > 0 {
-                    let prev = &hits[i-1];
-                    let prev_seq = palette.usage(&prev.command.id).map(|u| u.seq).unwrap_or(0);
-                    let seq = palette.usage(&hit.command.id).map(|u| u.seq).unwrap_or(0);
+                for (id, count) in &counts {
                     prop_assert_eq!(
-                        rank_cmp(prev, prev_seq, hit, seq),
-                        Ordering::Less,
-                        "hits out of order at {}",
-                        i
+                        palette.usage(&CommandId::new(*id)).unwrap().use_count(),
+                        *count
                     );
                 }
-            }
-            for (id, count) in &counts {
-                prop_assert_eq!(palette.usage(&CommandId::new(*id)).unwrap().use_count(), *count);
-            }
-        }
+            },
+        )
+        .runs(64)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary queries and histories never panic, and exported
-        /// history re-imports to the same ranking.
-        #[test]
-        fn export_import_preserves_ranking(
-            ops in proptest::collection::vec((0..POOL.len(), 0..5u64), 0..10),
-            query in "[a-z]{0,5}",
-        ) {
-            let registry = pool_registry();
-            let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
-            for &(pick, t) in &ops {
-                palette.record_use_at(&CommandId::new(POOL[pick].0), 1_000 + t*1_000);
-            }
-            let exported = palette.export_history();
-            let json = serde_json::to_string(&exported).unwrap();
-            let restored: Vec<UsageRecord> = serde_json::from_str(&json).unwrap();
-            prop_assert_eq!(&restored, &exported);
-            let mut copy = CommandPalette::from_registry(&registry, PaletteConfig::default());
-            prop_assert_eq!(copy.import_history(&restored), exported.len());
-            prop_assert_eq!(copy.export_history(), exported);
-            let before: Vec<&str> = palette.query_at(&query, 6, 6_000)
-                .iter().map(|h| h.command.id.as_str()).collect();
-            let after: Vec<&str> = copy.query_at(&query, 6, 6_000)
-                .iter().map(|h| h.command.id.as_str()).collect();
-            prop_assert_eq!(&before, &after);
-        }
+    /// Arbitrary queries and histories never panic, and exported
+    /// history re-imports to the same ranking.
+    #[test]
+    fn export_import_preserves_ranking() {
+        const QUERY_CHARS: &[char] = &[
+            'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q',
+            'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+        ];
+        property(
+            gens::tuple((
+                gens::vec(
+                    gens::tuple((
+                        gens::usize_range(0..=POOL.len() - 1),
+                        gens::u64_range(0..=4),
+                    )),
+                    0..10,
+                ),
+                query_gen(QUERY_CHARS, 5),
+            )),
+            |_cx, (ops, query): (Vec<(usize, u64)>, String)| {
+                let registry = pool_registry();
+                let mut palette =
+                    CommandPalette::from_registry(&registry, PaletteConfig::default());
+                for &(pick, t) in &ops {
+                    palette.record_use_at(&CommandId::new(POOL[pick].0), 1_000 + t * 1_000);
+                }
+                let exported = palette.export_history();
+                let json = serde_json::to_string(&exported).unwrap();
+                let restored: Vec<UsageRecord> = serde_json::from_str(&json).unwrap();
+                prop_assert_eq!(&restored, &exported);
+                let mut copy = CommandPalette::from_registry(&registry, PaletteConfig::default());
+                prop_assert_eq!(copy.import_history(&restored), exported.len());
+                prop_assert_eq!(copy.export_history(), exported);
+                let before: Vec<&str> = palette
+                    .query_at(&query, 6, 6_000)
+                    .iter()
+                    .map(|h| h.command.id.as_str())
+                    .collect();
+                let after: Vec<&str> = copy
+                    .query_at(&query, 6, 6_000)
+                    .iter()
+                    .map(|h| h.command.id.as_str())
+                    .collect();
+                prop_assert_eq!(&before, &after);
+            },
+        )
+        .runs(64)
+        .failure_dir("none")
+        .check();
     }
 }

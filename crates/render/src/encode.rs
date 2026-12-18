@@ -679,7 +679,7 @@ pub fn decode(bytes: &[u8]) -> Result<EncodedFrame, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     fn sample_frame() -> EncodedFrame {
         EncodedFrame {
@@ -923,88 +923,102 @@ mod tests {
         assert_eq!(decode(&b), Err(DecodeError::InvalidValue { offset: 16 }));
     }
 
-    fn finite_f32() -> impl Strategy<Value = f32> {
-        any::<f32>().prop_filter("finite", |v| v.is_finite())
+    fn finite_f32() -> Gen<f32> {
+        gens::f32()
+            .allow_nan(true)
+            .allow_infinity(true)
+            .filter(|v| v.is_finite())
     }
-    fn size_f32() -> impl Strategy<Value = f32> {
-        finite_f32().prop_filter("non-negative", |v| *v >= 0.0)
+    fn size_f32() -> Gen<f32> {
+        finite_f32().filter(|v| *v >= 0.0)
     }
-    fn damage_strategy() -> impl Strategy<Value = DamageRect> {
-        (finite_f32(), finite_f32(), size_f32(), size_f32()).prop_map(|(x, y, w, h)| DamageRect {
-            x,
-            y,
-            w,
-            h,
-        })
+    fn any_u32() -> Gen<u32> {
+        gens::u32_range(u32::MIN..=u32::MAX)
     }
-    fn glyph_strategy() -> impl Strategy<Value = EncodedGlyph> {
-        (any::<u32>(), finite_f32(), finite_f32()).prop_map(|(glyph_id, dx, dy)| EncodedGlyph {
-            glyph_id,
-            dx,
-            dy,
-        })
+    fn damage_strategy() -> Gen<DamageRect> {
+        gens::tuple((finite_f32(), finite_f32(), size_f32(), size_f32()))
+            .map(|(x, y, w, h)| DamageRect { x, y, w, h })
     }
-    fn primitive_strategy() -> impl Strategy<Value = EncodedPrimitive> {
-        prop_oneof![
-            (
+    fn glyph_strategy() -> Gen<EncodedGlyph> {
+        gens::tuple((any_u32(), finite_f32(), finite_f32()))
+            .map(|(glyph_id, dx, dy)| EncodedGlyph { glyph_id, dx, dy })
+    }
+    fn primitive_strategy() -> Gen<EncodedPrimitive> {
+        gens::one_of(vec![
+            gens::tuple((
                 finite_f32(),
                 finite_f32(),
                 size_f32(),
                 size_f32(),
-                any::<u32>()
-            )
-                .prop_map(|(x, y, w, h, rgba)| EncodedPrimitive::Rect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    rgba
-                }),
-            (
+                any_u32(),
+            ))
+            .map(|(x, y, w, h, rgba)| EncodedPrimitive::Rect { x, y, w, h, rgba }),
+            gens::tuple((
                 finite_f32(),
                 finite_f32(),
-                any::<u32>(),
-                prop::collection::vec(glyph_strategy(), 0..12)
-            )
-                .prop_map(|(x, y, rgba, glyphs)| EncodedPrimitive::GlyphRun {
-                    x,
-                    y,
-                    rgba,
-                    glyphs
-                }),
-            (finite_f32(), finite_f32(), size_f32(), any::<u32>())
-                .prop_map(|(x, y, h, rgba)| EncodedPrimitive::Caret { x, y, h, rgba }),
-        ]
+                any_u32(),
+                gens::vec(glyph_strategy(), 0..12),
+            ))
+            .map(|(x, y, rgba, glyphs)| EncodedPrimitive::GlyphRun {
+                x,
+                y,
+                rgba,
+                glyphs,
+            }),
+            gens::tuple((finite_f32(), finite_f32(), size_f32(), any_u32()))
+                .map(|(x, y, h, rgba)| EncodedPrimitive::Caret { x, y, h, rgba }),
+        ])
     }
 
-    proptest! {
-        #[test]
-        fn arbitrary_frames_round_trip(
-            damage in prop::collection::vec(damage_strategy(), 0..6),
-            primitives in prop::collection::vec(primitive_strategy(), 0..10),
-        ) {
-            let frame = EncodedFrame { damage, primitives };
-            let blob = encode(&frame).unwrap();
-            prop_assert_eq!(blob.len(), encoded_len(&frame).unwrap());
-            prop_assert_eq!(decode(&blob).unwrap(), frame);
-        }
+    #[test]
+    fn arbitrary_frames_round_trip() {
+        property(
+            gens::tuple((
+                gens::vec(damage_strategy(), 0..6),
+                gens::vec(primitive_strategy(), 0..10),
+            )),
+            |_cx, (damage, primitives): (Vec<DamageRect>, Vec<EncodedPrimitive>)| {
+                let frame = EncodedFrame { damage, primitives };
+                let blob = encode(&frame).unwrap();
+                prop_assert_eq!(blob.len(), encoded_len(&frame).unwrap());
+                prop_assert_eq!(decode(&blob).unwrap(), frame);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..300)) {
+    #[test]
+    fn arbitrary_bytes_never_panic() {
+        property(gens::bytes_len(0..300), |_cx, bytes: Vec<u8>| {
             let _ = decode(&bytes);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn mutated_blobs_never_panic(
-            byte in 0..64usize,
-            value in any::<u8>(),
-            cut in 0..64usize,
-        ) {
-            let mut blob = encode(&sample_frame()).unwrap();
-            let n = blob.len();
-            if byte < n { blob[byte % n] = value; }
-            let keep = (cut % (blob.len() + 1)).min(blob.len());
-            let _ = decode(&blob[..keep]);
-        }
+    #[test]
+    fn mutated_blobs_never_panic() {
+        property(
+            gens::tuple((
+                gens::usize_range(0..=63),
+                gens::u8_range(0..=255),
+                gens::usize_range(0..=63),
+            )),
+            |_cx, (byte, value, cut): (usize, u8, usize)| {
+                let mut blob = encode(&sample_frame()).unwrap();
+                let n = blob.len();
+                if byte < n {
+                    blob[byte % n] = value;
+                }
+                let keep = (cut % (blob.len() + 1)).min(blob.len());
+                let _ = decode(&blob[..keep]);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

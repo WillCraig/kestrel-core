@@ -845,9 +845,8 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
-    use proptest::test_runner::Config;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tear_pbt::prelude::*;
 
     fn displays<'a>(hits: &[FinderHit<'a>]) -> Vec<&'a str> {
         hits.iter().map(|hit| hit.display).collect()
@@ -1417,9 +1416,16 @@ mod tests {
         SetOpen(usize, bool, u64),
     }
 
-    fn op_strategy() -> impl Strategy<Value = Op> {
-        let idx = 0..POOL.len();
-        (0..7u32, idx.clone(), idx, 0..4u64, any::<bool>()).prop_map(|(kind, a, b, t, flag)| {
+    fn op_strategy() -> Gen<Op> {
+        let idx = gens::usize_range(0..=POOL.len() - 1);
+        gens::tuple((
+            gens::u32_range(0..=6),
+            idx.clone(),
+            idx,
+            gens::u64_range(0..=3),
+            gens::bool(),
+        ))
+        .map(|(kind, a, b, t, flag)| {
             let at = 1_000 + t * 1_000;
             match kind {
                 0 => Op::Add(a),
@@ -1567,13 +1573,11 @@ mod tests {
         }
     }
 
-    proptest! {
-        #![proptest_config(Config::with_cases(48))]
-
-        /// Random op sequences keep the index and the model in lockstep:
-        /// same path set, same touch state per path.
-        #[test]
-        fn ops_match_model(ops in proptest::collection::vec(op_strategy(), 0..24)) {
+    /// Random op sequences keep the index and the model in lockstep:
+    /// same path set, same touch state per path.
+    #[test]
+    fn ops_match_model() {
+        property(gens::vec(op_strategy(), 0..24), |_cx, ops: Vec<Op>| {
             let mut index = FinderIndex::from_paths(&POOL, FinderConfig::default());
             let mut model = Model::default();
             for path in &POOL {
@@ -1594,106 +1598,129 @@ mod tests {
                 prop_assert!(index.contains(path));
                 prop_assert_eq!(entry.display(), &display_for_path(path));
             }
-        }
+        })
+        .runs(48)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Query results are complete, correctly ordered, and carry
-        /// indices that really select the query.
-        #[test]
-        fn query_invariants(
-            seed_paths in proptest::collection::vec(0..POOL.len(), 0..=POOL.len()),
-            query in "[abmrsxAB/_\\.]{0,4}",
-            limit in 0..=6usize,
-            touches in proptest::collection::vec((0..POOL.len(), 0..4u64, any::<bool>()), 0..6),
-        ) {
-            let mut index = FinderIndex::new(FinderConfig::default());
-            let mut seen = HashSet::new();
-            for &i in &seed_paths {
-                if seen.insert(i) {
-                    index.add(&pool_path(i));
-                }
-            }
-            for &(i, t, open) in &touches {
-                index.record_access_at(&pool_path(i), 1_000 + t * 7_000);
-                if open {
-                    index.set_open_at(&pool_path(i), true, 1_000 + t * 7_000 + 1);
-                }
-            }
-            let now = 50_000u64;
-            let hits = index.query_at(&query, limit, now);
+    type QueryCase = (Vec<usize>, String, usize, Vec<(usize, u64, bool)>);
 
-            // Completeness: every fuzzy match, capped at the limit.
-            let matching: Vec<&FinderEntry> = index
-                .entries()
-                .filter(|e| fuzzy_match(&query, e.display()).is_some())
-                .collect();
-            prop_assert_eq!(hits.len(), limit.min(matching.len()));
-
-            // Ordering: best first by the documented ranking.
-            let mut previous: Option<HeapHit<'_>> = None;
-            for hit in &hits {
-                let entry = index.entry(hit.path).unwrap();
-                let current = HeapHit {
-                    combined: hit.score,
-                    fuzzy: hit.fuzzy_score,
-                    boost: hit.boost,
-                    seq: entry.touch.access_seq,
-                    display: hit.display,
-                    slot: index.entries().position(|e| e.path() == hit.path).unwrap(),
-                };
-                if let Some(prev) = &previous {
-                    prop_assert_eq!(rank_cmp(prev, &current), Ordering::Less);
-                }
-                previous = Some(current);
-
-                // Score composition and highlight honesty.
-                prop_assert_eq!(hit.score, hit.fuzzy_score.saturating_add(hit.boost));
-                prop_assert_eq!(
-                    hit.boost,
-                    boost_for_touch(&entry.touch, &index.config, now)
-                );
-                let matched = fuzzy_match(&query, hit.display).unwrap();
-                prop_assert_eq!(hit.fuzzy_score, matched.score);
-                prop_assert_eq!(&hit.indices, &matched.indices);
-                prop_assert_eq!(hit.open, entry.is_open());
-                prop_assert_eq!(hit.last_access_ms, entry.last_access_ms());
-            }
-
-            // No omitted candidate outranks the worst returned hit.
-            if hits.len() == limit && limit > 0 {
-                let worst = hits.last().unwrap();
-                let worst_entry = index.entry(worst.path).unwrap();
-                let worst_hit = HeapHit {
-                    combined: worst.score,
-                    fuzzy: worst.fuzzy_score,
-                    boost: worst.boost,
-                    seq: worst_entry.touch.access_seq,
-                    display: worst.display,
-                    slot: index.entries().position(|e| e.path() == worst.path).unwrap(),
-                };
-                for entry in &matching {
-                    if entry.path() == worst.path
-                        || hits.iter().any(|h| h.path == entry.path())
-                    {
-                        continue;
+    /// Query results are complete, correctly ordered, and carry
+    /// indices that really select the query.
+    #[test]
+    fn query_invariants() {
+        const QUERY_CHARS: &[char] = &['a', 'b', 'm', 'r', 's', 'x', 'A', 'B', '/', '_', '\\', '.'];
+        property(
+            gens::tuple((
+                gens::vec(gens::usize_range(0..=POOL.len() - 1), 0..=POOL.len()),
+                gens::string_of(gens::constant_from(QUERY_CHARS.iter().copied()), 0..=4),
+                gens::usize_range(0..=6),
+                gens::vec(
+                    gens::tuple((
+                        gens::usize_range(0..=POOL.len() - 1),
+                        gens::u64_range(0..=3),
+                        gens::bool(),
+                    )),
+                    0..6,
+                ),
+            )),
+            |_cx, (seed_paths, query, limit, touches): QueryCase| {
+                let mut index = FinderIndex::new(FinderConfig::default());
+                let mut seen = HashSet::new();
+                for &i in &seed_paths {
+                    if seen.insert(i) {
+                        index.add(&pool_path(i));
                     }
-                    let fuzzy = fuzzy_match(&query, entry.display()).unwrap().score;
-                    let boost = boost_for_touch(&entry.touch, &index.config, now);
-                    let cand = HeapHit {
-                        combined: fuzzy.saturating_add(boost),
-                        fuzzy,
-                        boost,
-                        seq: entry.touch.access_seq,
-                        display: entry.display(),
-                        slot: index.entries().position(|e| e.path() == entry.path()).unwrap(),
-                    };
-                    prop_assert!(
-                        rank_cmp(&cand, &worst_hit) != Ordering::Less,
-                        "omitted {:?} outranks worst hit {:?}",
-                        entry.path(),
-                        worst.path
-                    );
                 }
-            }
-        }
+                for &(i, t, open) in &touches {
+                    index.record_access_at(&pool_path(i), 1_000 + t * 7_000);
+                    if open {
+                        index.set_open_at(&pool_path(i), true, 1_000 + t * 7_000 + 1);
+                    }
+                }
+                let now = 50_000u64;
+                let hits = index.query_at(&query, limit, now);
+
+                // Completeness: every fuzzy match, capped at the limit.
+                let matching: Vec<&FinderEntry> = index
+                    .entries()
+                    .filter(|e| fuzzy_match(&query, e.display()).is_some())
+                    .collect();
+                prop_assert_eq!(hits.len(), limit.min(matching.len()));
+
+                // Ordering: best first by the documented ranking.
+                let mut previous: Option<HeapHit<'_>> = None;
+                for hit in &hits {
+                    let entry = index.entry(hit.path).unwrap();
+                    let current = HeapHit {
+                        combined: hit.score,
+                        fuzzy: hit.fuzzy_score,
+                        boost: hit.boost,
+                        seq: entry.touch.access_seq,
+                        display: hit.display,
+                        slot: index.entries().position(|e| e.path() == hit.path).unwrap(),
+                    };
+                    if let Some(prev) = &previous {
+                        prop_assert_eq!(rank_cmp(prev, &current), Ordering::Less);
+                    }
+                    previous = Some(current);
+
+                    // Score composition and highlight honesty.
+                    prop_assert_eq!(hit.score, hit.fuzzy_score.saturating_add(hit.boost));
+                    prop_assert_eq!(hit.boost, boost_for_touch(&entry.touch, &index.config, now));
+                    let matched = fuzzy_match(&query, hit.display).unwrap();
+                    prop_assert_eq!(hit.fuzzy_score, matched.score);
+                    prop_assert_eq!(&hit.indices, &matched.indices);
+                    prop_assert_eq!(hit.open, entry.is_open());
+                    prop_assert_eq!(hit.last_access_ms, entry.last_access_ms());
+                }
+
+                // No omitted candidate outranks the worst returned hit.
+                if hits.len() == limit && limit > 0 {
+                    let worst = hits.last().unwrap();
+                    let worst_entry = index.entry(worst.path).unwrap();
+                    let worst_hit = HeapHit {
+                        combined: worst.score,
+                        fuzzy: worst.fuzzy_score,
+                        boost: worst.boost,
+                        seq: worst_entry.touch.access_seq,
+                        display: worst.display,
+                        slot: index
+                            .entries()
+                            .position(|e| e.path() == worst.path)
+                            .unwrap(),
+                    };
+                    for entry in &matching {
+                        if entry.path() == worst.path || hits.iter().any(|h| h.path == entry.path())
+                        {
+                            continue;
+                        }
+                        let fuzzy = fuzzy_match(&query, entry.display()).unwrap().score;
+                        let boost = boost_for_touch(&entry.touch, &index.config, now);
+                        let cand = HeapHit {
+                            combined: fuzzy.saturating_add(boost),
+                            fuzzy,
+                            boost,
+                            seq: entry.touch.access_seq,
+                            display: entry.display(),
+                            slot: index
+                                .entries()
+                                .position(|e| e.path() == entry.path())
+                                .unwrap(),
+                        };
+                        prop_assert!(
+                            rank_cmp(&cand, &worst_hit) != Ordering::Less,
+                            "omitted {:?} outranks worst hit {:?}",
+                            entry.path(),
+                            worst.path
+                        );
+                    }
+                }
+            },
+        )
+        .runs(48)
+        .failure_dir("none")
+        .check();
     }
 }

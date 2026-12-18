@@ -5438,8 +5438,8 @@ mod tests {
     use super::*;
     use crate::kestrel_string_free;
     use kestrel_render::encode::{decode, EncodedPrimitive};
-    use proptest::prelude::*;
     use std::ffi::CString;
+    use tear_pbt::prelude::*;
 
     /// Reads the editor text through the C ABI out-string path.
     /// # Safety-caller: `ed` must be live.
@@ -9214,46 +9214,61 @@ BUILD FAILED in 2s\n";
         }
     }
 
-    proptest! {
-        /// Arbitrary language designators and manual spans never
-        /// panic and leave the editor usable (#329).
-        #[test]
-        fn prop_highlight_installs_never_panic(
-            lang in prop::collection::vec(any::<char>().prop_filter("no NUL", |c| *c != '\0'), 0..20)
-                .prop_map(|cs| cs.into_iter().collect::<String>()),
-            raw_spans in prop::collection::vec((any::<u32>(), any::<u32>(), any::<u32>()), 0..6),
-        ) {
-            let ed = unsafe { kestrel_editor_open(c"class A {}".as_ptr()) };
-            prop_assert!(!ed.is_null());
-            let c_lang = CString::new(lang).unwrap();
-            let status = unsafe { kestrel_editor_set_language(ed, c_lang.as_ptr()) };
-            prop_assert!(status == KestrelStatus::Ok || status == KestrelStatus::InvalidArgument);
-            let spans: Vec<KestrelHighlightSpan> = raw_spans
-                .iter()
-                .map(|&(a, b, c)| KestrelHighlightSpan {
-                    start_byte: (a % 32) as usize,
-                    end_byte: (b % 32) as usize,
-                    rgba: c,
-                })
-                .collect();
-            prop_assert_eq!(
-                unsafe { kestrel_editor_set_highlights(ed, spans.as_ptr(), spans.len()) },
-                KestrelStatus::Ok
-            );
-            prop_assert_eq!(
-                unsafe { kestrel_editor_insert_text(ed, c"!".as_ptr()) },
-                KestrelStatus::Ok
-            );
-            let mut blob = KestrelString::EMPTY;
-            prop_assert_eq!(
-                unsafe { kestrel_frame(ed, 0, 4, 400.0, &mut blob) },
-                KestrelStatus::Ok
-            );
-            let bytes = unsafe { std::slice::from_raw_parts(blob.ptr.cast::<u8>(), blob.len) };
-            prop_assert!(decode(bytes).is_ok());
-            prop_assert_eq!(unsafe { kestrel_string_free(&blob) }, KestrelStatus::Ok);
-            prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
-        }
+    /// Arbitrary language designators and manual spans never
+    /// panic and leave the editor usable (#329).
+    #[test]
+    fn prop_highlight_installs_never_panic() {
+        property(
+            gens::tuple((
+                gens::vec(gens::char().filter(|c| *c != '\0'), 0..20)
+                    .map(|cs| cs.into_iter().collect::<String>()),
+                gens::vec(
+                    gens::tuple((
+                        gens::u32_range(u32::MIN..=u32::MAX),
+                        gens::u32_range(u32::MIN..=u32::MAX),
+                        gens::u32_range(u32::MIN..=u32::MAX),
+                    )),
+                    0..6,
+                ),
+            )),
+            |_cx, (lang, raw_spans): (String, Vec<(u32, u32, u32)>)| {
+                let ed = unsafe { kestrel_editor_open(c"class A {}".as_ptr()) };
+                prop_assert!(!ed.is_null());
+                let c_lang = CString::new(lang).unwrap();
+                let status = unsafe { kestrel_editor_set_language(ed, c_lang.as_ptr()) };
+                prop_assert!(
+                    status == KestrelStatus::Ok || status == KestrelStatus::InvalidArgument
+                );
+                let spans: Vec<KestrelHighlightSpan> = raw_spans
+                    .iter()
+                    .map(|&(a, b, c)| KestrelHighlightSpan {
+                        start_byte: (a % 32) as usize,
+                        end_byte: (b % 32) as usize,
+                        rgba: c,
+                    })
+                    .collect();
+                prop_assert_eq!(
+                    unsafe { kestrel_editor_set_highlights(ed, spans.as_ptr(), spans.len()) },
+                    KestrelStatus::Ok
+                );
+                prop_assert_eq!(
+                    unsafe { kestrel_editor_insert_text(ed, c"!".as_ptr()) },
+                    KestrelStatus::Ok
+                );
+                let mut blob = KestrelString::EMPTY;
+                prop_assert_eq!(
+                    unsafe { kestrel_frame(ed, 0, 4, 400.0, &mut blob) },
+                    KestrelStatus::Ok
+                );
+                let bytes = unsafe { std::slice::from_raw_parts(blob.ptr.cast::<u8>(), blob.len) };
+                prop_assert!(decode(bytes).is_ok());
+                prop_assert_eq!(unsafe { kestrel_string_free(&blob) }, KestrelStatus::Ok);
+                prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 
     #[test]
@@ -11406,83 +11421,105 @@ BUILD FAILED in 2s\n";
         assert_eq!(KestrelEventKind::from_i32(4), None);
     }
 
-    proptest! {
-        /// Arbitrary UTF-16 offsets never panic: setting a selection
-        /// from them always succeeds (clamped) and reading it back
-        /// yields in-document offsets.
-        #[test]
-        fn prop_utf16_selection_never_panics(
-            text in prop::collection::vec(any::<char>().prop_filter("no NUL", |c| *c != '\0'), 0..40)
-                .prop_map(|cs| cs.into_iter().collect::<String>()),
-            a in any::<u32>(),
-            b in any::<u32>(),
-        ) {
-            let c_text = CString::new(text.clone()).unwrap();
-            let ed = unsafe { kestrel_editor_open(c_text.as_ptr()) };
-            prop_assert!(!ed.is_null());
-            let len16 = unsafe { kestrel_editor_len_utf16(ed) };
-            prop_assert_eq!(len16, text.encode_utf16().count());
-            let status = unsafe {
-                kestrel_editor_set_selection_utf16(ed, a as usize, b as usize)
-            };
-            prop_assert_eq!(status, KestrelStatus::Ok);
-            let (mut anchor, mut head) = (usize::MAX, usize::MAX);
-            prop_assert_eq!(
-                unsafe { kestrel_editor_selection_utf16(ed, &mut anchor, &mut head) },
-                KestrelStatus::Ok
-            );
-            prop_assert!(anchor <= len16 && head <= len16);
-            prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
-        }
+    /// Arbitrary UTF-16 offsets never panic: setting a selection
+    /// from them always succeeds (clamped) and reading it back
+    /// yields in-document offsets.
+    #[test]
+    fn prop_utf16_selection_never_panics() {
+        property(
+            gens::tuple((
+                gens::vec(gens::char().filter(|c| *c != '\0'), 0..40)
+                    .map(|cs| cs.into_iter().collect::<String>()),
+                gens::u32_range(u32::MIN..=u32::MAX),
+                gens::u32_range(u32::MIN..=u32::MAX),
+            )),
+            |_cx, (text, a, b): (String, u32, u32)| {
+                let c_text = CString::new(text.clone()).unwrap();
+                let ed = unsafe { kestrel_editor_open(c_text.as_ptr()) };
+                prop_assert!(!ed.is_null());
+                let len16 = unsafe { kestrel_editor_len_utf16(ed) };
+                prop_assert_eq!(len16, text.encode_utf16().count());
+                let status =
+                    unsafe { kestrel_editor_set_selection_utf16(ed, a as usize, b as usize) };
+                prop_assert_eq!(status, KestrelStatus::Ok);
+                let (mut anchor, mut head) = (usize::MAX, usize::MAX);
+                prop_assert_eq!(
+                    unsafe { kestrel_editor_selection_utf16(ed, &mut anchor, &mut head) },
+                    KestrelStatus::Ok
+                );
+                prop_assert!(anchor <= len16 && head <= len16);
+                prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary command codes + optional text: known codes apply
-        /// (or report the text error), unknown codes are rejected —
-        /// and the editor always stays usable afterwards.
-        #[test]
-        fn prop_handle_command_any_code_never_panics(
-            code in any::<i32>(),
-            insert in any::<bool>(),
-        ) {
-            let ed = unsafe { kestrel_editor_open(c"seed text".as_ptr()) };
-            prop_assert!(!ed.is_null());
-            let text_arg = if insert { c"z".as_ptr() } else { std::ptr::null() };
-            let status = unsafe { kestrel_editor_handle_command(ed, code, text_arg) };
-            match KestrelCommand::from_i32(code) {
-                Some(cmd) if cmd.needs_text() && !insert => {
-                    prop_assert_eq!(status, KestrelStatus::NullString);
+    /// Arbitrary command codes + optional text: known codes apply
+    /// (or report the text error), unknown codes are rejected —
+    /// and the editor always stays usable afterwards.
+    #[test]
+    fn prop_handle_command_any_code_never_panics() {
+        property(
+            gens::tuple((gens::i32_range(i32::MIN..=i32::MAX), gens::bool())),
+            |_cx, (code, insert): (i32, bool)| {
+                let ed = unsafe { kestrel_editor_open(c"seed text".as_ptr()) };
+                prop_assert!(!ed.is_null());
+                let text_arg = if insert {
+                    c"z".as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+                let status = unsafe { kestrel_editor_handle_command(ed, code, text_arg) };
+                match KestrelCommand::from_i32(code) {
+                    Some(cmd) if cmd.needs_text() && !insert => {
+                        prop_assert_eq!(status, KestrelStatus::NullString);
+                    }
+                    Some(_) => prop_assert_eq!(status, KestrelStatus::Ok),
+                    None => prop_assert_eq!(status, KestrelStatus::InvalidArgument),
                 }
-                Some(_) => prop_assert_eq!(status, KestrelStatus::Ok),
-                None => prop_assert_eq!(status, KestrelStatus::InvalidArgument),
-            }
-            prop_assert_eq!(unsafe { kestrel_editor_insert_text(ed, c"!".as_ptr()) }, KestrelStatus::Ok);
-            prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
-        }
+                prop_assert_eq!(
+                    unsafe { kestrel_editor_insert_text(ed, c"!".as_ptr()) },
+                    KestrelStatus::Ok
+                );
+                prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Producer-queued events drain FIFO through the C ABI.
-        #[test]
-        fn prop_event_queue_fifo(
-            messages in prop::collection::vec(
-                prop::collection::vec(any::<char>(), 0..20)
-                    .prop_map(|cs| cs.into_iter().collect::<String>()),
+    /// Producer-queued events drain FIFO through the C ABI.
+    #[test]
+    fn prop_event_queue_fifo() {
+        property(
+            gens::vec(
+                gens::vec(gens::char(), 0..20).map(|cs| cs.into_iter().collect::<String>()),
                 0..8,
             ),
-        ) {
-            let ed = unsafe { kestrel_editor_open(std::ptr::null()) };
-            prop_assert!(!ed.is_null());
-            unsafe {
-                for (i, message) in messages.iter().enumerate() {
-                    (*ed).inner.push_diagnostic(1, i, i, message);
+            |_cx, messages: Vec<String>| {
+                let ed = unsafe { kestrel_editor_open(std::ptr::null()) };
+                prop_assert!(!ed.is_null());
+                unsafe {
+                    for (i, message) in messages.iter().enumerate() {
+                        (*ed).inner.push_diagnostic(1, i, i, message);
+                    }
+                    for (i, message) in messages.iter().enumerate() {
+                        let ev = ffi_next_event(ed).expect("queued event");
+                        prop_assert_eq!(ev.0, KestrelEventKind::Diagnostic);
+                        prop_assert_eq!(ev.3, i);
+                        prop_assert_eq!(&ev.5, message);
+                    }
+                    prop_assert!(ffi_next_event(ed).is_none());
                 }
-                for (i, message) in messages.iter().enumerate() {
-                    let ev = ffi_next_event(ed).expect("queued event");
-                    prop_assert_eq!(ev.0, KestrelEventKind::Diagnostic);
-                    prop_assert_eq!(ev.3, i);
-                    prop_assert_eq!(&ev.5, message);
-                }
-                prop_assert!(ffi_next_event(ed).is_none());
-            }
-            prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
-        }
+                prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 
     #[test]

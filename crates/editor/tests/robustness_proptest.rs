@@ -1,4 +1,4 @@
-//! Sequence-level robustness proptests for [`Editor`] (issue #388).
+//! Sequence-level robustness property tests for [`Editor`] (issue #388).
 //!
 //! Drives random sequences of edits, movements, multi-cursor
 //! selection sets and undo/redo through `Editor::handle` and asserts
@@ -20,18 +20,18 @@ use kestrel_editor::{
     Buffer, Editor, EditorCommand, EditorConfig, HighlightSpan, Selection, SelectionSet, Viewport,
 };
 use kestrel_syntax::Language;
-use proptest::prelude::*;
+use tear_pbt::prelude::*;
 
 const ALPHABET: &[char] = &['a', 'b', ' ', 'x', 'é', '\n', '\t', 'e', '€'];
 
-fn small_text_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(prop::sample::select(ALPHABET.to_vec()), 0..24)
-        .prop_map(|cs| cs.into_iter().collect())
+fn small_text_strategy() -> Gen<String> {
+    gens::vec(gens::constant_from(ALPHABET.iter().copied()), 0..24)
+        .map(|cs| cs.into_iter().collect())
 }
 
-fn insert_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(prop::sample::select(ALPHABET.to_vec()), 0..5)
-        .prop_map(|cs| cs.into_iter().collect())
+fn insert_strategy() -> Gen<String> {
+    gens::vec(gens::constant_from(ALPHABET.iter().copied()), 0..5)
+        .map(|cs| cs.into_iter().collect())
 }
 
 #[derive(Debug, Clone)]
@@ -54,51 +54,58 @@ enum Op {
     Highlights(Vec<(u16, u16)>),
 }
 
-fn motion_strategy() -> impl Strategy<Value = Motion> {
-    prop_oneof![
-        Just(Motion::GraphemeLeft),
-        Just(Motion::GraphemeRight),
-        Just(Motion::WordForward(WordKind::Word)),
-        Just(Motion::WordBackward(WordKind::Word)),
-        Just(Motion::WordEnd(WordKind::Word)),
-        Just(Motion::WordForward(WordKind::Subword)),
-        Just(Motion::WordBackward(WordKind::Subword)),
-        Just(Motion::WordEnd(WordKind::Subword)),
-        Just(Motion::LineStart),
-        Just(Motion::SmartLineStart),
-        Just(Motion::LineEnd),
-        Just(Motion::ParagraphForward),
-        Just(Motion::ParagraphBackward),
-        Just(Motion::DocumentStart),
-        Just(Motion::DocumentEnd),
-        Just(Motion::Up),
-        Just(Motion::Down),
-    ]
+fn motion_strategy() -> Gen<Motion> {
+    gens::constant_from(vec![
+        Motion::GraphemeLeft,
+        Motion::GraphemeRight,
+        Motion::WordForward(WordKind::Word),
+        Motion::WordBackward(WordKind::Word),
+        Motion::WordEnd(WordKind::Word),
+        Motion::WordForward(WordKind::Subword),
+        Motion::WordBackward(WordKind::Subword),
+        Motion::WordEnd(WordKind::Subword),
+        Motion::LineStart,
+        Motion::SmartLineStart,
+        Motion::LineEnd,
+        Motion::ParagraphForward,
+        Motion::ParagraphBackward,
+        Motion::DocumentStart,
+        Motion::DocumentEnd,
+        Motion::Up,
+        Motion::Down,
+    ])
 }
 
-fn op_strategy() -> impl Strategy<Value = Op> {
-    prop_oneof![
-        insert_strategy().prop_map(Op::Insert),
-        insert_strategy().prop_map(Op::Paste),
-        Just(Op::Backspace),
-        Just(Op::DeleteForward),
-        Just(Op::InsertNewline),
-        motion_strategy().prop_map(Op::Move),
-        (
-            prop::collection::vec((any::<u16>(), any::<u16>()), 0..4),
-            any::<bool>()
-        )
-            .prop_map(|(raw, allow_empty)| Op::SetSelections(raw, allow_empty)),
-        Just(Op::Undo),
-        Just(Op::Redo),
-        Just(Op::Flush),
-        small_text_strategy().prop_map(Op::Reseed),
-        prop::collection::vec((any::<u16>(), any::<u16>()), 0..4).prop_map(Op::Highlights),
-    ]
+fn raw_selection_pairs() -> Gen<Vec<(u16, u16)>> {
+    gens::vec(
+        gens::tuple((
+            gens::u16_range(u16::MIN..=u16::MAX),
+            gens::u16_range(u16::MIN..=u16::MAX),
+        )),
+        0..4,
+    )
 }
 
-fn language_strategy() -> impl Strategy<Value = Language> {
-    prop::sample::select(vec![
+fn op_strategy() -> Gen<Op> {
+    gens::one_of(vec![
+        insert_strategy().map(Op::Insert),
+        insert_strategy().map(Op::Paste),
+        gens::constant(Op::Backspace),
+        gens::constant(Op::DeleteForward),
+        gens::constant(Op::InsertNewline),
+        motion_strategy().map(Op::Move),
+        gens::tuple((raw_selection_pairs(), gens::bool()))
+            .map(|(raw, allow_empty)| Op::SetSelections(raw, allow_empty)),
+        gens::constant(Op::Undo),
+        gens::constant(Op::Redo),
+        gens::constant(Op::Flush),
+        small_text_strategy().map(Op::Reseed),
+        raw_selection_pairs().map(Op::Highlights),
+    ])
+}
+
+fn language_strategy() -> Gen<Language> {
+    gens::constant_from(vec![
         Language::Rust,
         Language::Python,
         Language::Swift,
@@ -115,7 +122,7 @@ fn language_strategy() -> impl Strategy<Value = Language> {
 /// never panic frame production.
 const WIDTHS: &[f32] = &[90.0, 0.0, 1.0, f32::NAN, f32::INFINITY, 1e30, 12.5];
 
-fn assert_invariants(editor: &Editor, ctx: &str) -> Result<(), TestCaseError> {
+fn assert_invariants(editor: &Editor, ctx: &str) -> Result<(), String> {
     let len = editor.buffer().len_chars();
     let sels = editor.selections().as_slice();
     let mut prev_end: Option<usize> = None;
@@ -146,7 +153,7 @@ fn run_sequence(
     ops: &[Op],
     wrap: bool,
     indent: Option<Language>,
-) -> Result<(), TestCaseError> {
+) -> Result<(), String> {
     let config = EditorConfig {
         undo: UndoConfig::new(1_000_000, 1_000_000, 500),
         wrap_enabled: wrap,
@@ -222,7 +229,7 @@ fn run_sequence(
                 })
             }
         }
-        .map_err(|e| TestCaseError::fail(format!("{ctx}: handle errored: {e:?}")))?;
+        .map_err(|e| format!("{ctx}: handle errored: {e:?}"))?;
         assert_invariants(&editor, &ctx)?;
         // Frame production over a rotating viewport (including
         // degenerate widths) must never panic.
@@ -271,39 +278,72 @@ fn run_sequence(
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+/// Random edit/move/undo/multi-cursor sequences keep every
+/// selection in bounds, and undo-all/redo-all round-trip.
+#[test]
+fn random_sequences_keep_invariants() {
+    property(
+        gens::tuple((small_text_strategy(), gens::vec(op_strategy(), 0..40))),
+        |_cx, (initial, ops): (String, Vec<Op>)| -> Result<(), String> {
+            run_sequence(&initial, &ops, false, None)?;
+            Ok(())
+        },
+    )
+    .example(("".to_string(), vec![Op::Insert("a".to_string()), Op::Undo]))
+    .example((
+        "\n\na".to_string(),
+        vec![
+            Op::Insert("a".to_string()),
+            Op::Move(Motion::WordEnd(WordKind::Word)),
+            Op::Move(Motion::GraphemeRight),
+            Op::Backspace,
+            Op::Backspace,
+            Op::Backspace,
+            Op::Backspace,
+            Op::Insert(String::new()),
+        ],
+    ))
+    .runs(256)
+    .failure_dir("none")
+    .check();
+}
 
-    /// Random edit/move/undo/multi-cursor sequences keep every
-    /// selection in bounds, and undo-all/redo-all round-trip.
-    #[test]
-    fn random_sequences_keep_invariants(
-        initial in small_text_strategy(),
-        ops in prop::collection::vec(op_strategy(), 0..40),
-    ) {
-        run_sequence(&initial, &ops, false, None)?;
-    }
+/// Same sweep with soft wrap enabled, so every edit also splices
+/// the wrap map and frames lay out wrapped rows.
+#[test]
+fn random_sequences_with_wrap_keep_invariants() {
+    property(
+        gens::tuple((small_text_strategy(), gens::vec(op_strategy(), 0..40))),
+        |_cx, (initial, ops): (String, Vec<Op>)| -> Result<(), String> {
+            run_sequence(&initial, &ops, true, None)?;
+            Ok(())
+        },
+    )
+    .runs(256)
+    .failure_dir("none")
+    .check();
+}
 
-    /// Same sweep with soft wrap enabled, so every edit also splices
-    /// the wrap map and frames lay out wrapped rows.
-    #[test]
-    fn random_sequences_with_wrap_keep_invariants(
-        initial in small_text_strategy(),
-        ops in prop::collection::vec(op_strategy(), 0..40),
-    ) {
-        run_sequence(&initial, &ops, true, None)?;
-    }
-
-    /// Same sweep with a language-aware newline indent hook (the
-    /// per-selection window path, plus Python's whole-document
-    /// path), so `InsertNewline` indent suggestions run mid-sequence.
-    #[test]
-    fn random_sequences_with_indent_language_keep_invariants(
-        initial in small_text_strategy(),
-        ops in prop::collection::vec(op_strategy(), 0..40),
-        language in language_strategy(),
-        wrap in any::<bool>(),
-    ) {
-        run_sequence(&initial, &ops, wrap, Some(language))?;
-    }
+/// Same sweep with a language-aware newline indent hook (the
+/// per-selection window path, plus Python's whole-document
+/// path), so `InsertNewline` indent suggestions run mid-sequence.
+#[test]
+fn random_sequences_with_indent_language_keep_invariants() {
+    property(
+        gens::tuple((
+            small_text_strategy(),
+            gens::vec(op_strategy(), 0..40),
+            language_strategy(),
+            gens::bool(),
+        )),
+        |_cx,
+         (initial, ops, language, wrap): (String, Vec<Op>, Language, bool)|
+         -> Result<(), String> {
+            run_sequence(&initial, &ops, wrap, Some(language))?;
+            Ok(())
+        },
+    )
+    .runs(256)
+    .failure_dir("none")
+    .check();
 }

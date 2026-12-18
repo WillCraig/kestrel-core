@@ -1,4 +1,4 @@
-//! Sequence-level robustness proptests for the Vim ↔ Editor bridge
+//! Sequence-level robustness property tests for the Vim ↔ Editor bridge
 //! (issue #388).
 //!
 //! Drives random Vim notation sequences through
@@ -21,23 +21,23 @@
 
 use kestrel_editor::{Editor, EditorCommand};
 use kestrel_vim::bridge::VimBridge;
-use proptest::prelude::*;
+use tear_pbt::prelude::*;
 
 const DOC_TOKENS: &[&str] = &[
     "foo", "bar", "  ", "x = 1;", "\t", "é", "(", ")", "\"q\"", "end",
 ];
 
-fn doc_strategy() -> impl Strategy<Value = String> {
-    (
-        prop::collection::vec(prop::sample::select(DOC_TOKENS.to_vec()), 0..10),
-        prop::collection::vec(prop::sample::select(DOC_TOKENS.to_vec()), 0..10),
-    )
-        .prop_map(|(a, b)| format!("{}\n{}", a.join(""), b.join("")))
+fn doc_strategy() -> Gen<String> {
+    gens::tuple((
+        gens::vec(gens::constant_from(DOC_TOKENS.iter().copied()), 0..10),
+        gens::vec(gens::constant_from(DOC_TOKENS.iter().copied()), 0..10),
+    ))
+    .map(|(a, b): (Vec<&'static str>, Vec<&'static str>)| format!("{}\n{}", a.concat(), b.concat()))
 }
 
 /// One feed = one notation string, as the shell would send it.
-fn feed_strategy() -> impl Strategy<Value = &'static str> {
-    prop::sample::select(vec![
+fn feed_strategy() -> Gen<&'static str> {
+    gens::constant_from(vec![
         // Motions and counts.
         "w",
         "b",
@@ -153,11 +153,7 @@ fn feed_strategy() -> impl Strategy<Value = &'static str> {
     ])
 }
 
-fn assert_bridge_invariants(
-    editor: &Editor,
-    bridge: &VimBridge,
-    ctx: &str,
-) -> Result<(), TestCaseError> {
+fn assert_bridge_invariants(editor: &Editor, bridge: &VimBridge, ctx: &str) -> Result<(), String> {
     prop_assert_eq!(
         editor.buffer().text(),
         bridge.vim().text(),
@@ -193,7 +189,7 @@ fn assert_bridge_invariants(
     Ok(())
 }
 
-fn run_sequence(doc: &str, feeds: &[String]) -> Result<(), TestCaseError> {
+fn run_sequence(doc: &str, feeds: &[String]) -> Result<(), String> {
     let mut editor = Editor::new(kestrel_editor::Buffer::from_text(doc));
     let mut bridge = VimBridge::new(&editor);
     for (i, keys) in feeds.iter().enumerate() {
@@ -239,40 +235,51 @@ fn run_sequence(doc: &str, feeds: &[String]) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+/// Random vim notation over random small documents: bridge
+/// texts/cursors stay in sync and in bounds, and the editor
+/// undo history round-trips to the original / tip texts.
+#[test]
+fn random_vim_feeds_keep_bridge_invariants() {
+    property(
+        gens::tuple((doc_strategy(), gens::vec(feed_strategy(), 0..16))),
+        |_cx, (doc, feeds): (String, Vec<&'static str>)| -> Result<(), String> {
+            run_sequence(
+                &doc,
+                &feeds.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        },
+    )
+    .example(("x = 1;x = 1;é\n".to_string(), vec![":s/x/y/<CR>"]))
+    .runs(128)
+    .failure_dir("none")
+    .check();
+}
 
-    /// Random vim notation over random small documents: bridge
-    /// texts/cursors stay in sync and in bounds, and the editor
-    /// undo history round-trips to the original / tip texts.
-    #[test]
-    fn random_vim_feeds_keep_bridge_invariants(
-        doc in doc_strategy(),
-        feeds in prop::collection::vec(feed_strategy(), 0..16),
-    ) {
-        run_sequence(&doc, &feeds.iter().map(|s| s.to_string()).collect::<Vec<_>>())?;
-    }
-
-    /// Arbitrary notation strings assembled from a Vim key alphabet:
-    /// pending operators, counts, visual toggles and partial
-    /// sequences left open across feeds must still keep the bridge
-    /// in sync and in bounds. `@` is excluded (see the module
-    /// docs).
-    #[test]
-    fn random_notation_strings_keep_bridge_invariants(
-        doc in doc_strategy(),
-        feeds in prop::collection::vec(
-            prop::collection::vec(
-                prop::sample::select(vec![
-                    'd', 'c', 'y', 'w', 'b', 'e', 'i', 'v', 'V', 'x', 'u', 'p', '2', '0', 'G', 'g',
-                    'j', 'k', '$', '%', '"', '\'', '(', ')', '<', '>', '~', ':', '/', ' ', '.',
-                    '3',
-                ]),
-                0..6,
-            ).prop_map(|cs| cs.into_iter().collect::<String>()),
-            0..16,
-        ),
-    ) {
-        run_sequence(&doc, &feeds)?;
-    }
+/// Arbitrary notation strings assembled from a Vim key alphabet:
+/// pending operators, counts, visual toggles and partial
+/// sequences left open across feeds must still keep the bridge
+/// in sync and in bounds. `@` is excluded (see the module
+/// docs).
+#[test]
+fn random_notation_strings_keep_bridge_invariants() {
+    let notation = gens::vec(
+        gens::vec(
+            gens::constant_from(vec![
+                'd', 'c', 'y', 'w', 'b', 'e', 'i', 'v', 'V', 'x', 'u', 'p', '2', '0', 'G', 'g',
+                'j', 'k', '$', '%', '"', '\'', '(', ')', '<', '>', '~', ':', '/', ' ', '.', '3',
+            ]),
+            0..6,
+        )
+        .map(|cs| cs.into_iter().collect::<String>()),
+        0..16,
+    );
+    property(
+        gens::tuple((doc_strategy(), notation)),
+        |_cx, (doc, feeds): (String, Vec<String>)| -> Result<(), String> {
+            run_sequence(&doc, &feeds)
+        },
+    )
+    .runs(128)
+    .failure_dir("none")
+    .check();
 }

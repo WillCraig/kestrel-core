@@ -17,7 +17,7 @@ serde_json = { workspace = true }
 kestrel-search = { path = "../search" }
 
 [dev-dependencies]
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 
 [lints]
 workspace = true

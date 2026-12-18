@@ -14,7 +14,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 lsp-types = "0.97"
 tokio = { version = "1", default-features = false, features = ["io-util", "rt", "sync", "time"] }
-proptest = "1"
+# Property-based testing (Will, Dec 18 2026): tear replaces proptest.
+# Pinned git dev-dependency; see deny.toml for the exact-URL/rev source exception.
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "f9bddf967ee934732c6a7ea195ea71b1dd962e3a" }
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 imara-diff = { version = "0.2", default-features = false }
 # Project search (issue #20): BurntSushi's ripgrep crates, MIT/Unlicense.

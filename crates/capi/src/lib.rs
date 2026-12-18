@@ -696,8 +696,8 @@ pub unsafe extern "C" fn kestrel_string_clone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
     use std::ffi::CString;
+    use tear_pbt::prelude::*;
 
     /// Reads a buffer's text through the FFI out-string path.
     /// # Safety-caller: `buf` must be live.
@@ -968,87 +968,111 @@ mod tests {
         assert_eq!(KestrelStatus::from_i32(i32::MAX), None);
     }
 
-    proptest! {
-        /// Arbitrary bytes + index: errors never mutate; success inserts
-        /// exactly the decoded chars at the char index.
-        #[test]
-        fn prop_insert_checked_invariants(bytes in any::<Vec<u8>>(), idx in 0usize..64) {
-            let mut buf = Buffer::from_text("fuzz seed text\nsecond line\n");
-            let before_len = buf.len_chars();
-            let before_text = buf.text();
-            match insert_checked(&mut buf, idx, &bytes) {
-                KestrelStatus::Ok => {
-                    let text = std::str::from_utf8(&bytes).expect("Ok implies UTF-8");
-                    prop_assert_eq!(buf.len_chars(), before_len + text.chars().count());
-                    let mut expected: Vec<char> = before_text.chars().collect();
-                    for (off, ch) in text.chars().enumerate() {
-                        expected.insert(idx + off, ch);
+    /// Arbitrary bytes + index: errors never mutate; success inserts
+    /// exactly the decoded chars at the char index.
+    #[test]
+    fn prop_insert_checked_invariants() {
+        property(
+            gens::tuple((gens::bytes_len(0..256), gens::usize_range(0..=63))),
+            |_cx, (bytes, idx): (Vec<u8>, usize)| {
+                let mut buf = Buffer::from_text("fuzz seed text\nsecond line\n");
+                let before_len = buf.len_chars();
+                let before_text = buf.text();
+                match insert_checked(&mut buf, idx, &bytes) {
+                    KestrelStatus::Ok => {
+                        let text = std::str::from_utf8(&bytes).expect("Ok implies UTF-8");
+                        prop_assert_eq!(buf.len_chars(), before_len + text.chars().count());
+                        let mut expected: Vec<char> = before_text.chars().collect();
+                        for (off, ch) in text.chars().enumerate() {
+                            expected.insert(idx + off, ch);
+                        }
+                        let expected: String = expected.into_iter().collect();
+                        prop_assert_eq!(&buf.text(), &expected);
                     }
-                    let expected: String = expected.into_iter().collect();
-                    prop_assert_eq!(&buf.text(), &expected);
+                    KestrelStatus::InvalidUtf8 => {
+                        prop_assert!(std::str::from_utf8(&bytes).is_err());
+                        prop_assert_eq!(buf.len_chars(), before_len);
+                        prop_assert_eq!(&buf.text(), &before_text);
+                    }
+                    KestrelStatus::OutOfRange => {
+                        prop_assert!(std::str::from_utf8(&bytes).is_ok());
+                        prop_assert!(idx > before_len);
+                        prop_assert_eq!(buf.len_chars(), before_len);
+                        prop_assert_eq!(&buf.text(), &before_text);
+                    }
+                    other => prop_assert!(false, "unexpected status {other:?}"),
                 }
-                KestrelStatus::InvalidUtf8 => {
-                    prop_assert!(std::str::from_utf8(&bytes).is_err());
-                    prop_assert_eq!(buf.len_chars(), before_len);
-                    prop_assert_eq!(&buf.text(), &before_text);
-                }
-                KestrelStatus::OutOfRange => {
-                    prop_assert!(std::str::from_utf8(&bytes).is_ok());
-                    prop_assert!(idx > before_len);
-                    prop_assert_eq!(buf.len_chars(), before_len);
-                    prop_assert_eq!(&buf.text(), &before_text);
-                }
-                other => prop_assert!(false, "unexpected status {other:?}"),
-            }
-        }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// The out-string path round-trips any text, interior NULs included.
-        #[test]
-        fn prop_text_checked_roundtrips(
-            s in prop::collection::vec(any::<char>(), 0..200)
-                .prop_map(|cs| cs.into_iter().collect::<String>()),
-        ) {
-            let buf = Buffer::from_text(&s);
-            let out = text_checked(&buf);
-            let bytes = if out.len == 0 {
-                &[][..]
-            } else {
-                unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }
-            };
-            prop_assert_eq!(bytes, s.as_bytes());
-            prop_assert_eq!(string_free_impl(&out), KestrelStatus::Ok);
-        }
+    /// The out-string path round-trips any text, interior NULs included.
+    #[test]
+    fn prop_text_checked_roundtrips() {
+        property(
+            gens::vec(gens::char(), 0..200).map(|cs| cs.into_iter().collect::<String>()),
+            |_cx, s: String| {
+                let buf = Buffer::from_text(&s);
+                let out = text_checked(&buf);
+                let bytes = if out.len == 0 {
+                    &[][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) }
+                };
+                prop_assert_eq!(bytes, s.as_bytes());
+                prop_assert_eq!(string_free_impl(&out), KestrelStatus::Ok);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// from_i32/as_i32 are exact inverses on known codes and reject
-        /// everything else.
-        #[test]
-        fn prop_status_code_roundtrip(code in any::<i32>()) {
+    /// from_i32/as_i32 are exact inverses on known codes and reject
+    /// everything else.
+    #[test]
+    fn prop_status_code_roundtrip() {
+        property(gens::i32_range(i32::MIN..=i32::MAX), |_cx, code: i32| {
             match KestrelStatus::from_i32(code) {
                 Some(status) => prop_assert_eq!(status.as_i32(), code),
                 None => prop_assert!(!KestrelStatus::ALL.iter().any(|s| s.as_i32() == code)),
             }
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// FFI insert over CString-safe strings: Ok iff idx == 0 on the
-        /// initially-empty buffer, OutOfRange otherwise; never panics.
-        #[test]
-        fn prop_ffi_insert_never_panics(
-            s in prop::collection::vec(any::<char>().prop_filter("no NUL", |c| *c != '\0'), 0..50)
-                .prop_map(|cs| cs.into_iter().filter(|c| *c != '\0').collect::<String>()),
-            idx in 0usize..4,
-        ) {
-            let b = kestrel_buffer_new();
-            prop_assert!(!b.is_null());
-            let c_text = CString::new(s.clone()).expect("strategy excludes NUL");
-            let status = unsafe { kestrel_buffer_insert(b, idx, c_text.as_ptr()) };
-            if idx == 0 {
-                prop_assert_eq!(status, KestrelStatus::Ok);
-                prop_assert_eq!(unsafe { kestrel_buffer_len_chars(b) }, s.chars().count());
-            } else {
-                prop_assert_eq!(status, KestrelStatus::OutOfRange);
-                prop_assert_eq!(unsafe { kestrel_buffer_len_chars(b) }, 0);
-            }
-            prop_assert_eq!(unsafe { kestrel_buffer_free(b) }, KestrelStatus::Ok);
-        }
+    /// FFI insert over CString-safe strings: Ok iff idx == 0 on the
+    /// initially-empty buffer, OutOfRange otherwise; never panics.
+    #[test]
+    fn prop_ffi_insert_never_panics() {
+        property(
+            gens::tuple((
+                gens::vec(gens::char().filter(|c| *c != '\0'), 0..50)
+                    .map(|cs| cs.into_iter().filter(|c| *c != '\0').collect::<String>()),
+                gens::usize_range(0..=3),
+            )),
+            |_cx, (s, idx): (String, usize)| {
+                let b = kestrel_buffer_new();
+                prop_assert!(!b.is_null());
+                let c_text = CString::new(s.clone()).expect("strategy excludes NUL");
+                let status = unsafe { kestrel_buffer_insert(b, idx, c_text.as_ptr()) };
+                if idx == 0 {
+                    prop_assert_eq!(status, KestrelStatus::Ok);
+                    prop_assert_eq!(unsafe { kestrel_buffer_len_chars(b) }, s.chars().count());
+                } else {
+                    prop_assert_eq!(status, KestrelStatus::OutOfRange);
+                    prop_assert_eq!(unsafe { kestrel_buffer_len_chars(b) }, 0);
+                }
+                prop_assert_eq!(unsafe { kestrel_buffer_free(b) }, KestrelStatus::Ok);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

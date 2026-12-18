@@ -1967,13 +1967,13 @@ mod tests {
 
     mod proptest_cases {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            /// Loading arbitrary bytes never panics, and the recorded
-            /// metadata always agrees with the decoded text.
-            #[test]
-            fn load_arbitrary_bytes_invariants(data: Vec<u8>) {
+        /// Loading arbitrary bytes never panics, and the recorded
+        /// metadata always agrees with the decoded text.
+        #[test]
+        fn load_arbitrary_bytes_invariants() {
+            property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
                 let b = Buffer::load(Cursor::new(&data)).unwrap();
                 prop_assert_eq!(b.load_metadata().source_bytes, data.len() as u64);
                 prop_assert_eq!(b.line_ending(), detect_line_endings(&b.text()));
@@ -1981,19 +1981,35 @@ mod tests {
                     b.load_metadata().had_invalid_bytes(),
                     b.load_metadata().replacement_count > 0
                 );
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Valid UTF-8 (no NULs, so the UTF-16 heuristic cannot fire)
-            /// round-trips byte-for-byte through load + save.
-            #[test]
-            fn utf8_roundtrips(
-                s in "[a-zA-Z0-9 \\r\\n]*"
-            ) {
-                let b = Buffer::load(Cursor::new(s.as_bytes())).unwrap();
-                prop_assert_eq!(b.text(), s.as_str());
-                prop_assert_eq!(b.to_bytes(), s.as_bytes().to_vec());
-                prop_assert!(!b.load_metadata().had_invalid_bytes());
-            }
+        /// Valid UTF-8 (no NULs, so the UTF-16 heuristic cannot fire)
+        /// round-trips byte-for-byte through load + save.
+        #[test]
+        fn utf8_roundtrips() {
+            const CHARS: &[char] = &[
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
+                'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'A', 'B', 'C', 'D', 'E', 'F',
+                'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V',
+                'W', 'X', 'Y', 'Z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' ', '\r',
+                '\n',
+            ];
+            property(
+                gens::string_of(gens::constant_from(CHARS.iter().copied()), 0..=128),
+                |_cx, s: String| {
+                    let b = Buffer::load(Cursor::new(s.as_bytes())).unwrap();
+                    prop_assert_eq!(b.text(), s.as_str());
+                    prop_assert_eq!(b.to_bytes(), s.as_bytes().to_vec());
+                    prop_assert!(!b.load_metadata().had_invalid_bytes());
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

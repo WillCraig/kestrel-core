@@ -685,40 +685,48 @@ mod tests {
 
     mod property {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            /// Chunked decoding (at arbitrary split points, including
-            /// mid-character) must equal one-shot lossy decoding: the daemon
-            /// may never corrupt or drop child output, whatever bytes a
-            /// child emits.
-            #[test]
-            fn chunked_decoding_matches_oneshot_lossy(
-                bytes in prop::collection::vec(any::<u8>(), 0..=512),
-                chunk_sizes in prop::collection::vec(1..=64usize, 0..=24),
-            ) {
-                let expected = String::from_utf8_lossy(&bytes).into_owned();
-                let mut decoder = LossyUtf8Decoder::new();
-                let mut got = String::new();
-                let mut at = 0;
-                for size in &chunk_sizes {
-                    if at >= bytes.len() {
-                        break;
+        /// Chunked decoding (at arbitrary split points, including
+        /// mid-character) must equal one-shot lossy decoding: the daemon
+        /// may never corrupt or drop child output, whatever bytes a
+        /// child emits.
+        #[test]
+        fn chunked_decoding_matches_oneshot_lossy() {
+            property(
+                gens::tuple((
+                    gens::bytes_len(0..=512),
+                    gens::vec(gens::usize_range(1..=64), 0..=24),
+                )),
+                |_cx, (bytes, chunk_sizes): (Vec<u8>, Vec<usize>)| {
+                    let expected = String::from_utf8_lossy(&bytes).into_owned();
+                    let mut decoder = LossyUtf8Decoder::new();
+                    let mut got = String::new();
+                    let mut at = 0;
+                    for size in &chunk_sizes {
+                        if at >= bytes.len() {
+                            break;
+                        }
+                        let end = (at + size).min(bytes.len());
+                        got.push_str(&decoder.push(&bytes[at..end]));
+                        at = end;
                     }
-                    let end = (at + size).min(bytes.len());
-                    got.push_str(&decoder.push(&bytes[at..end]));
-                    at = end;
-                }
-                if at < bytes.len() {
-                    got.push_str(&decoder.push(&bytes[at..]));
-                }
-                got.push_str(&decoder.finish());
-                prop_assert_eq!(got, expected);
-            }
+                    if at < bytes.len() {
+                        got.push_str(&decoder.push(&bytes[at..]));
+                    }
+                    got.push_str(&decoder.finish());
+                    prop_assert_eq!(got, expected);
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Valid UTF-8 fed byte-by-byte must round-trip unchanged.
-            #[test]
-            fn valid_utf8_survives_byte_by_byte(text in any::<String>()) {
+        /// Valid UTF-8 fed byte-by-byte must round-trip unchanged.
+        #[test]
+        fn valid_utf8_survives_byte_by_byte() {
+            property(gens::string().max_len(128), |_cx, text: String| {
                 let mut decoder = LossyUtf8Decoder::new();
                 let mut got = String::new();
                 for byte in text.as_bytes() {
@@ -726,7 +734,10 @@ mod tests {
                 }
                 got.push_str(&decoder.finish());
                 prop_assert_eq!(got, text);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 

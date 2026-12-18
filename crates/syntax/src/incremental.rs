@@ -1683,8 +1683,8 @@ mod tests {
 
     mod proptest_cases {
         use super::*;
-        use proptest::prelude::*;
         use std::time::{Duration, Instant};
+        use tear_pbt::prelude::*;
 
         /// Hard per-parse deadline for generated inputs (issue #809);
         /// see the same guard in `parser::tests::proptest_cases`.
@@ -1692,28 +1692,19 @@ mod tests {
         /// initial and fresh parses go through `parse_bounded`.
         const PARSE_DEADLINE: Duration = Duration::from_secs(5);
 
-        /// Shrinking guard (issue #809): cap shrink wall-clock so a
-        /// failing pathological case cannot re-wedge the run.
-        fn bounded_config(cases: u32) -> ProptestConfig {
-            let mut config = ProptestConfig::with_cases(cases);
-            config.max_shrink_time = 10_000;
-            config.max_shrink_iters = 512;
-            config
-        }
-
         fn parse_bounded(parser: &mut Parser, source: &str) -> Result<SyntaxTree, SyntaxError> {
             let deadline = Instant::now() + PARSE_DEADLINE;
             let mut should_continue = || Instant::now() < deadline;
             parser.parse_cancellable(source.as_bytes(), None, &mut should_continue)
         }
 
-        fn soup() -> impl Strategy<Value = Vec<u8>> {
+        fn soup() -> Gen<Vec<u8>> {
             // Bounded at 0..40 bytes (was 0..80; issue #809). The
             // edit sequence stays at most 5 edits of at most 5
             // inserted bytes each, so texts stay under ~65 bytes;
             // the deadline above is the hard guard.
-            prop::collection::vec(
-                prop::sample::select(vec![
+            gens::vec(
+                gens::constant_from(vec![
                     b'f', b'n', b'l', b'e', b't', b' ', b'(', b')', b'{', b'}', b';', b'"', b'0',
                     b'1', b'\n', b'x', b'=', b'/', b'#', b'[', b']',
                 ]),
@@ -1721,84 +1712,110 @@ mod tests {
             )
         }
 
-        proptest! {
-            #![proptest_config(bounded_config(24))]
-
-            /// A sequence of edits driven through the session (each
-            /// job run and committed in version order) must end at
-            /// exactly the fresh-parse tree and highlighting of the
-            /// final text — the session-level form of the #128
-            /// invariant, including fallback behaviour.
-            #[test]
-            fn edit_sequence_matches_fresh(
-                seed_text in soup(),
-                edits in prop::collection::vec((0..40usize, 0..4usize, 0..10usize), 0..5),
-            ) {
-                let initial = String::from_utf8(seed_text).unwrap();
-                // Pre-flight the initial parse under the deadline:
-                // `session_with` re-parses the same bytes, which is
-                // then known to complete quickly (issue #809).
-                {
-                    let mut probe = fresh_parser();
-                    let probed = parse_bounded(&mut probe, &initial);
-                    prop_assert!(
-                        probed.is_ok(),
-                        "initial parse exceeded {PARSE_DEADLINE:?} deadline \
-                         (issue #809 pathological parse?): initial={initial:?}"
-                    );
-                }
-                let (mut session, mut parser) = session_with(&initial);
-                let token = CancellationToken::new();
-                let mut current = initial.clone();
-                for (version, (start_seed, remove_len, ins_seed)) in
-                    edits.iter().enumerate()
-                {
-                    if current.is_empty() {
-                        break;
+        /// A sequence of edits driven through the session (each
+        /// job run and committed in version order) must end at
+        /// exactly the fresh-parse tree and highlighting of the
+        /// final text — the session-level form of the #128
+        /// invariant, including fallback behaviour.
+        #[test]
+        fn edit_sequence_matches_fresh() {
+            property(
+                gens::tuple((
+                    soup(),
+                    gens::vec(
+                        gens::tuple((
+                            gens::usize_range(0..=39),
+                            gens::usize_range(0..=3),
+                            gens::usize_range(0..=9),
+                        )),
+                        0..5,
+                    ),
+                )),
+                |_cx, (seed_text, edits): (Vec<u8>, Vec<(usize, usize, usize)>)| {
+                    let initial = String::from_utf8(seed_text).unwrap();
+                    // Pre-flight the initial parse under the deadline:
+                    // `session_with` re-parses the same bytes, which is
+                    // then known to complete quickly (issue #809).
+                    {
+                        let mut probe = fresh_parser();
+                        let probed = parse_bounded(&mut probe, &initial);
+                        prop_assert!(
+                            probed.is_ok(),
+                            "initial parse exceeded {PARSE_DEADLINE:?} deadline \
+                             (issue #809 pathological parse?): initial={initial:?}"
+                        );
                     }
-                    let start = start_seed % (current.len() + 1);
-                    let end = (start + (remove_len % 5)).min(current.len());
-                    if !current.is_char_boundary(start) || !current.is_char_boundary(end) {
-                        continue;
+                    let (mut session, mut parser) = session_with(&initial);
+                    let token = CancellationToken::new();
+                    let mut current = initial.clone();
+                    for (version, (start_seed, remove_len, ins_seed)) in edits.iter().enumerate() {
+                        if current.is_empty() {
+                            break;
+                        }
+                        let start = start_seed % (current.len() + 1);
+                        let end = (start + (remove_len % 5)).min(current.len());
+                        if !current.is_char_boundary(start) || !current.is_char_boundary(end) {
+                            continue;
+                        }
+                        const INSERT_ALPHABET: &[u8] = b"fnletx01\"()[] \n";
+                        let inserted: Vec<u8> = (0..(ins_seed % 6))
+                            .map(|i| INSERT_ALPHABET[(ins_seed + i * 7) % INSERT_ALPHABET.len()])
+                            .collect();
+                        let edit = ByteEdit::new(start..end, inserted);
+                        let new_bytes = edit.apply_to(current.as_bytes());
+                        let new_source: Arc<[u8]> = Arc::from(new_bytes.as_slice());
+                        let job = session
+                            .apply_edit(edit, Arc::clone(&new_source), (version + 1) as u64, None)
+                            .with_timeout(PARSE_DEADLINE);
+                        let result = job.run(&mut parser, session.highlighter(), &token);
+                        prop_assert!(
+                            result.is_some(),
+                            "reparse exceeded {PARSE_DEADLINE:?} deadline \
+                             (issue #809 pathological parse?): new={:?}",
+                            String::from_utf8_lossy(&new_bytes)
+                        );
+                        let result = result.unwrap();
+                        prop_assert_eq!(session.commit(result), CommitOutcome::Applied);
+                        current = String::from_utf8(new_bytes).unwrap();
                     }
-                    const INSERT_ALPHABET: &[u8] = b"fnletx01\"()[] \n";
-                    let inserted: Vec<u8> = (0..(ins_seed % 6))
-                        .map(|i| INSERT_ALPHABET[(ins_seed + i * 7) % INSERT_ALPHABET.len()])
-                        .collect();
-                    let edit = ByteEdit::new(start..end, inserted);
-                    let new_bytes = edit.apply_to(current.as_bytes());
-                    let new_source: Arc<[u8]> = Arc::from(new_bytes.as_slice());
-                    let job = session
-                        .apply_edit(edit, Arc::clone(&new_source), (version + 1) as u64, None)
-                        .with_timeout(PARSE_DEADLINE);
-                    let result = job.run(&mut parser, session.highlighter(), &token);
+                    let fresh_parse = parse_bounded(&mut parser, &current);
                     prop_assert!(
-                        result.is_some(),
-                        "reparse exceeded {PARSE_DEADLINE:?} deadline \
-                         (issue #809 pathological parse?): new={:?}",
-                        String::from_utf8_lossy(&new_bytes)
+                        fresh_parse.is_ok(),
+                        "fresh parse exceeded {PARSE_DEADLINE:?} deadline \
+                         (issue #809 pathological parse?): current={current:?}"
                     );
-                    let result = result.unwrap();
-                    prop_assert_eq!(session.commit(result), CommitOutcome::Applied);
-                    current = String::from_utf8(new_bytes).unwrap();
-                }
-                let fresh_parse = parse_bounded(&mut parser, &current);
-                prop_assert!(
-                    fresh_parse.is_ok(),
-                    "fresh parse exceeded {PARSE_DEADLINE:?} deadline \
-                     (issue #809 pathological parse?): current={current:?}"
-                );
-                let fresh = fresh_parse.unwrap();
-                let committed = session.committed_tree().expect("initial parse commits");
-                prop_assert_eq!(committed.to_sexp(), fresh.to_sexp());
-                prop_assert_eq!(
-                    session.highlighter().highlight_all(committed, current.as_bytes()),
-                    session.highlighter().highlight_all(&fresh, current.as_bytes())
-                );
-                // Viewport highlighting through the cache agrees too.
-                let via_cache = session.highlight_viewport(0..current.len());
-                prop_assert_eq!(via_cache, session.highlighter().highlight_all(&fresh, current.as_bytes()));
-            }
+                    let fresh = fresh_parse.unwrap();
+                    let committed = session.committed_tree().expect("initial parse commits");
+                    prop_assert_eq!(committed.to_sexp(), fresh.to_sexp());
+                    prop_assert_eq!(
+                        session
+                            .highlighter()
+                            .highlight_all(committed, current.as_bytes()),
+                        session
+                            .highlighter()
+                            .highlight_all(&fresh, current.as_bytes())
+                    );
+                    // Viewport highlighting through the cache agrees too.
+                    let via_cache = session.highlight_viewport(0..current.len());
+                    prop_assert_eq!(
+                        via_cache,
+                        session
+                            .highlighter()
+                            .highlight_all(&fresh, current.as_bytes())
+                    );
+                },
+            )
+            .example((
+                vec![
+                    41u8, 32, 34, 34, 102, 48, 110, 108, 123, 40, 120, 61, 120, 48, 93, 61, 10, 32,
+                    116, 34, 10, 123, 93, 41, 59, 101, 91, 35, 101, 32, 116, 41,
+                ],
+                vec![(18usize, 3usize, 8usize)],
+            ))
+            .runs(24)
+            .max_shrink_trials(512)
+            .failure_dir("none")
+            .check();
         }
     }
 }

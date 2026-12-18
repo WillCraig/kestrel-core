@@ -826,17 +826,17 @@ mod tests {
 #[cfg(test)]
 mod prop_tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     const LINE_POOL: [&str; 6] = ["a\n", "b\n", "c\n", "\n", "}\n", "let x = 1;\n"];
 
-    fn line_vec_strategy() -> impl Strategy<Value = Vec<&'static str>> {
-        prop::collection::vec(0..LINE_POOL.len(), 0..24)
-            .prop_map(|indices| indices.into_iter().map(|i| LINE_POOL[i]).collect())
+    fn line_vec_strategy() -> Gen<Vec<&'static str>> {
+        gens::vec(gens::usize_range(0..=LINE_POOL.len() - 1), 0..24)
+            .map(|indices| indices.into_iter().map(|i| LINE_POOL[i]).collect())
     }
 
     fn apply_ok(old: &[&str], new: &[&str], hunks: &[Hunk]) {
-        // Mirror of the unit-test helper (kept local for proptest output).
+        // Mirror of the unit-test helper (kept local for property-test output).
         let mut out: Vec<&str> = Vec::new();
         let (mut oi, mut ni) = (0usize, 0usize);
         for hunk in hunks {
@@ -855,43 +855,59 @@ mod prop_tests {
         assert_eq!(out, new);
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+    #[test]
+    fn hunks_reconstruct_new_from_old() {
+        property(
+            gens::tuple((line_vec_strategy(), line_vec_strategy())),
+            |_cx, (old_lines, new_lines): (Vec<&'static str>, Vec<&'static str>)| {
+                let old = old_lines.concat();
+                let new = new_lines.concat();
+                let hunks = diff_texts(&old, &new);
+                apply_ok(&split_lines(&old), &split_lines(&new), &hunks);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn hunks_reconstruct_new_from_old(
-            old_lines in line_vec_strategy(),
-            new_lines in line_vec_strategy(),
-        ) {
-            let old = old_lines.concat();
-            let new = new_lines.concat();
-            let hunks = diff_texts(&old, &new);
-            apply_ok(&split_lines(&old), &split_lines(&new), &hunks);
-        }
-
-        #[test]
-        fn identical_texts_have_no_hunks(lines in line_vec_strategy()) {
+    #[test]
+    fn identical_texts_have_no_hunks() {
+        property(line_vec_strategy(), |_cx, lines: Vec<&'static str>| {
             let text = lines.concat();
             prop_assert!(diff_texts(&text, &text).is_empty());
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn reversed_hunks_reconstruct_old(
-            old_lines in line_vec_strategy(),
-            new_lines in line_vec_strategy(),
-        ) {
-            let old = old_lines.concat();
-            let new = new_lines.concat();
-            let forward = diff_texts(&old, &new);
-            let swapped: Vec<Hunk> = forward.iter().map(|h| Hunk {
-                old_range: h.new_range.clone(),
-                new_range: h.old_range.clone(),
-            }).collect();
-            apply_ok(&split_lines(&new), &split_lines(&old), &swapped);
-        }
+    #[test]
+    fn reversed_hunks_reconstruct_old() {
+        property(
+            gens::tuple((line_vec_strategy(), line_vec_strategy())),
+            |_cx, (old_lines, new_lines): (Vec<&'static str>, Vec<&'static str>)| {
+                let old = old_lines.concat();
+                let new = new_lines.concat();
+                let forward = diff_texts(&old, &new);
+                let swapped: Vec<Hunk> = forward
+                    .iter()
+                    .map(|h| Hunk {
+                        old_range: h.new_range.clone(),
+                        new_range: h.old_range.clone(),
+                    })
+                    .collect();
+                apply_ok(&split_lines(&new), &split_lines(&old), &swapped);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn edits_of_a_text_reconstruct(lines in line_vec_strategy()) {
+    #[test]
+    fn edits_of_a_text_reconstruct() {
+        property(line_vec_strategy(), |_cx, lines: Vec<&'static str>| {
             // new = old with one contiguous slice replaced.
             let start = lines.len() / 3;
             let end = (start + lines.len() / 2).min(lines.len());
@@ -904,12 +920,12 @@ mod prop_tests {
             let hunks = diff_texts(&old, &new);
             apply_ok(&split_lines(&old), &split_lines(&new), &hunks);
             // The changed span must be an equivalent window for rediff.
-            let window = super::tests::changed_span(
-                &split_lines(&old),
-                &split_lines(&new),
-            );
+            let window = super::tests::changed_span(&split_lines(&old), &split_lines(&new));
             let mut differ = LineDiffer::new(&old);
             prop_assert_eq!(differ.rediff(&new, &window).to_vec(), hunks);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

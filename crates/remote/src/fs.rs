@@ -4987,14 +4987,18 @@ mod tests {
 
     mod prop_tests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            /// Whatever garbage a client sends as a path, resolution
-            /// either refuses it or lands canonically inside a root —
-            /// never a panic, never an escape.
-            #[test]
-            fn daemon_resolve_never_escapes_or_panics(raw in any::<String>()) {
+        fn any_string() -> Gen<String> {
+            gens::string().max_len(128)
+        }
+
+        /// Whatever garbage a client sends as a path, resolution
+        /// either refuses it or lands canonically inside a root —
+        /// never a panic, never an escape.
+        #[test]
+        fn daemon_resolve_never_escapes_or_panics() {
+            property(any_string(), |_cx, raw: String| {
                 let canon_root = std::env::temp_dir().canonicalize().unwrap();
                 let fs = DaemonFs::new([std::env::temp_dir()]).unwrap();
                 match fs.resolve(&raw) {
@@ -5017,12 +5021,17 @@ mod tests {
                         );
                     }
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// The client's lexical confinement has the same invariant
-            /// before anything reaches the wire.
-            #[test]
-            fn client_remote_path_never_escapes(raw in any::<String>()) {
+        /// The client's lexical confinement has the same invariant
+        /// before anything reaches the wire.
+        #[test]
+        fn client_remote_path_never_escapes() {
+            property(any_string(), |_cx, raw: String| {
                 let (_tx, rx) = mpsc::channel::<Response>();
                 let link = PipeLink::new(|_req| Ok(()), rx);
                 let root = PathBuf::from("/work/project");
@@ -5045,7 +5054,10 @@ mod tests {
                         );
                     }
                 }
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

@@ -184,25 +184,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bit-set"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
-dependencies = [
- "bit-vec",
-]
-
-[[package]]
-name = "bit-vec"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
-dependencies = [
- "borsh",
- "serde",
-]
-
-[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -259,30 +240,6 @@ checksum = "62ce3946557b35e71d1bbe07ec385073ce9eda05043f95de134eb578fcf1a298"
 dependencies = [
  "byteorder",
  "cipher",
-]
-
-[[package]]
-name = "borsh"
-version = "1.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a1f4a482976d8fcdf7c3077aace5d52caadd1a736cd79dbceeb339a934c6706"
-dependencies = [
- "borsh-derive",
- "bytes",
- "cfg_aliases 0.2.2",
-]
-
-[[package]]
-name = "borsh-derive"
-version = "1.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1a69e8200f49ed7aa75b19107fae0a78aaf87356cb2383f959e4933a22f44c5"
-dependencies = [
- "once_cell",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -1255,7 +1212,7 @@ dependencies = [
  "gix-utils",
  "itoa",
  "thiserror 2.0.21",
- "winnow 0.7.15",
+ "winnow",
 ]
 
 [[package]]
@@ -1336,7 +1293,7 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "unicode-bom",
- "winnow 0.7.15",
+ "winnow",
 ]
 
 [[package]]
@@ -1620,7 +1577,7 @@ dependencies = [
  "itoa",
  "smallvec",
  "thiserror 2.0.21",
- "winnow 0.7.15",
+ "winnow",
 ]
 
 [[package]]
@@ -1739,7 +1696,7 @@ dependencies = [
  "gix-utils",
  "maybe-async",
  "thiserror 2.0.21",
- "winnow 0.7.15",
+ "winnow",
 ]
 
 [[package]]
@@ -1771,7 +1728,7 @@ dependencies = [
  "gix-validate",
  "memmap2",
  "thiserror 2.0.21",
- "winnow 0.7.15",
+ "winnow",
 ]
 
 [[package]]
@@ -2688,9 +2645,9 @@ dependencies = [
  "kestrel-theme",
  "kestrel-vim",
  "lsp-types",
- "proptest",
  "serde",
  "serde_json",
+ "tear-pbt",
  "toml",
 ]
 
@@ -2698,8 +2655,8 @@ dependencies = [
 name = "kestrel-buffer"
 version = "0.1.0"
 dependencies = [
- "proptest",
  "ropey",
+ "tear-pbt",
 ]
 
 [[package]]
@@ -2720,9 +2677,9 @@ dependencies = [
  "kestrel-theme",
  "kestrel-vim",
  "lsp-types",
- "proptest",
  "russh",
  "serde_json",
+ "tear-pbt",
  "tokio",
 ]
 
@@ -2731,9 +2688,9 @@ name = "kestrel-commands"
 version = "0.1.0"
 dependencies = [
  "kestrel-search",
- "proptest",
  "serde",
  "serde_json",
+ "tear-pbt",
 ]
 
 [[package]]
@@ -2746,7 +2703,6 @@ dependencies = [
  "kestrel-syntax",
  "kestrel-text",
  "kestrel-theme",
- "proptest",
  "regex",
  "tear-pbt",
  "unicode-segmentation",
@@ -2761,8 +2717,8 @@ dependencies = [
  "gix-dir",
  "gix-transport",
  "imara-diff 0.2.0",
- "proptest",
  "russh",
+ "tear-pbt",
  "tokio",
 ]
 
@@ -2776,9 +2732,9 @@ dependencies = [
  "kestrel-settings",
  "kestrel-syntax",
  "lsp-types",
- "proptest",
  "serde",
  "serde_json",
+ "tear-pbt",
  "tokio",
 ]
 
@@ -2787,9 +2743,9 @@ name = "kestrel-project"
 version = "0.1.0"
 dependencies = [
  "ignore",
- "proptest",
  "serde",
  "serde_json",
+ "tear-pbt",
 ]
 
 [[package]]
@@ -2804,10 +2760,10 @@ dependencies = [
  "lsp-types",
  "notify",
  "portable-pty",
- "proptest",
  "russh",
  "serde",
  "serde_json",
+ "tear-pbt",
  "tokio",
 ]
 
@@ -2815,16 +2771,16 @@ dependencies = [
 name = "kestrel-remote-proto"
 version = "0.1.0"
 dependencies = [
- "proptest",
  "serde",
  "serde_json",
+ "tear-pbt",
 ]
 
 [[package]]
 name = "kestrel-render"
 version = "0.1.0"
 dependencies = [
- "proptest",
+ "tear-pbt",
 ]
 
 [[package]]
@@ -2837,16 +2793,16 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "kestrel-project",
- "proptest",
+ "tear-pbt",
 ]
 
 [[package]]
 name = "kestrel-settings"
 version = "0.1.0"
 dependencies = [
- "proptest",
  "serde",
  "serde_json",
+ "tear-pbt",
 ]
 
 [[package]]
@@ -2854,8 +2810,8 @@ name = "kestrel-syntax"
 version = "0.1.0"
 dependencies = [
  "kestrel-buffer",
- "proptest",
  "streaming-iterator",
+ "tear-pbt",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",
@@ -2881,9 +2837,9 @@ dependencies = [
  "kestrel-terminal",
  "kestrel-vim",
  "lsp-types",
- "proptest",
  "serde",
  "serde_json",
+ "tear-pbt",
  "unicode-width",
 ]
 
@@ -2891,7 +2847,7 @@ dependencies = [
 name = "kestrel-terminal"
 version = "0.1.0"
 dependencies = [
- "proptest",
+ "tear-pbt",
  "vte",
 ]
 
@@ -2899,7 +2855,7 @@ dependencies = [
 name = "kestrel-text"
 version = "0.1.0"
 dependencies = [
- "proptest",
+ "tear-pbt",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -2908,9 +2864,9 @@ dependencies = [
 name = "kestrel-theme"
 version = "0.1.0"
 dependencies = [
- "proptest",
  "serde",
  "serde_json",
+ "tear-pbt",
 ]
 
 [[package]]
@@ -2919,7 +2875,6 @@ version = "0.1.0"
 dependencies = [
  "kestrel-editor",
  "kestrel-syntax",
- "proptest",
  "regex",
  "tear-pbt",
 ]
@@ -3528,15 +3483,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proc-macro-crate"
-version = "3.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
-dependencies = [
- "toml_edit 0.25.21+spec-1.1.0",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3553,32 +3499,6 @@ checksum = "5a6efc566849d3d9d737c5cb06cc50e48950ebe3d3f9d70631490fff3a07b139"
 dependencies = [
  "parking_lot",
 ]
-
-[[package]]
-name = "proptest"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
-dependencies = [
- "bit-set",
- "bit-vec",
- "bitflags 2.13.2",
- "chacha20",
- "core_detect",
- "num-traits",
- "rand",
- "rand_xorshift",
- "regex-syntax",
- "rusty-fork",
- "tempfile",
- "unarray",
-]
-
-[[package]]
-name = "quick-error"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quinn"
@@ -3674,15 +3594,6 @@ name = "rand_pcg"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
-dependencies = [
- "rand_core",
-]
-
-[[package]]
-name = "rand_xorshift"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core",
 ]
@@ -4022,18 +3933,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "rusty-fork"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc6bf79ff24e648f6da1f8d1f011e9cac26491b619e6b9280f2b47f1774e6ee2"
-dependencies = [
- "fnv",
- "quick-error",
- "tempfile",
- "wait-timeout",
-]
 
 [[package]]
 name = "salsa20"
@@ -4675,8 +4574,8 @@ checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
  "serde_spanned",
- "toml_datetime 0.6.11",
- "toml_edit 0.22.27",
+ "toml_datetime",
+ "toml_edit",
 ]
 
 [[package]]
@@ -4689,15 +4588,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml_datetime"
-version = "1.1.3+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4706,30 +4596,9 @@ dependencies = [
  "indexmap",
  "serde",
  "serde_spanned",
- "toml_datetime 0.6.11",
+ "toml_datetime",
  "toml_write",
- "winnow 0.7.15",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.25.21+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
-dependencies = [
- "indexmap",
- "toml_datetime 1.1.3+spec-1.1.0",
- "toml_parser",
- "winnow 1.0.5",
-]
-
-[[package]]
-name = "toml_parser"
-version = "1.1.7+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
-dependencies = [
- "winnow 1.0.5",
+ "winnow",
 ]
 
 [[package]]
@@ -4902,12 +4771,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "unarray"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
-
-[[package]]
 name = "unicode-bom"
 version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4997,15 +4860,6 @@ checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
 dependencies = [
  "arrayvec",
  "memchr",
-]
-
-[[package]]
-name = "wait-timeout"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
-dependencies = [
- "libc",
 ]
 
 [[package]]
@@ -5351,15 +5205,6 @@ name = "winnow"
 version = "0.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "winnow"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]

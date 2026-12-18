@@ -1458,7 +1458,7 @@ impl VimState {
     /// Records a text mutation. Called immediately after every
     /// `self.text` assignment or in-place edit below — a missed
     /// call makes the bridge's unchanged-text fast path stale, so
-    /// new mutation sites must bump here (the bridge proptest
+    /// new mutation sites must bump here (the bridge property tests
     /// catches misses: editor text must equal Vim text after
     /// every feed).
     fn bump_text_version(&mut self) {

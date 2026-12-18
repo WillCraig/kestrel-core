@@ -2917,169 +2917,197 @@ mod tests {
     mod props {
         use super::*;
         use crate::view::EditorCommand;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
         const TOKENS: &[&str] = &["a", "let x = 1;", "\t", "中", "e\u{301}", "👍", " ", "word"];
 
-        fn doc_strategy() -> impl Strategy<Value = String> {
-            prop::collection::vec(prop::sample::select(TOKENS), 0..24)
-                .prop_map(|tokens| tokens.join(""))
+        fn doc_strategy() -> Gen<String> {
+            gens::vec(gens::constant_from(TOKENS.iter().copied()), 0..24)
+                .map(|tokens| tokens.concat())
         }
 
-        fn docs_strategy() -> impl Strategy<Value = String> {
-            prop::collection::vec(doc_strategy(), 0..6).prop_map(|lines| lines.join("\n"))
+        type FoldViewportCase = (String, Vec<(usize, usize)>, usize, usize, u32, bool, bool);
+
+        fn docs_strategy() -> Gen<String> {
+            gens::vec(doc_strategy(), 0..6).map(|lines| lines.join("\n"))
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(128))]
-
-            /// Any document + viewport (including absurd widths) frames,
-            /// encodes, and round-trips through the wire decoder.
-            #[test]
-            fn arbitrary_docs_and_viewports_round_trip(
-                doc in docs_strategy(),
-                first_row in 0..8usize,
-                row_count in 0..8usize,
-                width_bits in any::<u32>(),
-                wrap in any::<bool>(),
-            ) {
-                prop_assume!(row_count <= 8);
-                let config = crate::view::EditorConfig {
-                    wrap_enabled: wrap,
-                    ..Default::default()
-                };
-                let mut editor = Editor::with_config(
-                    kestrel_buffer::Buffer::from_text(&doc),
-                    config,
-                );
-                let width = f32::from_bits(width_bits);
-                let viewport = Viewport::new(first_row, row_count, width);
-                let frame = editor.frame(&viewport);
-                let blob = encode(&frame).expect("frame encodes");
-                prop_assert_eq!(decode(&blob).expect("frame decodes"), frame.clone());
-                // Glyph runs never carry non-finite offsets (encode
-                // already proved finiteness, but assert the run x too).
-                for p in &frame.primitives {
-                    if let EncodedPrimitive::GlyphRun { x, y, glyphs, .. } = p {
-                        prop_assert!(x.is_finite() && y.is_finite());
-                        for g in glyphs {
-                            prop_assert!(g.dx.is_finite() && g.dy.is_finite());
+        /// Any document + viewport (including absurd widths) frames,
+        /// encodes, and round-trips through the wire decoder.
+        #[test]
+        fn arbitrary_docs_and_viewports_round_trip() {
+            let any_u32 = || gens::u32_range(u32::MIN..=u32::MAX);
+            property(
+                gens::tuple((
+                    docs_strategy(),
+                    gens::usize_range(0..=7),
+                    gens::usize_range(0..=7),
+                    any_u32(),
+                    gens::bool(),
+                )),
+                |_cx,
+                 (doc, first_row, row_count, width_bits, wrap): (
+                    String,
+                    usize,
+                    usize,
+                    u32,
+                    bool,
+                )| {
+                    assume!(row_count <= 8);
+                    let config = crate::view::EditorConfig {
+                        wrap_enabled: wrap,
+                        ..Default::default()
+                    };
+                    let mut editor =
+                        Editor::with_config(kestrel_buffer::Buffer::from_text(&doc), config);
+                    let width = f32::from_bits(width_bits);
+                    let viewport = Viewport::new(first_row, row_count, width);
+                    let frame = editor.frame(&viewport);
+                    let blob = encode(&frame).expect("frame encodes");
+                    prop_assert_eq!(decode(&blob).expect("frame decodes"), frame.clone());
+                    // Glyph runs never carry non-finite offsets (encode
+                    // already proved finiteness, but assert the run x too).
+                    for p in &frame.primitives {
+                        if let EncodedPrimitive::GlyphRun { x, y, glyphs, .. } = p {
+                            prop_assert!(x.is_finite() && y.is_finite());
+                            for g in glyphs {
+                                prop_assert!(g.dx.is_finite() && g.dy.is_finite());
+                            }
                         }
                     }
-                }
-            }
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Insert-then-undo through handle() is an exact round trip
-            /// for arbitrary documents and cursor placements.
-            #[test]
-            fn handle_insert_undo_round_trip(
-                doc in docs_strategy(),
-                raw_pos in 0..40usize,
-            ) {
-                let len = doc.chars().count();
-                let pos = if len == 0 { 0 } else { raw_pos % (len + 1) };
-                let mut editor = Editor::from_text(&doc);
-                let mut set = SelectionSet::default();
-                set.add(Selection::cursor(pos));
-                editor.handle(EditorCommand::SetSelections(set)).unwrap();
-                editor.handle(EditorCommand::InsertText("z".to_owned())).unwrap();
-                prop_assert!(editor.buffer().len_chars() == len + 1);
-                editor.handle(EditorCommand::Undo).unwrap();
-                prop_assert_eq!(editor.buffer().text(), doc.clone());
-                prop_assert_eq!(
-                    editor.selections().as_slice().first().map(|s| s.head),
-                    Some(pos)
-                );
-            }
-
-            /// Arbitrary fold ranges + viewport never emit a hidden row,
-            /// row mapping round-trips, and the frame still encodes.
-            #[test]
-            fn arbitrary_fold_ranges_and_viewports_never_emit_hidden_rows(
-                doc in docs_strategy(),
-                ranges in prop::collection::vec((0..8usize, 0..8usize), 0..4),
-                first_row in 0..10usize,
-                row_count in 0..10usize,
-                width_bits in any::<u32>(),
-                wrap in any::<bool>(),
-                close_all in any::<bool>(),
-            ) {
-                let config = crate::view::EditorConfig {
-                    wrap_enabled: wrap,
-                    ..Default::default()
-                };
-                let mut editor = Editor::with_config(
-                    kestrel_buffer::Buffer::from_text(&doc),
-                    config,
-                );
-                let line_count = editor.buffer().line_count();
-                let mut folds = Vec::new();
-                for (start, end) in ranges {
-                    if start < line_count && end < line_count && start < end {
-                        folds.push(super::fold_lines(&doc, start, end));
-                    }
-                }
-                editor.set_fold_ranges(&folds);
-                if close_all {
-                    editor.set_foldlevel(0);
-                }
-                let width = f32::from_bits(width_bits);
-                let viewport = Viewport::new(first_row, row_count, width);
-                let frame = editor.frame(&viewport);
-                let blob = encode(&frame).expect("folded frame encodes");
-                prop_assert_eq!(decode(&blob).expect("folded frame decodes"), frame.clone());
-                let info = editor.last_frame_info().expect("frame recorded").clone();
-                let hidden = editor.fold_state().hidden_lines().to_vec();
-                prop_assert_eq!(info.rows.len(), info.row_count);
-                prop_assert!(info.row_count <= row_count);
-                prop_assert!(info.total_display_rows >= info.row_count);
-                let mut previous_row: Option<usize> = None;
-                for row in &info.rows {
-                    prop_assert!(!hidden
-                        .iter()
-                        .any(|range| range.contains(&row.logical_line)));
-                    if let Some(previous) = previous_row {
-                        prop_assert!(row.display_row > previous);
-                    }
-                    previous_row = Some(row.display_row);
-                }
-                // Display-row queries agree with every produced row and
-                // hidden lines never resolve to themselves as a display row.
-                let total = editor.display_row_count(width);
-                prop_assert_eq!(total, info.total_display_rows);
-                for row in &info.rows {
+        /// Insert-then-undo through handle() is an exact round trip
+        /// for arbitrary documents and cursor placements.
+        #[test]
+        fn handle_insert_undo_round_trip() {
+            property(
+                gens::tuple((docs_strategy(), gens::usize_range(0..=39))),
+                |_cx, (doc, raw_pos): (String, usize)| {
+                    let len = doc.chars().count();
+                    let pos = if len == 0 { 0 } else { raw_pos % (len + 1) };
+                    let mut editor = Editor::from_text(&doc);
+                    let mut set = SelectionSet::default();
+                    set.add(Selection::cursor(pos));
+                    editor.handle(EditorCommand::SetSelections(set)).unwrap();
+                    editor
+                        .handle(EditorCommand::InsertText("z".to_owned()))
+                        .unwrap();
+                    prop_assert!(editor.buffer().len_chars() == len + 1);
+                    editor.handle(EditorCommand::Undo).unwrap();
+                    prop_assert_eq!(editor.buffer().text(), doc.clone());
                     prop_assert_eq!(
-                        editor.logical_line_for_display_row(row.display_row, width),
-                        Some(row.logical_line)
+                        editor.selections().as_slice().first().map(|s| s.head),
+                        Some(pos)
                     );
-                }
-                for range in &hidden {
-                    for hidden_line in range.clone().take(3) {
-                        if hidden_line < editor.buffer().line_count() {
-                            let display_row =
-                                editor.display_row_for_logical_line(hidden_line, width);
-                            prop_assert!(display_row.is_some());
-                            let shown = editor
-                                .logical_line_for_display_row(
-                                    display_row.expect("hidden line maps to header"),
-                                    width,
-                                )
-                                .expect("mapped display row in bounds");
-                            prop_assert!(!hidden.iter().any(|r| r.contains(&shown)));
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
+
+        /// Arbitrary fold ranges + viewport never emit a hidden row,
+        /// row mapping round-trips, and the frame still encodes.
+        #[test]
+        fn arbitrary_fold_ranges_and_viewports_never_emit_hidden_rows() {
+            let any_u32 = || gens::u32_range(u32::MIN..=u32::MAX);
+            property(
+                gens::tuple((
+                    docs_strategy(),
+                    gens::vec(
+                        gens::tuple((gens::usize_range(0..=7), gens::usize_range(0..=7))),
+                        0..4,
+                    ),
+                    gens::usize_range(0..=9),
+                    gens::usize_range(0..=9),
+                    any_u32(),
+                    gens::bool(),
+                    gens::bool(),
+                )),
+                |_cx,
+                 (doc, ranges, first_row, row_count, width_bits, wrap, close_all): FoldViewportCase| {
+                    let config = crate::view::EditorConfig {
+                        wrap_enabled: wrap,
+                        ..Default::default()
+                    };
+                    let mut editor =
+                        Editor::with_config(kestrel_buffer::Buffer::from_text(&doc), config);
+                    let line_count = editor.buffer().line_count();
+                    let mut folds = Vec::new();
+                    for (start, end) in ranges {
+                        if start < line_count && end < line_count && start < end {
+                            folds.push(super::fold_lines(&doc, start, end));
                         }
                     }
-                }
-                // viewport_logical_lines covers exactly the logical lines
-                // in the produced rows.
-                let logical_range = editor.viewport_logical_lines(&viewport);
-                if let (Some(first), Some(last)) =
-                    (info.first_logical_line, info.last_logical_line)
-                {
-                    prop_assert_eq!(logical_range, first..last + 1);
-                } else {
-                    prop_assert_eq!(logical_range, 0..0);
-                }
-            }
+                    editor.set_fold_ranges(&folds);
+                    if close_all {
+                        editor.set_foldlevel(0);
+                    }
+                    let width = f32::from_bits(width_bits);
+                    let viewport = Viewport::new(first_row, row_count, width);
+                    let frame = editor.frame(&viewport);
+                    let blob = encode(&frame).expect("folded frame encodes");
+                    prop_assert_eq!(decode(&blob).expect("folded frame decodes"), frame.clone());
+                    let info = editor.last_frame_info().expect("frame recorded").clone();
+                    let hidden = editor.fold_state().hidden_lines().to_vec();
+                    prop_assert_eq!(info.rows.len(), info.row_count);
+                    prop_assert!(info.row_count <= row_count);
+                    prop_assert!(info.total_display_rows >= info.row_count);
+                    let mut previous_row: Option<usize> = None;
+                    for row in &info.rows {
+                        prop_assert!(!hidden.iter().any(|range| range.contains(&row.logical_line)));
+                        if let Some(previous) = previous_row {
+                            prop_assert!(row.display_row > previous);
+                        }
+                        previous_row = Some(row.display_row);
+                    }
+                    // Display-row queries agree with every produced row and
+                    // hidden lines never resolve to themselves as a display row.
+                    let total = editor.display_row_count(width);
+                    prop_assert_eq!(total, info.total_display_rows);
+                    for row in &info.rows {
+                        prop_assert_eq!(
+                            editor.logical_line_for_display_row(row.display_row, width),
+                            Some(row.logical_line)
+                        );
+                    }
+                    for range in &hidden {
+                        for hidden_line in range.clone().take(3) {
+                            if hidden_line < editor.buffer().line_count() {
+                                let display_row =
+                                    editor.display_row_for_logical_line(hidden_line, width);
+                                prop_assert!(display_row.is_some());
+                                let shown = editor
+                                    .logical_line_for_display_row(
+                                        display_row.expect("hidden line maps to header"),
+                                        width,
+                                    )
+                                    .expect("mapped display row in bounds");
+                                prop_assert!(!hidden.iter().any(|r| r.contains(&shown)));
+                            }
+                        }
+                    }
+                    // viewport_logical_lines covers exactly the logical lines
+                    // in the produced rows.
+                    let logical_range = editor.viewport_logical_lines(&viewport);
+                    if let (Some(first), Some(last)) =
+                        (info.first_logical_line, info.last_logical_line)
+                    {
+                        prop_assert_eq!(logical_range, first..last + 1);
+                    } else {
+                        prop_assert_eq!(logical_range, 0..0);
+                    }
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
         }
     }
 }

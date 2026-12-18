@@ -1,4 +1,4 @@
-//! Sequence-level robustness proptests for the editor + Vim C ABI
+//! Sequence-level robustness property tests for the editor + Vim C ABI
 //! surfaces (issue #388).
 //!
 //! Drives random sequences through `kestrel_editor_*` and
@@ -21,17 +21,16 @@ use std::ffi::CString;
 
 use kestrel_capi::editor::*;
 use kestrel_capi::{kestrel_string_free, KestrelStatus, KestrelString};
-use proptest::prelude::*;
+use tear_pbt::prelude::*;
 
 const DOC_TOKENS: &[&str] = &["foo", "bar ", "x=1\n", "\t", "é", "(", "\"q\""];
 
-fn doc_strategy() -> impl Strategy<Value = String> {
-    prop::collection::vec(prop::sample::select(DOC_TOKENS.to_vec()), 0..8)
-        .prop_map(|ts| ts.join(""))
+fn doc_strategy() -> Gen<String> {
+    gens::vec(gens::constant_from(DOC_TOKENS.iter().copied()), 0..8).map(|ts| ts.concat())
 }
 
-fn feed_strategy() -> impl Strategy<Value = &'static str> {
-    prop::sample::select(vec![
+fn feed_strategy() -> Gen<&'static str> {
+    gens::constant_from(vec![
         "w",
         "b",
         "e",
@@ -89,29 +88,31 @@ enum Op {
     SetIndentLanguage(i32),
 }
 
-fn op_strategy() -> impl Strategy<Value = Op> {
-    let text = prop::collection::vec(
-        prop::sample::select(vec!['a', 'b', ' ', 'é', '\n', 'x']),
+fn op_strategy() -> Gen<Op> {
+    let text = gens::vec(
+        gens::constant_from(vec!['a', 'b', ' ', 'é', '\n', 'x']),
         0..6,
     )
-    .prop_map(|cs| cs.into_iter().collect::<String>());
-    prop_oneof![
-        feed_strategy().prop_map(Op::VimFeed),
-        (feed_strategy(), any::<u32>()).prop_map(|(s, t)| Op::VimFeedAt(s, t)),
-        any::<u32>().prop_map(Op::VimPollAt),
-        text.clone().prop_map(Op::InsertText),
-        (-3i32..20, any::<bool>()).prop_map(|(c, t)| Op::HandleCommand(c, t)),
-        (any::<u32>(), any::<u32>()).prop_map(|(a, b)| Op::SetSelectionUtf16(a, b)),
-        (text.clone(), any::<u32>(), any::<u32>()).prop_map(|(s, a, b)| Op::SetMarkedText(s, a, b)),
-        Just(Op::CommitMarked),
-        any::<bool>().prop_map(Op::SetVimEnabled),
-        prop::collection::vec(any::<u8>(), 0..24).prop_map(Op::ReplaceBytes),
-        (any::<u32>(), any::<u32>(), any::<u32>()).prop_map(|(a, b, c)| Op::Frame(a, b, c)),
-        (-2i32..12).prop_map(Op::SetIndentLanguage),
-    ]
+    .map(|cs| cs.into_iter().collect::<String>());
+    let any_u32 = || gens::u32_range(u32::MIN..=u32::MAX);
+    gens::one_of(vec![
+        feed_strategy().map(Op::VimFeed),
+        gens::tuple((feed_strategy(), any_u32())).map(|(s, t)| Op::VimFeedAt(s, t)),
+        any_u32().map(Op::VimPollAt),
+        text.clone().map(Op::InsertText),
+        gens::tuple((gens::i32_range(-3..=19), gens::bool())).map(|(c, t)| Op::HandleCommand(c, t)),
+        gens::tuple((any_u32(), any_u32())).map(|(a, b)| Op::SetSelectionUtf16(a, b)),
+        gens::tuple((text.clone(), any_u32(), any_u32()))
+            .map(|(s, a, b)| Op::SetMarkedText(s, a, b)),
+        gens::constant(Op::CommitMarked),
+        gens::bool().map(Op::SetVimEnabled),
+        gens::bytes_len(0..24).map(Op::ReplaceBytes),
+        gens::tuple((any_u32(), any_u32(), any_u32())).map(|(a, b, c)| Op::Frame(a, b, c)),
+        gens::i32_range(-2..=11).map(Op::SetIndentLanguage),
+    ])
 }
 
-fn editor_text(ed: *mut KestrelEditor) -> Result<String, TestCaseError> {
+fn editor_text(ed: *mut KestrelEditor) -> Result<String, String> {
     let mut out = KestrelString::EMPTY;
     let status = unsafe { kestrel_editor_text(ed, &mut out) };
     prop_assert_eq!(status, KestrelStatus::Ok);
@@ -119,14 +120,13 @@ fn editor_text(ed: *mut KestrelEditor) -> Result<String, TestCaseError> {
         String::new()
     } else {
         let bytes = unsafe { std::slice::from_raw_parts(out.ptr.cast::<u8>(), out.len) };
-        String::from_utf8(bytes.to_vec())
-            .map_err(|e| TestCaseError::fail(format!("editor text not UTF-8: {e}")))?
+        String::from_utf8(bytes.to_vec()).map_err(|e| format!("editor text not UTF-8: {e}"))?
     };
     prop_assert_eq!(unsafe { kestrel_string_free(&out) }, KestrelStatus::Ok);
     Ok(text)
 }
 
-fn assert_ffi_invariants(ed: *mut KestrelEditor, ctx: &str) -> Result<(), TestCaseError> {
+fn assert_ffi_invariants(ed: *mut KestrelEditor, ctx: &str) -> Result<(), String> {
     let text = editor_text(ed)?;
     let len16 = unsafe { kestrel_editor_len_utf16(ed) };
     prop_assert_eq!(
@@ -151,7 +151,7 @@ fn assert_ffi_invariants(ed: *mut KestrelEditor, ctx: &str) -> Result<(), TestCa
     Ok(())
 }
 
-fn check_status(status: KestrelStatus, ctx: &str) -> Result<(), TestCaseError> {
+fn check_status(status: KestrelStatus, ctx: &str) -> Result<(), String> {
     // `Unconsumed` is the documented vim-feed outcome when the
     // engine does not consume the last key (e.g. an insert-mode
     // control key) — the shell falls back to plain editing for it.
@@ -167,11 +167,11 @@ fn check_status(status: KestrelStatus, ctx: &str) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-fn run_sequence(doc: &str, ops: &[Op]) -> Result<(), TestCaseError> {
+fn run_sequence(doc: &str, ops: &[Op]) -> Result<(), String> {
     let c_doc = CString::new(doc).unwrap();
     let ed = unsafe { kestrel_editor_open(c_doc.as_ptr()) };
     prop_assert!(!ed.is_null(), "open returned null");
-    let result = (|| {
+    let result: Result<(), String> = (|| {
         for (i, op) in ops.iter().enumerate() {
             let ctx = format!("op {i}: {op:?}");
             match op {
@@ -296,16 +296,24 @@ fn run_sequence(doc: &str, ops: &[Op]) -> Result<(), TestCaseError> {
     result
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
-
-    /// Random FFI sequences over the editor + vim surfaces: never a
-    /// Panic status, text/selection/frame always consistent.
-    #[test]
-    fn random_ffi_sequences_never_panic(
-        doc in doc_strategy(),
-        ops in prop::collection::vec(op_strategy(), 0..24),
-    ) {
-        run_sequence(&doc, &ops)?;
-    }
+/// Random FFI sequences over the editor + vim surfaces: never a
+/// Panic status, text/selection/frame always consistent.
+#[test]
+fn random_ffi_sequences_never_panic() {
+    property(
+        gens::tuple((doc_strategy(), gens::vec(op_strategy(), 0..24))),
+        |_cx, (doc, ops): (String, Vec<Op>)| -> Result<(), String> { run_sequence(&doc, &ops) },
+    )
+    .example((
+        String::new(),
+        vec![
+            Op::ReplaceBytes(vec![0]),
+            Op::SetVimEnabled(true),
+            Op::VimFeed("ciw"),
+            Op::VimFeed("<C-V>"),
+        ],
+    ))
+    .runs(128)
+    .failure_dir("none")
+    .check();
 }

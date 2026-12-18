@@ -1,10 +1,10 @@
-//! tear pilot, property 1: buffer edits + undo/redo vs a String oracle.
+//! tear replacement property: buffer edits + undo/redo vs a String oracle.
 //!
-//! Manual/nightly only — NOT a merge gate. Every test here is `#[ignore]`d,
-//! so the normal workspace gate compiles but never runs them.
+//! Runs in the normal workspace gate with bounded runs; raise the profile
+//! with `PBT_PROFILE=nightly` for a deeper search.
 //!
 //! Run:
-//!   cargo test -p kestrel-editor --test buffer_undo_tear -- --ignored
+//!   cargo test -p kestrel-editor --test buffer_undo_tear
 //!
 //! What is modelled (read from `crates/editor/src/undo.rs` and
 //! `crates/editor/src/view.rs`, not assumed):
@@ -385,7 +385,6 @@ fn run_grouped(cx: &mut PropCx, script: EditScript) {
     failure_dir = "none",
     id = "kestrel-editor/tear/buffer_undo_standalone"
 )]
-#[ignore = "manual/nightly tear pilot (not a merge gate); run with -- --ignored"]
 fn buffer_edits_and_undo_redo_match_string_oracle(cx: &mut PropCx, script: MixedScript) {
     run_standalone(cx, script);
 }
@@ -396,7 +395,6 @@ fn buffer_edits_and_undo_redo_match_string_oracle(cx: &mut PropCx, script: Mixed
     failure_dir = "none",
     id = "kestrel-editor/tear/buffer_undo_grouped"
 )]
-#[ignore = "manual/nightly tear pilot (not a merge gate); run with -- --ignored"]
 fn grouped_typing_edits_match_oracle_and_undo_redo_endpoints(cx: &mut PropCx, script: EditScript) {
     run_grouped(cx, script);
 }

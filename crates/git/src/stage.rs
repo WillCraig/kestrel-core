@@ -1050,13 +1050,13 @@ mod tests {
 mod prop_tests {
     use super::*;
     use crate::diff::{diff_texts, split_lines};
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
     const LINE_POOL: [&str; 5] = ["a\n", "b\n", "c\n", "\n", "let x = 1;\n"];
 
-    fn line_vec_strategy() -> impl Strategy<Value = Vec<&'static str>> {
-        prop::collection::vec(0..LINE_POOL.len(), 0..20)
-            .prop_map(|indices| indices.into_iter().map(|i| LINE_POOL[i]).collect())
+    fn line_vec_strategy() -> Gen<Vec<&'static str>> {
+        gens::vec(gens::usize_range(0..=LINE_POOL.len() - 1), 0..20)
+            .map(|indices| indices.into_iter().map(|i| LINE_POOL[i]).collect())
     }
 
     fn subset(hunks: &[Hunk], mask_seed: u64) -> Vec<Hunk> {
@@ -1068,66 +1068,80 @@ mod prop_tests {
             .collect()
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+    #[test]
+    fn full_selection_reconstructs_new_empty_keeps_old() {
+        property(
+            gens::tuple((line_vec_strategy(), line_vec_strategy())),
+            |_cx, (old_lines, new_lines): (Vec<&'static str>, Vec<&'static str>)| {
+                let old = old_lines.concat();
+                let new = new_lines.concat();
+                let hunks = diff_texts(&old, &new);
+                prop_assert_eq!(apply_hunks_to(&old, &new, &hunks).unwrap(), new.clone());
+                prop_assert_eq!(apply_hunks_to(&old, &new, &[]).unwrap(), old.clone());
+                // Full unstage / discard both return to the old (index/HEAD) text.
+                prop_assert_eq!(unstage_hunk_text(&old, &new, &hunks).unwrap(), old.clone());
+                prop_assert_eq!(discard_hunk_text(&old, &new, &hunks).unwrap(), old);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn full_selection_reconstructs_new_empty_keeps_old(
-            old_lines in line_vec_strategy(),
-            new_lines in line_vec_strategy(),
-        ) {
-            let old = old_lines.concat();
-            let new = new_lines.concat();
-            let hunks = diff_texts(&old, &new);
-            prop_assert_eq!(apply_hunks_to(&old, &new, &hunks).unwrap(), new.clone());
-            prop_assert_eq!(apply_hunks_to(&old, &new, &[]).unwrap(), old.clone());
-            // Full unstage / discard both return to the old (index/HEAD) text.
-            prop_assert_eq!(unstage_hunk_text(&old, &new, &hunks).unwrap(), old.clone());
-            prop_assert_eq!(discard_hunk_text(&old, &new, &hunks).unwrap(), old);
-        }
+    #[test]
+    fn subset_line_count_and_gap_invariant() {
+        property(
+            gens::tuple((
+                line_vec_strategy(),
+                line_vec_strategy(),
+                gens::u64_range(u64::MIN..=u64::MAX),
+            )),
+            |_cx, (old_lines, new_lines, seed): (Vec<&'static str>, Vec<&'static str>, u64)| {
+                let old = old_lines.concat();
+                let new = new_lines.concat();
+                let hunks = diff_texts(&old, &new);
+                let selected = subset(&hunks, seed);
+                let staged = stage_hunk_text(&old, &new, &selected).unwrap();
+                let staged_lines = split_lines(&staged);
+                let delta: i64 = selected
+                    .iter()
+                    .map(|h| h.new_len() as i64 - h.old_len() as i64)
+                    .sum();
+                let expected_len = (split_lines(&old).len() as i64 + delta) as usize;
+                prop_assert_eq!(staged_lines.len(), expected_len);
+                // Lines outside every selected hunk stay the old lines, in
+                // order: deleting the staged hunks' new ranges from the
+                // result must leave the old text minus its replaced ranges.
+                // (Reconstructed via the same splice on the inverse side.)
+                let restored = discard_hunk_text(&old, &staged, &selected);
+                // Discard is only well-defined when the hunks it receives
+                // match the old->staged diff; when selected == all hunks
+                // the round trip must be exact.
+                if selected.len() == hunks.len() {
+                    prop_assert_eq!(restored.unwrap(), old);
+                }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn subset_line_count_and_gap_invariant(
-            old_lines in line_vec_strategy(),
-            new_lines in line_vec_strategy(),
-            seed in any::<u64>(),
-        ) {
-            let old = old_lines.concat();
-            let new = new_lines.concat();
-            let hunks = diff_texts(&old, &new);
-            let selected = subset(&hunks, seed);
-            let staged = stage_hunk_text(&old, &new, &selected).unwrap();
-            let staged_lines = split_lines(&staged);
-            let delta: i64 = selected
-                .iter()
-                .map(|h| h.new_len() as i64 - h.old_len() as i64)
-                .sum();
-            let expected_len = (split_lines(&old).len() as i64 + delta) as usize;
-            prop_assert_eq!(staged_lines.len(), expected_len);
-            // Lines outside every selected hunk stay the old lines, in
-            // order: deleting the staged hunks' new ranges from the
-            // result must leave the old text minus its replaced ranges.
-            // (Reconstructed via the same splice on the inverse side.)
-            let restored = discard_hunk_text(&old, &staged, &selected);
-            // Discard is only well-defined when the hunks it receives
-            // match the old->staged diff; when selected == all hunks
-            // the round trip must be exact.
-            if selected.len() == hunks.len() {
-                prop_assert_eq!(restored.unwrap(), old);
-            }
-        }
-
-        #[test]
-        fn stage_then_unstage_full_selection_roundtrips(
-            old_lines in line_vec_strategy(),
-            new_lines in line_vec_strategy(),
-        ) {
-            let old = old_lines.concat();
-            let new = new_lines.concat();
-            let hunks = diff_texts(&old, &new);
-            let staged = stage_hunk_text(&old, &new, &hunks).unwrap();
-            prop_assert_eq!(staged.clone(), new);
-            prop_assert_eq!(unstage_hunk_text(&old, &staged, &hunks).unwrap(), old);
-        }
+    #[test]
+    fn stage_then_unstage_full_selection_roundtrips() {
+        property(
+            gens::tuple((line_vec_strategy(), line_vec_strategy())),
+            |_cx, (old_lines, new_lines): (Vec<&'static str>, Vec<&'static str>)| {
+                let old = old_lines.concat();
+                let new = new_lines.concat();
+                let hunks = diff_texts(&old, &new);
+                let staged = stage_hunk_text(&old, &new, &hunks).unwrap();
+                prop_assert_eq!(staged.clone(), new);
+                prop_assert_eq!(unstage_hunk_text(&old, &staged, &hunks).unwrap(), old);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

@@ -21,7 +21,7 @@ ignore = { workspace = true }
 # Property tests for the matcher's invariants (MIT / Apache-2.0, tests
 # only; shared workspace dependency). No runtime dependencies.
 [dev-dependencies]
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 
 [lints]
 workspace = true

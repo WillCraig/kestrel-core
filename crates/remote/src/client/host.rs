@@ -343,33 +343,55 @@ mod tests {
 
     mod prop_tests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #[test]
-            fn uname_parse_never_panics(s in any::<String>()) {
+        fn any_string() -> Gen<String> {
+            gens::string().max_len(128)
+        }
+
+        #[test]
+        fn uname_parse_never_panics() {
+            property(any_string(), |_cx, s: String| {
                 let _ = HostInfo::parse_uname_sm(&s);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn version_parse_never_panics(s in any::<String>()) {
+        #[test]
+        fn version_parse_never_panics() {
+            property(any_string(), |_cx, s: String| {
                 let _ = parse_daemon_version(&s);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn shell_quote_roundtrips_through_unquote(s in any::<String>()) {
+        #[test]
+        fn shell_quote_roundtrips_through_unquote() {
+            property(any_string(), |_cx, s: String| {
                 // Stripping the POSIX quoting we emit must yield s.
                 let q = shell_quote(&s);
                 prop_assert!(q.starts_with('\'') && q.ends_with('\''));
                 let inner = &q[1..q.len() - 1];
                 let unquoted = inner.replace("'\\''", "'");
                 prop_assert_eq!(unquoted.as_str(), s.as_str());
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn parent_dir_never_panics(s in any::<String>()) {
+        #[test]
+        fn parent_dir_never_panics() {
+            property(any_string(), |_cx, s: String| {
                 let _ = remote_parent_dir(&s);
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

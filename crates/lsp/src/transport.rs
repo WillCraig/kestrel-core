@@ -561,11 +561,11 @@ mod tests {
 
     mod fuzz_checks {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #[test]
-            fn arbitrary_bytes_never_panic(data: Vec<u8>) {
+        #[test]
+        fn arbitrary_bytes_never_panic() {
+            property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
                 let _ = decode_message(&data);
                 let mut dec = FrameDecoder::new();
                 for chunk in data.chunks(7) {
@@ -575,42 +575,58 @@ mod tests {
                     }
                 }
                 let _ = dec.finish();
-            }
+            })
+            .runs(256)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn encoded_bodies_survive_arbitrary_chunking(
-                bodies in prop::collection::vec("[ -~]{0,120}", 0..6),
-                splits in prop::collection::vec(0usize..64, 0..12),
-            ) {
-                let mut framed = Vec::new();
-                for b in &bodies {
-                    framed.extend_from_slice(&encode_message(b));
-                }
-                let mut dec = FrameDecoder::new();
-                let mut out = Vec::new();
-                let mut points: Vec<usize> = splits
-                    .iter()
-                    .map(|s| s % (framed.len() + 1))
-                    .collect();
-                points.sort_unstable();
-                let mut last = 0;
-                for p in points {
-                    if p >= last {
-                        match dec.feed(&framed[last..p]) {
-                            Ok(frames) => out.extend(frames),
-                            Err(e) => {
-                                prop_assert!(false, "decode failed: {e}");
-                            }
-                        }
-                        last = p;
+        #[test]
+        fn encoded_bodies_survive_arbitrary_chunking() {
+            let body = gens::string_of(gens::char_range(' '..='~'), 0..=120);
+            property(
+                gens::tuple((
+                    gens::vec(body, 0..6),
+                    gens::vec(gens::usize_range(0..=63), 0..12),
+                )),
+                |_cx, (bodies, splits): (Vec<String>, Vec<usize>)| {
+                    let mut framed = Vec::new();
+                    for b in &bodies {
+                        framed.extend_from_slice(&encode_message(b));
                     }
-                }
-                match dec.feed(&framed[last..]) {
-                    Ok(frames) => out.extend(frames),
-                    Err(e) => prop_assert!(false, "decode failed: {e}"),
-                }
-                prop_assert_eq!(out, bodies.iter().map(|b| b.as_bytes().to_vec()).collect::<Vec<_>>());
-            }
+                    let mut dec = FrameDecoder::new();
+                    let mut out = Vec::new();
+                    let mut points: Vec<usize> =
+                        splits.iter().map(|s| s % (framed.len() + 1)).collect();
+                    points.sort_unstable();
+                    let mut last = 0;
+                    for p in points {
+                        if p >= last {
+                            match dec.feed(&framed[last..p]) {
+                                Ok(frames) => out.extend(frames),
+                                Err(e) => {
+                                    prop_assert!(false, "decode failed: {e}");
+                                }
+                            }
+                            last = p;
+                        }
+                    }
+                    match dec.feed(&framed[last..]) {
+                        Ok(frames) => out.extend(frames),
+                        Err(e) => prop_assert!(false, "decode failed: {e}"),
+                    }
+                    prop_assert_eq!(
+                        out,
+                        bodies
+                            .iter()
+                            .map(|b| b.as_bytes().to_vec())
+                            .collect::<Vec<_>>()
+                    );
+                },
+            )
+            .runs(256)
+            .failure_dir("none")
+            .check();
         }
     }
 }

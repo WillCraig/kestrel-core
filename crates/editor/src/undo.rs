@@ -1553,7 +1553,7 @@ mod tests {
 
     mod proptest_model {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
         #[derive(Debug, Clone)]
         enum Op {
@@ -1582,32 +1582,39 @@ mod tests {
             JumpToIndex(u8),
         }
 
-        fn op_strategy() -> impl Strategy<Value = Op> {
-            prop_oneof![
-                (
-                    any::<u8>(),
-                    any::<u8>(),
-                    0u16..=400,
-                    any::<bool>(),
-                    any::<bool>()
-                )
-                    .prop_map(|(pos, ch, dt, typing, jump)| Op::Insert {
-                        pos,
-                        ch,
-                        dt,
-                        typing,
-                        jump
-                    }),
-                (any::<u8>(), 0u16..=400).prop_map(|(pos, dt)| Op::Delete { pos, dt }),
-                (any::<u8>(), any::<u8>(), 1u8..=3, 0u16..=400)
-                    .prop_map(|(pos, ch, n, dt)| Op::Explicit { pos, ch, n, dt }),
-                Just(Op::Undo),
-                Just(Op::Redo),
-                Just(Op::Flush),
-                Just(Op::JumpEarlier),
-                Just(Op::JumpLater),
-                any::<u8>().prop_map(Op::JumpToIndex),
-            ]
+        fn op_strategy() -> Gen<Op> {
+            let any_u8 = || gens::u8_range(u8::MIN..=u8::MAX);
+            gens::one_of(vec![
+                gens::tuple((
+                    any_u8(),
+                    any_u8(),
+                    gens::u16_range(0..=400),
+                    gens::bool(),
+                    gens::bool(),
+                ))
+                .map(|(pos, ch, dt, typing, jump)| Op::Insert {
+                    pos,
+                    ch,
+                    dt,
+                    typing,
+                    jump,
+                }),
+                gens::tuple((any_u8(), gens::u16_range(0..=400)))
+                    .map(|(pos, dt)| Op::Delete { pos, dt }),
+                gens::tuple((
+                    any_u8(),
+                    any_u8(),
+                    gens::u8_range(1..=3),
+                    gens::u16_range(0..=400),
+                ))
+                .map(|(pos, ch, n, dt)| Op::Explicit { pos, ch, n, dt }),
+                gens::constant(Op::Undo),
+                gens::constant(Op::Redo),
+                gens::constant(Op::Flush),
+                gens::constant(Op::JumpEarlier),
+                gens::constant(Op::JumpLater),
+                any_u8().map(Op::JumpToIndex),
+            ])
         }
 
         fn ch_of(b: u8) -> char {
@@ -1780,32 +1787,34 @@ mod tests {
             }
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(192))]
-
-            /// Model/replay invariant with roomy caps: applying the
-            /// returned steps must always land on the exact document a
-            /// fresh replay of the current path produces, and selections
-            /// must match the current node whenever nothing is pending.
-            #[test]
-            fn replay_matches_returned_steps(
-                ops in prop::collection::vec(op_strategy(), 0..110),
-            ) {
+        /// Model/replay invariant with roomy caps: applying the
+        /// returned steps must always land on the exact document a
+        /// fresh replay of the current path produces, and selections
+        /// must match the current node whenever nothing is pending.
+        #[test]
+        fn replay_matches_returned_steps() {
+            property(gens::vec(op_strategy(), 0..110), |_cx, ops: Vec<Op>| {
                 let config = UndoConfig::new(1_000_000, 1_000_000, GROUP_WINDOW_MS);
                 run(ops, config, true);
-            }
+            })
+            .runs(192)
+            .failure_dir("none")
+            .check();
+        }
 
-            /// Same operations under tight caps: pruning engages, tree
-            /// invariants and the transaction cap must still hold, and
-            /// undo/redo roundtrips (probed on every navigation op) must
-            /// restore both document and selection exactly.
-            #[test]
-            fn tight_caps_keep_invariants(
-                ops in prop::collection::vec(op_strategy(), 0..110),
-            ) {
+        /// Same operations under tight caps: pruning engages, tree
+        /// invariants and the transaction cap must still hold, and
+        /// undo/redo roundtrips (probed on every navigation op) must
+        /// restore both document and selection exactly.
+        #[test]
+        fn tight_caps_keep_invariants() {
+            property(gens::vec(op_strategy(), 0..110), |_cx, ops: Vec<Op>| {
                 let config = UndoConfig::new(8, 24, GROUP_WINDOW_MS);
                 run(ops, config, false);
-            }
+            })
+            .runs(192)
+            .failure_dir("none")
+            .check();
         }
     }
 }

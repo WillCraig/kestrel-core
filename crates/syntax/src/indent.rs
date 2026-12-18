@@ -1271,27 +1271,31 @@ mod tests {
 
     mod proptest_cases {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(96))]
-
-            #[test]
-            fn arbitrary_text_never_panics(
-                text in ".{0,200}",
-                offset in 0..400usize,
-                lang_idx in 0..8usize,
-            ) {
-                let language = Language::ALL[lang_idx];
-                let unit = IndentOptions::for_language(language).unit().to_owned();
-                let opts = IndentOptions::for_language(language);
-                let got = suggest_indent(&text, offset, language, &opts);
-                // Suggestion is always pure indentation.
-                prop_assert!(got.chars().all(|c| c == ' ' || c == '\t'));
-                prop_assert!(got.len() <= text.len() + unit.len() * 4 + 16);
-                let li = line_indent(&text, offset, language, &opts);
-                prop_assert!(li.chars().all(|c| c == ' ' || c == '\t'));
-            }
+        #[test]
+        fn arbitrary_text_never_panics() {
+            property(
+                gens::tuple((
+                    gens::string().max_len(200).filter(|s| !s.contains('\n')),
+                    gens::usize_range(0..=399),
+                    gens::usize_range(0..=7),
+                )),
+                |_cx, (text, offset, lang_idx): (String, usize, usize)| {
+                    let language = Language::ALL[lang_idx];
+                    let unit = IndentOptions::for_language(language).unit().to_owned();
+                    let opts = IndentOptions::for_language(language);
+                    let got = suggest_indent(&text, offset, language, &opts);
+                    // Suggestion is always pure indentation.
+                    prop_assert!(got.chars().all(|c| c == ' ' || c == '\t'));
+                    prop_assert!(got.len() <= text.len() + unit.len() * 4 + 16);
+                    let li = line_indent(&text, offset, language, &opts);
+                    prop_assert!(li.chars().all(|c| c == ' ' || c == '\t'));
+                },
+            )
+            .runs(96)
+            .failure_dir("none")
+            .check();
         }
     }
 }

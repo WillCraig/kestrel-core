@@ -1977,78 +1977,84 @@ mod tests {
 
     mod property {
         use super::*;
-        use proptest::prelude::*;
-        use proptest::test_runner::Config;
+        use tear_pbt::prelude::*;
 
-        fn segment() -> impl Strategy<Value = String> {
+        fn segment() -> Gen<String> {
             // 1-4 char names from a small alphabet: collisions and
             // shared directories are frequent, and no segment can be a
             // default-ignored dir name (all are longer).
-            "[a-c][a-c0-9_]{0,3}"
+            const REST: &[char] = &[
+                'a', 'b', 'c', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '_',
+            ];
+            gens::tuple((
+                gens::char_range('a'..='c'),
+                gens::string_of(gens::constant_from(REST.iter().copied()), 0..=3),
+            ))
+            .map(|(first, rest)| format!("{first}{rest}"))
         }
 
-        fn rel_file_path() -> impl Strategy<Value = PathBuf> {
-            proptest::collection::vec(segment(), 1..=3)
-                .prop_map(|segments| segments.iter().collect())
+        fn rel_file_path() -> Gen<PathBuf> {
+            gens::vec(segment(), 1..=3).map(|segments| segments.iter().collect())
         }
 
-        proptest! {
-            #![proptest_config(Config::with_cases(48))]
+        /// Generated trees scan to trees satisfying the structural
+        /// invariants, every generated file is found, and a full
+        /// rescan keeps every surviving id stable.
+        #[test]
+        fn generated_trees_satisfy_invariants_and_stable_rescan() {
+            property(
+                gens::vec(rel_file_path(), 0..12),
+                |_cx, files: Vec<PathBuf>| {
+                    assume!(files
+                        .iter()
+                        .all(|p| { p.file_name().is_some_and(|n| !n.is_empty()) }));
 
-            /// Generated trees scan to trees satisfying the structural
-            /// invariants, every generated file is found, and a full
-            /// rescan keeps every surviving id stable.
-            #[test]
-            fn generated_trees_satisfy_invariants_and_stable_rescan(
-                files in proptest::collection::vec(rel_file_path(), 0..12),
-            ) {
-                prop_assume!(files.iter().all(|p| {
-                    p.file_name().is_some_and(|n| !n.is_empty())
-                }));
+                    let mut unique: std::collections::BTreeSet<PathBuf> =
+                        std::collections::BTreeSet::new();
+                    for path in &files {
+                        unique.insert(path.clone());
+                    }
+                    // A generated file may not also be an ancestor directory
+                    // of another generated file ("aa" and "aa/a" cannot both
+                    // be files on a real filesystem).
+                    assume!(unique
+                        .iter()
+                        .all(|a| { unique.iter().all(|b| a == b || !b.starts_with(a)) }));
 
-                let mut unique: std::collections::BTreeSet<PathBuf> =
-                    std::collections::BTreeSet::new();
-                for path in &files {
-                    unique.insert(path.clone());
-                }
-                // A generated file may not also be an ancestor directory
-                // of another generated file ("aa" and "aa/a" cannot both
-                // be files on a real filesystem).
-                prop_assume!(unique.iter().all(|a| {
-                    unique.iter().all(|b| a == b || !b.starts_with(a))
-                }));
+                    let fixture = TempTree::new("tear");
+                    for path in &unique {
+                        fixture.write_bytes(path, format!("content-{}", path.display()).as_bytes());
+                    }
 
-                let fixture = TempTree::new("proptest");
-                for path in &unique {
-                    fixture.write_bytes(
-                        path,
-                        format!("content-{}", path.display()).as_bytes(),
-                    );
-                }
+                    let mut options = test_options();
+                    options.threads = 2;
+                    let mut tree = FileTree::scan(fixture.root(), &options).unwrap();
+                    assert_tree_invariants(&tree);
 
-                let mut options = test_options();
-                options.threads = 2;
-                let mut tree = FileTree::scan(fixture.root(), &options).unwrap();
-                assert_tree_invariants(&tree);
+                    for path in &unique {
+                        let entry = tree
+                            .entry_by_path(path)
+                            .unwrap_or_else(|| panic!("generated file {path:?} in tree"));
+                        prop_assert!(entry.is_file());
+                    }
+                    prop_assert_eq!(tree.file_count(), unique.len());
 
-                for path in &unique {
-                    let entry = tree.entry_by_path(path)
-                        .unwrap_or_else(|| panic!("generated file {path:?} in tree"));
-                    prop_assert!(entry.is_file());
-                }
-                prop_assert_eq!(tree.file_count(), unique.len());
-
-                let ids_before: HashMap<PathBuf, EntryId> = tree.entries()
-                    .map(|e| (e.path().to_path_buf(), e.id()))
-                    .collect();
-                let report = tree.rescan(&options).unwrap();
-                prop_assert_eq!(report.added(), 0);
-                prop_assert_eq!(report.removed(), 0);
-                for (path, id) in &ids_before {
-                    prop_assert_eq!(tree.id_by_path(path), Some(*id));
-                }
-                assert_tree_invariants(&tree);
-            }
+                    let ids_before: HashMap<PathBuf, EntryId> = tree
+                        .entries()
+                        .map(|e| (e.path().to_path_buf(), e.id()))
+                        .collect();
+                    let report = tree.rescan(&options).unwrap();
+                    prop_assert_eq!(report.added(), 0);
+                    prop_assert_eq!(report.removed(), 0);
+                    for (path, id) in &ids_before {
+                        prop_assert_eq!(tree.id_by_path(path), Some(*id));
+                    }
+                    assert_tree_invariants(&tree);
+                },
+            )
+            .runs(48)
+            .failure_dir("none")
+            .check();
         }
     }
 }

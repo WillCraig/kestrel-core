@@ -723,13 +723,16 @@ mod tests {
 #[cfg(test)]
 mod prop_tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+    /// Proptest's `".*"` regex generator: arbitrary text without newlines.
+    fn no_newline_text() -> Gen<String> {
+        gens::string().max_len(128).filter(|s| !s.contains('\n'))
+    }
 
-        #[test]
-        fn clean_is_idempotent_and_comment_free(raw in ".*") {
+    #[test]
+    fn clean_is_idempotent_and_comment_free() {
+        property(no_newline_text(), |_cx, raw: String| {
             let once = clean_commit_message(&raw);
             prop_assert_eq!(clean_commit_message(&once), once.clone());
             prop_assert!(once.lines().all(|l| !l.starts_with('#')));
@@ -738,21 +741,32 @@ mod prop_tests {
                 prop_assert!(once.ends_with('\n') && !once.ends_with("\n\n"));
                 prop_assert!(!once.starts_with('\n'));
             }
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn visible_text_survives_cleaning(lines in proptest::collection::vec(".*", 0..12)) {
-            // If any line is non-comment, non-blank, the cleaned
-            // message must be non-empty and contain its trimmed form.
-            if let Some(line) = lines
-                .iter()
-                .find(|l| !l.starts_with('#') && !l.trim().is_empty())
-            {
-                let raw = lines.join("\n");
-                let cleaned = clean_commit_message(&raw);
-                prop_assert!(!cleaned.is_empty());
-                prop_assert!(cleaned.contains(line.trim_end()));
-            }
-        }
+    #[test]
+    fn visible_text_survives_cleaning() {
+        property(
+            gens::vec(no_newline_text(), 0..12),
+            |_cx, lines: Vec<String>| {
+                // If any line is non-comment, non-blank, the cleaned
+                // message must be non-empty and contain its trimmed form.
+                if let Some(line) = lines
+                    .iter()
+                    .find(|l| !l.starts_with('#') && !l.trim().is_empty())
+                {
+                    let raw = lines.join("\n");
+                    let cleaned = clean_commit_message(&raw);
+                    prop_assert!(!cleaned.is_empty());
+                    prop_assert!(cleaned.contains(line.trim_end()));
+                }
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }

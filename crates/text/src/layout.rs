@@ -1540,7 +1540,7 @@ mod tests {
 
     mod prop_tests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
         const TOKENS: [&str; 8] = [
             "a",
@@ -1553,16 +1553,14 @@ mod tests {
             "\u{1f680}",
         ];
 
-        fn token_line() -> impl Strategy<Value = String> {
-            prop::collection::vec(0..8usize, 0..24)
-                .prop_map(|idxs| idxs.iter().map(|&i| TOKENS[i % TOKENS.len()]).collect())
+        fn token_line() -> Gen<String> {
+            gens::vec(gens::usize_range(0..=7), 0..24)
+                .map(|idxs| idxs.iter().map(|&i| TOKENS[i % TOKENS.len()]).collect())
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(128))]
-
-            #[test]
-            fn clusters_partition_and_advances_sum_to_width(line in token_line()) {
+        #[test]
+        fn clusters_partition_and_advances_sum_to_width() {
+            property(token_line(), |_cx, line: String| {
                 let laid = shape(&line, 11.0);
                 prop_assert_eq!(laid.text(), line.as_str());
                 let mut expect_char = 0usize;
@@ -1583,40 +1581,61 @@ mod tests {
                 prop_assert_eq!(expect_char, line.chars().count());
                 prop_assert!((laid.width() - expect_x).abs() < 1e-3);
                 prop_assert_eq!(laid.glyphs().len(), laid.clusters().len());
-            }
+            })
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn caret_boundaries_roundtrip(line in token_line()) {
+        #[test]
+        fn caret_boundaries_roundtrip() {
+            property(token_line(), |_cx, line: String| {
                 let laid = shape(&line, 13.0);
                 for c in laid.clusters() {
                     let x = laid.x_for_column(c.char_range.start);
                     prop_assert_eq!(laid.column_for_x(x), c.char_range.start);
                 }
-            }
+            })
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn cache_second_pass_is_all_hits(line in token_line(), other in token_line()) {
-                let shaper = MonospaceShaper::new();
-                let mut cache = LayoutCache::with_capacity(64);
-                cache.layout(&line, &mono(), 12.0, &shaper);
-                cache.layout(&other, &mono(), 12.0, &shaper);
-                let misses = cache.stats().misses;
-                let hits = cache.stats().hits;
-                cache.layout(&line, &mono(), 12.0, &shaper);
-                cache.layout(&other, &mono(), 12.0, &shaper);
-                prop_assert_eq!(cache.stats().misses, misses);
-                prop_assert_eq!(cache.stats().hits, hits + 2);
-            }
+        #[test]
+        fn cache_second_pass_is_all_hits() {
+            property(
+                gens::tuple((token_line(), token_line())),
+                |_cx, (line, other): (String, String)| {
+                    let shaper = MonospaceShaper::new();
+                    let mut cache = LayoutCache::with_capacity(64);
+                    cache.layout(&line, &mono(), 12.0, &shaper);
+                    cache.layout(&other, &mono(), 12.0, &shaper);
+                    let misses = cache.stats().misses;
+                    let hits = cache.stats().hits;
+                    cache.layout(&line, &mono(), 12.0, &shaper);
+                    cache.layout(&other, &mono(), 12.0, &shaper);
+                    prop_assert_eq!(cache.stats().misses, misses);
+                    prop_assert_eq!(cache.stats().hits, hits + 2);
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn cache_never_exceeds_capacity(lines in prop::collection::vec(token_line(), 0..40)) {
+        #[test]
+        fn cache_never_exceeds_capacity() {
+            property(gens::vec(token_line(), 0..40), |_cx, lines: Vec<String>| {
                 let shaper = MonospaceShaper::new();
                 let mut cache = LayoutCache::with_capacity(4);
                 for line in &lines {
                     cache.layout(line, &mono(), 12.0, &shaper);
                     prop_assert!(cache.len() <= 4);
                 }
-            }
+            })
+            .runs(128)
+            .failure_dir("none")
+            .check();
         }
     }
 }

@@ -15,8 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-# Property tests for line-ending conversion and the FakeFs model (MIT/Apache-2.0).
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 
 [lints]
 workspace = true

@@ -25,7 +25,7 @@ kestrel-text = { path = "../text" }
 kestrel-render = { path = "../render" }
 kestrel-theme = { path = "../theme" }
 kestrel-settings = { path = "../settings" }
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 # Completion bench (issue #38) builds real CompletionItems to re-filter.
 lsp-types = { workspace = true }
 kestrel-syntax = { path = "../syntax" }

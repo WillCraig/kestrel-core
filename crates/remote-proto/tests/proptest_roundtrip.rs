@@ -5,125 +5,141 @@ use kestrel_remote_proto::{
     decode, encode, negotiate_capabilities, Capabilities, Capability, EnvEntry, ErrorCode, FsEntry,
     FsKind, FsStat, Request, Response, SearchHit, Stream, WatchEvent,
 };
-use proptest::prelude::*;
+use tear_pbt::prelude::*;
 
-fn text() -> impl Strategy<Value = String> {
-    "[a-zA-Z0-9_./ -]{0,24}"
+const TEXT_CHARS: &[char] = &[
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
+    't', 'u', 'v', 'w', 'x', 'y', 'z', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L',
+    'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '0', '1', '2', '3', '4',
+    '5', '6', '7', '8', '9', '_', '.', '/', ' ', '-',
+];
+
+fn text() -> Gen<String> {
+    gens::string_of(gens::constant_from(TEXT_CHARS.iter().copied()), 0..=24)
 }
-fn opt_text() -> impl Strategy<Value = Option<String>> {
-    proptest::option::of(text())
+fn opt_text() -> Gen<Option<String>> {
+    gens::option(text())
 }
-fn envs() -> impl Strategy<Value = Vec<EnvEntry>> {
-    proptest::collection::vec(
-        (text(), text()).prop_map(|(key, value)| EnvEntry { key, value }),
+fn any_u64() -> Gen<u64> {
+    gens::u64_range(u64::MIN..=u64::MAX)
+}
+fn any_i32() -> Gen<i32> {
+    gens::i32_range(i32::MIN..=i32::MAX)
+}
+fn any_bool() -> Gen<bool> {
+    gens::bool()
+}
+fn envs() -> Gen<Vec<EnvEntry>> {
+    gens::vec(
+        gens::tuple((text(), text())).map(|(key, value)| EnvEntry { key, value }),
         0..3,
     )
 }
-fn caps() -> impl Strategy<Value = Capabilities> {
-    (
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
+fn caps() -> Gen<Capabilities> {
+    gens::tuple((
+        any_bool(),
+        any_bool(),
+        any_bool(),
+        any_bool(),
+        any_bool(),
+        any_bool(),
+        any_bool(),
+        any_bool(),
+    ))
+    .map(
+        |(exec, pty, lsp, fs_read, fs_write, fs_watch, search, fs_mutate)| Capabilities {
+            exec,
+            pty,
+            lsp,
+            fs_read,
+            fs_write,
+            fs_watch,
+            search,
+            fs_mutate,
+        },
     )
-        .prop_map(
-            |(exec, pty, lsp, fs_read, fs_write, fs_watch, search, fs_mutate)| Capabilities {
-                exec,
-                pty,
-                lsp,
-                fs_read,
-                fs_write,
-                fs_watch,
-                search,
-                fs_mutate,
-            },
-        )
 }
-fn fs_kind() -> impl Strategy<Value = FsKind> {
-    prop_oneof![
-        Just(FsKind::File),
-        Just(FsKind::Directory),
-        Just(FsKind::Symlink),
-        Just(FsKind::Other)
-    ]
+fn fs_kind() -> Gen<FsKind> {
+    gens::one_of(vec![
+        gens::constant(FsKind::File),
+        gens::constant(FsKind::Directory),
+        gens::constant(FsKind::Symlink),
+        gens::constant(FsKind::Other),
+    ])
 }
-fn fs_entry() -> impl Strategy<Value = FsEntry> {
-    (
+fn fs_entry() -> Gen<FsEntry> {
+    gens::tuple((
         text(),
         text(),
         fs_kind(),
-        proptest::option::of(any::<u64>()),
-        proptest::option::of(any::<i64>()),
-    )
-        .prop_map(|(name, path, kind, size, modified_unix_secs)| FsEntry {
-            name,
-            path,
-            kind,
-            size,
-            modified_unix_secs,
-        })
+        gens::option(any_u64()),
+        gens::option(any_i64()),
+    ))
+    .map(|(name, path, kind, size, modified_unix_secs)| FsEntry {
+        name,
+        path,
+        kind,
+        size,
+        modified_unix_secs,
+    })
 }
-fn fs_stat() -> impl Strategy<Value = FsStat> {
-    (
+fn fs_stat() -> Gen<FsStat> {
+    gens::tuple((
         text(),
         fs_kind(),
-        proptest::option::of(any::<u64>()),
-        proptest::option::of(any::<i64>()),
-        any::<bool>(),
-    )
-        .prop_map(|(path, kind, size, modified_unix_secs, readonly)| FsStat {
-            path,
-            kind,
-            size,
-            modified_unix_secs,
-            readonly,
-        })
+        gens::option(any_u64()),
+        gens::option(any_i64()),
+        any_bool(),
+    ))
+    .map(|(path, kind, size, modified_unix_secs, readonly)| FsStat {
+        path,
+        kind,
+        size,
+        modified_unix_secs,
+        readonly,
+    })
 }
-fn watch_event() -> impl Strategy<Value = WatchEvent> {
-    prop_oneof![
-        text().prop_map(|path| WatchEvent::Created { path }),
-        text().prop_map(|path| WatchEvent::Modified { path }),
-        text().prop_map(|path| WatchEvent::Removed { path }),
-        (text(), text()).prop_map(|(from, to)| WatchEvent::Renamed { from, to }),
-    ]
+fn watch_event() -> Gen<WatchEvent> {
+    gens::one_of(vec![
+        text().map(|path| WatchEvent::Created { path }),
+        text().map(|path| WatchEvent::Modified { path }),
+        text().map(|path| WatchEvent::Removed { path }),
+        gens::tuple((text(), text())).map(|(from, to)| WatchEvent::Renamed { from, to }),
+    ])
 }
-fn search_hit() -> impl Strategy<Value = SearchHit> {
-    (
+fn search_hit() -> Gen<SearchHit> {
+    gens::tuple((
         text(),
-        0..100_000u64,
-        proptest::option::of(0..200u64),
+        gens::u64_range(0..=99_999),
+        gens::option(gens::u64_range(0..=199)),
         text(),
-    )
-        .prop_map(|(path, line, column, text)| SearchHit {
-            path,
-            line,
-            column,
-            text,
-        })
+    ))
+    .map(|(path, line, column, text)| SearchHit {
+        path,
+        line,
+        column,
+        text,
+    })
 }
-fn error_code() -> impl Strategy<Value = ErrorCode> {
-    prop_oneof![
-        Just(ErrorCode::UnsupportedProtocol),
-        Just(ErrorCode::Forbidden),
-        Just(ErrorCode::NotFound),
-        Just(ErrorCode::InvalidInput),
-        Just(ErrorCode::Cancelled),
-        Just(ErrorCode::Timeout),
-        Just(ErrorCode::Io),
-        Just(ErrorCode::Internal),
-        Just(ErrorCode::NotImplemented),
-        Just(ErrorCode::AlreadyExists),
-        Just(ErrorCode::PermissionDenied),
-    ]
+fn error_code() -> Gen<ErrorCode> {
+    gens::constant_from(vec![
+        ErrorCode::UnsupportedProtocol,
+        ErrorCode::Forbidden,
+        ErrorCode::NotFound,
+        ErrorCode::InvalidInput,
+        ErrorCode::Cancelled,
+        ErrorCode::Timeout,
+        ErrorCode::Io,
+        ErrorCode::Internal,
+        ErrorCode::NotImplemented,
+        ErrorCode::AlreadyExists,
+        ErrorCode::PermissionDenied,
+    ])
 }
 
-fn arb_request() -> impl Strategy<Value = Request> {
-    prop_oneof![
-        (any::<u64>(), text(), caps(), opt_text()).prop_map(
+fn arb_request() -> Gen<Request> {
+    gens::one_of(vec![
+        gens::tuple((any_u64(), text(), caps(), opt_text())).map(
             |(id, version, capabilities, auth_token)| Request::Hello {
                 id,
                 protocol: 1,
@@ -132,83 +148,84 @@ fn arb_request() -> impl Strategy<Value = Request> {
                 auth_token,
             },
         ),
-        (
-            any::<u64>(),
+        gens::tuple((
+            any_u64(),
             text(),
-            proptest::collection::vec(text(), 0..4),
+            gens::vec(text(), 0..4),
             opt_text(),
             envs(),
             opt_text(),
-            proptest::option::of(any::<u64>())
-        )
-            .prop_map(
-                |(id, program, args, cwd, env, stdin, timeout_ms)| Request::Exec {
-                    id,
-                    program,
-                    args,
-                    cwd,
-                    env,
-                    stdin,
-                    timeout_ms,
-                }
-            ),
-        (any::<u64>(), any::<u64>()).prop_map(|(id, target)| Request::Cancel { id, target }),
-        (
-            any::<u64>(),
-            opt_text(),
-            proptest::collection::vec(text(), 0..3),
-            opt_text(),
-            envs(),
-            1..500u16,
-            1..500u16
-        )
-            .prop_map(
-                |(id, command, args, cwd, env, cols, rows)| Request::PtyOpen {
-                    id,
-                    command,
-                    args,
-                    cwd,
-                    env,
-                    cols,
-                    rows,
-                }
-            ),
-        (any::<u64>(), text()).prop_map(|(id, data)| Request::PtyInput { id, data }),
-        (any::<u64>(), 1..500u16, 1..500u16).prop_map(|(id, cols, rows)| Request::PtyResize {
-            id,
-            cols,
-            rows
-        }),
-        any::<u64>().prop_map(|id| Request::PtyClose { id }),
-        (
-            any::<u64>(),
-            text(),
-            proptest::collection::vec(text(), 0..3),
-            opt_text(),
-            envs()
-        )
-            .prop_map(|(id, program, args, cwd, env)| Request::LspSpawn {
+            gens::option(any_u64()),
+        ))
+        .map(
+            |(id, program, args, cwd, env, stdin, timeout_ms)| Request::Exec {
                 id,
                 program,
                 args,
                 cwd,
                 env,
-            }),
-        (any::<u64>(), text()).prop_map(|(id, data)| Request::LspData { id, data }),
-        any::<u64>().prop_map(|id| Request::LspClose { id }),
-        (
-            any::<u64>(),
-            text(),
-            proptest::option::of(any::<u64>()),
-            proptest::option::of(0..1_000_000usize)
-        )
-            .prop_map(|(id, path, offset, max_bytes)| Request::FsRead {
+                stdin,
+                timeout_ms,
+            },
+        ),
+        gens::tuple((any_u64(), any_u64())).map(|(id, target)| Request::Cancel { id, target }),
+        gens::tuple((
+            any_u64(),
+            opt_text(),
+            gens::vec(text(), 0..3),
+            opt_text(),
+            envs(),
+            gens::u16_range(1..=499),
+            gens::u16_range(1..=499),
+        ))
+        .map(
+            |(id, command, args, cwd, env, cols, rows)| Request::PtyOpen {
                 id,
-                path,
-                offset,
-                max_bytes,
-            }),
-        (any::<u64>(), text(), text(), any::<bool>()).prop_map(|(id, path, data, atomic)| {
+                command,
+                args,
+                cwd,
+                env,
+                cols,
+                rows,
+            },
+        ),
+        gens::tuple((any_u64(), text())).map(|(id, data)| Request::PtyInput { id, data }),
+        gens::tuple((
+            any_u64(),
+            gens::u16_range(1..=499),
+            gens::u16_range(1..=499),
+        ))
+        .map(|(id, cols, rows)| Request::PtyResize { id, cols, rows }),
+        any_u64().map(|id| Request::PtyClose { id }),
+        gens::tuple((
+            any_u64(),
+            text(),
+            gens::vec(text(), 0..3),
+            opt_text(),
+            envs(),
+        ))
+        .map(|(id, program, args, cwd, env)| Request::LspSpawn {
+            id,
+            program,
+            args,
+            cwd,
+            env,
+        }),
+        gens::tuple((any_u64(), text())).map(|(id, data)| Request::LspData { id, data }),
+        any_u64().map(|id| Request::LspClose { id }),
+        gens::tuple((
+            any_u64(),
+            text(),
+            gens::option(any_u64()),
+            gens::option(gens::usize_range(0..=999_999)),
+        ))
+        .map(|(id, path, offset, max_bytes)| Request::FsRead {
+            id,
+            path,
+            offset,
+            max_bytes,
+        }),
+        gens::tuple((any_u64(), text(), text(), any_bool())).map(|(id, path, data, atomic)| {
             Request::FsWrite {
                 id,
                 path,
@@ -216,21 +233,23 @@ fn arb_request() -> impl Strategy<Value = Request> {
                 atomic,
             }
         }),
-        (any::<u64>(), text(), any::<bool>()).prop_map(|(id, path, include_hidden)| {
+        gens::tuple((any_u64(), text(), any_bool())).map(|(id, path, include_hidden)| {
             Request::FsList {
                 id,
                 path,
                 include_hidden,
             }
         }),
-        (any::<u64>(), text()).prop_map(|(id, path)| Request::FsStat { id, path }),
-        (any::<u64>(), text(), any::<bool>()).prop_map(|(id, path, recursive)| Request::FsWatch {
-            id,
-            path,
-            recursive,
+        gens::tuple((any_u64(), text())).map(|(id, path)| Request::FsStat { id, path }),
+        gens::tuple((any_u64(), text(), any_bool())).map(|(id, path, recursive)| {
+            Request::FsWatch {
+                id,
+                path,
+                recursive,
+            }
         }),
         // Protocol v2 filesystem mutations (issue #515).
-        (any::<u64>(), text(), text(), any::<bool>()).prop_map(|(id, path, to, overwrite)| {
+        gens::tuple((any_u64(), text(), text(), any_bool())).map(|(id, path, to, overwrite)| {
             Request::FsCopy {
                 id,
                 path,
@@ -238,7 +257,7 @@ fn arb_request() -> impl Strategy<Value = Request> {
                 overwrite,
             }
         }),
-        (any::<u64>(), text(), text(), any::<bool>()).prop_map(|(id, path, to, overwrite)| {
+        gens::tuple((any_u64(), text(), text(), any_bool())).map(|(id, path, to, overwrite)| {
             Request::FsRename {
                 id,
                 path,
@@ -246,63 +265,63 @@ fn arb_request() -> impl Strategy<Value = Request> {
                 overwrite,
             }
         }),
-        (any::<u64>(), text(), any::<bool>()).prop_map(|(id, path, all)| Request::FsCreateDir {
+        gens::tuple((any_u64(), text(), any_bool())).map(|(id, path, all)| Request::FsCreateDir {
             id,
             path,
             all,
         }),
-        (any::<u64>(), text()).prop_map(|(id, path)| Request::FsRemove { id, path }),
-        (
-            any::<u64>(),
+        gens::tuple((any_u64(), text())).map(|(id, path)| Request::FsRemove { id, path }),
+        gens::tuple((
+            any_u64(),
             text(),
             text(),
-            any::<bool>(),
-            any::<bool>(),
-            proptest::option::of(text()),
-            proptest::option::of(0..10_000usize)
-        )
-            .prop_map(
-                |(id, root, pattern, regex, case_sensitive, glob, max_results)| {
-                    Request::Search {
-                        id,
-                        root,
-                        pattern,
-                        regex,
-                        case_sensitive,
-                        glob,
-                        max_results,
-                    }
-                }
-            ),
-    ]
+            any_bool(),
+            any_bool(),
+            gens::option(text()),
+            gens::option(gens::usize_range(0..=9_999)),
+        ))
+        .map(
+            |(id, root, pattern, regex, case_sensitive, glob, max_results)| Request::Search {
+                id,
+                root,
+                pattern,
+                regex,
+                case_sensitive,
+                glob,
+                max_results,
+            },
+        ),
+    ])
 }
 
-fn arb_response() -> impl Strategy<Value = Response> {
-    prop_oneof![
-        (any::<u64>(), text(), caps()).prop_map(|(id, version, capabilities)| Response::Pong {
-            id,
-            protocol: 1,
-            version,
-            capabilities,
+fn arb_response() -> Gen<Response> {
+    gens::one_of(vec![
+        gens::tuple((any_u64(), text(), caps())).map(|(id, version, capabilities)| {
+            Response::Pong {
+                id,
+                protocol: 1,
+                version,
+                capabilities,
+            }
         }),
-        any::<u64>().prop_map(|id| Response::Ack { id }),
-        (
-            any::<u64>(),
-            prop_oneof![Just(Stream::Stdout), Just(Stream::Stderr)],
-            text()
-        )
-            .prop_map(|(id, stream, data)| Response::Output { id, stream, data }),
-        (any::<u64>(), any::<i32>()).prop_map(|(id, code)| Response::Exit { id, code }),
-        (any::<u64>(), error_code(), text()).prop_map(|(id, code, message)| Response::Error {
+        any_u64().map(|id| Response::Ack { id }),
+        gens::tuple((
+            any_u64(),
+            gens::constant_from(vec![Stream::Stdout, Stream::Stderr]),
+            text(),
+        ))
+        .map(|(id, stream, data)| Response::Output { id, stream, data }),
+        gens::tuple((any_u64(), any_i32())).map(|(id, code)| Response::Exit { id, code }),
+        gens::tuple((any_u64(), error_code(), text())).map(|(id, code, message)| Response::Error {
             id,
             code,
-            message
+            message,
         }),
-        any::<u64>().prop_map(|id| Response::PtyOpened { id }),
-        (any::<u64>(), text()).prop_map(|(id, data)| Response::PtyOutput { id, data }),
-        any::<u64>().prop_map(|id| Response::LspSpawned { id }),
-        (any::<u64>(), text()).prop_map(|(id, data)| Response::LspData { id, data }),
-        (any::<u64>(), text(), text(), any::<bool>()).prop_map(|(id, path, data, eof)| {
+        any_u64().map(|id| Response::PtyOpened { id }),
+        gens::tuple((any_u64(), text())).map(|(id, data)| Response::PtyOutput { id, data }),
+        any_u64().map(|id| Response::LspSpawned { id }),
+        gens::tuple((any_u64(), text())).map(|(id, data)| Response::LspData { id, data }),
+        gens::tuple((any_u64(), text(), text(), any_bool())).map(|(id, path, data, eof)| {
             Response::FsReadResult {
                 id,
                 path,
@@ -310,39 +329,48 @@ fn arb_response() -> impl Strategy<Value = Response> {
                 eof,
             }
         }),
-        (
-            any::<u64>(),
-            text(),
-            proptest::collection::vec(fs_entry(), 0..4)
-        )
-            .prop_map(|(id, path, entries)| Response::FsListResult { id, path, entries }),
-        (any::<u64>(), fs_stat()).prop_map(|(id, stat)| Response::FsStatResult { id, stat }),
-        (any::<u64>(), watch_event()).prop_map(|(id, event)| Response::FsWatchEvent { id, event }),
-        (any::<u64>(), search_hit()).prop_map(|(id, hit)| Response::SearchResult { id, hit }),
-    ]
+        gens::tuple((any_u64(), text(), gens::vec(fs_entry(), 0..4)))
+            .map(|(id, path, entries)| Response::FsListResult { id, path, entries }),
+        gens::tuple((any_u64(), fs_stat())).map(|(id, stat)| Response::FsStatResult { id, stat }),
+        gens::tuple((any_u64(), watch_event()))
+            .map(|(id, event)| Response::FsWatchEvent { id, event }),
+        gens::tuple((any_u64(), search_hit())).map(|(id, hit)| Response::SearchResult { id, hit }),
+    ])
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+fn any_i64() -> Gen<i64> {
+    gens::i64_range(i64::MIN..=i64::MAX)
+}
 
-    #[test]
-    fn request_roundtrips(req in arb_request()) {
+#[test]
+fn request_roundtrips() {
+    property(arb_request(), |_cx, req: Request| {
         let frame = encode(&req);
         let (back, used) = decode::<Request>(&frame).unwrap().unwrap();
         prop_assert_eq!(back, req);
         prop_assert_eq!(used, frame.len());
-    }
+    })
+    .runs(256)
+    .failure_dir("none")
+    .check();
+}
 
-    #[test]
-    fn response_roundtrips(resp in arb_response()) {
+#[test]
+fn response_roundtrips() {
+    property(arb_response(), |_cx, resp: Response| {
         let frame = encode(&resp);
         let (back, used) = decode::<Response>(&frame).unwrap().unwrap();
         prop_assert_eq!(back, resp);
         prop_assert_eq!(used, frame.len());
-    }
+    })
+    .runs(256)
+    .failure_dir("none")
+    .check();
+}
 
-    #[test]
-    fn any_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..256)) {
+#[test]
+fn any_bytes_never_panic() {
+    property(gens::bytes_len(0..256), |_cx, data: Vec<u8>| {
         // The decode boundary must be total: Ok/Err, never a panic, and any
         // consumed count must stay within the buffer.
         if let Ok(Some((_, used))) = decode::<Request>(&data) {
@@ -351,24 +379,40 @@ proptest! {
         if let Ok(Some((_, used))) = decode::<Response>(&data) {
             prop_assert!(used >= 4 && used <= data.len());
         }
-    }
+    })
+    .runs(256)
+    .failure_dir("none")
+    .check();
+}
 
-    #[test]
-    fn every_proper_prefix_needs_more_bytes(
-        req in arb_request(),
-        cut in 0..200usize,
-    ) {
-        let frame = encode(&req);
-        let cut = cut.min(frame.len().saturating_sub(1));
-        prop_assert!(decode::<Request>(&frame[..cut]).unwrap().is_none());
-    }
+#[test]
+fn every_proper_prefix_needs_more_bytes() {
+    property(
+        gens::tuple((arb_request(), gens::usize_range(0..=199))),
+        |_cx, (req, cut): (Request, usize)| {
+            let frame = encode(&req);
+            let cut = cut.min(frame.len().saturating_sub(1));
+            prop_assert!(decode::<Request>(&frame[..cut]).unwrap().is_none());
+        },
+    )
+    .runs(256)
+    .failure_dir("none")
+    .check();
+}
 
-    #[test]
-    fn negotiation_is_the_intersection(a in caps(), b in caps()) {
-        let n = negotiate_capabilities(&a, &b);
-        for cap in Capability::ALL {
-            prop_assert_eq!(cap.enabled_in(&n), cap.enabled_in(&a) && cap.enabled_in(&b));
-        }
-        prop_assert_eq!(negotiate_capabilities(&b, &a), n);
-    }
+#[test]
+fn negotiation_is_the_intersection() {
+    property(
+        gens::tuple((caps(), caps())),
+        |_cx, (a, b): (Capabilities, Capabilities)| {
+            let n = negotiate_capabilities(&a, &b);
+            for cap in Capability::ALL {
+                prop_assert_eq!(cap.enabled_in(&n), cap.enabled_in(&a) && cap.enabled_in(&b));
+            }
+            prop_assert_eq!(negotiate_capabilities(&b, &a), n);
+        },
+    )
+    .runs(256)
+    .failure_dir("none")
+    .check();
 }

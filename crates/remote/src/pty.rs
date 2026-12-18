@@ -1202,8 +1202,8 @@ fn run_batcher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
     use std::time::Duration;
+    use tear_pbt::prelude::*;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1251,31 +1251,38 @@ mod tests {
         }
     }
 
-    proptest! {
-        #[test]
-        fn decoder_matches_one_shot_lossy_for_any_split(
-            bytes in proptest::collection::vec(any::<u8>(), 0..256),
-            splits in proptest::collection::vec(0usize..256, 0..8),
-        ) {
-            let mut points: Vec<usize> = splits.into_iter().map(|p| p.min(bytes.len())).collect();
-            points.sort_unstable();
-            points.dedup();
-            let mut decoder = LossyUtf8Decoder::new();
-            let mut out = String::new();
-            let mut prev = 0;
-            for point in points {
-                out.push_str(&decoder.push(&bytes[prev..point]));
-                prev = point;
-            }
-            out.push_str(&decoder.push(&bytes[prev..]));
-            out.push_str(&decoder.finish());
-            prop_assert_eq!(out, losses(&bytes));
-        }
+    #[test]
+    fn decoder_matches_one_shot_lossy_for_any_split() {
+        property(
+            gens::tuple((
+                gens::bytes_len(0..256),
+                gens::vec(gens::usize_range(0..=255), 0..8),
+            )),
+            |_cx, (bytes, splits): (Vec<u8>, Vec<usize>)| {
+                let mut points: Vec<usize> =
+                    splits.into_iter().map(|p| p.min(bytes.len())).collect();
+                points.sort_unstable();
+                points.dedup();
+                let mut decoder = LossyUtf8Decoder::new();
+                let mut out = String::new();
+                let mut prev = 0;
+                for point in points {
+                    out.push_str(&decoder.push(&bytes[prev..point]));
+                    prev = point;
+                }
+                out.push_str(&decoder.push(&bytes[prev..]));
+                out.push_str(&decoder.finish());
+                prop_assert_eq!(out, losses(&bytes));
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        #[test]
-        fn decoder_is_identity_on_valid_utf8_fed_byte_by_byte(
-            text in "[\\x00-\\u{10FFFF}]{0,40}",
-        ) {
+    #[test]
+    fn decoder_is_identity_on_valid_utf8_fed_byte_by_byte() {
+        property(gens::string().max_len(40), |_cx, text: String| {
             let mut decoder = LossyUtf8Decoder::new();
             let mut out = String::new();
             for byte in text.as_bytes() {
@@ -1283,7 +1290,10 @@ mod tests {
             }
             out.push_str(&decoder.finish());
             prop_assert_eq!(out, text);
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 
     // -- OutputBatcher ----------------------------------------------------
@@ -1321,30 +1331,36 @@ mod tests {
         assert_eq!(batcher.push(b"x"), Some("x".to_string()));
     }
 
-    proptest! {
-        #[test]
-        fn batcher_concat_equals_one_shot_lossy(
-            bytes in proptest::collection::vec(any::<u8>(), 0..512),
-            max_bytes in 1usize..64,
-            flush_every in 1usize..9,
-        ) {
-            let mut batcher = OutputBatcher::new(max_bytes);
-            let mut out = String::new();
-            for (i, chunk) in bytes.chunks(7).enumerate() {
-                if let Some(text) = batcher.push(chunk) {
-                    out.push_str(&text);
-                }
-                if i % flush_every == 0 {
-                    if let Some(text) = batcher.flush() {
+    #[test]
+    fn batcher_concat_equals_one_shot_lossy() {
+        property(
+            gens::tuple((
+                gens::bytes_len(0..512),
+                gens::usize_range(1..=63),
+                gens::usize_range(1..=8),
+            )),
+            |_cx, (bytes, max_bytes, flush_every): (Vec<u8>, usize, usize)| {
+                let mut batcher = OutputBatcher::new(max_bytes);
+                let mut out = String::new();
+                for (i, chunk) in bytes.chunks(7).enumerate() {
+                    if let Some(text) = batcher.push(chunk) {
                         out.push_str(&text);
                     }
+                    if i % flush_every == 0 {
+                        if let Some(text) = batcher.flush() {
+                            out.push_str(&text);
+                        }
+                    }
                 }
-            }
-            if let Some(text) = batcher.finish() {
-                out.push_str(&text);
-            }
-            prop_assert_eq!(out, losses(&bytes));
-        }
+                if let Some(text) = batcher.finish() {
+                    out.push_str(&text);
+                }
+                prop_assert_eq!(out, losses(&bytes));
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 
     // -- pure helpers -----------------------------------------------------

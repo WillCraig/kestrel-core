@@ -36,7 +36,7 @@ flate2 = "1"
 imara-diff = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
+tear-pbt = { workspace = true }
 # Integration tests spawn a real russh git server (git-upload-pack /
 # git-receive-pack subprocesses) for the SSH fetch/push path.
 tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread"] }

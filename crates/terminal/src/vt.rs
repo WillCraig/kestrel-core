@@ -867,7 +867,7 @@ mod tests {
 
     mod property_tests {
         use super::*;
-        use proptest::prelude::*;
+        use tear_pbt::prelude::*;
 
         fn assert_invariants(t: &Terminal, cap: usize) {
             let g = t.grid();
@@ -885,82 +885,113 @@ mod tests {
             );
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(128))]
+        #[test]
+        fn arbitrary_bytes_never_panic_and_keep_invariants() {
+            property(
+                gens::tuple((
+                    gens::bytes_len(0..4096),
+                    gens::usize_range(1..=39),
+                    gens::usize_range(1..=9),
+                    gens::usize_range(0..=39),
+                    gens::usize_range(1..=39),
+                    gens::usize_range(1..=9),
+                )),
+                |_cx,
+                 (data, cols, rows, cap, new_cols, new_rows): (
+                    Vec<u8>,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                )| {
+                    assume!(cols > 0 && rows > 0);
+                    let mut t = Terminal::with_scrollback(cols, rows, cap);
+                    // Feed in three arbitrary chunks.
+                    let third = data.len() / 3;
+                    t.feed(&data[..third]);
+                    assert_invariants(&t, cap);
+                    t.feed(&data[third..2 * third]);
+                    t.feed(&data[2 * third..]);
+                    assert_invariants(&t, cap);
+                    t.grid_mut().resize(new_cols, new_rows);
+                    assert_invariants(&t, cap);
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn arbitrary_bytes_never_panic_and_keep_invariants(
-                data in proptest::collection::vec(any::<u8>(), 0..4096),
-                cols in 1..40usize,
-                rows in 1..10usize,
-                cap in 0..40usize,
-                new_cols in 1..40usize,
-                new_rows in 1..10usize,
-            ) {
-                prop_assume!(cols > 0 && rows > 0);
-                let mut t = Terminal::with_scrollback(cols, rows, cap);
-                // Feed in three arbitrary chunks.
-                let third = data.len() / 3;
-                t.feed(&data[..third]);
-                assert_invariants(&t, cap);
-                t.feed(&data[third..2 * third]);
-                t.feed(&data[2 * third..]);
-                assert_invariants(&t, cap);
-                t.grid_mut().resize(new_cols, new_rows);
-                assert_invariants(&t, cap);
-            }
+        #[test]
+        fn printable_ascii_round_trip() {
+            property(
+                gens::vec(gens::char_range(' '..='~').filter(|c| *c != '\x1b'), 0..200),
+                |_cx, chars: Vec<char>| {
+                    let s: String = chars.into_iter().collect();
+                    let mut t = Terminal::new(300, 3);
+                    t.feed_str(&s);
+                    prop_assert_eq!(
+                        t.grid().screen_row(0).unwrap().text(),
+                        s.trim_end().to_string()
+                    );
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn printable_ascii_round_trip(
-                chars in proptest::collection::vec(
-                    proptest::char::range(' ', '~').prop_filter("no ESC", |c| *c != '\x1b'),
-                    0..200,
-                ),
-            ) {
-                let s: String = chars.into_iter().collect();
-                let mut t = Terminal::new(300, 3);
-                t.feed_str(&s);
-                prop_assert_eq!(t.grid().screen_row(0).unwrap().text(), s.trim_end().to_string());
-            }
+        #[test]
+        fn resize_reflow_preserves_logical_text() {
+            property(
+                gens::tuple((
+                    gens::vec(gens::char_range('a'..='z'), 0..150),
+                    gens::usize_range(1..=79),
+                    gens::usize_range(1..=79),
+                    gens::usize_range(1..=5),
+                )),
+                |_cx, (chars, cols1, cols2, rows): (Vec<char>, usize, usize, usize)| {
+                    let s: String = chars.into_iter().collect();
+                    let mut t = Terminal::with_scrollback(cols1, rows, 10_000);
+                    t.feed_str(&s);
+                    let before = t.grid().to_plain_text();
+                    prop_assert_eq!(&before, &s);
+                    t.grid_mut().resize(cols2, rows);
+                    prop_assert_eq!(t.grid().to_plain_text(), s.clone());
+                    // Cursor stays on its logical offset: after the text.
+                    let cur = t.grid().cursor();
+                    prop_assert!(cur.col < cols2 && cur.row < rows);
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
+        }
 
-            #[test]
-            fn resize_reflow_preserves_logical_text(
-                chars in proptest::collection::vec(proptest::char::range('a', 'z'), 0..150),
-                cols1 in 1..80usize,
-                cols2 in 1..80usize,
-                rows in 1..6usize,
-            ) {
-                let s: String = chars.into_iter().collect();
-                let mut t = Terminal::with_scrollback(cols1, rows, 10_000);
-                t.feed_str(&s);
-                let before = t.grid().to_plain_text();
-                prop_assert_eq!(&before, &s);
-                t.grid_mut().resize(cols2, rows);
-                prop_assert_eq!(t.grid().to_plain_text(), s.clone());
-                // Cursor stays on its logical offset: after the text.
-                let cur = t.grid().cursor();
-                prop_assert!(cur.col < cols2 && cur.row < rows);
-            }
-
-            #[test]
-            fn feeding_is_associative_under_splitting(
-                data in proptest::collection::vec(
-                    0..10u8,
-                    0..300,
-                ),
-                split in 0..300usize,
-            ) {
-                const TABLE: [u8; 10] = [b'a', b'b', b'\r', b'\n', 0x1b, b'[', b'3', b'1', b'm', b'K'];
-                let data: Vec<u8> = data.iter().map(|&i| TABLE[i as usize]).collect();
-                let mut whole = Terminal::with_scrollback(20, 5, 100);
-                whole.feed(&data);
-                let mut split_t = Terminal::with_scrollback(20, 5, 100);
-                let at = split.min(data.len());
-                split_t.feed(&data[..at]);
-                split_t.feed(&data[at..]);
-                prop_assert_eq!(split_t.grid().to_plain_text(), whole.grid().to_plain_text());
-                prop_assert_eq!(split_t.grid().cursor(), whole.grid().cursor());
-            }
+        #[test]
+        fn feeding_is_associative_under_splitting() {
+            const TABLE: [u8; 10] = [b'a', b'b', b'\r', b'\n', 0x1b, b'[', b'3', b'1', b'm', b'K'];
+            property(
+                gens::tuple((
+                    gens::vec(gens::u8_range(0..=9), 0..300),
+                    gens::usize_range(0..=299),
+                )),
+                |_cx, (data, split): (Vec<u8>, usize)| {
+                    let data: Vec<u8> = data.iter().map(|&i| TABLE[i as usize]).collect();
+                    let mut whole = Terminal::with_scrollback(20, 5, 100);
+                    whole.feed(&data);
+                    let mut split_t = Terminal::with_scrollback(20, 5, 100);
+                    let at = split.min(data.len());
+                    split_t.feed(&data[..at]);
+                    split_t.feed(&data[at..]);
+                    prop_assert_eq!(split_t.grid().to_plain_text(), whole.grid().to_plain_text());
+                    prop_assert_eq!(split_t.grid().cursor(), whole.grid().cursor());
+                },
+            )
+            .runs(128)
+            .failure_dir("none")
+            .check();
         }
     }
 }

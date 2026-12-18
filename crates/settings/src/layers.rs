@@ -1379,71 +1379,99 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use super::*;
-    use proptest::prelude::*;
+    use tear_pbt::prelude::*;
 
-    proptest! {
-        /// Precedence: whichever of defaults/user/project is the highest
-        /// layer that sets tab_width wins.
-        #[test]
-        fn tab_width_precedence(
-            default_tab in 1..=32u32,
-            user_tab in 1..=32u32,
-            project_tab in 1..=32u32,
-            has_user in any::<bool>(),
-            has_project in any::<bool>(),
-        ) {
-            let defaults = Settings {
-                tab_width: default_tab,
-                ..Default::default()
-            };
-            let mut stack = SettingsStack::with_defaults(defaults);
-            if has_user {
-                stack.set_user_text(&format!("{{ \"tab_width\": {user_tab} }}")).unwrap();
-            }
-            if has_project {
-                stack.set_project_text(&format!("{{ \"tab_width\": {project_tab} }}")).unwrap();
-            }
-            let expected = if has_project {
-                project_tab
-            } else if has_user {
-                user_tab
-            } else {
-                default_tab
-            };
-            prop_assert_eq!(stack.resolve().unwrap().tab_width, expected);
-        }
+    /// Precedence: whichever of defaults/user/project is the highest
+    /// layer that sets tab_width wins.
+    #[test]
+    fn tab_width_precedence() {
+        property(
+            gens::tuple((
+                gens::u32_range(1..=32),
+                gens::u32_range(1..=32),
+                gens::u32_range(1..=32),
+                gens::bool(),
+                gens::bool(),
+            )),
+            |_cx,
+             (default_tab, user_tab, project_tab, has_user, has_project): (
+                u32,
+                u32,
+                u32,
+                bool,
+                bool,
+            )| {
+                let defaults = Settings {
+                    tab_width: default_tab,
+                    ..Default::default()
+                };
+                let mut stack = SettingsStack::with_defaults(defaults);
+                if has_user {
+                    stack
+                        .set_user_text(&format!("{{ \"tab_width\": {user_tab} }}"))
+                        .unwrap();
+                }
+                if has_project {
+                    stack
+                        .set_project_text(&format!("{{ \"tab_width\": {project_tab} }}"))
+                        .unwrap();
+                }
+                let expected = if has_project {
+                    project_tab
+                } else if has_user {
+                    user_tab
+                } else {
+                    default_tab
+                };
+                prop_assert_eq!(stack.resolve().unwrap().tab_width, expected);
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Deep merge: sibling keys set by different layers coexist.
-        #[test]
-        fn language_deep_merge_holds(
-            user_tab in 1..=32u32,
-            tag in 0..1000u32,
-        ) {
-            let mut stack = SettingsStack::new();
-            stack.set_user_text(&format!(
-                "{{ \"languages\": {{ \"rust\": {{ \"tab_width\": {user_tab} }} }} }}"
-            )).unwrap();
-            let formatter = format!("fmt-{tag}");
-            stack.set_project_text(&format!(
-                "{{ \"languages\": {{ \"rust\": {{ \"formatter\": \"{formatter}\" }} }} }}"
-            )).unwrap();
-            let eff = stack.effective_for_language("rust").unwrap();
-            prop_assert_eq!(eff.tab_width, user_tab);
-            prop_assert_eq!(eff.formatter.as_deref(), Some(formatter.as_str()));
-        }
+    /// Deep merge: sibling keys set by different layers coexist.
+    #[test]
+    fn language_deep_merge_holds() {
+        property(
+            gens::tuple((gens::u32_range(1..=32), gens::u32_range(0..=999))),
+            |_cx, (user_tab, tag): (u32, u32)| {
+                let mut stack = SettingsStack::new();
+                stack
+                    .set_user_text(&format!(
+                        "{{ \"languages\": {{ \"rust\": {{ \"tab_width\": {user_tab} }} }} }}"
+                    ))
+                    .unwrap();
+                let formatter = format!("fmt-{tag}");
+                stack
+                    .set_project_text(&format!(
+                        "{{ \"languages\": {{ \"rust\": {{ \"formatter\": \"{formatter}\" }} }} }}"
+                    ))
+                    .unwrap();
+                let eff = stack.effective_for_language("rust").unwrap();
+                prop_assert_eq!(eff.tab_width, user_tab);
+                prop_assert_eq!(eff.formatter.as_deref(), Some(formatter.as_str()));
+            },
+        )
+        .runs(256)
+        .failure_dir("none")
+        .check();
+    }
 
-        /// Arbitrary text fed through load + reload + resolve never panics.
-        #[test]
-        fn arbitrary_layer_text_never_panics(
-            text in prop::collection::vec(any::<char>(), 0..160)
-                .prop_map(|chars| chars.into_iter().collect::<String>())
-        ) {
+    /// Arbitrary text fed through load + reload + resolve never panics.
+    #[test]
+    fn arbitrary_layer_text_never_panics() {
+        property(gens::string().max_len(159), |_cx, text: String| {
             let mut stack = SettingsStack::new();
             let _ = stack.set_user_text(&text);
             let _ = stack.set_project_text(&text);
             let _ = stack.resolve();
             let _ = stack.reload_user_text(&text);
             let _ = stack.resolve();
-        }
+        })
+        .runs(256)
+        .failure_dir("none")
+        .check();
     }
 }
