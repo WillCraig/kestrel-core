@@ -7889,10 +7889,18 @@ impl VimState {
             return;
         };
         if range.kind == RangeKind::Linewise {
+            let first_line = line_of_char(&self.text, range.start);
+            let cursor_line = line_of_char(&self.text, self.cursor);
             if let Some(v) = &mut self.visual {
                 v.kind = VisualKind::Line;
-                // Visual text objects keep the anchor where Visual
-                // started; only the head moves to the object.
+                // Visual text objects keep the starting cursor as the
+                // anchor when it is on the object's first line; from a
+                // later line Vim anchors at the object's first line
+                // start (nvim-probed: `vip` from the middle/last line
+                // still selects from the paragraph's first line).
+                if cursor_line != first_line {
+                    v.anchor = range.start;
+                }
                 v.to_eol = false;
             }
             self.mode = crate::Mode::VisualLine;

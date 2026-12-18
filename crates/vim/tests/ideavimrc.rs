@@ -282,6 +282,37 @@ fn shipped_visual_and_operator_search_gaps_849() {
 }
 
 #[test]
+fn visual_paragraph_from_later_line_anchors_at_object_start() {
+    // nvim 0.12.6 probed: `vip`/`vap` from a middle or last line of a
+    // paragraph keep the whole paragraph selected, anchoring at the
+    // object's first line start (not at the starting line, which
+    // would collapse the linewise selection to the tail). From the
+    // first line the starting cursor stays the anchor (vis-vip-001).
+    let mut s = shipped("one\ntwo\nthree");
+    s.set_cursor(5); // line 1, column 1
+    s.feed("vip");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert_eq!(s.cursor(), 8, "head on column 0 of the last line");
+    assert_eq!(s.visual_selections(), vec![0..13]);
+
+    let mut s = shipped("aa\nbb\n\ncc\ndd");
+    s.set_cursor(4); // last line of the first paragraph
+    s.feed("vap");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert_eq!(s.cursor(), 3);
+    assert_eq!(s.visual_selections(), vec![0..5]);
+
+    // Single-line paragraph from a nonzero column keeps the head at
+    // the line start and still selects the whole line.
+    let mut s = shipped("only line");
+    s.set_cursor(3);
+    s.feed("vip");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert_eq!(s.cursor(), 0);
+    assert_eq!(s.visual_selections(), vec![0..9]);
+}
+
+#[test]
 fn visual_indent_reselects() {
     let mut s = shipped("a\nb");
     s.set_shiftwidth(4);
