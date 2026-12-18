@@ -198,6 +198,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr, OsString};
 use std::io::Cursor;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -205,7 +206,7 @@ use std::sync::Arc;
 use kestrel_buffer::{Buffer, Encoding, LineEnding, Point};
 use kestrel_editor::movement::{Motion, WordKind};
 use kestrel_editor::{
-    Editor, EditorCommand, ExternalChange, FindError, FindOptions, FrameInfo,
+    Editor, EditorCommand, ExternalChange, FindError, FindOptions, FoldAction, FrameInfo,
     HighlightSpan as EditorHighlightSpan, SavedFingerprint, Selection, SelectionSet, Viewport,
 };
 use kestrel_project::fs::{block_on, Fs, FsErrorKind, LocalFs};
@@ -2317,6 +2318,73 @@ fn visible_logical_line_count(info: &FrameInfo) -> usize {
     count
 }
 
+/// Serializes a `FrameInfo` as the additive JSON object of
+/// docs/vim-folds.md §1.4; `None` (pre-frame) yields the specified
+/// all-zero/null/empty default shape.
+fn frame_info_json(info: Option<&FrameInfo>) -> String {
+    use std::fmt::Write as _;
+    let default = FrameInfo::default();
+    let info = info.unwrap_or(&default);
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "{{\"first_row\":{},\"row_count\":{},\"total_display_rows\":{},\"total_logical_lines\":{},\"first_logical_line\":{},\"last_logical_line\":{},\"anchored_first_row\":{},\"rows\":[",
+        info.first_row,
+        info.row_count,
+        info.total_display_rows,
+        info.total_logical_lines,
+        info.first_logical_line
+            .map_or_else(|| "null".to_string(), |line| line.to_string()),
+        info.last_logical_line
+            .map_or_else(|| "null".to_string(), |line| line.to_string()),
+        info.anchored_first_row,
+    );
+    for (index, row) in info.rows.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"display_row\":{},\"logical_line\":{},\"fold\":",
+            row.display_row, row.logical_line
+        );
+        match row.fold {
+            Some(fold) => {
+                let _ = write!(
+                    out,
+                    "{{\"hidden_lines\":{},\"level\":{},\"end_line\":{}}}",
+                    fold.hidden_lines, fold.level, fold.end_line
+                );
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Parses the `FoldAction` spelling shared with the fold-effect JSON
+/// (`FoldAction::as_str`); unknown spellings are rejected.
+fn parse_fold_action(action: &str) -> Option<FoldAction> {
+    Some(match action {
+        "close" => FoldAction::Close,
+        "open" => FoldAction::Open,
+        "toggle" => FoldAction::Toggle,
+        "close_recursive" => FoldAction::CloseRecursive,
+        "open_recursive" => FoldAction::OpenRecursive,
+        "toggle_recursive" => FoldAction::ToggleRecursive,
+        "open_at_cursor" => FoldAction::OpenAtCursor,
+        "update" => FoldAction::Update,
+        "reset" => FoldAction::Reset,
+        "fold_more" => FoldAction::FoldMore,
+        "fold_less" => FoldAction::FoldLess,
+        "close_all" => FoldAction::CloseAll,
+        "open_all" => FoldAction::OpenAll,
+        _ => return None,
+    })
+}
+
 fn frame_impl(
     ed: *mut KestrelEditor,
     first_row: usize,
@@ -3533,6 +3601,285 @@ pub unsafe extern "C" fn kestrel_frame(
     guard_status(|| frame_impl(ed, first_row, row_count, width_points, out))
 }
 
+/// Returns the additive `FrameInfo` metadata for the last
+/// [`kestrel_frame`] call as one core-owned JSON object (issue #741,
+/// docs/vim-folds.md §1.4/§10): `first_row`, `row_count`,
+/// `total_display_rows`, `total_logical_lines`, `first_logical_line`,
+/// `last_logical_line`, `anchored_first_row`, and one `rows` entry per
+/// produced display row (`display_row`, `logical_line`, and `fold` =
+/// null or `{hidden_lines, level, end_line}`). Before the first frame
+/// it returns [`KestrelStatus::Ok`] with zeros, null logical lines and
+/// an empty row list. Fields are additive only: existing keys keep
+/// their names, order and meaning. On success the caller owns `*out`
+/// and releases it with [`kestrel_string_free`]; a null `out` reports
+/// [`KestrelStatus::InvalidArgument`], a null handle
+/// [`KestrelStatus::NullHandle`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `KestrelString` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_frame_info(
+    ed: *const KestrelEditor,
+    out: *mut KestrelString,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` is writable for one KestrelString.
+        unsafe { *out = KestrelString::EMPTY };
+        // SAFETY: null handle is reported by state_ref, not dereferenced.
+        let Ok(state) = (unsafe { state_ref(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        let json = frame_info_json(state.editor.last_frame_info());
+        let blob = owned_string(json.as_bytes());
+        // SAFETY: `out` checked non-null above and writable per the contract.
+        unsafe { *out = blob };
+        KestrelStatus::Ok
+    })
+}
+
+/// Whole-buffer composed display-row count at `width_points` (full
+/// viewport width, gutter included; sanitised like [`kestrel_frame`]'s
+/// argument), written to `out` (issue #741, docs/vim-folds.md §1.4).
+/// Null `out` reports [`KestrelStatus::InvalidArgument`] and a null
+/// handle [`KestrelStatus::NullHandle`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_display_row_count(
+    ed: *mut KestrelEditor,
+    width_points: f32,
+    out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` is writable for one usize.
+        unsafe { *out = 0 };
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        let count = state.editor.display_row_count(width_points);
+        // SAFETY: checked non-null above and writable per the contract.
+        unsafe { *out = count };
+        KestrelStatus::Ok
+    })
+}
+
+/// Maps composed display row `row` to its logical buffer line at
+/// `width_points` (full viewport width, gutter included; sanitised like
+/// [`kestrel_frame`]'s argument), written to `out` (issue #741,
+/// docs/vim-folds.md §1.4). Out-of-bounds rows report
+/// [`KestrelStatus::OutOfRange`] with `*out` zeroed; null `out`
+/// reports [`KestrelStatus::InvalidArgument`] and a null handle
+/// [`KestrelStatus::NullHandle`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_logical_line_for_display_row(
+    ed: *mut KestrelEditor,
+    width_points: f32,
+    row: usize,
+    out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` is writable for one usize.
+        unsafe { *out = 0 };
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        match state.editor.logical_line_for_display_row(row, width_points) {
+            Some(line) => {
+                // SAFETY: checked non-null above and writable per the contract.
+                unsafe { *out = line };
+                KestrelStatus::Ok
+            }
+            None => KestrelStatus::OutOfRange,
+        }
+    })
+}
+
+/// Maps logical buffer line `line` to its composed display row at
+/// `width_points` (full viewport width, gutter included; sanitised like
+/// [`kestrel_frame`]'s argument), written to `out` (issue #741,
+/// docs/vim-folds.md §1.4). A hidden line maps to its enclosing closed
+/// fold's header row. Out-of-bounds lines report
+/// [`KestrelStatus::OutOfRange`] with `*out` zeroed; null `out`
+/// reports [`KestrelStatus::InvalidArgument`] and a null handle
+/// [`KestrelStatus::NullHandle`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `out` writable
+/// for one `usize` (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_display_row_for_logical_line(
+    ed: *mut KestrelEditor,
+    width_points: f32,
+    line: usize,
+    out: *mut usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `out` is writable for one usize.
+        unsafe { *out = 0 };
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        match state
+            .editor
+            .display_row_for_logical_line(line, width_points)
+        {
+            Some(row) => {
+                // SAFETY: checked non-null above and writable per the contract.
+                unsafe { *out = row };
+                KestrelStatus::Ok
+            }
+            None => KestrelStatus::OutOfRange,
+        }
+    })
+}
+
+/// Applies one editor-owned fold action at 0-based logical buffer line
+/// `line` (clamped to the buffer; a hidden line targets its enclosing
+/// closed fold's header, docs/vim-folds.md §1.4/§3.4). `action` is the
+/// [`FoldAction::as_str`] spelling shared with the `fold` effect JSON:
+/// `close`, `open`, `toggle`, `close_recursive`, `open_recursive`,
+/// `toggle_recursive`, `open_at_cursor`, `update`, `reset`, `fold_more`,
+/// `fold_less`, `close_all`, `open_all`; an unknown spelling reports
+/// [`KestrelStatus::InvalidArgument`]. `count < 0` means no count;
+/// non-negative counts are clamped into a nonzero count (`0` becomes
+/// `1`). This is the non-Vim command path for menus, gutter clicks and
+/// keymap commands. A null `action` reports
+/// [`KestrelStatus::NullString`], invalid UTF-8
+/// [`KestrelStatus::InvalidUtf8`], and a null handle
+/// [`KestrelStatus::NullHandle`]; on error the editor is unchanged.
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and `action` a valid
+/// NUL-terminated UTF-8 string (or null, reported).
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_fold_action(
+    ed: *mut KestrelEditor,
+    action: *const c_char,
+    line: usize,
+    count: i64,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        // SAFETY: caller guarantees `action` is NUL-terminated or null.
+        let Ok(bytes) = (unsafe { c_str_bytes(action) }) else {
+            return KestrelStatus::NullString;
+        };
+        let Ok(text) = utf8_text(bytes) else {
+            return KestrelStatus::InvalidUtf8;
+        };
+        let Some(action) = parse_fold_action(text) else {
+            return KestrelStatus::InvalidArgument;
+        };
+        let count = if count < 0 {
+            None
+        } else {
+            let n = usize::try_from(count).unwrap_or(1).max(1);
+            NonZeroUsize::new(n)
+        };
+        state.editor.apply_fold_action(action, line, count);
+        KestrelStatus::Ok
+    })
+}
+
+/// Installs programmatic manual fold ranges from 0-based inclusive line
+/// pairs `start_rows[i]..=end_rows[i]` (issue #741, docs/vim-folds.md
+/// §1.4/§2.2). Byte anchors are derived from the buffer's line starts
+/// and passed through `Editor::set_fold_ranges`, which normalises,
+/// laminarises and drops single-line/empty ranges. While manual ranges
+/// are installed, syntax fold refreshes are a no-op (manual precedence)
+/// until the next grammar `kestrel_editor_set_language`, a `count == 0`
+/// clear, or reseed; this export does not clear `syntax_language`,
+/// highlighting or the syntax session. `count == 0` clears the manual
+/// ranges (null arrays are fine) and returns the editor to
+/// syntax-driven folds on the next refresh. Null `start_rows` or
+/// `end_rows` with `count > 0` reports
+/// [`KestrelStatus::InvalidArgument`] and changes nothing; a null
+/// handle reports [`KestrelStatus::NullHandle`].
+///
+/// # Safety
+/// `ed` must be a live handle (or null, reported), and when `count > 0`
+/// both arrays must point at `count` readable `usize` rows.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_editor_set_fold_ranges(
+    ed: *mut KestrelEditor,
+    start_rows: *const usize,
+    end_rows: *const usize,
+    count: usize,
+) -> KestrelStatus {
+    guard_status(|| {
+        // SAFETY: null handle is reported by state_mut, not dereferenced.
+        let Ok(state) = (unsafe { state_mut(ed) }) else {
+            return KestrelStatus::NullHandle;
+        };
+        if count == 0 {
+            state.manual_folds = false;
+            state.editor.clear_fold_ranges();
+            state.folds_dirty = true;
+            return KestrelStatus::Ok;
+        }
+        if start_rows.is_null() || end_rows.is_null() {
+            return KestrelStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees `count` readable rows in each array.
+        let starts = unsafe { std::slice::from_raw_parts(start_rows, count) };
+        // SAFETY: caller guarantees `count` readable rows in each array.
+        let ends = unsafe { std::slice::from_raw_parts(end_rows, count) };
+        let mut ranges = Vec::with_capacity(count);
+        {
+            let buffer = state.editor.buffer();
+            let line_count = buffer.line_count();
+            for (&start_row, &end_row) in starts.iter().zip(ends.iter()) {
+                let start_line = start_row.min(line_count.saturating_sub(1));
+                let end_line = end_row.min(line_count.saturating_sub(1));
+                let start_byte = buffer.char_to_byte(buffer.line_start_char(start_line));
+                let end_char = buffer.line_range_char(end_line).end;
+                // The byte anchor ends before the final line terminator
+                // of a non-final line (matching kestrel-syntax ranges);
+                // the buffer's last line ends at len_chars.
+                let end_char = if end_line + 1 < line_count {
+                    end_char.saturating_sub(1)
+                } else {
+                    end_char
+                };
+                ranges.push(kestrel_syntax::FoldRange {
+                    start_byte,
+                    end_byte: buffer.char_to_byte(end_char),
+                    start_row: start_line,
+                    end_row: end_line,
+                });
+            }
+        }
+        state.manual_folds = true;
+        state.editor.set_fold_ranges(&ranges);
+        KestrelStatus::Ok
+    })
+}
+
 /// Pops the oldest queued [`KestrelEvent`] into `out`, or returns
 /// [`KestrelStatus::NoEvent`] when the queue is empty. The shell polls
 /// this once per frame until `NoEvent`. On success the caller owns
@@ -3702,7 +4049,10 @@ pub unsafe extern "C" fn kestrel_editor_offset_utf16_for_line_col(
 /// [`kestrel_editor_offset_utf16_for_line_col`] — same coordinate
 /// units and clamping, replacing the selection with a single caret
 /// there. Ends any IME composition, keeping its text, like
-/// [`kestrel_editor_set_selection_utf16`]. `line < 1` reports
+/// [`kestrel_editor_set_selection_utf16`]. Keeps logical-line
+/// semantics and reveals that line first (opening any closed folds
+/// covering it, docs/vim-folds.md §3.4/§4.6), so a programmatic jump
+/// always lands on a visible line; `line < 1` reports
 /// [`KestrelStatus::InvalidArgument`] and changes nothing.
 ///
 /// # Safety
@@ -3723,6 +4073,8 @@ pub unsafe extern "C" fn kestrel_editor_set_selection_line_col(
             return KestrelStatus::InvalidArgument;
         };
         let caret = buffer.utf16_to_char(offset);
+        let line0 = (line as usize - 1).min(buffer.line_count().saturating_sub(1));
+        state.editor.reveal_line(line0);
         state.marked = None;
         let mut set = SelectionSet::default();
         set.add(Selection {
@@ -5010,11 +5362,16 @@ pub unsafe extern "C" fn kestrel_editor_vim_set_page_lines(
     guard_status(|| vim_set_page_lines_impl(ed, lines))
 }
 
-/// Sets the 0-based line at the top of the screen, which
-/// `H`/`M`/`L` measure from (#528). `kestrel_frame` syncs this
-/// (and the page height) from the shell viewport on every frame;
-/// call this to override between frames. Reports
-/// [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+/// Sets the 0-based **logical** line at the top of the screen, which
+/// `H`/`M`/`L` measure from (#528; issue #741, docs/vim-folds.md
+/// §1.6/§10). Despite `kestrel_frame`'s display-row `first_row`, this
+/// export keeps logical-line units: the shell must not pass a display
+/// row here. A hidden line normalises to its enclosing closed fold's
+/// header so `H`/`M`/`L` always start from a visible line.
+/// `kestrel_frame` syncs this (and the page height) from the frame's
+/// `FrameInfo` on every frame; call this to override between frames.
+/// Reports [`KestrelStatus::InvalidArgument`] when Vim mode is
+/// disabled.
 ///
 /// # Safety
 /// `ed` must be a live handle (or null, reported).
@@ -11125,6 +11482,498 @@ BUILD FAILED in 2s\n";
                 prop_assert!(ffi_next_event(ed).is_none());
             }
             prop_assert_eq!(unsafe { kestrel_editor_close(ed) }, KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn frame_info_c_abi_pre_and_post_frame_shape_and_errors() {
+        // #741 slice 9: FrameInfo JSON is additive and has the exact
+        // pre-frame zero/null/empty shape; post-frame rows carry fold
+        // summaries on closed headers.
+        unsafe {
+            let ed = kestrel_editor_open(c"a\nb\nc".as_ptr());
+            assert!(!ed.is_null());
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_editor_frame_info(ed, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_frame_info(std::ptr::null(), &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(take_ffi_string(&out), "");
+            assert_eq!(kestrel_editor_frame_info(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(
+                take_ffi_string(&out),
+                "{\"first_row\":0,\"row_count\":0,\"total_display_rows\":0,\
+                 \"total_logical_lines\":0,\"first_logical_line\":null,\
+                 \"last_logical_line\":null,\"anchored_first_row\":0,\"rows\":[]}"
+            );
+            let _ = ffi_frame_at(ed, 0, 2, 400.0);
+            assert_eq!(kestrel_editor_frame_info(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(
+                take_ffi_string(&out),
+                "{\"first_row\":0,\"row_count\":2,\"total_display_rows\":3,\
+                 \"total_logical_lines\":3,\"first_logical_line\":0,\
+                 \"last_logical_line\":1,\"anchored_first_row\":0,\"rows\":[\
+                 {\"display_row\":0,\"logical_line\":0,\"fold\":null},\
+                 {\"display_row\":1,\"logical_line\":1,\"fold\":null}]}"
+            );
+            let starts = [0usize];
+            let ends = [1usize];
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, starts.as_ptr(), ends.as_ptr(), 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"close".as_ptr(), 0, -1),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 2, 400.0);
+            assert_eq!(kestrel_editor_frame_info(ed, &mut out), KestrelStatus::Ok);
+            assert_eq!(
+                take_ffi_string(&out),
+                "{\"first_row\":0,\"row_count\":2,\"total_display_rows\":2,\
+                 \"total_logical_lines\":3,\"first_logical_line\":0,\
+                 \"last_logical_line\":2,\"anchored_first_row\":0,\"rows\":[\
+                 {\"display_row\":0,\"logical_line\":0,\"fold\":\
+                 {\"hidden_lines\":1,\"level\":1,\"end_line\":1}},\
+                 {\"display_row\":1,\"logical_line\":2,\"fold\":null}]}"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn display_row_mapping_exports_roundtrip_and_errors() {
+        // #741 slice 9: display_row_count + row mapping queries take
+        // width_points, sanitise it like kestrel_frame, round-trip in
+        // unwrapped and wrapped modes, map hidden lines to their fold
+        // header, and report OutOfRange/null errors cleanly.
+        unsafe {
+            let ed = kestrel_editor_open(
+                c"abcdefghij klmnopqrst uvwxyz\nsecond line is short\nthird line".as_ptr(),
+            );
+            assert!(!ed.is_null());
+            let mut out = 0usize;
+            assert_eq!(
+                kestrel_editor_display_row_count(ed, 400.0, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, 3, "unwrapped no-fold rows equal logical lines");
+            assert_eq!(
+                kestrel_editor_logical_line_for_display_row(ed, 400.0, 2, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, 2);
+            assert_eq!(
+                kestrel_editor_display_row_for_logical_line(ed, 400.0, 2, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(out, 2);
+
+            assert_eq!(
+                kestrel_editor_display_row_count(std::ptr::null_mut(), 400.0, &mut out),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_display_row_count(ed, 400.0, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_logical_line_for_display_row(
+                    std::ptr::null_mut(),
+                    400.0,
+                    0,
+                    &mut out
+                ),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_logical_line_for_display_row(ed, 400.0, 0, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_display_row_for_logical_line(
+                    std::ptr::null_mut(),
+                    400.0,
+                    0,
+                    &mut out
+                ),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_display_row_for_logical_line(ed, 400.0, 0, std::ptr::null_mut()),
+                KestrelStatus::InvalidArgument
+            );
+            out = 99;
+            assert_eq!(
+                kestrel_editor_logical_line_for_display_row(ed, 400.0, 3, &mut out),
+                KestrelStatus::OutOfRange
+            );
+            assert_eq!(out, 0);
+            out = 99;
+            assert_eq!(
+                kestrel_editor_display_row_for_logical_line(ed, 400.0, 3, &mut out),
+                KestrelStatus::OutOfRange
+            );
+            assert_eq!(out, 0);
+
+            assert_eq!(kestrel_editor_set_wrap_enabled(ed, 1), KestrelStatus::Ok);
+            let mut narrow = 0usize;
+            let mut wide = 0usize;
+            assert_eq!(
+                kestrel_editor_display_row_count(ed, 80.0, &mut narrow),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_display_row_count(ed, 2000.0, &mut wide),
+                KestrelStatus::Ok
+            );
+            assert!(narrow > wide, "narrow width wraps into more display rows");
+            assert_eq!(wide, 3);
+            let mut previous_line = 0usize;
+            for row in 0..narrow {
+                let mut line = 0usize;
+                assert_eq!(
+                    kestrel_editor_logical_line_for_display_row(ed, 80.0, row, &mut line),
+                    KestrelStatus::Ok
+                );
+                assert!(line >= previous_line);
+                previous_line = line;
+                let mut start = 0usize;
+                assert_eq!(
+                    kestrel_editor_display_row_for_logical_line(ed, 80.0, line, &mut start),
+                    KestrelStatus::Ok
+                );
+                assert!(start <= row);
+                let mut back = 0usize;
+                assert_eq!(
+                    kestrel_editor_logical_line_for_display_row(ed, 80.0, start, &mut back),
+                    KestrelStatus::Ok
+                );
+                assert_eq!(back, line);
+            }
+            let mut nan_rows = 0usize;
+            let mut zero_rows = 0usize;
+            assert_eq!(
+                kestrel_editor_display_row_count(ed, f32::NAN, &mut nan_rows),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_display_row_count(ed, 0.0, &mut zero_rows),
+                KestrelStatus::Ok
+            );
+            assert_eq!(nan_rows, zero_rows, "NaN sanitises like frame width");
+            assert_eq!(nan_rows, 3);
+            assert_eq!(
+                kestrel_editor_logical_line_for_display_row(ed, 80.0, narrow, &mut out),
+                KestrelStatus::OutOfRange
+            );
+
+            let starts = [1usize];
+            let ends = [2usize];
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, starts.as_ptr(), ends.as_ptr(), 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"close".as_ptr(), 1, -1),
+                KestrelStatus::Ok
+            );
+            let mut header_row = 0usize;
+            assert_eq!(
+                kestrel_editor_display_row_for_logical_line(ed, 80.0, 1, &mut header_row),
+                KestrelStatus::Ok
+            );
+            let mut hidden_row = 0usize;
+            assert_eq!(
+                kestrel_editor_display_row_for_logical_line(ed, 80.0, 2, &mut hidden_row),
+                KestrelStatus::Ok
+            );
+            assert_eq!(hidden_row, header_row, "hidden line maps to fold header");
+            let mut mapped_line = 0usize;
+            assert_eq!(
+                kestrel_editor_logical_line_for_display_row(ed, 80.0, header_row, &mut mapped_line),
+                KestrelStatus::Ok
+            );
+            assert_eq!(mapped_line, 1);
+            assert_eq!(
+                kestrel_editor_display_row_for_logical_line(ed, 80.0, 3, &mut out),
+                KestrelStatus::OutOfRange
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn fold_action_c_abi_spellings_counts_and_errors() {
+        // #741 slice 9: the non-Vim fold_action export takes FoldAction
+        // spellings, clamps counts (0 -> 1, negative = none), targets
+        // enclosing folds from hidden lines, and rejects bad input.
+        unsafe {
+            let ed = kestrel_editor_open(c"L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7".as_ptr());
+            assert!(!ed.is_null());
+            let starts = [0usize, 1usize];
+            let ends = [5usize, 3usize];
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, starts.as_ptr(), ends.as_ptr(), 2),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert_eq!(state.editor.fold_ranges().len(), 2);
+                assert_eq!(state.editor.fold_ranges()[0].level, 1);
+                assert_eq!(state.editor.fold_ranges()[1].level, 2);
+            }
+            let hidden = |ed: *mut KestrelEditor| -> Vec<Range<usize>> {
+                (*ed).inner.editor.fold_state().hidden_lines().to_vec()
+            };
+            assert_eq!(
+                kestrel_editor_fold_action(std::ptr::null_mut(), c"close".as_ptr(), 0, -1),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_fold_action(ed, std::ptr::null(), 0, -1),
+                KestrelStatus::NullString
+            );
+            let bad_utf8 = b"\xFF\0";
+            assert_eq!(
+                kestrel_editor_fold_action(ed, bad_utf8.as_ptr().cast(), 0, -1),
+                KestrelStatus::InvalidUtf8
+            );
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"explode".as_ptr(), 0, -1),
+                KestrelStatus::InvalidArgument
+            );
+            assert!(hidden(ed).is_empty(), "rejected actions leave state alone");
+
+            // count 0 clamps to 1: closes only the innermost fold.
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"close".as_ptr(), 2, 0),
+                KestrelStatus::Ok
+            );
+            assert_eq!(hidden(ed), vec![2..4]);
+            // Hidden line 2 targets header line 1; open has no count.
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"open".as_ptr(), 2, -1),
+                KestrelStatus::Ok
+            );
+            assert!(hidden(ed).is_empty());
+            // count 2 closes both enclosing folds.
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"close".as_ptr(), 2, 2),
+                KestrelStatus::Ok
+            );
+            assert_eq!(hidden(ed), vec![1..6]);
+            // One close-level step from foldlevel 0 opens the outer fold
+            // and leaves the inner level-2 fold closed.
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"close_all".as_ptr(), 0, -1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(hidden(ed), vec![1..6]);
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"fold_less".as_ptr(), 0, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(hidden(ed), vec![2..4]);
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"fold_less".as_ptr(), 0, 1),
+                KestrelStatus::Ok
+            );
+            assert!(hidden(ed).is_empty());
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"fold_more".as_ptr(), 0, 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(hidden(ed), vec![2..4]);
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"open_all".as_ptr(), 0, -1),
+                KestrelStatus::Ok
+            );
+            assert!(hidden(ed).is_empty());
+
+            for spelling in [
+                "close",
+                "open",
+                "toggle",
+                "close_recursive",
+                "open_recursive",
+                "toggle_recursive",
+                "open_at_cursor",
+                "update",
+                "reset",
+                "fold_more",
+                "fold_less",
+                "close_all",
+                "open_all",
+            ] {
+                let action = CString::new(spelling).unwrap();
+                assert_eq!(
+                    kestrel_editor_fold_action(ed, action.as_ptr(), 0, -1),
+                    KestrelStatus::Ok,
+                    "spelling {spelling}"
+                );
+            }
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn set_fold_ranges_c_abi_manual_precedence_clear_and_errors() {
+        // #741 slice 9: set_fold_ranges installs row-pair manual ranges,
+        // takes precedence over syntax refresh while installed, clears
+        // back to syntax folds on count 0, and validates its inputs.
+        unsafe {
+            let ed = kestrel_editor_open(c"public class A {\n    int x = 1;\n}".as_ptr());
+            assert!(!ed.is_null());
+            let starts = [0usize];
+            let ends = [1usize];
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0
+                ),
+                KestrelStatus::NullHandle
+            );
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, std::ptr::null(), std::ptr::null(), 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, std::ptr::null(), ends.as_ptr(), 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, starts.as_ptr(), std::ptr::null(), 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert!((*ed).inner.editor.fold_ranges().is_empty());
+
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert!(!state.manual_folds);
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert_eq!(state.editor.fold_ranges()[0].end_row, 2);
+            }
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, starts.as_ptr(), ends.as_ptr(), 1),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert!(state.manual_folds);
+                assert_eq!(state.syntax_language, Some(kestrel_syntax::Language::Java));
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert_eq!(state.editor.fold_ranges()[0].start_row, 0);
+                assert_eq!(state.editor.fold_ranges()[0].end_row, 1);
+            }
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"close".as_ptr(), 0, -1),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert!(state.manual_folds);
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..2]
+                );
+                let info = state.editor.last_frame_info().unwrap();
+                let lines: Vec<usize> = info.rows.iter().map(|r| r.logical_line).collect();
+                assert_eq!(lines, vec![0, 2]);
+            }
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, std::ptr::null(), std::ptr::null(), 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert!((*ed).inner.manual_folds);
+            assert_eq!((*ed).inner.editor.fold_ranges().len(), 1);
+
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, std::ptr::null(), std::ptr::null(), 0),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert!(!state.manual_folds);
+                assert!(state.folds_dirty);
+                assert!(state.editor.fold_ranges().is_empty());
+            }
+            let _ = ffi_frame_at(ed, 0, 16, 800.0);
+            {
+                let state = &(*ed).inner;
+                assert!(!state.manual_folds);
+                assert_eq!(state.editor.fold_ranges().len(), 1);
+                assert_eq!(state.editor.fold_ranges()[0].end_row, 2);
+                assert!(state.editor.fold_state().hidden_lines().is_empty());
+                assert_eq!(state.folds_version, Some(state.editor.buffer().version()));
+            }
+            let extreme_starts = [0usize, usize::MAX];
+            let extreme_ends = [1usize, usize::MAX];
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(
+                    ed,
+                    extreme_starts.as_ptr(),
+                    extreme_ends.as_ptr(),
+                    extreme_starts.len()
+                ),
+                KestrelStatus::Ok
+            );
+            let folds = (*ed).inner.editor.fold_ranges();
+            assert_eq!(folds.len(), 1);
+            assert_eq!(folds[0].end_row, 1);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn set_selection_line_col_reveals_hidden_line() {
+        // #741 slice 9: programmatic jump-to-line reveals covering folds
+        // before installing the caret (docs/vim-folds.md §3.4/§4.6).
+        unsafe {
+            let ed = kestrel_editor_open(c"L0\nL1\nL2\nL3\nL4".as_ptr());
+            assert!(!ed.is_null());
+            let starts = [0usize];
+            let ends = [3usize];
+            assert_eq!(
+                kestrel_editor_set_fold_ranges(ed, starts.as_ptr(), ends.as_ptr(), 1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                kestrel_editor_fold_action(ed, c"close".as_ptr(), 0, -1),
+                KestrelStatus::Ok
+            );
+            assert_eq!(
+                (*ed).inner.editor.fold_state().hidden_lines().to_vec(),
+                vec![1..4]
+            );
+            assert_eq!(
+                kestrel_editor_set_selection_line_col(ed, 3, 1),
+                KestrelStatus::Ok
+            );
+            assert!(
+                (*ed).inner.editor.fold_state().hidden_lines().is_empty(),
+                "jump revealed the hidden line"
+            );
+            assert_eq!(ffi_head_line(ed), 2);
+            let before = (*ed).inner.editor.selections().clone();
+            assert_eq!(
+                kestrel_editor_set_selection_line_col(ed, 0, 1),
+                KestrelStatus::InvalidArgument
+            );
+            assert_eq!((*ed).inner.editor.selections(), &before);
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
     }
 }

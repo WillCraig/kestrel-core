@@ -500,6 +500,32 @@ advertised.
   Payloads are unaligned by design; readers use unaligned loads. A Rust decoder exists for tests
   and rejects any non-canonical blob. Encoding a 60-line viewport frame budgets < 0.5 ms
   (`crates/bench/budgets.toml`).
+- Editor-owned folds (issue #741, `docs/vim-folds.md` §10): core owns fold state, hides folded
+  lines, and makes Vim/editor motions fold-aware; the shell draws the encoded blob verbatim.
+  `Viewport::first_row` is a composed display-row index (fold filter, then wrap), identical to the
+  old meaning when nothing is folded; `kestrel_frame` still emits the `KDL1` v1 blob verbatim (no
+  wire-protocol change, no new tags — a closed fold's header row carries a background rect and an
+  ASCII placeholder suffix). Additive metadata outside the blob: `kestrel_editor_frame_info`
+  returns the last frame's `FrameInfo` JSON (`first_row`, `row_count`, `total_display_rows`,
+  `total_logical_lines`, `first_logical_line`, `last_logical_line`, `anchored_first_row`, and
+  viewport-sized `rows` of `{display_row, logical_line, fold}` where `fold` is null or
+  `{hidden_lines, level, end_line}`; pre-frame zeros/null/empty),
+  `kestrel_editor_display_row_count` / `kestrel_editor_logical_line_for_display_row` /
+  `kestrel_editor_display_row_for_logical_line` map between composed display rows and logical
+  lines (taking the frame's full `width_points`, gutter included; hidden lines map to their fold
+  header), `kestrel_editor_fold_action` (FoldAction spellings, optional count) and
+  `kestrel_editor_set_fold_ranges` (row pairs; count 0 clears back to syntax folds) are additive
+  programmatic escape hatches, and `kestrel_editor_set_selection_line_col` keeps logical-line
+  semantics while revealing its line. `kestrel_editor_vim_set_viewport_top` stays logical-line
+  based. `z…` commands still emit additive `{kind:"fold", action, line, count}` effects.
+  Versioning/compatibility: `KDL1` stays version 1 with no primitive/field reorder or removal; all
+  new C functions are additive and no existing C signature changes; `FrameInfo` JSON keys keep
+  their names/order/meaning with future fields additive only; `crates/capi/include/kestrel.h` is
+  regenerated with cbindgen 0.28. The old shell pin keeps receiving valid blobs (it renders the
+  header + suffix), but while a fold is closed its scrollbar extent and click mapping are
+  approximate, and after a fold changes above the viewport its scroll position can jump until the
+  shell adopts `FrameInfo` / `anchored_first_row` and passes `width_points` to the mapping queries
+  (shell slice S).
 - Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
   event queue once per frame — no Swift closures called from background Rust threads.
 - Editor surface (`crates/capi/src/editor.rs`, issue #57): `kestrel_editor_open`/`close` own an

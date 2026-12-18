@@ -973,6 +973,130 @@ enum KestrelStatus kestrel_frame(struct KestrelEditor *ed,
                                  struct KestrelString *out);
 
 /**
+ * Returns the additive `FrameInfo` metadata for the last
+ * [`kestrel_frame`] call as one core-owned JSON object (issue #741,
+ * docs/vim-folds.md §1.4/§10): `first_row`, `row_count`,
+ * `total_display_rows`, `total_logical_lines`, `first_logical_line`,
+ * `last_logical_line`, `anchored_first_row`, and one `rows` entry per
+ * produced display row (`display_row`, `logical_line`, and `fold` =
+ * null or `{hidden_lines, level, end_line}`). Before the first frame
+ * it returns [`KestrelStatus::Ok`] with zeros, null logical lines and
+ * an empty row list. Fields are additive only: existing keys keep
+ * their names, order and meaning. On success the caller owns `*out`
+ * and releases it with [`kestrel_string_free`]; a null `out` reports
+ * [`KestrelStatus::InvalidArgument`], a null handle
+ * [`KestrelStatus::NullHandle`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `KestrelString` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_frame_info(const struct KestrelEditor *ed,
+                                             struct KestrelString *out);
+
+/**
+ * Whole-buffer composed display-row count at `width_points` (full
+ * viewport width, gutter included; sanitised like [`kestrel_frame`]'s
+ * argument), written to `out` (issue #741, docs/vim-folds.md §1.4).
+ * Null `out` reports [`KestrelStatus::InvalidArgument`] and a null
+ * handle [`KestrelStatus::NullHandle`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_display_row_count(struct KestrelEditor *ed,
+                                                    float width_points,
+                                                    size_t *out);
+
+/**
+ * Maps composed display row `row` to its logical buffer line at
+ * `width_points` (full viewport width, gutter included; sanitised like
+ * [`kestrel_frame`]'s argument), written to `out` (issue #741,
+ * docs/vim-folds.md §1.4). Out-of-bounds rows report
+ * [`KestrelStatus::OutOfRange`] with `*out` zeroed; null `out`
+ * reports [`KestrelStatus::InvalidArgument`] and a null handle
+ * [`KestrelStatus::NullHandle`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_logical_line_for_display_row(struct KestrelEditor *ed,
+                                                               float width_points,
+                                                               size_t row,
+                                                               size_t *out);
+
+/**
+ * Maps logical buffer line `line` to its composed display row at
+ * `width_points` (full viewport width, gutter included; sanitised like
+ * [`kestrel_frame`]'s argument), written to `out` (issue #741,
+ * docs/vim-folds.md §1.4). A hidden line maps to its enclosing closed
+ * fold's header row. Out-of-bounds lines report
+ * [`KestrelStatus::OutOfRange`] with `*out` zeroed; null `out`
+ * reports [`KestrelStatus::InvalidArgument`] and a null handle
+ * [`KestrelStatus::NullHandle`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `out` writable
+ * for one `usize` (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_display_row_for_logical_line(struct KestrelEditor *ed,
+                                                               float width_points,
+                                                               size_t line,
+                                                               size_t *out);
+
+/**
+ * Applies one editor-owned fold action at 0-based logical buffer line
+ * `line` (clamped to the buffer; a hidden line targets its enclosing
+ * closed fold's header, docs/vim-folds.md §1.4/§3.4). `action` is the
+ * [`FoldAction::as_str`] spelling shared with the `fold` effect JSON:
+ * `close`, `open`, `toggle`, `close_recursive`, `open_recursive`,
+ * `toggle_recursive`, `open_at_cursor`, `update`, `reset`, `fold_more`,
+ * `fold_less`, `close_all`, `open_all`; an unknown spelling reports
+ * [`KestrelStatus::InvalidArgument`]. `count < 0` means no count;
+ * non-negative counts are clamped into a nonzero count (`0` becomes
+ * `1`). This is the non-Vim command path for menus, gutter clicks and
+ * keymap commands. A null `action` reports
+ * [`KestrelStatus::NullString`], invalid UTF-8
+ * [`KestrelStatus::InvalidUtf8`], and a null handle
+ * [`KestrelStatus::NullHandle`]; on error the editor is unchanged.
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and `action` a valid
+ * NUL-terminated UTF-8 string (or null, reported).
+ */
+enum KestrelStatus kestrel_editor_fold_action(struct KestrelEditor *ed,
+                                              const char *action,
+                                              size_t line,
+                                              int64_t count);
+
+/**
+ * Installs programmatic manual fold ranges from 0-based inclusive line
+ * pairs `start_rows[i]..=end_rows[i]` (issue #741, docs/vim-folds.md
+ * §1.4/§2.2). Byte anchors are derived from the buffer's line starts
+ * and passed through `Editor::set_fold_ranges`, which normalises,
+ * laminarises and drops single-line/empty ranges. While manual ranges
+ * are installed, syntax fold refreshes are a no-op (manual precedence)
+ * until the next grammar `kestrel_editor_set_language`, a `count == 0`
+ * clear, or reseed; this export does not clear `syntax_language`,
+ * highlighting or the syntax session. `count == 0` clears the manual
+ * ranges (null arrays are fine) and returns the editor to
+ * syntax-driven folds on the next refresh. Null `start_rows` or
+ * `end_rows` with `count > 0` reports
+ * [`KestrelStatus::InvalidArgument`] and changes nothing; a null
+ * handle reports [`KestrelStatus::NullHandle`].
+ *
+ * # Safety
+ * `ed` must be a live handle (or null, reported), and when `count > 0`
+ * both arrays must point at `count` readable `usize` rows.
+ */
+enum KestrelStatus kestrel_editor_set_fold_ranges(struct KestrelEditor *ed,
+                                                  const size_t *start_rows,
+                                                  const size_t *end_rows,
+                                                  size_t count);
+
+/**
  * Pops the oldest queued [`KestrelEvent`] into `out`, or returns
  * [`KestrelStatus::NoEvent`] when the queue is empty. The shell polls
  * this once per frame until `NoEvent`. On success the caller owns
@@ -1048,7 +1172,10 @@ enum KestrelStatus kestrel_editor_offset_utf16_for_line_col(const struct Kestrel
  * [`kestrel_editor_offset_utf16_for_line_col`] — same coordinate
  * units and clamping, replacing the selection with a single caret
  * there. Ends any IME composition, keeping its text, like
- * [`kestrel_editor_set_selection_utf16`]. `line < 1` reports
+ * [`kestrel_editor_set_selection_utf16`]. Keeps logical-line
+ * semantics and reveals that line first (opening any closed folds
+ * covering it, docs/vim-folds.md §3.4/§4.6), so a programmatic jump
+ * always lands on a visible line; `line < 1` reports
  * [`KestrelStatus::InvalidArgument`] and changes nothing.
  *
  * # Safety
@@ -1956,11 +2083,16 @@ enum KestrelStatus kestrel_editor_vim_set_workspace_root(struct KestrelEditor *e
 enum KestrelStatus kestrel_editor_vim_set_page_lines(struct KestrelEditor *ed, size_t lines);
 
 /**
- * Sets the 0-based line at the top of the screen, which
- * `H`/`M`/`L` measure from (#528). `kestrel_frame` syncs this
- * (and the page height) from the shell viewport on every frame;
- * call this to override between frames. Reports
- * [`KestrelStatus::InvalidArgument`] when Vim mode is disabled.
+ * Sets the 0-based **logical** line at the top of the screen, which
+ * `H`/`M`/`L` measure from (#528; issue #741, docs/vim-folds.md
+ * §1.6/§10). Despite `kestrel_frame`'s display-row `first_row`, this
+ * export keeps logical-line units: the shell must not pass a display
+ * row here. A hidden line normalises to its enclosing closed fold's
+ * header so `H`/`M`/`L` always start from a visible line.
+ * `kestrel_frame` syncs this (and the page height) from the frame's
+ * `FrameInfo` on every frame; call this to override between frames.
+ * Reports [`KestrelStatus::InvalidArgument`] when Vim mode is
+ * disabled.
  *
  * # Safety
  * `ed` must be a live handle (or null, reported).
