@@ -1169,16 +1169,28 @@ impl Editor {
     /// visible header line do not open it; edits touching hidden lines
     /// (including nested closed folds) open every covering fold.
     fn open_folds_for_edits(&mut self, edits: &[edit::Edit]) {
-        if self.fold_state.hidden_lines().is_empty() || edits.is_empty() {
+        let ranges: Vec<std::ops::Range<usize>> =
+            edits.iter().map(|edit| edit.range.clone()).collect();
+        self.open_folds_for_edit_ranges(&ranges);
+    }
+
+    /// Records manual-open overrides for every effectively closed fold
+    /// whose hidden lines intersect any of `ranges` (char ranges in the
+    /// current buffer), before applying the edit. The Vim bridge also
+    /// calls this with the post-edit hunk ranges after its closed-state
+    /// write-back so a Vim snapshot can never re-close a fold an edit
+    /// opened (`docs/vim-folds.md` §3.4/§4.2).
+    pub fn open_folds_for_edit_ranges(&mut self, ranges: &[std::ops::Range<usize>]) {
+        if self.fold_state.hidden_lines().is_empty() || ranges.is_empty() {
             return;
         }
         let len = self.buffer.len_chars();
         let mut targets: Vec<usize> = Vec::new();
-        for edit in edits {
+        for range in ranges {
             let (first_line, last_line) = {
                 let buffer = &self.buffer;
-                let start = edit.range.start.min(len);
-                let end = edit.range.end.min(len).max(start);
+                let start = range.start.min(len);
+                let end = range.end.min(len).max(start);
                 if start == end {
                     let line = buffer.line_of_char(start);
                     (line, line)

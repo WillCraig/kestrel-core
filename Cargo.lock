@@ -2740,6 +2740,7 @@ dependencies = [
 name = "kestrel-editor"
 version = "0.1.0"
 dependencies = [
+ "imara-diff 0.2.0",
  "kestrel-buffer",
  "kestrel-render",
  "kestrel-syntax",

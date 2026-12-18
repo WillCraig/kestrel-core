@@ -22,6 +22,9 @@ kestrel-syntax = { path = "../syntax" }
 unicode-segmentation = { workspace = true }
 # Regex find/replace in `find` (issue #55). MIT OR Apache-2.0.
 regex = { workspace = true }
+# Hunk-level text diff for fold remap + Vim bridge edits (issue #741,
+# slice 7). MIT OR Apache-2.0; already in the workspace tree (crates/git).
+imara-diff = { workspace = true }
 
 [dev-dependencies]
 # Property tests for edit and movement invariants (MIT/Apache-2.0).

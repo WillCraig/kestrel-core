@@ -1515,46 +1515,12 @@ impl VimState {
     }
 
     /// Remaps the fold snapshot through a whole-buffer assignment:
-    /// `old_text` -> `new_text` is reduced to one minimal changed hunk
-    /// (common prefix/suffix at char boundaries) and remapped with the
-    /// §3.2 anchor/affinity rule against the new Vim text.
+    /// `old_text` -> `new_text` uses the editor's hunk-level diff
+    /// (`kestrel_editor::edit::diff_hunks`, issue #741 slice 7) so the
+    /// Vim snapshot remaps through the same separated hunks as the
+    /// editor's installed ranges.
     fn remap_fold_change(state: &mut FoldState, old_text: &str, new_text: &str) {
-        if state.ranges().is_empty() || old_text == new_text {
-            return;
-        }
-        let old = old_text.as_bytes();
-        let new = new_text.as_bytes();
-        let limit = old.len().min(new.len());
-        let mut prefix = 0usize;
-        while prefix < limit && old[prefix] == new[prefix] {
-            prefix += 1;
-        }
-        while prefix > 0
-            && !(old_text.is_char_boundary(prefix) && new_text.is_char_boundary(prefix))
-        {
-            prefix -= 1;
-        }
-        let max_suffix = limit - prefix;
-        let mut suffix = 0usize;
-        while suffix < max_suffix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
-            suffix += 1;
-        }
-        while suffix > 0
-            && !(old_text.is_char_boundary(old.len() - suffix)
-                && new_text.is_char_boundary(new.len() - suffix))
-        {
-            suffix -= 1;
-        }
-        let old_end = old.len() - suffix;
-        let new_end = new.len() - suffix;
-        let new_byte_len = new_end - prefix;
-        let old_newlines = old[prefix..old_end].iter().filter(|&&b| b == b'\n').count();
-        let new_newlines = new[prefix..new_end].iter().filter(|&&b| b == b'\n').count();
-        let line_delta = new_newlines as isize - old_newlines as isize;
-        state.remap_edit(prefix..old_end, new_byte_len, line_delta, &|byte| {
-            let end = byte.min(new.len());
-            new[..end].iter().filter(|&&b| b == b'\n').count()
-        });
+        kestrel_editor::edit::remap_fold_text_change(state, old_text, new_text);
     }
 
     /// Adjusts marks from `old_text` coordinates to `new_text` by

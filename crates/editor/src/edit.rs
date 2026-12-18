@@ -22,6 +22,9 @@
 use std::fmt;
 use std::ops::Range;
 
+use imara_diff::{Algorithm, Diff, InternedInput};
+
+use crate::fold::FoldState;
 use crate::movement::{next_grapheme, prev_grapheme};
 use crate::{Buffer, Selection, SelectionSet};
 
@@ -366,6 +369,133 @@ pub(crate) fn replace_ranges(
         })
         .collect();
     Ok(execute(buffer, before, planned))
+}
+
+/// One contiguous changed byte span between two texts.
+///
+/// `old` is the byte range replaced in the old text; `new` is the byte
+/// range from the new text that replaces it. Offsets are always on
+/// UTF-8 char boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    /// Byte range replaced in the old text.
+    pub old: Range<usize>,
+    /// Byte range from the new text replacing `old`.
+    pub new: Range<usize>,
+}
+
+/// Minimal hunk-level byte diff transforming `old` into `new` (issue
+/// #741, slice 7): separated edits become separate hunks rather than
+/// one coarse changed middle, so folds between them keep their identity.
+///
+/// The common byte prefix/suffix is trimmed first (at char boundaries)
+/// and the middle is diffed by char tokens with `imara-diff`'s Myers
+/// algorithm. A single changed span therefore returns one hunk; two
+/// changes with untouched text between return two hunks. Ranges are
+/// ascending, non-overlapping and char-aligned.
+pub fn diff_hunks(old: &str, new: &str) -> Vec<DiffHunk> {
+    if old == new {
+        return Vec::new();
+    }
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    let limit = old_bytes.len().min(new_bytes.len());
+    let mut prefix = 0usize;
+    while prefix < limit && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && !(old.is_char_boundary(prefix) && new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let max_suffix = (old_bytes.len() - prefix).min(new_bytes.len() - prefix);
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && !(old.is_char_boundary(old_bytes.len() - suffix)
+            && new.is_char_boundary(new_bytes.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    let old_end = old_bytes.len() - suffix;
+    let new_end = new_bytes.len() - suffix;
+    if prefix == old_end || prefix == new_end {
+        return vec![DiffHunk {
+            old: prefix..old_end,
+            new: prefix..new_end,
+        }];
+    }
+    let old_mid = &old[prefix..old_end];
+    let new_mid = &new[prefix..new_end];
+    let mut input: InternedInput<char> = InternedInput::default();
+    input.reserve(old_mid.len() as u32, new_mid.len() as u32);
+    input.update_before(old_mid.chars());
+    input.update_after(new_mid.chars());
+    let diff = Diff::compute(Algorithm::Myers, &input);
+    let old_offsets: Vec<usize> = old_mid
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(old_mid.len()))
+        .collect();
+    let new_offsets: Vec<usize> = new_mid
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(new_mid.len()))
+        .collect();
+    let mut hunks: Vec<DiffHunk> = Vec::new();
+    for hunk in diff.hunks() {
+        let old = prefix + old_offsets[hunk.before.start as usize]
+            ..prefix + old_offsets[hunk.before.end as usize];
+        let new = prefix + new_offsets[hunk.after.start as usize]
+            ..prefix + new_offsets[hunk.after.end as usize];
+        if let Some(last) = hunks.last_mut() {
+            if last.old.end == old.start && last.new.end == new.start {
+                last.old.end = old.end;
+                last.new.end = new.end;
+                continue;
+            }
+        }
+        hunks.push(DiffHunk { old, new });
+    }
+    hunks
+}
+
+/// Remaps a fold snapshot through a whole-buffer text replacement
+/// `old_text` -> `new_text` using [`diff_hunks`], applying the hunks
+/// last-to-first with the same per-hunk coordinates and line closure as
+/// `Editor::after_transaction` (issue #741, slice 7). This keeps the Vim
+/// snapshot's fold keys in lockstep with the editor's installed ranges
+/// even when one feed makes several separated changes.
+pub fn remap_fold_text_change(state: &mut FoldState, old_text: &str, new_text: &str) {
+    if state.ranges().is_empty() || old_text == new_text {
+        return;
+    }
+    let hunks = diff_hunks(old_text, new_text);
+    let mut work = old_text.to_owned();
+    for hunk in hunks.iter().rev() {
+        let old_newlines = old_text.as_bytes()[hunk.old.clone()]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        let replacement = &new_text[hunk.new.clone()];
+        let new_newlines = replacement
+            .as_bytes()
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        let line_delta = new_newlines as isize - old_newlines as isize;
+        work.replace_range(hunk.old.clone(), replacement);
+        state.remap_edit(hunk.old.clone(), replacement.len(), line_delta, &|byte| {
+            let end = byte.min(work.len());
+            work.as_bytes()[..end]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+        });
+    }
 }
 
 /// Replaces one char `range` with `text` as a single-edit transaction
@@ -786,6 +916,68 @@ mod tests {
         let edit = Edit::new(9..4, "x");
         assert_eq!(edit.removed_chars(), 0);
         assert_eq!(Edit::new(0..usize::MAX, "").removed_chars(), usize::MAX);
+    }
+
+    fn apply_diff_hunks(old: &str, new: &str, hunks: &[DiffHunk]) -> String {
+        let mut out = String::new();
+        let mut cursor = 0usize;
+        for hunk in hunks {
+            assert!(hunk.old.start >= cursor, "hunks overlap: {hunks:?}");
+            assert!(old.is_char_boundary(hunk.old.start));
+            assert!(old.is_char_boundary(hunk.old.end));
+            assert!(new.is_char_boundary(hunk.new.start));
+            assert!(new.is_char_boundary(hunk.new.end));
+            assert!(hunk.old.start <= hunk.old.end);
+            assert!(hunk.new.start <= hunk.new.end);
+            out.push_str(&old[cursor..hunk.old.start]);
+            out.push_str(&new[hunk.new.clone()]);
+            cursor = hunk.old.end;
+        }
+        out.push_str(&old[cursor..]);
+        out
+    }
+
+    #[test]
+    fn diff_hunks_produces_separate_spans_and_reconstructs_new_text() {
+        let old = "foo one\nfn x() {\n  body\n}\nfoo two\n";
+        let new = "longreplace one\nfn x() {\n  body\n}\nlongreplace two\n";
+        let hunks = diff_hunks(old, new);
+        assert!(
+            hunks.len() >= 2,
+            "separated edits must not merge: {hunks:?}"
+        );
+        let fold_start = old.find("fn x()").unwrap();
+        let last_change = old.rfind("foo").unwrap();
+        assert!(hunks
+            .iter()
+            .all(|hunk| { hunk.old.end <= fold_start || hunk.old.start >= last_change }));
+        assert_eq!(hunks.first().unwrap().old.start, 0);
+        assert_eq!(hunks.last().unwrap().old.end, last_change + 3);
+        assert_eq!(apply_diff_hunks(old, new, &hunks), new);
+
+        let disjoint = diff_hunks("aaa\nMIDDLE\nbbb", "xxx\nMIDDLE\nyyy");
+        assert_eq!(
+            disjoint,
+            vec![
+                DiffHunk {
+                    old: 0..3,
+                    new: 0..3
+                },
+                DiffHunk {
+                    old: 11..14,
+                    new: 11..14
+                },
+            ]
+        );
+        assert_eq!(
+            apply_diff_hunks("aaa\nMIDDLE\nbbb", "xxx\nMIDDLE\nyyy", &disjoint),
+            "xxx\nMIDDLE\nyyy"
+        );
+
+        assert!(diff_hunks(old, old).is_empty());
+        let one = diff_hunks("café", "cafè");
+        assert_eq!(one.len(), 1);
+        assert_eq!(apply_diff_hunks("café", "cafè", &one), "cafè");
     }
 
     fn cursors_at(positions: &[usize]) -> SelectionSet {
