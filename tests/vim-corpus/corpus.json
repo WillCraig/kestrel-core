@@ -11982,17 +11982,18 @@
     "y"
    ],
    "expect_buffer": "hello world foo\nbar baz qux\nlast line here",
-   "expect_cursor": 2,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    2
+    0
    ],
    "expect_mode": "normal",
    "registers": {
     "\"": "hel",
     "0": "hel"
    },
-   "sel_anchor": 0
+   "sel_anchor": 0,
+   "notes": "visual yank leaves the cursor at the selection start (probed Vim)"
   },
   {
    "id": "vis-Vd-001",
@@ -12039,16 +12040,16 @@
     "j",
     ">"
    ],
-   "expect_buffer": "    hello world foo\n    bar baz qux\nlast line here",
-   "expect_cursor": 24,
+   "expect_buffer": "hello world foo\n    bar baz qux\n    last line here",
+   "expect_cursor": 32,
    "expect_cursor_lc": [
-    1,
-    4
+    2,
+    0
    ],
    "expect_mode": "visual",
    "sel_anchor": 16,
-   "expect_sel_anchor": 0,
-   "notes": "xnoremap > >gv: selection kept after shift; shiftwidth=4 assumed"
+   "expect_sel_anchor": 16,
+   "notes": "xnoremap > >gv: shifts the touched lines and reselects them; cursor at start of last shifted line; shiftwidth=4 assumed (probed Vim)"
   },
   {
    "id": "vis-shift2-001",
@@ -12069,15 +12070,15 @@
     ">"
    ],
    "expect_buffer": "    one\n    two\n    three",
-   "expect_cursor": 12,
+   "expect_cursor": 8,
    "expect_cursor_lc": [
     1,
-    4
+    0
    ],
    "expect_mode": "visual_line",
    "sel_anchor": 0,
    "expect_sel_anchor": 0,
-   "notes": "< then > with <gv/>gv reselect restores the indent"
+   "notes": "< then > with <gv/>gv reselect restores the indent; cursor stays at line start (probed Vim)"
   },
   {
    "id": "vis-block-001",
@@ -12275,7 +12276,7 @@
    "id": "vis-vip-001",
    "category": "visual",
    "needs": "52",
-   "live_mode": true,
+   "live_mode": false,
    "buffer": "first para line\nsecond line\n\nnext para here\nmore text",
    "cursor": 2,
    "cursor_lc": [
@@ -12289,15 +12290,15 @@
     "p"
    ],
    "expect_buffer": "first para line\nsecond line\n\nnext para here\nmore text",
-   "expect_cursor": 26,
+   "expect_cursor": 16,
    "expect_cursor_lc": [
     1,
-    10
+    0
    ],
-   "expect_mode": "visual",
+   "expect_mode": "visual_line",
    "sel_anchor": 2,
-   "expect_sel_anchor": 0,
-   "notes": "visual head sits on last selected char (Vim ip head is on the last content char, not the break)"
+   "expect_sel_anchor": 2,
+   "notes": "Visual ip is linewise (visual_line); head sits at column 0 of the last paragraph line and the anchor stays at the initial cursor (probed Vim)"
   },
   {
    "id": "vis-search-001",
@@ -12437,10 +12438,10 @@
     "<CR>"
    ],
    "expect_buffer": "start Foo middle foo FOO end foo",
-   "expect_cursor": 6,
+   "expect_cursor": 21,
    "expect_cursor_lc": [
     0,
-    6
+    21
    ],
    "expect_mode": "normal",
    "notes": "smartcase: any uppercase makes it case-sensitive"
@@ -12936,6 +12937,7 @@
     "r",
     "\\",
     "w",
+    "\\",
     "+",
     "<CR>"
    ],
@@ -12946,7 +12948,7 @@
     8
    ],
    "expect_mode": "normal",
-   "notes": "regex: \\w+ word chars"
+   "notes": "regex: \\w\\+ one-or-more word chars (magic + needs escaping)"
   },
   {
    "id": "search-regex-anchor-001",
@@ -13083,6 +13085,11 @@
    ],
    "mode": "normal",
    "keys": [
+    "/",
+    "f",
+    "o",
+    "o",
+    "<CR>",
     "g",
     "n"
    ],
@@ -13095,7 +13102,7 @@
    "expect_mode": "visual",
    "sel_anchor": 0,
    "expect_sel_anchor": 6,
-   "notes": "gn selects the next match (smartcase-insensitive)"
+   "notes": "gn selects the match at/after the cursor using the last search pattern (smartcase-insensitive)"
   },
   {
    "id": "search-gn2-001",
@@ -13110,6 +13117,11 @@
    ],
    "mode": "normal",
    "keys": [
+    "/",
+    "f",
+    "o",
+    "o",
+    "<CR>",
     "g",
     "n",
     "g",
@@ -13123,8 +13135,8 @@
    ],
    "expect_mode": "visual",
    "sel_anchor": 0,
-   "expect_sel_anchor": 17,
-   "notes": "second gn selects the following match"
+   "expect_sel_anchor": 6,
+   "notes": "in Visual mode gn extends the selection through the end of the following match; anchor stays at the first match start (probed Vim)"
   },
   {
    "id": "ex-sub-001",
@@ -13153,13 +13165,13 @@
     "<CR>"
    ],
    "expect_buffer": "foo BAR foo\nfoo baz",
-   "expect_cursor": 4,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    4
+    0
    ],
    "expect_mode": "normal",
-   "notes": ":s/// acts on the current line"
+   "notes": ":s/// acts on the current line; cursor goes to first nonblank of the changed line (probed Vim)"
   },
   {
    "id": "ex-subg-001",
@@ -13187,13 +13199,13 @@
     "<CR>"
    ],
    "expect_buffer": "x bar x\nfoo baz",
-   "expect_cursor": 6,
+   "expect_cursor": 0,
    "expect_cursor_lc": [
     0,
-    6
+    0
    ],
    "expect_mode": "normal",
-   "notes": ":s///g replaces all on the line; cursor on last replacement"
+   "notes": ":s///g replaces all on the line; cursor goes to first nonblank of the changed line (probed Vim)"
   },
   {
    "id": "ex-suball-001",
@@ -13221,13 +13233,13 @@
     "<CR>"
    ],
    "expect_buffer": "x bar\nx baz foo",
-   "expect_cursor": 8,
+   "expect_cursor": 6,
    "expect_cursor_lc": [
     1,
-    2
+    0
    ],
    "expect_mode": "normal",
-   "notes": ":%s/// first match per line in range"
+   "notes": ":%s/// first match per line in range; cursor goes to first nonblank of the last changed line (probed Vim)"
   },
   {
    "id": "ex-line-001",

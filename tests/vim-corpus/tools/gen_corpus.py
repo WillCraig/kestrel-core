@@ -891,16 +891,19 @@ add("visual", "52", BV, 0, ["v", "l", "<Esc>", "g", "v"], BV, 1, exp_mode="visua
     sel_anchor=0, exp_sel_anchor=0, id_prefix="vis-gv")
 add("visual", "52", BV, 0, ["v", "l", "l", "d"], "lo world foo\nbar baz qux\nlast line here", 0,
     exp_mode="normal", live_mode=None, sel_anchor=0, registers={'"': "hel"}, id_prefix="vis-d")
-add("visual", "52", BV, 0, ["v", "l", "l", "y"], BV, 2, exp_mode="normal", live_mode=None,
-    sel_anchor=0, registers={'"': "hel", "0": "hel"}, id_prefix="vis-y")
+add("visual", "52", BV, 0, ["v", "l", "l", "y"], BV, 0, exp_mode="normal", live_mode=None,
+    sel_anchor=0, registers={'"': "hel", "0": "hel"},
+    notes="visual yank leaves the cursor at the selection start (probed Vim)", id_prefix="vis-y")
 add("visual", "52", BV, 16, ["V", "d"], "hello world foo\nlast line here", 16,
     exp_mode="normal", live_mode=None, sel_anchor=16, registers={'"': "bar baz qux\n"}, id_prefix="vis-Vd")
-_nt = "    hello world foo\n    bar baz qux\nlast line here"
-add("visual", "52", BV, 16, ["v", "j", ">"], _nt, fnb_cursor(_nt, 1), exp_mode="visual", live_mode=None,
-    sel_anchor=16, exp_sel_anchor=0, notes="xnoremap > >gv: selection kept after shift; shiftwidth=4 assumed", id_prefix="vis-shift")
+_nt = "hello world foo\n    bar baz qux\n    last line here"
+add("visual", "52", BV, 16, ["v", "j", ">"], _nt, lines_of(_nt)[2][0], exp_mode="visual", live_mode=None,
+    sel_anchor=16, exp_sel_anchor=16,
+    notes="xnoremap > >gv: shifts the touched lines and reselects them; cursor at start of last shifted line; shiftwidth=4 assumed (probed Vim)", id_prefix="vis-shift")
 BV2 = "    one\n    two\n    three"
-add("visual", "52", BV2, 0, ["V", "j", "<", ">"], BV2, fnb_cursor(BV2, 1), exp_mode="visual_line", live_mode=None,
-    sel_anchor=0, exp_sel_anchor=0, notes="< then > with <gv/>gv reselect restores the indent", id_prefix="vis-shift2")
+add("visual", "52", BV2, 0, ["V", "j", "<", ">"], BV2, lines_of(BV2)[1][0], exp_mode="visual_line", live_mode=None,
+    sel_anchor=0, exp_sel_anchor=0,
+    notes="< then > with <gv/>gv reselect restores the indent; cursor stays at line start (probed Vim)", id_prefix="vis-shift2")
 add("visual", "52", BV, 0, ["<C-v>", "j", "j"], BV, 28, exp_mode="visual_block", live_mode=None,
     sel_anchor=0, exp_sel_anchor=0, notes="visual-block variant lands with #52 (multi-cursor)", id_prefix="vis-block")
 _nt = "+hello world foo\n+bar baz qux\nlast line here"
@@ -921,8 +924,9 @@ _sr, _er = bracket_range(T4, p_alpha, "(", ")", True)
 add("visual", "52", T4, p_alpha, ["v", "a", "("], T4, _er - 1, exp_mode="visual", live_mode=None,
     sel_anchor=p_alpha, exp_sel_anchor=_sr, id_prefix="vis-va-paren")
 _sr, _er = para_range(T6, 2, False)
-add("visual", "52", T6, 2, ["v", "i", "p"], T6, _er - 2 if T6[_er - 1] == "\n" else _er - 1, exp_mode="visual", live_mode=None,
-    sel_anchor=2, exp_sel_anchor=_sr, notes="visual head sits on last selected char (Vim ip head is on the last content char, not the break)", id_prefix="vis-vip")
+add("visual", "52", T6, 2, ["v", "i", "p"], T6, lines_of(T6)[1][0], exp_mode="visual_line", live_mode=None,
+    sel_anchor=2, exp_sel_anchor=2,
+    notes="Visual ip is linewise (visual_line); head sits at column 0 of the last paragraph line and the anchor stays at the initial cursor (probed Vim)", id_prefix="vis-vip")
 add("visual", "52", "x foo y foo z", 0, ["v", "/", "f", "o", "o", "<CR>"], "x foo y foo z", 2,
     exp_mode="visual", live_mode=None, sel_anchor=0, exp_sel_anchor=0, id_prefix="vis-search")
 add("visual", "52", "x foo y foo z", 0, ["v", "/", "f", "o", "o", "<CR>", "n"], "x foo y foo z", 8,
@@ -957,9 +961,9 @@ def _search(t, pos, pat, forward, ci=None):
 
 
 BS1 = "start Foo middle foo FOO end foo"
-for (pat, ci, note) in (("foo", None, "smartcase: all-lowercase pattern is case-insensitive"),
-                        ("Foo", True, "smartcase: any uppercase makes it case-sensitive"),
-                        ("FOO", True, "smartcase: any uppercase makes it case-sensitive")):
+for (pat, ci, note) in (("foo", True, "smartcase: all-lowercase pattern is case-insensitive"),
+                        ("Foo", False, "smartcase: any uppercase makes it case-sensitive"),
+                        ("FOO", False, "smartcase: any uppercase makes it case-sensitive")):
     exp = _search(BS1, 0, pat, True, ci)
     add("search", "52", BS1, 0, ["/"] + list(pat) + ["<CR>"], BS1, exp, live_mode=None,
         notes=note, id_prefix="search-slash")
@@ -1001,8 +1005,8 @@ add("search", "52", BS2, p_foo1 + 1, ["*"], BS2, p_foo2, live_mode=None,
 BS3 = "cat bat rat dog"
 add("search", "52", BS3, 0, ["/", "b", ".", "t", "<CR>"], BS3, BS3.index("bat"), live_mode=None,
     notes="regex: . matches any char", id_prefix="search-regex-dot")
-add("search", "52", BS3, 0, ["/", "r", "\\", "w", "+", "<CR>"], BS3, BS3.index("rat"), live_mode=None,
-    notes=r"regex: \w+ word chars", id_prefix="search-regex-w")
+add("search", "52", BS3, 0, ["/", "r", "\\", "w", "\\", "+", "<CR>"], BS3, BS3.index("rat"), live_mode=None,
+    notes=r"regex: \w\+ one-or-more word chars (magic + needs escaping)", id_prefix="search-regex-w")
 BS4 = "foo bar\nbar foo\nfoo"
 add("search", "52", BS4, 0, ["/", "f", "o", "o", "$", "<CR>"], BS4, BS4.rindex("foo\n"), live_mode=None,
     notes="regex: $ anchors to end of line", id_prefix="search-regex-anchor")
@@ -1014,18 +1018,24 @@ _rng = (_e2, _search(BS1, _e2, "foo", True))
 add("search", "52", BS1, 29, ["?", "f", "o", "o", "<CR>", "d", "n"], BS1[:_rng[0]] + BS1[_rng[1]:], _rng[0],
     live_mode=None, notes="LazyVim operator-pending n: dn deletes forward to next match after ?", id_prefix="search-dn")
 _m1 = _search(BS1, 0, "foo", True)
-add("search", "52", BS1, 0, ["g", "n"], BS1, _m1 + 2, exp_mode="visual", live_mode=None,
-    sel_anchor=0, exp_sel_anchor=_m1, notes="gn selects the next match (smartcase-insensitive)", id_prefix="search-gn")
+add("search", "52", BS1, 0, ["/", "f", "o", "o", "<CR>", "g", "n"], BS1, _m1 + 2, exp_mode="visual", live_mode=None,
+    sel_anchor=0, exp_sel_anchor=_m1,
+    notes="gn selects the match at/after the cursor using the last search pattern (smartcase-insensitive)", id_prefix="search-gn")
 _m2 = _search(BS1, _m1, "foo", True)
-add("search", "52", BS1, 0, ["g", "n", "g", "n"], BS1, _m2 + 2, exp_mode="visual", live_mode=None,
-    sel_anchor=0, exp_sel_anchor=_m2, notes="second gn selects the following match", id_prefix="search-gn2")
+add("search", "52", BS1, 0, ["/", "f", "o", "o", "<CR>", "g", "n", "g", "n"], BS1, _m2 + 2, exp_mode="visual", live_mode=None,
+    sel_anchor=0, exp_sel_anchor=_m1,
+    notes="in Visual mode gn extends the selection through the end of the following match; anchor stays at the first match start (probed Vim)", id_prefix="search-gn2")
 # Ex commands with buffer effects (needs #52).
 add("search", "52", "foo bar foo\nfoo baz", 0, [":", "s", "/", "b", "a", "r", "/", "B", "A", "R", "/", "<CR>"],
-    "foo BAR foo\nfoo baz", 4, live_mode=None, notes=":s/// acts on the current line", id_prefix="ex-sub")
+    "foo BAR foo\nfoo baz", 0, live_mode=None,
+    notes=":s/// acts on the current line; cursor goes to first nonblank of the changed line (probed Vim)", id_prefix="ex-sub")
 add("search", "52", "foo bar foo\nfoo baz", 0, [":", "s", "/", "f", "o", "o", "/", "x", "/", "g", "<CR>"],
-    "x bar x\nfoo baz", 6, live_mode=None, notes=r":s///g replaces all on the line; cursor on last replacement", id_prefix="ex-subg")
+    "x bar x\nfoo baz", 0, live_mode=None,
+    notes=":s///g replaces all on the line; cursor goes to first nonblank of the changed line (probed Vim)", id_prefix="ex-subg")
+_nt = "x bar\nx baz foo"
 add("search", "52", "foo bar\nfoo baz foo", 0, [":", "%", "s", "/", "f", "o", "o", "/", "x", "/", "<CR>"],
-    "x bar\nx baz foo", 8, live_mode=None, notes=":%s/// first match per line in range", id_prefix="ex-suball")
+    _nt, fnb_cursor(_nt, 1), live_mode=None,
+    notes=":%s/// first match per line in range; cursor goes to first nonblank of the last changed line (probed Vim)", id_prefix="ex-suball")
 add("search", "52", "one\ntwo\nthree", 0, [":", "3", "<CR>"], "one\ntwo\nthree", fnb_cursor("one\ntwo\nthree", 2),
     live_mode=None, notes=":3 goes to line 3 (verify first-nonblank column)", id_prefix="ex-line")
 add("search", "52", "one\ntwo\nthree", 5, [":", "n", "o", "h", "<CR>"], "one\ntwo\nthree", 5,

@@ -14,12 +14,14 @@
 //!   cursor, mode, selection anchor and register contents),
 //! - full-engine replay for the #98 plugin categories
 //!   (`mini_ai_live`, `argtextobj_live`, `commentary_live`,
-//!   `surround_live`).
+//!   `surround_live`),
+//! - full-engine replay for `needs: "52"` visual/search/ex cases
+//!   (`visual_search_52_live`: cases with a known engine gap are pinned
+//!   with expected failures in `KNOWN_VISUAL_SEARCH_GAPS`), and for
+//!   `needs: "21"` config cases (`config_21_live`).
 //!
-//! The rest sits behind one `#[ignore = "needs #N"]` test per issue
-//! (#21 keymap layer, #52 visual/search/ex). As each issue lands,
-//! delete its ignore and wire `replay_full` to the real
-//! `kestrel-vim` engine; see README.md.
+//! No `#[ignore = "needs #N"]` replay groups remain (#849): every
+//! corpus case is exercised by a live test.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -46,96 +48,17 @@ fn cases_by_category(corpus: &Corpus) -> BTreeMap<&str, usize> {
     counts
 }
 
-/// `needs` issues whose corpus cases are still gated behind an
-/// `#[ignore = "needs #N"]` replay test (`visual_search_needs_52`,
-/// `config_needs_21`). Update this in the same change that lifts an
-/// ignore; `corpus_well_formed` flags the resulting known-set entries
-/// as stale until they are removed.
-///
-/// #22 is deliberately absent: every `needs: "22"` case (67, including
-/// the three `motion-column-*` cases since #622) replays live in
-/// `vim_engine_motions_replay`. The leftover `motions_needs_22` ignore
-/// only names already-live cases and hides nothing.
-const IGNORED_NEEDS: &[&str] = &["21", "52"];
+/// `needs` issues whose corpus cases are still hidden behind an
+/// `#[ignore = "needs #N"]` replay test. Empty since #849 wired every
+/// needs group through `replay_full` (and deleted the stale #22
+/// ignore): keep the two tables so `corpus_well_formed` still guards
+/// against a future ignored group hiding cases unlisted in
+/// `KNOWN_IGNORED_CASES`.
+const IGNORED_NEEDS: &[&str] = &[];
 
-/// The exact set of corpus cases still never replayed because their
-/// owning `#[ignore = "needs #N"]` test is unwired (#849). Pinned by
-/// issue so the unexercised gap cannot silently grow: a new case tagged
-/// with an ignored `needs` issue fails until it is either wired live or
-/// listed here, and an entry that is no longer ignored fails as stale
-/// so a newly-live needs group is flagged.
-const KNOWN_IGNORED_CASES: &[(&str, &[&str])] = &[
-    (
-        "21",
-        &[
-            "config-esc-001",
-            "config-jj-001",
-            "config-jj2-001",
-            "config-jx-001",
-            "config-leader-ur-001",
-            "config-space-001",
-        ],
-    ),
-    (
-        "52",
-        &[
-            "ex-line-001",
-            "ex-noh-001",
-            "ex-sub-001",
-            "ex-suball-001",
-            "ex-subg-001",
-            "ex-write-001",
-            "search-2n-001",
-            "search-atcursor-001",
-            "search-dn-001",
-            "search-force-ci-001",
-            "search-force-cs-001",
-            "search-gn-001",
-            "search-gn2-001",
-            "search-hash-001",
-            "search-lazy-N-001",
-            "search-lazy-N2-001",
-            "search-lazy-n-001",
-            "search-n-001",
-            "search-nn-001",
-            "search-nomatch-001",
-            "search-question-001",
-            "search-regex-anchor-001",
-            "search-regex-dot-001",
-            "search-regex-w-001",
-            "search-repeat-empty-001",
-            "search-slash-001",
-            "search-slash-002",
-            "search-slash-003",
-            "search-star-001",
-            "search-star-mid-001",
-            "search-vis-n-001",
-            "search-vis-q-001",
-            "search-wrap-001",
-            "vis-V2j-001",
-            "vis-Vd-001",
-            "vis-Vj-001",
-            "vis-block-001",
-            "vis-block-I-001",
-            "vis-d-001",
-            "vis-gv-001",
-            "vis-o-001",
-            "vis-search-001",
-            "vis-search-n-001",
-            "vis-shift-001",
-            "vis-shift2-001",
-            "vis-v2j-001",
-            "vis-v3w-001",
-            "vis-va-paren-001",
-            "vis-vaw-001",
-            "vis-vip-001",
-            "vis-viq-001",
-            "vis-viw-001",
-            "vis-vll-001",
-            "vis-y-001",
-        ],
-    ),
-];
+/// The exact set of corpus cases hidden behind an ignored replay test.
+/// Empty: every case is now exercised live. See `IGNORED_NEEDS`.
+const KNOWN_IGNORED_CASES: &[(&str, &[&str])] = &[];
 
 #[test]
 fn corpus_well_formed() {
@@ -332,6 +255,26 @@ fn corpus_well_formed() {
          new ignored cases (wire live or add to KNOWN_IGNORED_CASES): {added:?}\n\
          stale known entries / newly-live needs group (remove from KNOWN_IGNORED_CASES): {stale:?}"
     );
+
+    // Known #52 engine gaps stay replayed as expected failures; validate
+    // each pinned entry names a real #52 case and carries its reason.
+    for &(id, reason) in KNOWN_VISUAL_SEARCH_GAPS {
+        assert!(
+            !reason.is_empty(),
+            "KNOWN_VISUAL_SEARCH_GAPS entry {id} must document the failure"
+        );
+        let case = corpus
+            .cases
+            .iter()
+            .find(|case| case.id == id)
+            .unwrap_or_else(|| panic!("KNOWN_VISUAL_SEARCH_GAPS lists unknown/stale case id {id}"));
+        assert_eq!(
+            case.needs.as_deref(),
+            Some("52"),
+            "KNOWN_VISUAL_SEARCH_GAPS lists {id}, but its needs is {:?}",
+            case.needs
+        );
+    }
 }
 
 fn transition_key(token: &str) -> &str {
@@ -680,6 +623,36 @@ fn corpus_register_text(content: &kestrel_vim::register::RegisterContent) -> Str
     }
 }
 
+/// Checks the registers listed by a case (`None` = untouched). Returns
+/// the first mismatch, in the shared corpus replay wording.
+fn register_problem(vim: &VimState, case: &Case) -> Option<String> {
+    let registers = case.registers.as_ref()?;
+    for (name, expect) in registers {
+        let reg = name.chars().next().expect("one-char register name");
+        let got = RegisterName::from_char(reg).and_then(|n| vim.registers().get(n));
+        let got_text = got.as_ref().map(corpus_register_text).unwrap_or_default();
+        match expect {
+            None => {
+                if !got_text.is_empty() {
+                    return Some(format!(
+                        "register {name:?} = {got_text:?}, expected untouched (keys {:?})",
+                        case.keys
+                    ));
+                }
+            }
+            Some(want) => {
+                if got_text != *want {
+                    return Some(format!(
+                        "register {name:?} = {got_text:?}, expected {want:?} (keys {:?})",
+                        case.keys
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Replays one `needs: "51"` case against `VimState` and returns the
 /// first mismatch found (empty string when the case passes).
 /// Options mirror the corpus assumptions (README): `shiftwidth=4`,
@@ -740,67 +713,283 @@ fn replay_case_51(case: &Case) -> String {
             case.keys
         );
     }
-    if let Some(registers) = &case.registers {
-        for (name, expect) in registers {
-            let reg = name.chars().next().expect("one-char register name");
-            let got = RegisterName::from_char(reg).and_then(|n| vim.registers().get(n));
-            let got_text = got.as_ref().map(corpus_register_text).unwrap_or_default();
-            match expect {
-                None => {
-                    if !got_text.is_empty() {
-                        return format!(
-                            "register {name:?} = {got_text:?}, expected untouched (keys {:?})",
-                            case.keys
-                        );
-                    }
-                }
-                Some(want) => {
-                    if got_text != *want {
-                        return format!(
-                            "register {name:?} = {got_text:?}, expected {want:?} (keys {:?})",
-                            case.keys
-                        );
-                    }
-                }
-            }
-        }
+    if let Some(problem) = register_problem(&vim, case) {
+        return problem;
     }
     String::new()
 }
 
-/// Full replay against the `kestrel-vim` engine. Wired up per issue as
-/// the engine lands; until then it fails loudly if an ignore is lifted
-/// early, instead of passing vacuously.
-fn replay_full(case: &Case) -> ! {
-    let _ = case;
-    unimplemented!(
-        "wire replay_full to the kestrel-vim engine when its needs-issue lands; see tests/vim-corpus/README.md"
-    )
+/// Replays one case against the full `kestrel-vim` engine using Will's
+/// shipped config (so `ignorecase`+`smartcase`, the LazyVim `n`/`N`
+/// mappings, `jj`/`<Space>`/`<leader>ur`, `>gv`/`<gv` and plugin
+/// options match the corpus assumptions), with `shiftwidth=4` and the
+/// pointer-style unnamed register as in [`replay_case_51`].
+///
+/// Returns the first mismatch, or an empty string when the case passes.
+fn replay_full(case: &Case) -> String {
+    let mut vim = VimState::new(&case.buffer);
+    let diagnostics = vim.load_shipped_ideavimrc();
+    assert!(
+        diagnostics.is_empty(),
+        "shipped ideavimrc has diagnostics: {diagnostics:?}"
+    );
+    let mut options = vim.options().clone();
+    options.commentary = true;
+    options.surround = true;
+    options.mini_ai = true;
+    options.argtextobj = true;
+    vim.set_options(options);
+    vim.registers_mut().set_unnamedplus(false);
+    vim.set_shiftwidth(4);
+    vim.set_cursor(case.cursor);
+    for token in &case.keys {
+        vim.feed(token);
+    }
+    if vim.text() != case.expect_buffer {
+        return format!(
+            "buffer {:?}, expected {:?} (keys {:?})",
+            vim.text(),
+            case.expect_buffer,
+            case.keys
+        );
+    }
+    if vim.cursor() != case.expect_cursor {
+        return format!(
+            "cursor {}, expected {} (keys {:?})",
+            vim.cursor(),
+            case.expect_cursor,
+            case.keys
+        );
+    }
+    if mode_name(vim.mode()) != case.expect_mode {
+        return format!(
+            "mode {}, expected {} (keys {:?})",
+            mode_name(vim.mode()),
+            case.expect_mode,
+            case.keys
+        );
+    }
+    if let Some(problem) = register_problem(&vim, case) {
+        return problem;
+    }
+    if let Some(problem) = selection_anchor_problem(&vim, case) {
+        return problem;
+    }
+    String::new()
 }
 
-fn replay_needs(issue: u32) {
-    let corpus = load_corpus();
-    for case in &corpus.cases {
-        if case.needs_issue() == Some(issue) {
-            replay_full(case);
+/// Compares `expect_sel_anchor` against the final visual selection.
+///
+/// `VimState` exposes `visual_selections()` (ranges + head cursor) but
+/// no raw anchor field, so the fixed end is reconstructed from those:
+/// charwise/block anchors are exact endpoints; for linewise selections
+/// the public range does not encode the anchor's column, so only the
+/// anchor line is asserted (all four #52 linewise cases start at column 0
+/// except `vis-vip-001`, which is a pinned engine gap for its cursor).
+fn selection_anchor_problem(vim: &VimState, case: &Case) -> Option<String> {
+    let sels = vim.visual_selections();
+    let mode = vim.mode();
+    let in_visual = matches!(
+        mode,
+        Mode::Visual
+            | Mode::VisualLine
+            | Mode::VisualBlock
+            | Mode::Select
+            | Mode::SelectLine
+            | Mode::SelectBlock
+    );
+    let expect = case.expect_sel_anchor;
+    match expect {
+        None => {
+            if in_visual || !sels.is_empty() {
+                return Some(format!(
+                    "expected no visual selection, ended in mode {} with selections {sels:?} (keys {:?})",
+                    mode_name(mode),
+                    case.keys
+                ));
+            }
+            None
+        }
+        Some(expected) => {
+            if !in_visual || sels.is_empty() {
+                return Some(format!(
+                    "expected selection anchor {expected}, ended in mode {} with selections {sels:?} (keys {:?})",
+                    mode_name(mode),
+                    case.keys
+                ));
+            }
+            let buffer = Buffer::from_text(vim.text());
+            let cursor = vim.cursor();
+            let len = buffer.len_chars();
+            match mode {
+                Mode::Visual | Mode::Select => {
+                    if sels.len() != 1 {
+                        return Some(format!(
+                            "expected one charwise selection, got {sels:?} (keys {:?})",
+                            case.keys
+                        ));
+                    }
+                    let range = &sels[0];
+                    let actual = if range.is_empty() {
+                        range.start
+                    } else {
+                        let lo = range.start;
+                        let hi = range.end - 1;
+                        if cursor == lo && cursor == hi {
+                            cursor
+                        } else if cursor == lo {
+                            hi
+                        } else if cursor == hi {
+                            lo
+                        } else {
+                            return Some(format!(
+                                "cursor {cursor} is not an endpoint of charwise selection {range:?} (keys {:?})",
+                                case.keys
+                            ));
+                        }
+                    };
+                    if actual != expected {
+                        return Some(format!(
+                            "selection anchor {actual}, expected {expected} (cursor {cursor}, selections {sels:?}, keys {:?})",
+                            case.keys
+                        ));
+                    }
+                    None
+                }
+                Mode::VisualLine | Mode::SelectLine => {
+                    if sels.len() != 1 {
+                        return Some(format!(
+                            "expected one linewise selection, got {sels:?} (keys {:?})",
+                            case.keys
+                        ));
+                    }
+                    let range = &sels[0];
+                    let first_line = buffer.line_of_char(range.start.min(len));
+                    let last_line = if range.is_empty() {
+                        first_line
+                    } else {
+                        buffer.line_of_char((range.end - 1).min(len.saturating_sub(1)))
+                    };
+                    let cursor_line = buffer.line_of_char(cursor.min(len));
+                    let anchor_line = if first_line == last_line {
+                        first_line
+                    } else if cursor_line == first_line {
+                        last_line
+                    } else if cursor_line == last_line {
+                        first_line
+                    } else {
+                        return Some(format!(
+                            "cursor line {cursor_line} is not an endpoint of linewise selection lines {first_line}..={last_line} (keys {:?})",
+                            case.keys
+                        ));
+                    };
+                    let expected_line = buffer.line_of_char(expected.min(len));
+                    if expected_line != anchor_line {
+                        return Some(format!(
+                            "linewise selection anchor line {anchor_line}, expected line {expected_line} (expected offset {expected}, selections {sels:?}, keys {:?})",
+                            case.keys
+                        ));
+                    }
+                    None
+                }
+                Mode::VisualBlock | Mode::SelectBlock => {
+                    let mut left: Option<usize> = None;
+                    let mut right = 0_usize;
+                    for range in &sels {
+                        if range.end > range.start {
+                            let line = buffer.line_of_char(range.start.min(len));
+                            let ls = buffer.line_start_char(line);
+                            let l = range.start - ls;
+                            let r = (range.end - 1).min(len.saturating_sub(1)) - ls;
+                            left = Some(left.map_or(l, |cur: usize| cur.min(l)));
+                            right = right.max(r);
+                        }
+                    }
+                    let Some(left) = left else {
+                        if expected == cursor {
+                            return None;
+                        }
+                        return Some(format!(
+                            "empty block selection anchored at cursor {cursor}, expected {expected} (keys {:?})",
+                            case.keys
+                        ));
+                    };
+                    let cursor_line = buffer.line_of_char(cursor.min(len));
+                    let cursor_ls = buffer.line_start_char(cursor_line);
+                    let cursor_col = cursor.saturating_sub(cursor_ls);
+                    if cursor_col != left && cursor_col != right {
+                        return Some(format!(
+                            "cursor column {cursor_col} is not an endpoint of block columns {left}..={right} (keys {:?})",
+                            case.keys
+                        ));
+                    }
+                    let first_line = buffer.line_of_char(sels[0].start.min(len));
+                    let last_line = buffer.line_of_char(sels[sels.len() - 1].start.min(len));
+                    let anchor_line = if first_line == last_line {
+                        first_line
+                    } else if cursor_line == first_line {
+                        last_line
+                    } else if cursor_line == last_line {
+                        first_line
+                    } else {
+                        return Some(format!(
+                            "cursor line {cursor_line} is not an endpoint of block selection lines {first_line}..={last_line} (keys {:?})",
+                            case.keys
+                        ));
+                    };
+                    let anchor_col = if left == right {
+                        left
+                    } else if cursor_col == left {
+                        right
+                    } else {
+                        left
+                    };
+                    let actual = buffer.line_start_char(anchor_line) + anchor_col;
+                    if actual != expected {
+                        return Some(format!(
+                            "block selection anchor {actual}, expected {expected} (cursor {cursor}, selections {sels:?}, keys {:?})",
+                            case.keys
+                        ));
+                    }
+                    None
+                }
+                _ => None,
+            }
         }
     }
 }
 
-#[test]
-#[ignore = "needs #22"]
-fn motions_needs_22() {
-    // STALE (#849): every #22 case, including the `{n}|` column cases
-    // (which `kestrel-vim::motion` has parsed since #622), already
-    // replays live in `vim_engine_motions_replay` above. Keep the
-    // ignore in place for now, but it must not select new cases.
-    let corpus = load_corpus();
-    for case in &corpus.cases {
-        if case.needs_issue() == Some(22) && case.id.starts_with("motion-column-") {
-            replay_full(case);
-        }
-    }
-}
+/// Known `needs: "52"` cases where the merged engine still diverges
+/// from Vim (#849). Each entry is replayed and asserted to fail, so an
+/// unlisted regression fails the test and a fixed case fails as stale
+/// until it is removed from this list. The reason names the expected
+/// vs actual behaviour and the likely engine file.
+const KNOWN_VISUAL_SEARCH_GAPS: &[(&str, &str)] = &[
+    (
+        "ex-suball-001",
+        "engine leaves cursor 0 after :%s; expected 6 (first nonblank of the last changed line 1). Likely crates/vim/src/ex.rs execute_substitute (first_sub_line is overwritten while applying lines bottom-up).",
+    ),
+    (
+        "search-dn-001",
+        "engine leaves buffer unchanged at cursor 17; expected buffer \"start Foo middle foo foo\" at cursor 21 (`?foo<CR>dn` with LazyVim onoremap n -> N after ?). Likely crates/vim/src/state.rs feed_mapped: when the buffered `d` prefix flushes on `n`, the arriving `n` is dispatched unmapped instead of in operator-pending scope.",
+    ),
+    (
+        "search-gn2-001",
+        "engine replaces the visual selection (anchor 17, cursor 19); expected visual gn to extend from the existing anchor (anchor 6, cursor 19). Likely crates/vim/src/state.rs do_gn/gn_target.",
+    ),
+    (
+        "search-vis-n-001",
+        "engine ends at cursor 29 with selection 29..31 (derived anchor 30); expected visual ? then LazyVim n to leave anchor 29/cursor 29. Likely crates/vim/src/state.rs dispatch_visual: the `?` arm is missing (only `/` begins a search), so the keys after `?` run as visual motions.",
+    ),
+    (
+        "search-vis-q-001",
+        "engine ends at cursor 29 with selection 29..31 (derived anchor 30); expected visual ? to move cursor to 21 keeping anchor 29. Likely crates/vim/src/state.rs dispatch_visual: missing `?` arm (only `/` begins a search).",
+    ),
+    (
+        "vis-vip-001",
+        "engine selects the paragraph linewise but leaves cursor 26 (anchor 0); expected visual_line cursor 16 (column 0 of the last paragraph line) with anchor 2 (initial cursor). Likely crates/vim/src/state.rs select_text_object linewise branch (head parked at end of last line instead of line start; anchor replaced with range.start).",
+    ),
+];
 
 /// Corpus cases the merged `kestrel-vim` engine does not satisfy yet. Each
 /// is a real divergence from Vim (see the case's `notes`/README), pinned
@@ -926,14 +1115,83 @@ fn mini_ai_live() {
     );
 }
 
+/// Live replay of every `needs: "52"` case (visual modes, search and ex)
+/// against `VimState` with Will's shipped config (#52/#849).
+///
+/// The six cases in [`KNOWN_VISUAL_SEARCH_GAPS`] are still exercised and
+/// asserted to fail with their current mismatch; everything else must
+/// pass. A listed case that starts passing (remove it from the list) or
+/// an unlisted failure both fail this test.
 #[test]
-#[ignore = "needs #52"]
-fn visual_search_needs_52() {
-    replay_needs(52);
+fn visual_search_52_live() {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    let mut failures: Vec<(String, String)> = Vec::new();
+    for case in &corpus.cases {
+        if case.needs_issue() != Some(52) {
+            continue;
+        }
+        checked += 1;
+        let problem = replay_full(case);
+        if !problem.is_empty() {
+            failures.push((case.id.clone(), problem));
+        }
+    }
+    assert!(
+        checked >= 54,
+        "expected all #52 visual/search/ex cases to replay live, checked {checked}"
+    );
+    let unexpected: Vec<String> = failures
+        .iter()
+        .filter(|(id, _)| {
+            !KNOWN_VISUAL_SEARCH_GAPS
+                .iter()
+                .any(|(known, _)| *known == id)
+        })
+        .map(|(id, problem)| format!("{id}: {problem}"))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "#52 replay mismatches ({}):\n{}",
+        unexpected.len(),
+        unexpected.join("\n")
+    );
+    let fixed: Vec<&str> = KNOWN_VISUAL_SEARCH_GAPS
+        .iter()
+        .filter(|(id, _)| !failures.iter().any(|(failed, _)| failed == id))
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(
+        fixed.is_empty(),
+        "these #52 cases now pass; remove them from KNOWN_VISUAL_SEARCH_GAPS: {fixed:?}"
+    );
 }
 
+/// Live replay of every `needs: "21"` config case (jj escape, <Space>
+/// Nop, <leader>ur, <Esc>) against `VimState` with Will's shipped config.
 #[test]
-#[ignore = "needs #21"]
-fn config_needs_21() {
-    replay_needs(21);
+fn config_21_live() {
+    let corpus = load_corpus();
+    let mut checked = 0_usize;
+    let mut failures: Vec<String> = Vec::new();
+    for case in &corpus.cases {
+        if case.needs_issue() != Some(21) {
+            continue;
+        }
+        checked += 1;
+        let problem = replay_full(case);
+        if !problem.is_empty() {
+            failures.push(format!("{}: {problem}", case.id));
+        }
+    }
+    assert!(
+        checked >= 6,
+        "expected the #21 config cases to replay live, checked {checked}"
+    );
+    assert!(
+        failures.is_empty(),
+        "#21 replay mismatches ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
