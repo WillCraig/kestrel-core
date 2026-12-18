@@ -2358,6 +2358,15 @@ fn frame_impl(
         return KestrelStatus::InvalidArgument;
     }
     if let Some(bridge) = state.vim.as_mut() {
+        // Syntax fold installs/clears and editor lifecycle changes do not
+        // pass through a Vim feed, so the bridge's fold snapshot can lag
+        // the editor here. Sync it before `set_viewport_top` normalizes
+        // against hidden lines, or a now-visible first logical line could
+        // be snapped back to a stale fold header.
+        if bridge.vim().fold_state() != state.editor.fold_state() {
+            let fold_state = state.editor.fold_state().clone();
+            bridge.vim_mut().set_fold_state(fold_state);
+        }
         // Sync `H`/`M`/`L` from the frame actually produced (docs §1.6):
         // `viewport_top` is the first produced logical line, and
         // `page_lines` is the distinct visible logical-line count, not
@@ -9723,6 +9732,70 @@ BUILD FAILED in 2s\n";
                 ffi_head_line(ed),
                 7,
                 "M uses viewport_top 4 and page_lines 2 across closed folds"
+            );
+            assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn frame_syncs_editor_folds_before_vim_viewport_normalization() {
+        // #741 slice 8: a fold removed/opened outside a Vim feed (language
+        // clear here) must not let the Vim bridge's stale fold snapshot
+        // normalize an actually-visible FrameInfo.first_logical_line back
+        // to an old hidden fold header when syncing viewport_top.
+        let ed = unsafe { kestrel_editor_open(c"public class A {\n    int x = 1;\n}\n".as_ptr()) };
+        assert!(!ed.is_null());
+        unsafe {
+            assert_eq!(kestrel_editor_set_vim_enabled(ed, 1), KestrelStatus::Ok);
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_editor_vim_load_ideavimrc(ed, c"set scrolloff=0\n".as_ptr(), &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(take_ffi_string(&out), "[]");
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"java".as_ptr()),
+                KestrelStatus::Ok
+            );
+            (*ed).inner.editor.set_foldlevel(0);
+            let _ = ffi_frame_at(ed, 0, 8, 800.0);
+            // Sync the Vim fold snapshot while line 1 is hidden.
+            assert_eq!(
+                kestrel_editor_vim_feed(ed, c"k".as_ptr()),
+                KestrelStatus::Ok
+            );
+            {
+                let state = &(*ed).inner;
+                assert_eq!(
+                    state.editor.fold_state().hidden_lines().to_vec(),
+                    vec![1..3]
+                );
+                assert_eq!(
+                    state
+                        .vim
+                        .as_ref()
+                        .unwrap()
+                        .vim()
+                        .fold_state()
+                        .hidden_lines()
+                        .to_vec(),
+                    vec![1..3]
+                );
+            }
+            // Editor-side clear removes the fold without a Vim feed; line 1
+            // is now visible in the frame.
+            assert_eq!(
+                kestrel_editor_set_language(ed, c"none".as_ptr()),
+                KestrelStatus::Ok
+            );
+            let _ = ffi_frame_at(ed, 1, 1, 800.0);
+            let state = &(*ed).inner;
+            let info = state.editor.last_frame_info().unwrap();
+            assert_eq!(info.first_logical_line, Some(1));
+            assert_eq!(
+                state.vim.as_ref().unwrap().vim().viewport_top(),
+                1,
+                "frame sync uses the current editor folds, not a stale Vim snapshot"
             );
             assert_eq!(kestrel_editor_close(ed), KestrelStatus::Ok);
         }
