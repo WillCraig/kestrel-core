@@ -281,7 +281,7 @@ fn close_and_open_apply_to_snapshot_and_emit_count() {
         s.feed("zo"),
         vec![VimEffect::Fold {
             action: FoldAction::Open,
-            line: 1,
+            line: 0,
             count: None,
         }]
     );
@@ -292,14 +292,27 @@ fn close_and_open_apply_to_snapshot_and_emit_count() {
     };
     assert_eq!(s.fold_state().manual().get(&outer_key), Some(&false));
 
-    // `2zo` opens both closed enclosing folds.
+    // Slice 6 cursor invariant: a closed outer fold snaps the cursor to
+    // its header (line 0), so `2zo` opens the outermost closed fold
+    // first; moving onto the now-visible inner header opens the inner.
     let mut s = nested_state(close_both);
+    assert_eq!(s.cursor(), 0);
     assert_eq!(
         s.feed("2zo"),
         vec![VimEffect::Fold {
             action: FoldAction::Open,
-            line: 1,
+            line: 0,
             count: nz(2),
+        }]
+    );
+    assert_eq!(hidden(&s), vec![(2, 3)]);
+    s.set_cursor(13); // line 1: inner fold header, now visible
+    assert_eq!(
+        s.feed("zo"),
+        vec![VimEffect::Fold {
+            action: FoldAction::Open,
+            line: 1,
+            count: None,
         }]
     );
     assert!(s.fold_state().hidden_lines().is_empty());
@@ -353,7 +366,7 @@ fn toggle_recursive_reveal_and_reset_actions_apply_counts() {
         s.feed("2zO"),
         vec![VimEffect::Fold {
             action: FoldAction::OpenRecursive,
-            line: 1,
+            line: 0,
             count: nz(2),
         }]
     );
@@ -374,14 +387,26 @@ fn toggle_recursive_reveal_and_reset_actions_apply_counts() {
     assert_eq!(s.fold_state().manual().len(), 2);
     assert!(s.fold_state().manual().values().all(|&closed| closed));
 
-    // `zv` manual-opens every closed fold enclosing the cursor line.
+    // `zv` manual-opens every closed fold enclosing the cursor line:
+    // the snapped outer header opens the outer fold; moving onto the
+    // now-visible inner header opens the inner fold.
     let mut s = nested_state(close_both);
     assert_eq!(
         s.feed("2zv"),
         vec![VimEffect::Fold {
             action: FoldAction::OpenAtCursor,
-            line: 1,
+            line: 0,
             count: nz(2),
+        }]
+    );
+    assert_eq!(hidden(&s), vec![(2, 3)]);
+    s.set_cursor(13); // line 1: inner fold header, now visible
+    assert_eq!(
+        s.feed("zv"),
+        vec![VimEffect::Fold {
+            action: FoldAction::OpenAtCursor,
+            line: 1,
+            count: None,
         }]
     );
     assert!(s.fold_state().hidden_lines().is_empty());
@@ -393,7 +418,7 @@ fn toggle_recursive_reveal_and_reset_actions_apply_counts() {
         s.feed("2zx"),
         vec![VimEffect::Fold {
             action: FoldAction::Update,
-            line: 1,
+            line: 0,
             count: nz(2),
         }]
     );
@@ -405,7 +430,7 @@ fn toggle_recursive_reveal_and_reset_actions_apply_counts() {
         s.feed("2zX"),
         vec![VimEffect::Fold {
             action: FoldAction::Reset,
-            line: 1,
+            line: 0,
             count: nz(2),
         }]
     );
@@ -504,7 +529,7 @@ fn foldlevel_actions_apply_counts_and_mirror_into_options() {
         s.feed("2zR"),
         vec![VimEffect::Fold {
             action: FoldAction::OpenAll,
-            line: 1,
+            line: 0,
             count: nz(2),
         }]
     );
@@ -713,37 +738,40 @@ fn snapshot_remap_through_delete_operator_and_multi_edit_feed() {
     assert_eq!((fold.start_row, fold.end_row), (1, 2));
     assert_eq!(hidden(&s), vec![(2, 3)]);
 
-    // Operator `x` at the fold start shrinks the fold by one byte.
+    // Slice 6 §4.5: operator `x` on a closed fold header operates on the
+    // whole fold linewise, collapsing its anchors to an empty span that
+    // no longer hides lines.
     let mut s = simple_state(text, true);
     s.set_cursor(3);
     let _ = s.feed("x");
-    assert_eq!(s.text(), "aa\nb\ncc\ndd");
+    assert_eq!(s.text(), "aa\ndd");
     let fold = s.fold_state().ranges()[0];
     assert_eq!(
         fold.key,
         FoldKey {
             start_byte: 3,
-            end_byte: 7,
+            end_byte: 3,
         }
     );
-    assert_eq!((fold.start_row, fold.end_row), (1, 2));
-    assert_eq!(hidden(&s), vec![(2, 3)]);
+    assert_eq!((fold.start_row, fold.end_row), (1, 1));
+    assert!(s.fold_state().hidden_lines().is_empty());
 
-    // Multi-edit feed (`ddx`): each Vim mutation remaps in turn.
+    // Multi-edit feed (`ddx`): each Vim mutation remaps in turn; after
+    // `dd` the closed fold is the header line 0, so `x` takes the fold.
     let mut s = simple_state(text, true);
     s.set_cursor(0);
     let _ = s.feed("ddx");
-    assert_eq!(s.text(), "b\ncc\ndd");
+    assert_eq!(s.text(), "dd");
     let fold = s.fold_state().ranges()[0];
     assert_eq!(
         fold.key,
         FoldKey {
             start_byte: 0,
-            end_byte: 4,
+            end_byte: 0,
         }
     );
-    assert_eq!((fold.start_row, fold.end_row), (0, 1));
-    assert_eq!(hidden(&s), vec![(1, 2)]);
+    assert_eq!((fold.start_row, fold.end_row), (0, 0));
+    assert!(s.fold_state().hidden_lines().is_empty());
     assert_eq!(s.fold_state().manual().len(), 1);
     assert!(s.fold_state().manual().values().all(|&closed| closed));
 

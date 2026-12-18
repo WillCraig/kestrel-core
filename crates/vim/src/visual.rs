@@ -39,9 +39,13 @@
 //! assert_eq!(ranges, vec![(0, 3), (5, 8)]);
 //! ```
 
-use crate::operator::{apply_operator, change_linewise_str, OpRange, Operator, RangeKind};
+use crate::motion::hidden_range_containing;
+use crate::operator::{
+    apply_operator, change_linewise_str, expand_range_over_folds, OpRange, Operator, RangeKind,
+};
 use crate::register::RegisterContent;
 use crate::text::*;
+use std::ops::Range;
 
 /// The shape of a visual selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +247,63 @@ pub fn selection_range(
                 to_eol,
             }
         }
+    }
+}
+
+/// Hidden logical lines inside a block selection's line span (the folds
+/// covering them open before block segments materialize, `foldopen=block`
+/// in `docs/vim-folds.md` §4.5).
+pub(crate) fn block_span_hidden_lines(
+    text: &str,
+    anchor: usize,
+    head: usize,
+    hidden: &[Range<usize>],
+) -> Vec<usize> {
+    if hidden.is_empty() {
+        return Vec::new();
+    }
+    let (la, lh) = (line_of_char(text, anchor), line_of_char(text, head));
+    let (first, last) = (la.min(lh), la.max(lh));
+    let mut out = Vec::new();
+    for line in first..=last {
+        if hidden_range_containing(hidden, line).is_some() {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Expands a char/line visual selection over every closed fold it touches
+/// to a linewise selection covering the whole fold(s) (§4.5). Block
+/// selections are opened instead and returned unchanged here.
+#[allow(clippy::single_range_in_vec_init)] // one range per selection, like selection_range
+pub(crate) fn expand_visual_selection_over_folds(
+    text: &str,
+    sel: &VisualSelection,
+    hidden: &[Range<usize>],
+) -> VisualSelection {
+    if hidden.is_empty() || sel.is_block() || sel.ranges.is_empty() {
+        return sel.clone();
+    }
+    let base = OpRange {
+        start: sel.ranges[0].start,
+        end: sel.ranges[0].end,
+        kind: if sel.kind == VisualKind::Line {
+            RangeKind::Linewise
+        } else {
+            RangeKind::Charwise
+        },
+    };
+    let expanded = expand_range_over_folds(text, base, hidden);
+    if expanded == base {
+        return sel.clone();
+    }
+    VisualSelection {
+        kind: VisualKind::Line,
+        ranges: vec![expanded.start..expanded.end],
+        block_left: 0,
+        block_right: 0,
+        to_eol: false,
     }
 }
 
@@ -466,6 +527,32 @@ fn map_case(c: char, op: Operator) -> char {
 pub fn block_register(text: &str, sel: &VisualSelection) -> RegisterContent {
     debug_assert!(sel.is_block());
     sel.content(text)
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn expand_visual_selection_over_folds_and_block_span() {
+        let text = "HEADER\nhidden\ntail";
+        let hidden = [1usize..2];
+        // Charwise selection on the header expands to a linewise fold span.
+        let sel = selection_range(text, 0, 1, VisualKind::Char, false);
+        let expanded = expand_visual_selection_over_folds(text, &sel, &hidden);
+        assert_eq!(expanded.kind, VisualKind::Line);
+        assert_eq!(expanded.ranges, vec![0.."HEADER\nhidden".len()]);
+        // Empty hidden_lines leaves the selection unchanged.
+        assert_eq!(expand_visual_selection_over_folds(text, &sel, &[]), sel);
+        // Block visual: hidden line in the line span is reported so the
+        // state layer can open its fold first.
+        assert_eq!(
+            block_span_hidden_lines(text, 0, "HEADER\nhidden\ntail".len(), &hidden),
+            vec![1]
+        );
+        assert!(block_span_hidden_lines(text, 0, 6, &hidden).is_empty());
+    }
 }
 
 #[cfg(test)]

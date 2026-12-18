@@ -66,10 +66,14 @@ use crate::keymap_vim::{
     action_to_command, Mapping, MappingTable, RhsToken, SCOPE_INSERT, SCOPE_NORMAL, SCOPE_OPERATOR,
     SCOPE_SELECT, SCOPE_VISUAL,
 };
-use crate::motion::{apply_motion, parse_motion, GoalColumn, Motion, MotionContext, MotionSpec};
+use crate::motion::{
+    apply_motion, hidden_header_line, hidden_range_containing, hidden_total_lines,
+    normalize_visible_line, opens_folds_on_land, parse_motion, visible_line_at_index,
+    visible_line_index, GoalColumn, Motion, MotionContext, MotionSpec,
+};
 use crate::operator::{
-    apply_operator_in_place, linewise_range, range_for_motion, range_for_text_object, OpRange,
-    Operator, RangeKind, TextObjectKind, TextObjectSpec,
+    apply_operator_in_place, expand_range_over_folds, linewise_range, range_for_motion,
+    range_for_text_object, OpRange, Operator, RangeKind, TextObjectKind, TextObjectSpec,
 };
 use crate::options::VimOptions;
 use crate::plugins::{self, SurroundTarget};
@@ -80,7 +84,10 @@ use crate::surround::{
     add_surround, change_surround, delete_surround, surround_lines, surround_pair,
 };
 use crate::text::*;
-use crate::visual::{apply_visual_operator, VisualKind, VisualState};
+use crate::visual::{
+    apply_visual_operator, block_span_hidden_lines, expand_visual_selection_over_folds, VisualKind,
+    VisualState,
+};
 use crate::whichkey::WhichKeyEntry;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
@@ -800,6 +807,9 @@ pub struct VimState {
     /// Kept in sync by the bridge and updated immediately by `z…` fold
     /// commands and text edits so one feed sees its own changes.
     fold_state: FoldState,
+    /// Snapshot version last copied into `motion_ctx.hidden_lines`
+    /// (issue #741, slice 6): rebuilt on fold-state change, not per key.
+    motion_fold_version: u64,
     mapping_table: MappingTable,
     which_key_model: crate::whichkey::WhichKeyModel,
     /// Keys buffered as a possible mapping prefix.
@@ -1410,6 +1420,7 @@ impl VimState {
             effects: Vec::new(),
             options: VimOptions::default(),
             fold_state: FoldState::new(),
+            motion_fold_version: 0,
             mapping_table: MappingTable::new(),
             which_key_model: crate::whichkey::WhichKeyModel::default(),
             mapping_buffer: Vec::new(),
@@ -1690,7 +1701,8 @@ impl VimState {
     /// Moves the cursor (clamped; goal column resynced). For shell
     /// clicks/taps — key-driven movement maintains goal state itself.
     pub fn set_cursor(&mut self, pos: usize) {
-        self.cursor = clamp_normal_cursor_str(&self.text, pos);
+        let clamped = clamp_normal_cursor_str(&self.text, pos);
+        self.cursor = self.snap_hidden_cursor_pos(clamped);
         self.motion_ctx.goal_column = GoalColumn::Column(col_of_char(&self.text, self.cursor));
     }
 
@@ -1701,7 +1713,8 @@ impl VimState {
     /// sit after the last character of a line. The goal column is
     /// resynced, like `set_cursor`.
     pub fn set_cursor_exact(&mut self, pos: usize) {
-        self.cursor = pos.min(char_len(&self.text));
+        let clamped = pos.min(char_len(&self.text));
+        self.cursor = self.snap_hidden_cursor_pos(clamped);
         self.motion_ctx.goal_column = GoalColumn::Column(col_of_char(&self.text, self.cursor));
     }
 
@@ -2122,6 +2135,9 @@ impl VimState {
     /// follow them adopts that value as the next frame's
     /// `first_row` (or calls `kestrel_editor_vim_set_viewport_top`).
     pub fn set_viewport_top(&mut self, line: usize) {
+        // `viewport_top` is always a visible logical line (§1.6): a
+        // hidden input normalizes to its enclosing closed fold's header.
+        let line = hidden_header_line(self.fold_state.hidden_lines(), line).unwrap_or(line);
         self.viewport_top = line;
         self.motion_ctx.viewport_top = line;
     }
@@ -2176,6 +2192,8 @@ impl VimState {
         self.fold_state = state;
         self.options.foldlevel = self.fold_state.foldlevel();
         self.options.foldenable = self.fold_state.enabled();
+        self.motion_ctx.hidden_lines = self.fold_state.hidden_lines().to_vec();
+        self.motion_fold_version = self.fold_state.version();
     }
 
     /// Sorted, disjoint hidden logical-line ranges from the fold
@@ -2183,6 +2201,67 @@ impl VimState {
     /// Slice 6 copies this into `MotionContext.hidden_lines`.
     pub fn fold_hidden_lines(&self) -> &[std::ops::Range<usize>] {
         self.fold_state.hidden_lines()
+    }
+
+    /// Refreshes `motion_ctx.hidden_lines` only when the fold snapshot
+    /// version changed (`docs/vim-folds.md` §4.2): one `Vec` clone per
+    /// fold-state change, never per keystroke.
+    fn sync_motion_fold_view(&mut self) {
+        let version = self.fold_state.version();
+        if version != self.motion_fold_version {
+            self.motion_ctx.hidden_lines = self.fold_state.hidden_lines().to_vec();
+            self.motion_fold_version = version;
+        }
+    }
+
+    /// Bridge helper (slice 6, §4.2): snaps a normal-mode cursor landing
+    /// on a hidden line to its enclosing closed fold's header line start.
+    pub(crate) fn snap_hidden_cursor(&self, pos: usize) -> usize {
+        self.snap_hidden_cursor_pos(pos)
+    }
+
+    /// Snaps `pos` (a char offset) on a hidden logical line to its
+    /// enclosing closed fold's header line start (§3.4). Visible
+    /// positions are returned unchanged.
+    fn snap_hidden_cursor_pos(&self, pos: usize) -> usize {
+        let hidden = self.fold_state.hidden_lines();
+        if hidden.is_empty() {
+            return pos;
+        }
+        let line = line_of_char(&self.text, pos);
+        match hidden_header_line(hidden, line) {
+            Some(header) => line_range_by_index_char(&self.text, header).0,
+            None => pos,
+        }
+    }
+
+    /// Class B landing hook: opens every closed fold hiding the cursor
+    /// line so the landing is visible (§4.1/§4.2). No-op on visible lines.
+    fn reveal_cursor_if_hidden(&mut self) {
+        let line = line_of_char(&self.text, self.cursor);
+        if hidden_range_containing(self.fold_state.hidden_lines(), line).is_some() {
+            self.fold_state.reveal_line(line);
+            self.sync_motion_fold_view();
+        }
+    }
+
+    /// Visual block opens the closed folds covering hidden lines inside
+    /// its line span (`foldopen=block`, §4.5) before block segments
+    /// materialize.
+    fn open_block_visual_folds(&mut self) {
+        let Some(v) = self.visual else { return };
+        if v.kind != VisualKind::Block {
+            return;
+        }
+        let hidden: Vec<std::ops::Range<usize>> = self.fold_state.hidden_lines().to_vec();
+        let hidden_lines = block_span_hidden_lines(&self.text, v.anchor, self.cursor, &hidden);
+        if hidden_lines.is_empty() {
+            return;
+        }
+        for line in hidden_lines {
+            self.fold_state.reveal_line(line);
+        }
+        self.sync_motion_fold_view();
     }
 
     /// The mapping table currently in force.
@@ -2612,6 +2691,7 @@ impl VimState {
             return;
         }
         self.key_budget -= 1;
+        self.sync_motion_fold_view();
         // Change-list watch (#520): at the outermost key only, note
         // the pre-key version/cursor so a text-changing key records
         // one entry at its starting position. Insert-session typing
@@ -3169,7 +3249,9 @@ impl VimState {
             self.search
                 .incsearch_match(&self.text, input.origin, &input.buf, input.dir)
         {
-            self.cursor = start;
+            // Incsearch preview never opens folds (§4.3); a hidden
+            // preview target snaps to its fold header.
+            self.cursor = self.snap_hidden_cursor_pos(start);
         } else {
             self.cursor = input.origin;
         }
@@ -3194,6 +3276,8 @@ impl VimState {
                         self.record_jump(input.origin);
                         self.set_context_mark_at(input.origin);
                         self.cursor = m.0;
+                        // Class B search landing: reveal the match line.
+                        self.reveal_cursor_if_hidden();
                         self.adjust_viewport_for_cursor();
                     }
                 } else {
@@ -3217,6 +3301,8 @@ impl VimState {
                                     self.record_jump(input.origin);
                                     self.set_context_mark_at(input.origin);
                                     self.cursor = start;
+                                    // Class B search landing: reveal the match line.
+                                    self.reveal_cursor_if_hidden();
                                     self.sync_goal();
                                     self.adjust_viewport_for_cursor();
                                 }
@@ -5825,6 +5911,14 @@ impl VimState {
         self.fold_state.apply_action(action, line, count);
         self.options.foldlevel = self.fold_state.foldlevel();
         self.options.foldenable = self.fold_state.enabled();
+        self.sync_motion_fold_view();
+        // Cursor invariant (§3.4): closing a fold under the cursor snaps
+        // it to the fold's header line start.
+        let snapped = self.snap_hidden_cursor_pos(self.cursor);
+        if snapped != self.cursor {
+            self.cursor = snapped;
+            self.sync_goal();
+        }
         self.effects.push(VimEffect::Fold {
             action,
             line,
@@ -5839,10 +5933,27 @@ impl VimState {
         let count = self.count.take().unwrap_or(1);
         let cursor_line = line_of_char(&self.text, self.cursor);
         let height = self.page_lines.max(1);
-        let top = match c {
-            't' => cursor_line.saturating_sub(count - 1),
-            'z' => cursor_line.saturating_sub(height / 2),
-            _ => (cursor_line + count).saturating_sub(height),
+        let hidden = self.fold_state.hidden_lines();
+        let top = if hidden.is_empty() {
+            match c {
+                't' => cursor_line.saturating_sub(count - 1),
+                'z' => cursor_line.saturating_sub(height / 2),
+                _ => (cursor_line + count).saturating_sub(height),
+            }
+        } else {
+            let total = self.line_count_now();
+            let last_visible = total
+                .saturating_sub(hidden_total_lines(hidden))
+                .saturating_sub(1);
+            let cursor_idx =
+                visible_line_index(hidden, normalize_visible_line(hidden, cursor_line));
+            let top_idx = match c {
+                't' => cursor_idx.saturating_sub(count - 1),
+                'z' => cursor_idx.saturating_sub(height / 2),
+                _ => cursor_idx.saturating_add(count).saturating_sub(height),
+            }
+            .min(last_visible);
+            visible_line_at_index(hidden, top_idx, total)
         };
         self.set_viewport_top(top);
     }
@@ -5866,15 +5977,36 @@ impl VimState {
         let page = self.page_lines.max(1);
         let eff = self.options.scrolloff.min(page.saturating_sub(1) / 2);
         let cursor_line = line_of_char(&self.text, self.cursor);
-        let max_top = self.line_count_now().saturating_sub(page);
-        let mut top = self.viewport_top;
-        if cursor_line < top.saturating_add(eff) {
-            top = cursor_line.saturating_sub(eff);
-        } else if cursor_line > top.saturating_add(page - 1).saturating_sub(eff) {
-            top = cursor_line.saturating_add(eff).saturating_sub(page - 1);
+        let hidden = self.fold_state.hidden_lines();
+        if hidden.is_empty() {
+            let max_top = self.line_count_now().saturating_sub(page);
+            let mut top = self.viewport_top;
+            if cursor_line < top.saturating_add(eff) {
+                top = cursor_line.saturating_sub(eff);
+            } else if cursor_line > top.saturating_add(page - 1).saturating_sub(eff) {
+                top = cursor_line.saturating_add(eff).saturating_sub(page - 1);
+            }
+            let top = top.min(max_top);
+            if top != self.viewport_top {
+                self.set_viewport_top(top);
+            }
+            return;
         }
-        let top = top.min(max_top);
-        if top != self.viewport_top {
+        let total = self.line_count_now();
+        let total_visible = total.saturating_sub(hidden_total_lines(hidden));
+        let max_top = total_visible.saturating_sub(page);
+        let cursor_idx = visible_line_index(hidden, normalize_visible_line(hidden, cursor_line));
+        let top_line = normalize_visible_line(hidden, self.viewport_top);
+        let old_top_idx = visible_line_index(hidden, top_line);
+        let mut top_idx = old_top_idx;
+        if cursor_idx < top_idx.saturating_add(eff) {
+            top_idx = cursor_idx.saturating_sub(eff);
+        } else if cursor_idx > top_idx.saturating_add(page - 1).saturating_sub(eff) {
+            top_idx = cursor_idx.saturating_add(eff).saturating_sub(page - 1);
+        }
+        let top_idx = top_idx.min(max_top);
+        if top_idx != old_top_idx {
+            let top = visible_line_at_index(hidden, top_idx, total);
             self.set_viewport_top(top);
         }
     }
@@ -5888,16 +6020,48 @@ impl VimState {
     fn do_scroll_viewport(&mut self, down: bool) {
         let count = self.count.take().unwrap_or(1);
         let page = self.page_lines.max(1);
-        let last_line = self.line_count_now().saturating_sub(1);
-        let new_top = if down {
-            self.viewport_top.saturating_add(count).min(last_line)
+        let hidden = self.fold_state.hidden_lines();
+        if hidden.is_empty() {
+            let last_line = self.line_count_now().saturating_sub(1);
+            let new_top = if down {
+                self.viewport_top.saturating_add(count).min(last_line)
+            } else {
+                self.viewport_top.saturating_sub(count)
+            };
+            let cursor_line = line_of_char(&self.text, self.cursor);
+            let bottom = new_top.saturating_add(page - 1).min(last_line);
+            if cursor_line < new_top || cursor_line > bottom {
+                let target_line = if down { new_top } else { bottom };
+                let (ls, _) = line_range_by_index_char(&self.text, target_line);
+                let ce = line_end_char_content(&self.text, ls);
+                let col = col_of_char(&self.text, self.cursor);
+                let goal = self.motion_ctx.goal_column;
+                self.cursor = if ce > ls {
+                    ls + col.min(ce - ls - 1)
+                } else {
+                    ls
+                };
+                self.motion_ctx.goal_column = goal;
+            }
+            self.set_viewport_top(new_top);
+            return;
+        }
+        let total = self.line_count_now();
+        let last_visible = total
+            .saturating_sub(hidden_total_lines(hidden))
+            .saturating_sub(1);
+        let top_idx = visible_line_index(hidden, normalize_visible_line(hidden, self.viewport_top));
+        let new_top_idx = if down {
+            top_idx.saturating_add(count).min(last_visible)
         } else {
-            self.viewport_top.saturating_sub(count)
+            top_idx.saturating_sub(count)
         };
         let cursor_line = line_of_char(&self.text, self.cursor);
-        let bottom = new_top.saturating_add(page - 1).min(last_line);
-        if cursor_line < new_top || cursor_line > bottom {
-            let target_line = if down { new_top } else { bottom };
+        let cursor_idx = visible_line_index(hidden, normalize_visible_line(hidden, cursor_line));
+        let bottom_idx = new_top_idx.saturating_add(page - 1).min(last_visible);
+        if cursor_idx < new_top_idx || cursor_idx > bottom_idx {
+            let target_idx = if down { new_top_idx } else { bottom_idx };
+            let target_line = visible_line_at_index(hidden, target_idx, total);
             let (ls, _) = line_range_by_index_char(&self.text, target_line);
             let ce = line_end_char_content(&self.text, ls);
             let col = col_of_char(&self.text, self.cursor);
@@ -5909,6 +6073,7 @@ impl VimState {
             };
             self.motion_ctx.goal_column = goal;
         }
+        let new_top = visible_line_at_index(hidden, new_top_idx, total);
         self.set_viewport_top(new_top);
     }
 
@@ -6851,8 +7016,11 @@ impl VimState {
     /// mirroring block insert. The delete and the typing are one
     /// undo unit (the insert session snapshot is the pre-delete text).
     fn select_type(&mut self, typed: Option<char>, key: Key) {
+        self.open_block_visual_folds();
         let Some(v) = self.visual else { return };
         let sel = v.selection(&self.text, self.cursor);
+        let sel =
+            expand_visual_selection_over_folds(&self.text, &sel, self.fold_state.hidden_lines());
         let pre = (self.text.clone(), self.cursor, self.undo_seq);
         if sel.ranges.iter().all(|r| r.is_empty()) && typed.is_none() {
             // Nothing selected to delete and nothing typed (empty
@@ -7065,6 +7233,7 @@ impl VimState {
     }
 
     fn complete_motion(&mut self, raw_spec: MotionSpec) {
+        self.sync_motion_fold_view();
         // Commentary `gc{motion}`.
         if let Some(PluginOp::Comment { op_count }) = self.pending_plugin_op.take() {
             let motion_count_digits = raw_spec
@@ -7285,6 +7454,12 @@ impl VimState {
                 self.set_context_mark();
             }
             self.cursor = target;
+            // Class B motion landing hook: motions marked
+            // `opens_folds_on_land` (marks, `%`) reveal the target line
+            // before the final clamp; class A/C land visible already.
+            if opens_folds_on_land(raw_spec.motion) {
+                self.reveal_cursor_if_hidden();
+            }
             if let Some(v) = &mut self.visual {
                 if v.kind == VisualKind::Block {
                     match raw_spec.motion {
@@ -7305,6 +7480,11 @@ impl VimState {
                         _ => {}
                     }
                 }
+            }
+            // Block visual over a fold: open covering folds as the block
+            // span materializes (`foldopen=block`, §4.5).
+            if self.visual.map(|v| v.kind) == Some(VisualKind::Block) {
+                self.open_block_visual_folds();
             }
         }
         self.clamp_cursor();
@@ -7766,6 +7946,9 @@ impl VimState {
         register: RegisterName,
         dot: DotParts,
     ) {
+        // Every operator range touching a closed fold expands to the
+        // fold's whole logical line span and becomes linewise (§4.5).
+        let range = expand_range_over_folds(&self.text, range, self.fold_state.hidden_lines());
         let large = range.is_large_str(&self.text);
         // The undo snapshot is only needed for text-modifying
         // operators that actually change something (a yank clones
@@ -7936,6 +8119,7 @@ impl VimState {
     }
 
     fn do_dollar_change(&mut self, change: bool) {
+        self.sync_motion_fold_view();
         let (prefix, register) = self.take_register();
         let op = if change {
             Operator::Change
@@ -8677,6 +8861,9 @@ impl VimState {
             self.assign_text(text);
             self.bump_text_version();
             self.cursor = cursor;
+            // Class B undo cursor restore: reveal a fold hiding the
+            // restored cursor line (§4.1/§4.2).
+            self.reveal_cursor_if_hidden();
             self.modified = true;
             self.sync_goal();
             self.clamp_cursor();
@@ -8691,6 +8878,9 @@ impl VimState {
             self.assign_text(text);
             self.bump_text_version();
             self.cursor = cursor;
+            // Class B redo cursor restore: reveal a fold hiding the
+            // restored cursor line.
+            self.reveal_cursor_if_hidden();
             self.modified = true;
             self.sync_goal();
             self.clamp_cursor();
@@ -8840,6 +9030,7 @@ impl VimState {
         self.assign_text(new_text);
         self.bump_text_version();
         self.cursor = snap_cursor;
+        self.reveal_cursor_if_hidden();
         self.modified = true;
         self.sync_goal();
         self.clamp_cursor();
@@ -8923,6 +9114,8 @@ impl VimState {
                 self.record_jump(self.cursor);
                 self.set_context_mark();
                 self.cursor = start;
+                // Class B search repeat landing: reveal the match line.
+                self.reveal_cursor_if_hidden();
                 // Re-highlight (n/N after :noh highlights again) while
                 // keeping the last-search direction for the next n.
                 if !pat.is_empty() {
@@ -9137,6 +9330,8 @@ impl VimState {
             self.record_jump(self.cursor);
             self.set_context_mark();
             self.cursor = start;
+            // Class B search landing (`*`/`#`/`g*`/`g#`): reveal the match.
+            self.reveal_cursor_if_hidden();
             self.sync_goal();
             self.adjust_viewport_for_cursor();
         }
@@ -9155,6 +9350,7 @@ impl VimState {
     }
 
     fn page_motion(&mut self, down: bool, lines: usize) {
+        self.sync_motion_fold_view();
         let motion = if down { Motion::Down } else { Motion::Up };
         let spec = MotionSpec {
             motion,
@@ -9464,8 +9660,13 @@ impl VimState {
     }
 
     fn do_visual_operator(&mut self, op: Operator) {
+        self.open_block_visual_folds();
         let Some(v) = self.visual else { return };
         let sel = v.selection(&self.text, self.cursor);
+        // All visual operator ranges touching a closed fold expand over
+        // the whole fold to linewise (§4.5).
+        let sel =
+            expand_visual_selection_over_folds(&self.text, &sel, self.fold_state.hidden_lines());
         let (_, register) = self.take_register();
         self.note_last_visual(&v);
         let pre = (self.text.clone(), self.cursor, self.undo_seq);
@@ -9844,6 +10045,7 @@ impl VimState {
         } else {
             self.cursor = clamp_normal_cursor_str(&self.text, self.cursor);
         }
+        self.cursor = self.snap_hidden_cursor_pos(self.cursor);
     }
 
     fn sync_goal(&mut self) {
@@ -12775,6 +12977,427 @@ mod tests {
         assert_eq!(s.text(), "x  foo a\nbar\nx  foo b");
         // Inner insert left open is ended per line (probed).
         assert_eq!(s.mode(), crate::Mode::Normal);
+    }
+
+    fn fold_line_starts(text: &str) -> Vec<usize> {
+        let mut starts = vec![0usize];
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        starts
+    }
+
+    fn line_off(text: &str, line: usize) -> usize {
+        fold_line_starts(text)
+            .get(line)
+            .copied()
+            .unwrap_or(text.len())
+    }
+
+    fn line_of_cursor(s: &VimState) -> usize {
+        line_of_char(s.text(), s.cursor())
+    }
+
+    fn with_folds(text: &str, folds: &[(usize, usize)], closed: bool) -> VimState {
+        let starts = fold_line_starts(text);
+        let ranges: Vec<kestrel_syntax::FoldRange> = folds
+            .iter()
+            .map(|&(s, e)| {
+                let start_byte = starts[s];
+                let end_byte = starts.get(e + 1).copied().unwrap_or(text.len());
+                kestrel_syntax::FoldRange {
+                    start_byte,
+                    end_byte,
+                    start_row: s,
+                    end_row: e,
+                }
+            })
+            .collect();
+        let mut fs = FoldState::new();
+        fs.install(&ranges);
+        if closed {
+            for &(s, _) in folds {
+                fs.apply_action(FoldAction::Close, s, None);
+            }
+        }
+        let mut v = VimState::new(text);
+        v.set_fold_state(fs);
+        v
+    }
+
+    const FOLD_OP_TEXT: &str = "above one\nHEADER alpha\nhidden one\nhidden two\nbelow beta\ntail";
+
+    #[test]
+    fn fold_visible_motions_and_counts_via_feed() {
+        let text = (0..10)
+            .map(|i| format!("l{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut s = with_folds(&text, &[(1, 3), (4, 6)], true);
+        // j / k step visible lines, a closed fold is one step.
+        s.feed("j");
+        assert_eq!(line_of_cursor(&s), 1);
+        s.feed("j");
+        assert_eq!(line_of_cursor(&s), 4);
+        s.feed("j");
+        assert_eq!(line_of_cursor(&s), 7);
+        s.feed("k");
+        assert_eq!(line_of_cursor(&s), 4);
+        s.feed("k");
+        assert_eq!(line_of_cursor(&s), 1);
+        // 3j counts visible steps: 0 -> 1 -> 4 -> 7.
+        let mut s = with_folds(&text, &[(1, 3), (4, 6)], true);
+        s.feed("3j");
+        assert_eq!(line_of_cursor(&s), 7);
+        // Counts on class-A $/+/-/_ use visible descent.
+        let mut s = with_folds(&text, &[(1, 3), (4, 6)], true);
+        s.feed("2$");
+        assert_eq!(line_of_cursor(&s), 1);
+        let mut s = with_folds(&text, &[(1, 3), (4, 6)], true);
+        s.feed("3+");
+        assert_eq!(line_of_cursor(&s), 7);
+        // gg / G: uncounted G is last visible line; counted targets
+        // stay logical and snap hidden landings to the header.
+        let mut s = with_folds(&text, &[(1, 3), (4, 6)], true);
+        s.feed("G");
+        assert_eq!(line_of_cursor(&s), 9);
+        let mut s = with_folds(&text, &[(1, 3), (4, 6)], true);
+        s.feed("3gg");
+        assert_eq!(line_of_cursor(&s), 1);
+        assert_eq!(s.cursor(), line_off(&text, 1));
+        let mut s = with_folds(&text, &[(1, 3), (4, 6)], true);
+        s.feed("3G");
+        assert_eq!(line_of_cursor(&s), 1);
+        // Last line hidden: G lands on its header.
+        let mut s = with_folds("a\nb\nc\nd\ne\nf", &[(2, 5)], true);
+        s.feed("G");
+        assert_eq!(line_of_cursor(&s), 2);
+    }
+
+    #[test]
+    fn fold_h_m_l_via_feed() {
+        let text = (0..10)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut s = with_folds(&text, &[(1, 3)], true); // visible 0,1,4,5,6,7,8,9
+        s.set_page_lines(5);
+        s.set_viewport_top(0);
+        s.set_cursor(line_off(&text, 9));
+        s.feed("H");
+        assert_eq!(line_of_cursor(&s), 0);
+        s.set_cursor(line_off(&text, 9));
+        s.feed("M");
+        assert_eq!(line_of_cursor(&s), 4);
+        s.set_cursor(line_off(&text, 0));
+        s.feed("L");
+        assert_eq!(line_of_cursor(&s), 6);
+        s.set_cursor(line_off(&text, 9));
+        s.feed("2H");
+        assert_eq!(line_of_cursor(&s), 1);
+        s.set_cursor(line_off(&text, 0));
+        s.feed("2L");
+        assert_eq!(line_of_cursor(&s), 5);
+    }
+
+    #[test]
+    fn fold_word_motions_via_feed() {
+        let mut s = with_folds(FOLD_OP_TEXT, &[(1, 3)], true);
+        s.set_cursor(line_off(FOLD_OP_TEXT, 1)); // header start
+        s.feed("w");
+        assert_eq!(s.cursor(), line_off(FOLD_OP_TEXT, 4));
+        s.set_cursor(line_off(FOLD_OP_TEXT, 1));
+        s.feed("e");
+        assert_eq!(s.cursor(), line_off(FOLD_OP_TEXT, 4) + 4);
+        s.set_cursor(line_off(FOLD_OP_TEXT, 1));
+        s.feed("b");
+        assert_eq!(s.cursor(), line_off(FOLD_OP_TEXT, 0) + 6);
+        // From below, b snaps to the header instead of a hidden line.
+        s.set_cursor(line_off(FOLD_OP_TEXT, 4));
+        s.feed("b");
+        assert_eq!(line_of_cursor(&s), 1);
+        assert_eq!(s.cursor(), line_off(FOLD_OP_TEXT, 1));
+    }
+
+    #[test]
+    fn fold_search_n_n_reveal_and_zv() {
+        let text = "start\nHEADER\nhidden alpha\nhidden beta\ntail";
+        let mut s = with_folds(text, &[(1, 3)], true);
+        s.feed("/hidden<CR>");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 2);
+        // Close again at the header, then n lands on the next hidden
+        // match and reveals its fold.
+        s.feed("2Gzc");
+        assert!(!s.fold_hidden_lines().is_empty());
+        s.feed("n");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 2);
+        s.feed("2Gzc");
+        s.feed("N");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 3);
+        // zv (shipped n/N mappings end in it) opens covering folds.
+        let mut s = with_folds(text, &[(1, 3)], true);
+        assert!(!s.fold_hidden_lines().is_empty());
+        s.set_cursor(line_off(text, 1));
+        s.feed("zv");
+        assert!(s.fold_hidden_lines().is_empty());
+        // Shipped ideavimrc n/N mappings keep working after a reveal.
+        let mut s = with_folds(text, &[(1, 3)], true);
+        s.load_shipped_ideavimrc();
+        s.feed("/hidden<CR>");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 2);
+        s.feed("2Gzc");
+        s.feed("n");
+        assert!(s.fold_hidden_lines().is_empty());
+    }
+
+    #[test]
+    fn fold_percent_marks_and_undo_redo_reveal() {
+        // `%` bracket match inside a closed fold reveals it.
+        let text = "x(a\nHEADER\nhidden )\ny";
+        let mut s = with_folds(text, &[(1, 2)], true);
+        s.set_cursor(1); // '('
+        s.feed("%");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 2);
+        assert_eq!(char_at(s.text(), s.cursor()), Some(')'));
+        // Counted % targeting a hidden line reveals it.
+        let text2 = "l0\nHEADER\nhidden\nl3";
+        let mut s = with_folds(text2, &[(1, 2)], true);
+        s.feed("60%");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 2);
+
+        // Marks set while open, then hidden by a closed fold, reveal on
+        // jump (`` ` `` exact and `'` linewise).
+        let text3 = "alpha\nHEADER\nhidden mark\ntail";
+        let mut s = with_folds(text3, &[(1, 2)], false);
+        s.set_cursor(line_off(text3, 2));
+        s.feed("ma");
+        s.feed("gg");
+        s.feed("2Gzc");
+        assert!(!s.fold_hidden_lines().is_empty());
+        s.feed("`a");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 2);
+        let mut s = with_folds(text3, &[(1, 2)], false);
+        s.set_cursor(line_off(text3, 2));
+        s.feed("ma");
+        s.feed("gg2Gzc");
+        assert!(!s.fold_hidden_lines().is_empty());
+        s.feed("'a");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 2);
+
+        // Undo restoring a cursor into a line hidden by a re-closed fold
+        // opens the fold.
+        let text4 = "alpha\nHEADER\nhidden\ntail";
+        let mut s = with_folds(text4, &[(1, 2)], false);
+        s.set_cursor(line_off(text4, 2));
+        s.feed("iX<Esc>");
+        s.feed("2Gzc");
+        assert!(!s.fold_hidden_lines().is_empty());
+        s.feed("u");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(s.text(), text4);
+        assert_eq!(line_of_cursor(&s), 2);
+
+        // Redo restoring a cursor into a re-closed fold opens it too.
+        let mut s = with_folds(text4, &[(1, 2)], false);
+        s.set_cursor(line_off(text4, 2));
+        s.feed("iX<Esc>");
+        s.feed("u");
+        s.set_cursor(line_off(text4, 1));
+        s.feed("zc");
+        assert!(!s.fold_hidden_lines().is_empty());
+        s.feed("<C-r>");
+        assert!(s.fold_hidden_lines().is_empty());
+        assert_eq!(line_of_cursor(&s), 2);
+        assert!(s.text().contains("Xhidden"));
+    }
+
+    #[test]
+    fn fold_spanning_operators_expand_to_linewise() {
+        let folded = FOLD_OP_TEXT;
+        let removed = "above one\nbelow beta\ntail";
+        for keys in ["dd", "x", "dl", "dw", "D"] {
+            let mut s = with_folds(folded, &[(1, 3)], true);
+            s.set_cursor(line_off(folded, 1));
+            s.feed(keys);
+            assert_eq!(s.text(), removed, "operator {keys}");
+            assert_eq!(
+                s.registers.get(RegisterName::Unnamed).unwrap().text,
+                "HEADER alpha\nhidden one\nhidden two",
+                "register for {keys}"
+            );
+        }
+        // cc replaces the whole fold with one empty line.
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.set_cursor(line_off(folded, 1));
+        s.feed("cc<Esc>");
+        assert_eq!(s.text(), "above one\n\nbelow beta\ntail");
+        // yy yanks the whole fold linewise without changing text.
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.set_cursor(line_off(folded, 1));
+        s.feed("yy");
+        assert_eq!(s.text(), folded);
+        let reg = s.registers.get(RegisterName::Unnamed).unwrap();
+        assert_eq!(reg.kind, crate::register::RegisterKind::Linewise);
+        assert_eq!(reg.text, "HEADER alpha\nhidden one\nhidden two");
+        // dj from the header takes the whole fold plus the next visible
+        // line; dj from the line above takes that line plus the fold.
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.set_cursor(line_off(folded, 1));
+        s.feed("dj");
+        assert_eq!(s.text(), "above one\ntail");
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.set_cursor(line_off(folded, 0));
+        s.feed("dj");
+        assert_eq!(s.text(), "below beta\ntail");
+    }
+
+    #[test]
+    fn fold_visual_line_and_char_operators_expand() {
+        let folded = FOLD_OP_TEXT;
+        // Vj over the fold: linewise selection touching the fold.
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.set_cursor(line_off(folded, 1));
+        s.feed("Vjd");
+        assert_eq!(s.text(), "above one\ntail");
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.set_cursor(line_off(folded, 0));
+        s.feed("Vjd");
+        assert_eq!(s.text(), "below beta\ntail");
+        // Charwise visual touching a closed fold expands linewise over
+        // the whole fold.
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.set_cursor(line_off(folded, 1));
+        s.feed("vd");
+        assert_eq!(s.text(), "above one\nbelow beta\ntail");
+    }
+
+    #[test]
+    fn fold_visual_block_opens_covering_folds() {
+        let folded = FOLD_OP_TEXT;
+        let mut s = with_folds(folded, &[(1, 3)], true);
+        s.set_cursor(line_off(folded, 1));
+        s.feed("<C-V>j");
+        assert!(s.fold_hidden_lines().is_empty());
+        s.feed("ld");
+        assert_eq!(
+            s.text(),
+            "above one\nADER alpha\ndden one\ndden two\nlow beta\ntail"
+        );
+    }
+
+    #[test]
+    fn fold_scrolloff_zt_zz_zb_and_ctrl_e_y_visible_arithmetic() {
+        let text = (0..10)
+            .map(|i| format!("l{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Fold header 2 hides lines 3..5: visible lines 0,1,2,6,7,8,9.
+        let hidden_count = 3;
+        let mut s = with_folds(&text, &[(2, 5)], true);
+        assert_eq!(s.fold_hidden_lines().len(), 1);
+        assert_eq!(
+            s.fold_hidden_lines()[0].end - s.fold_hidden_lines()[0].start,
+            hidden_count
+        );
+        s.set_page_lines(5);
+        s.options.scrolloff = 2;
+        s.set_viewport_top(0);
+        s.set_cursor(line_off(&text, 0));
+        s.feed("j"); // line 1
+        assert_eq!(s.viewport_top(), 0);
+        s.feed("j"); // line 2 (header)
+        assert_eq!(s.viewport_top(), 0);
+        s.feed("j"); // line 6 (visible index 3)
+        assert_eq!(line_of_cursor(&s), 6);
+        assert_eq!(s.viewport_top(), 1);
+        s.feed("j"); // line 7 (visible index 4)
+        assert_eq!(line_of_cursor(&s), 7);
+        assert_eq!(s.viewport_top(), 2);
+        s.feed("k"); // back to line 6
+        assert_eq!(s.viewport_top(), 1);
+
+        // zt/zz/zb count visible lines.
+        let mut s = with_folds(&text, &[(2, 5)], true);
+        s.set_page_lines(5);
+        s.options.scrolloff = 0;
+        s.set_cursor(line_off(&text, 7));
+        s.feed("zt");
+        assert_eq!(s.viewport_top(), 7);
+        s.feed("zz");
+        assert_eq!(s.viewport_top(), 2);
+        s.feed("zb");
+        assert_eq!(s.viewport_top(), 0);
+        s.set_cursor(line_off(&text, 6));
+        s.feed("2zt");
+        assert_eq!(s.viewport_top(), 2);
+        s.set_cursor(line_off(&text, 8));
+        s.feed("2zb");
+        assert_eq!(s.viewport_top(), 2);
+
+        // <C-e>/<C-y> scroll visible lines and drag the cursor only
+        // when it leaves the window.
+        let mut s = with_folds(&text, &[(2, 5)], true);
+        s.set_page_lines(5);
+        s.set_cursor(line_off(&text, 0));
+        s.feed("<C-e>");
+        assert_eq!(s.viewport_top(), 1);
+        assert_eq!(line_of_cursor(&s), 1);
+        s.feed("<C-e>");
+        assert_eq!(s.viewport_top(), 2);
+        assert_eq!(line_of_cursor(&s), 2);
+        s.feed("<C-e>");
+        assert_eq!(s.viewport_top(), 6);
+        assert_eq!(line_of_cursor(&s), 6);
+        s.feed("<C-y>");
+        assert_eq!(s.viewport_top(), 2);
+        assert_eq!(line_of_cursor(&s), 6);
+    }
+
+    #[test]
+    fn fold_cursor_clamp_snap_and_viewport_top_normalization() {
+        let text = "alpha\nHEADER\nhidden\ntail";
+        let mut s = with_folds(text, &[(1, 2)], true);
+        s.set_cursor(line_off(text, 2));
+        assert_eq!(s.cursor(), line_off(text, 1));
+        assert_eq!(line_of_cursor(&s), 1);
+        s.set_viewport_top(2);
+        assert_eq!(s.viewport_top(), 1);
+        // Closing a fold under the cursor snaps it to the header.
+        let mut s = with_folds(text, &[(1, 2)], false);
+        s.set_cursor(line_off(text, 2));
+        s.feed("zc");
+        assert!(!s.fold_hidden_lines().is_empty());
+        assert_eq!(s.cursor(), line_off(text, 1));
+        assert_eq!(line_of_cursor(&s), 1);
+    }
+
+    #[test]
+    fn fold_empty_hidden_lines_behaves_like_plain_state() {
+        let text = FOLD_OP_TEXT;
+        let mut plain = st(text);
+        let mut open = with_folds(text, &[(1, 3)], false);
+        assert!(open.fold_hidden_lines().is_empty());
+        for keys in ["j", "j", "k", "dd", "j", "x", "u", "G", "gg", "2w", "D"] {
+            plain.feed(keys);
+            open.feed(keys);
+            assert_eq!(open.text(), plain.text(), "text after {keys}");
+            assert_eq!(open.cursor(), plain.cursor(), "cursor after {keys}");
+            assert_eq!(
+                open.viewport_top(),
+                plain.viewport_top(),
+                "viewport after {keys}"
+            );
+        }
     }
 
     #[test]

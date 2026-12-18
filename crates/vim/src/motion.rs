@@ -38,6 +38,117 @@
 //! ```
 
 use std::num::NonZeroUsize;
+use std::ops::Range;
+
+/// Sorted, disjoint hidden logical-line ranges (`FoldState::hidden_lines`).
+pub(crate) fn hidden_range_containing(
+    hidden: &[Range<usize>],
+    line: usize,
+) -> Option<&Range<usize>> {
+    let index = hidden.partition_point(|range| range.end <= line);
+    hidden
+        .get(index)
+        .filter(|range| range.start <= line && line < range.end)
+}
+
+/// Hidden range starting exactly at `start` (hidden lines are the header's
+/// following lines, so a closed fold's header `line` has a range starting
+/// at `line + 1`).
+pub(crate) fn hidden_range_starting_at(
+    hidden: &[Range<usize>],
+    start: usize,
+) -> Option<&Range<usize>> {
+    let index = hidden.partition_point(|range| range.start < start);
+    hidden.get(index).filter(|range| range.start == start)
+}
+
+/// The visible header line of the closed fold hiding `line`, if any.
+pub(crate) fn hidden_header_line(hidden: &[Range<usize>], line: usize) -> Option<usize> {
+    hidden_range_containing(hidden, line).map(|range| range.start.saturating_sub(1))
+}
+
+/// Normalizes a hidden logical line to its enclosing closed fold's header;
+/// visible lines are unchanged.
+pub(crate) fn normalize_visible_line(hidden: &[Range<usize>], line: usize) -> usize {
+    hidden_header_line(hidden, line).unwrap_or(line)
+}
+
+pub(crate) fn hidden_total_lines(hidden: &[Range<usize>]) -> usize {
+    hidden
+        .iter()
+        .map(|range| range.end.saturating_sub(range.start))
+        .sum()
+}
+
+/// Zero-based visible-line index of a visible logical line (hidden lines
+/// before it are not counted).
+pub(crate) fn visible_line_index(hidden: &[Range<usize>], line: usize) -> usize {
+    let hidden_before: usize = hidden
+        .iter()
+        .filter(|range| range.start < line)
+        .map(|range| range.end.min(line).saturating_sub(range.start))
+        .sum();
+    line.saturating_sub(hidden_before)
+}
+
+/// Logical line at visible-line index `index`, clamped to the visible
+/// lines of a buffer with `total_lines` logical lines.
+pub(crate) fn visible_line_at_index(
+    hidden: &[Range<usize>],
+    index: usize,
+    total_lines: usize,
+) -> usize {
+    let last_line = total_lines.saturating_sub(1);
+    let total_visible = total_lines.saturating_sub(hidden_total_lines(hidden));
+    let index = index.min(total_visible.saturating_sub(1));
+    let mut line = index;
+    for range in hidden {
+        if line < range.start {
+            break;
+        }
+        line = line.saturating_add(range.end.saturating_sub(range.start));
+    }
+    normalize_visible_line(hidden, line.min(last_line))
+}
+
+/// Logical line reached by stepping `count` visible lines forward/backward
+/// from `line`, clamped to the first/last visible line.
+pub(crate) fn visible_line_after_steps(
+    hidden: &[Range<usize>],
+    line: usize,
+    count: usize,
+    forward: bool,
+    total_lines: usize,
+) -> usize {
+    let line = normalize_visible_line(hidden, line);
+    if hidden.is_empty() {
+        let last = total_lines.saturating_sub(1);
+        return if forward {
+            line.saturating_add(count).min(last)
+        } else {
+            line.saturating_sub(count)
+        };
+    }
+    let index = visible_line_index(hidden, line);
+    let total_visible = total_lines.saturating_sub(hidden_total_lines(hidden));
+    let last_index = total_visible.saturating_sub(1);
+    let target = if forward {
+        index.saturating_add(count).min(last_index)
+    } else {
+        index.saturating_sub(count)
+    };
+    visible_line_at_index(hidden, target, total_lines)
+}
+
+/// Whether a motion lands on a logical target that opens covering closed
+/// folds (§4.1 class B). Everything else is class A (visible stepping) or
+/// class C (logical compute, header snap on landing).
+pub fn opens_folds_on_land(motion: Motion) -> bool {
+    matches!(
+        motion,
+        Motion::MarkToLine(_) | Motion::MarkToExact(_) | Motion::Percent
+    )
+}
 
 /// A single Vim motion, without its count.
 ///
@@ -326,6 +437,9 @@ pub struct MotionContext {
     /// clamp them into the buffer. Two entries share the context
     /// mark: `'` and `` ` ``.
     pub marks: std::collections::BTreeMap<char, (usize, usize)>,
+    /// Sorted, disjoint hidden logical-line ranges from the fold snapshot
+    /// (`docs/vim-folds.md` §4.1). Empty with no closed folds.
+    pub hidden_lines: Vec<Range<usize>>,
 }
 
 impl Default for MotionContext {
@@ -336,6 +450,7 @@ impl Default for MotionContext {
             page_lines: 10,
             last_find: None,
             marks: Default::default(),
+            hidden_lines: Vec::new(),
         }
     }
 }
@@ -350,6 +465,7 @@ impl MotionContext {
             page_lines: 10,
             last_find: None,
             marks: std::collections::BTreeMap::new(),
+            hidden_lines: Vec::new(),
         }
     }
 }
@@ -526,7 +642,13 @@ pub fn apply_motion(
     ctx: &mut MotionContext,
 ) -> Option<usize> {
     let engine = Engine::new(text, cursor);
-    let target = engine.dispatch(spec, ctx);
+    let target = engine.dispatch(spec, ctx).map(|byte| {
+        if opens_folds_on_land(spec.motion) {
+            byte
+        } else {
+            engine.snap_hidden_landing(spec.motion, byte, &ctx.hidden_lines)
+        }
+    });
     match target {
         Some(byte) => {
             update_context_on_success(spec, ctx, &engine, byte);
@@ -789,6 +911,87 @@ impl<'a> Engine<'a> {
         pos
     }
 
+    fn line_index_of_byte(&self, byte: usize) -> usize {
+        let byte = byte.min(self.len());
+        self.text.as_bytes()[..byte]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+    }
+
+    fn line_start_of_index(&self, line: usize) -> usize {
+        if self.ascii {
+            let mut pos = 0usize;
+            for _ in 0..line {
+                match self.text[pos..].find('\n') {
+                    Some(i) if pos + i < self.last_line_start() => pos += i + 1,
+                    _ => break,
+                }
+            }
+            pos
+        } else {
+            self.move_down(0, line)
+        }
+    }
+
+    /// Visible-line step down: closed folds count as one step and are
+    /// skipped as a single hidden-range jump. Empty `hidden` is exactly
+    /// [`Self::move_down`].
+    fn move_down_visible(&self, line_start: usize, count: usize, hidden: &[Range<usize>]) -> usize {
+        if hidden.is_empty() {
+            return self.move_down(line_start, count);
+        }
+        let line = self.line_index_of_byte(line_start);
+        let target = visible_line_after_steps(hidden, line, count, true, self.total_lines());
+        if target == line {
+            return line_start;
+        }
+        self.line_start_of_index(target)
+    }
+
+    /// Visible-line step up: mirror of [`Self::move_down_visible`].
+    fn move_up_visible(&self, line_start: usize, count: usize, hidden: &[Range<usize>]) -> usize {
+        if hidden.is_empty() {
+            return self.move_up(line_start, count);
+        }
+        let line = self.line_index_of_byte(line_start);
+        let target = visible_line_after_steps(hidden, line, count, false, self.total_lines());
+        if target == line {
+            return line_start;
+        }
+        self.line_start_of_index(target)
+    }
+
+    /// Class C landing snap: a hidden logical target rests on its
+    /// enclosing closed fold's header line instead (first non-blank rule
+    /// for line-oriented motions; the fold stays closed).
+    fn snap_hidden_landing(&self, motion: Motion, byte: usize, hidden: &[Range<usize>]) -> usize {
+        if hidden.is_empty() {
+            return byte;
+        }
+        let line = self.line_index_of_byte(byte);
+        let Some(range) = hidden_range_containing(hidden, line) else {
+            return byte;
+        };
+        let header = range.start.saturating_sub(1);
+        let header_start = self.line_start_of_index(header);
+        match motion {
+            Motion::FirstLine
+            | Motion::LastLine
+            | Motion::ParagraphForward
+            | Motion::ParagraphBackward
+            | Motion::SentenceForward
+            | Motion::SentenceBackward
+            | Motion::SectionOpenBackward
+            | Motion::SectionOpenForward
+            | Motion::SectionCloseForward
+            | Motion::SectionCloseBackward
+            | Motion::UnmatchedBraceBackward
+            | Motion::UnmatchedBraceForward => self.first_nonblank_of_line(header_start),
+            _ => header_start,
+        }
+    }
+
     fn is_empty_line_start(&self, byte: usize) -> bool {
         // A CRLF empty line starts at its `'\r'` (issue #639).
         byte == self.line_start_of(byte) && matches!(self.char_at(byte), None | Some('\n'))
@@ -1007,6 +1210,116 @@ impl<'a> Engine<'a> {
         moved.then_some(pos)
     }
 
+    fn word_step_plain(&self, from: usize, motion: Motion) -> Option<usize> {
+        match motion {
+            Motion::WordForward => self.word_forward_step(from, false),
+            Motion::WordForwardBig => self.word_forward_step(from, true),
+            Motion::WordBackward => self.word_backward_step(from, false),
+            Motion::WordBackwardBig => self.word_backward_step(from, true),
+            Motion::WordEndForward => self.word_end_forward_step(from, false),
+            Motion::WordEndForwardBig => self.word_end_forward_step(from, true),
+            Motion::WordEndBackward => self.word_end_backward_step(from, false),
+            Motion::WordEndBackwardBig => self.word_end_backward_step(from, true),
+            _ => None,
+        }
+    }
+
+    /// Forward word origin adjustment (closed headers count as the fold,
+    /// so the scan starts just before the first visible line after the
+    /// fold, letting the normal step land on that line's first word).
+    fn adjust_forward_word_origin(&self, origin: usize, hidden: &[Range<usize>]) -> Option<usize> {
+        let last_line = self.total_lines().saturating_sub(1);
+        let line = self.line_index_of_byte(origin);
+        let range = hidden_range_containing(hidden, line)
+            .or_else(|| hidden_range_starting_at(hidden, line.saturating_add(1)));
+        let Some(range) = range else {
+            return Some(origin);
+        };
+        if range.end > last_line {
+            return None;
+        }
+        let after_start = self.line_start_of_index(range.end);
+        Some(after_start.saturating_sub(1))
+    }
+
+    fn forward_word_origin_after_range(&self, range: &Range<usize>) -> Option<usize> {
+        let last_line = self.total_lines().saturating_sub(1);
+        if range.end > last_line {
+            return None;
+        }
+        let after_start = self.line_start_of_index(range.end);
+        Some(after_start.saturating_sub(1))
+    }
+
+    /// Backward word origin adjustment: from a closed header (or hidden
+    /// origin) the scan starts before the fold, at the header line's start
+    /// so the previous-word classifiers look at the line above it.
+    fn adjust_backward_word_origin(&self, origin: usize, hidden: &[Range<usize>]) -> Option<usize> {
+        let line = self.line_index_of_byte(origin);
+        if hidden_range_starting_at(hidden, line.saturating_add(1)).is_some() {
+            return Some(self.line_start_of(origin));
+        }
+        if let Some(range) = hidden_range_containing(hidden, line) {
+            let header = range.start.saturating_sub(1);
+            return Some(self.line_start_of_index(header));
+        }
+        Some(origin)
+    }
+
+    /// One counted word step with closed folds treated as one empty line
+    /// (§4.2): the origin/landing adjust loop never consumes extra count.
+    fn word_step_folded(
+        &self,
+        from: usize,
+        motion: Motion,
+        hidden: &[Range<usize>],
+    ) -> Option<usize> {
+        if hidden.is_empty() {
+            return self.word_step_plain(from, motion);
+        }
+        let forward = matches!(
+            motion,
+            Motion::WordForward
+                | Motion::WordForwardBig
+                | Motion::WordEndForward
+                | Motion::WordEndForwardBig
+        );
+        let origin = if forward {
+            self.adjust_forward_word_origin(from, hidden)?
+        } else {
+            self.adjust_backward_word_origin(from, hidden)?
+        };
+        let mut target = self.word_step_plain(origin, motion)?;
+        if forward {
+            let limit = hidden.len().saturating_add(2);
+            for _ in 0..limit {
+                let line = self.line_index_of_byte(target);
+                let Some(range) = hidden_range_containing(hidden, line) else {
+                    break;
+                };
+                let origin = self.forward_word_origin_after_range(range)?;
+                target = self.word_step_plain(origin, motion)?;
+            }
+            if hidden_range_containing(hidden, self.line_index_of_byte(target)).is_some() {
+                return None;
+            }
+        } else if let Some(range) = hidden_range_containing(hidden, self.line_index_of_byte(target))
+        {
+            let header = range.start.saturating_sub(1);
+            target = self.line_start_of_index(header);
+        }
+        Some(target)
+    }
+
+    fn counted_word_motion_folded(
+        &self,
+        count: usize,
+        motion: Motion,
+        hidden: &[Range<usize>],
+    ) -> Option<usize> {
+        self.counted_word_motion(count, |p| self.word_step_folded(p, motion, hidden))
+    }
+
     // -- find motions -----------------------------------------------------
 
     fn line_range(&self, byte: usize) -> (usize, usize) {
@@ -1199,17 +1512,37 @@ impl<'a> Engine<'a> {
     /// buffer's last line.
     fn screen_motion(&self, ctx: &MotionContext, count: usize, which: ScreenPos) -> Option<usize> {
         let height = ctx.page_lines.max(1);
-        let top = ctx.viewport_top;
-        let line = match which {
-            ScreenPos::Top => top.saturating_add(count - 1),
-            ScreenPos::Middle => top.saturating_add(height / 2),
-            ScreenPos::Bottom => top
+        let hidden = &ctx.hidden_lines;
+        if hidden.is_empty() {
+            let top = ctx.viewport_top;
+            let line = match which {
+                ScreenPos::Top => top.saturating_add(count - 1),
+                ScreenPos::Middle => top.saturating_add(height / 2),
+                ScreenPos::Bottom => top
+                    .saturating_add(height - 1)
+                    .saturating_sub(count - 1)
+                    .max(top),
+            };
+            let last_line = self.text.bytes().filter(|&b| b == b'\n').count();
+            let line = line.min(last_line);
+            let start = self.move_down(0, line);
+            return Some(self.first_nonblank_of_line(start));
+        }
+        let total_lines = self.total_lines();
+        let top = normalize_visible_line(hidden, ctx.viewport_top);
+        let top_index = visible_line_index(hidden, top);
+        let last_visible = total_lines
+            .saturating_sub(hidden_total_lines(hidden))
+            .saturating_sub(1);
+        let index = match which {
+            ScreenPos::Top => top_index.saturating_add(count - 1),
+            ScreenPos::Middle => top_index.saturating_add(height / 2),
+            ScreenPos::Bottom => top_index
                 .saturating_add(height - 1)
                 .saturating_sub(count - 1)
-                .max(top),
+                .max(top_index),
         };
-        let last_line = self.text.bytes().filter(|&b| b == b'\n').count();
-        let line = line.min(last_line);
+        let line = visible_line_at_index(hidden, index.min(last_visible), total_lines);
         let start = self.move_down(0, line);
         Some(self.first_nonblank_of_line(start))
     }
@@ -1492,9 +1825,9 @@ impl<'a> Engine<'a> {
             Motion::Down | Motion::Up => {
                 let forward = spec.motion == Motion::Down;
                 let target_start = if forward {
-                    self.move_down(line_start, count)
+                    self.move_down_visible(line_start, count, &ctx.hidden_lines)
                 } else {
-                    self.move_up(line_start, count)
+                    self.move_up_visible(line_start, count, &ctx.hidden_lines)
                 };
                 if target_start == line_start {
                     return None;
@@ -1521,40 +1854,42 @@ impl<'a> Engine<'a> {
                 Some(self.byte_at_col(target_start, col))
             }
             Motion::WordForward => {
-                self.counted_word_motion(count, |p| self.word_forward_step(p, false))
+                self.counted_word_motion_folded(count, Motion::WordForward, &ctx.hidden_lines)
             }
             Motion::WordForwardBig => {
-                self.counted_word_motion(count, |p| self.word_forward_step(p, true))
+                self.counted_word_motion_folded(count, Motion::WordForwardBig, &ctx.hidden_lines)
             }
             Motion::WordBackward => {
-                self.counted_word_motion(count, |p| self.word_backward_step(p, false))
+                self.counted_word_motion_folded(count, Motion::WordBackward, &ctx.hidden_lines)
             }
             Motion::WordBackwardBig => {
-                self.counted_word_motion(count, |p| self.word_backward_step(p, true))
+                self.counted_word_motion_folded(count, Motion::WordBackwardBig, &ctx.hidden_lines)
             }
             Motion::WordEndForward => {
-                self.counted_word_motion(count, |p| self.word_end_forward_step(p, false))
+                self.counted_word_motion_folded(count, Motion::WordEndForward, &ctx.hidden_lines)
             }
             Motion::WordEndForwardBig => {
-                self.counted_word_motion(count, |p| self.word_end_forward_step(p, true))
+                self.counted_word_motion_folded(count, Motion::WordEndForwardBig, &ctx.hidden_lines)
             }
             Motion::WordEndBackward => {
-                self.counted_word_motion(count, |p| self.word_end_backward_step(p, false))
+                self.counted_word_motion_folded(count, Motion::WordEndBackward, &ctx.hidden_lines)
             }
-            Motion::WordEndBackwardBig => {
-                self.counted_word_motion(count, |p| self.word_end_backward_step(p, true))
-            }
+            Motion::WordEndBackwardBig => self.counted_word_motion_folded(
+                count,
+                Motion::WordEndBackwardBig,
+                &ctx.hidden_lines,
+            ),
             Motion::LineStart => Some(line_start),
             Motion::FirstNonBlank => Some(self.first_nonblank_of_line(line_start)),
             Motion::NextLineFirstNonBlank => {
-                let target_start = self.move_down(line_start, count);
+                let target_start = self.move_down_visible(line_start, count, &ctx.hidden_lines);
                 if target_start == line_start {
                     return None;
                 }
                 Some(self.first_nonblank_of_line(target_start))
             }
             Motion::PrevLineFirstNonBlank => {
-                let target_start = self.move_up(line_start, count);
+                let target_start = self.move_up_visible(line_start, count, &ctx.hidden_lines);
                 if target_start == line_start {
                     return None;
                 }
@@ -1565,7 +1900,7 @@ impl<'a> Engine<'a> {
                 // line), clamped at the last line; never fails —
                 // on a single-line buffer it still lands on the
                 // first non-blank (#724).
-                let target_start = self.move_down(line_start, count - 1);
+                let target_start = self.move_down_visible(line_start, count - 1, &ctx.hidden_lines);
                 Some(self.first_nonblank_of_line(target_start))
             }
             Motion::Column => {
@@ -1577,7 +1912,7 @@ impl<'a> Engine<'a> {
                     // Vim: a count ≥ 2 on the last line is an error.
                     return None;
                 }
-                let target_start = self.move_down(line_start, count - 1);
+                let target_start = self.move_down_visible(line_start, count - 1, &ctx.hidden_lines);
                 Some(self.last_char_of_line(target_start))
             }
             Motion::LastNonBlank => {
@@ -1585,27 +1920,29 @@ impl<'a> Engine<'a> {
                     // Like `$`: a count ≥ 2 on the last line is an error.
                     return None;
                 }
-                let target_start = self.move_down(line_start, count - 1);
+                let target_start = self.move_down_visible(line_start, count - 1, &ctx.hidden_lines);
                 Some(self.last_nonblank_of_line(target_start))
             }
             Motion::FirstLine => {
-                let target = match spec.count {
-                    Some(n) => {
-                        let lines = self.total_lines();
-                        self.move_down(0, n.get().min(lines) - 1)
-                    }
+                let lines = self.total_lines();
+                let target_line = match spec.count {
+                    Some(n) => n.get().min(lines) - 1,
                     None => 0,
                 };
+                let target_line = normalize_visible_line(&ctx.hidden_lines, target_line);
+                let target = self.move_down(0, target_line);
                 Some(self.first_nonblank_of_line(target))
             }
             Motion::LastLine => {
-                let target = match spec.count {
-                    Some(n) => {
-                        let lines = self.total_lines();
-                        self.move_down(0, n.get().min(lines) - 1)
-                    }
-                    None => self.last_line_start(),
+                let lines = self.total_lines();
+                let target_line = match spec.count {
+                    Some(n) => n.get().min(lines) - 1,
+                    // Uncounted `G` is class A: the last visible line
+                    // (its header when the file's last line is hidden).
+                    None => lines.saturating_sub(1),
                 };
+                let target_line = normalize_visible_line(&ctx.hidden_lines, target_line);
+                let target = self.move_down(0, target_line);
                 Some(self.first_nonblank_of_line(target))
             }
             Motion::FindChar(ch) => self.direct_find(ch, false, false, count),
@@ -2325,6 +2662,201 @@ mod tests {
 
     fn line_of(text: &str, char_pos: usize) -> usize {
         text.chars().take(char_pos).filter(|&c| c == '\n').count()
+    }
+
+    fn folded_apply(
+        text: &str,
+        cursor: usize,
+        keys: &str,
+        hidden: &[std::ops::Range<usize>],
+    ) -> Option<usize> {
+        let mut ctx = MotionContext {
+            hidden_lines: hidden.to_vec(),
+            ..MotionContext::default()
+        };
+        let spec = parse_motion(keys).unwrap();
+        apply_motion(text, cursor, spec, &mut ctx)
+    }
+
+    #[test]
+    fn fold_motion_class_table_and_opens_folds_on_land() {
+        assert!(opens_folds_on_land(Motion::MarkToLine('a')));
+        assert!(opens_folds_on_land(Motion::MarkToExact('a')));
+        assert!(opens_folds_on_land(Motion::Percent));
+        for motion in [
+            Motion::Down,
+            Motion::Up,
+            Motion::WordForward,
+            Motion::WordBackward,
+            Motion::FirstLine,
+            Motion::LastLine,
+            Motion::ParagraphForward,
+            Motion::LineEnd,
+        ] {
+            assert!(!opens_folds_on_land(motion), "{motion:?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn fold_visible_line_stepping_and_counts() {
+        // 10 lines "l0".."l9" (line i starts at offset 3*i).
+        // Closed folds: header 1 hides 2..3, header 4 hides 5..6.
+        let text = (0..10)
+            .map(|i| format!("l{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(text.len(), 29);
+        let hidden = [2usize..4, 5usize..7];
+        // j/k step visible lines; a closed fold is one step.
+        assert_eq!(folded_apply(&text, 0, "j", &hidden), Some(3)); // line 1 header
+        assert_eq!(folded_apply(&text, 3, "j", &hidden), Some(12)); // line 4 header
+        assert_eq!(folded_apply(&text, 12, "j", &hidden), Some(21)); // line 7
+        assert_eq!(folded_apply(&text, 21, "k", &hidden), Some(12));
+        assert_eq!(folded_apply(&text, 12, "k", &hidden), Some(3));
+        // 3j counts visible steps: 0 -> 1 -> 4 -> 7.
+        assert_eq!(folded_apply(&text, 0, "3j", &hidden), Some(21));
+        // Counted class-A descent ($/g_/+/-/_).
+        assert_eq!(folded_apply(&text, 0, "2$", &hidden), Some(4));
+        assert_eq!(folded_apply(&text, 0, "3+", &hidden), Some(21));
+        assert_eq!(folded_apply(&text, 21, "2-", &hidden), Some(3));
+        assert_eq!(folded_apply(&text, 0, "3_", &hidden), Some(12));
+        // Last line hidden: uncounted G lands on its header.
+        let eof_fold = "a\nb\nc\nd\ne\nf";
+        let hidden_eof = [3usize..6]; // header 2 hides 3..5
+        assert_eq!(folded_apply(eof_fold, 0, "G", &hidden_eof), Some(4));
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn fold_screen_motions_walk_visible_lines() {
+        // 10 one-char lines; visible: 0,1,4,5,6,7,8,9 (fold header 1
+        // hides 2..3).
+        let text = (0..10)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hidden = [2usize..4];
+        let mut ctx = MotionContext {
+            viewport_top: 0,
+            page_lines: 5,
+            hidden_lines: hidden.to_vec(),
+            ..MotionContext::default()
+        };
+        let top = parse_motion("H").unwrap();
+        let mid = parse_motion("M").unwrap();
+        let bottom = parse_motion("L").unwrap();
+        assert_eq!(apply_motion(&text, 0, top, &mut ctx), Some(0));
+        assert_eq!(apply_motion(&text, 0, mid, &mut ctx), Some(12)); // line 4
+        assert_eq!(apply_motion(&text, 0, bottom, &mut ctx), Some(18)); // line 6
+        let top2 = parse_motion("2H").unwrap();
+        let bottom2 = parse_motion("2L").unwrap();
+        assert_eq!(apply_motion(&text, 0, top2, &mut ctx), Some(3)); // line 1
+        assert_eq!(apply_motion(&text, 0, bottom2, &mut ctx), Some(15)); // line 5
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn fold_gg_and_counted_g_snap_class_c() {
+        let text = (0..10)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hidden = [2usize..4]; // header 1 hides 2..3
+                                  // Counted gg/G is a logical target; hidden target snaps to header.
+        assert_eq!(folded_apply(&text, 27, "3gg", &hidden), Some(3)); // line 2 -> header 1
+        assert_eq!(folded_apply(&text, 0, "3G", &hidden), Some(3));
+        assert_eq!(folded_apply(&text, 0, "7G", &hidden), Some(18)); // line 6 visible
+        assert_eq!(folded_apply(&text, 27, "gg", &hidden), Some(0));
+        assert_eq!(folded_apply(&text, 0, "G", &hidden), Some(27));
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn fold_word_motions_cross_closed_headers() {
+        // line offsets: 0 above one / 10 HEADER alpha / 23 hidden one /
+        // 34 hidden two / 45 below beta / 56 tail.
+        let text = "above one\nHEADER alpha\nhidden one\nhidden two\nbelow beta\ntail";
+        let hidden = [2usize..4]; // header line 1 hides lines 2..3
+                                  // From the header: w/W land on the first word after the fold,
+                                  // e/E on its first word end.
+        assert_eq!(folded_apply(text, 10, "w", &hidden), Some(45));
+        assert_eq!(folded_apply(text, 10, "W", &hidden), Some(45));
+        assert_eq!(folded_apply(text, 10, "e", &hidden), Some(49));
+        assert_eq!(folded_apply(text, 10, "E", &hidden), Some(49));
+        // b/B from the header go to the previous word before it.
+        assert_eq!(folded_apply(text, 10, "b", &hidden), Some(6));
+        assert_eq!(folded_apply(text, 10, "B", &hidden), Some(6));
+        // ge/gE from the header use the same origin-on-header rule.
+        assert_eq!(folded_apply(text, 10, "ge", &hidden), Some(8));
+        assert_eq!(folded_apply(text, 10, "gE", &hidden), Some(8));
+        // From above: w may land on the header's visible words.
+        assert_eq!(folded_apply(text, 6, "w", &hidden), Some(10));
+        assert_eq!(folded_apply(text, 0, "e", &hidden), Some(4));
+        assert_eq!(folded_apply(text, 4, "e", &hidden), Some(8));
+        // From below: b/B whose logical landing is hidden snap to the
+        // header line start instead of resting hidden.
+        assert_eq!(folded_apply(text, 45, "b", &hidden), Some(10));
+        assert_eq!(folded_apply(text, 45, "B", &hidden), Some(10));
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn fold_class_b_motions_return_logical_hidden_target() {
+        let text = "x(a\nHEADER\nhidden )\ny";
+        let hidden = [2usize..3]; // header 1 hides line 2
+        let mut ctx = MotionContext {
+            hidden_lines: hidden.to_vec(),
+            ..MotionContext::default()
+        };
+        // `%` bracket matching scans hidden text and returns the logical
+        // target; state.rs reveals it (class B), so the motion layer
+        // must not snap it to the header.
+        let pct = parse_motion("%").unwrap();
+        assert_eq!(apply_motion(text, 1, pct, &mut ctx), Some(18));
+        // Counted percent is logical and likewise not snapped.
+        let pct60 = parse_motion("60%").unwrap();
+        assert_eq!(apply_motion(text, 0, pct60, &mut ctx), Some(11));
+        // Marks are class B too: the mark's hidden line is returned.
+        ctx.marks.insert('a', (2, 7));
+        let mark = parse_motion("`a").unwrap();
+        assert_eq!(apply_motion(text, 0, mark, &mut ctx), Some(18));
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn fold_class_c_paragraph_snaps_to_header() {
+        let text = "alpha\nHEADER\n\ntail";
+        let hidden = [2usize..3]; // header 1 hides empty line 2
+        let mut ctx = MotionContext {
+            hidden_lines: hidden.to_vec(),
+            ..MotionContext::default()
+        };
+        let para = parse_motion("}").unwrap();
+        // `}` targets the hidden empty line; class C snaps to the
+        // header's first non-blank.
+        assert_eq!(apply_motion(text, 0, para, &mut ctx), Some(6));
+        // The same motion with no hidden lines keeps the logical target.
+        let mut plain = MotionContext::default();
+        assert_eq!(apply_motion(text, 0, para, &mut plain), Some(13));
+    }
+
+    #[test]
+    fn empty_hidden_lines_equals_existing_motion_results() {
+        for case in CASES {
+            let mut ctx = MotionContext {
+                hidden_lines: Vec::new(),
+                ..MotionContext::default()
+            };
+            let spec = parse_motion(case.keys)
+                .unwrap_or_else(|| panic!("test keys {:?} should parse", case.keys));
+            assert_eq!(
+                apply_motion(case.text, case.cursor, spec, &mut ctx),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
     }
 
     proptest! {

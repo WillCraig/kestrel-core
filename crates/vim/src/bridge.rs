@@ -471,6 +471,13 @@ fn reclamp_vim_cursor(vim: &mut VimState) {
     } else {
         crate::text::clamp_normal_cursor_str(vim.text(), cursor)
     };
+    // Fold cursor invariant (issue #741 §3.4/§4.2): a hidden landing
+    // (only Normal/Visual can hide the cursor) snaps to its fold header.
+    let clamped = if matches!(vim.mode(), Mode::Insert | Mode::Replace) {
+        clamped
+    } else {
+        vim.snap_hidden_cursor(clamped)
+    };
     if clamped != cursor {
         set_vim_cursor(vim, clamped);
     }

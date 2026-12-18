@@ -47,6 +47,7 @@
 use crate::motion::{apply_motion, Motion, MotionContext, MotionEffect, MotionSpec};
 use crate::register::{splice, RegisterContent};
 use crate::text::*;
+use std::ops::Range;
 
 /// A Vim operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,11 +320,65 @@ impl OpRange {
     }
 }
 
+/// Expands an operator range over every closed fold it touches
+/// (`docs/vim-folds.md` §4.5): a closed fold included in an operator
+/// range grows to the fold's whole logical line span and the range
+/// becomes linewise. With empty `hidden` the range is returned unchanged.
+pub(crate) fn expand_range_over_folds(
+    text: &str,
+    range: OpRange,
+    hidden: &[Range<usize>],
+) -> OpRange {
+    if hidden.is_empty() {
+        return range;
+    }
+    let range = range.normalized();
+    let len = char_len(text);
+    let start = range.start.min(len);
+    let end = range.end.min(len);
+    let last_pos = if end > start { end - 1 } else { start };
+    let mut first_line = line_of_char(text, start);
+    let mut last_line = line_of_char(text, last_pos);
+    let mut touched = false;
+    for hidden_range in hidden {
+        // Hidden range r covers hidden lines r.start..r.end; its closed
+        // fold's full logical span is header (r.start - 1) through the
+        // last hidden line (r.end - 1).
+        let fold_first = hidden_range.start.saturating_sub(1);
+        let fold_last = hidden_range.end.saturating_sub(1);
+        if last_line >= fold_first && first_line <= fold_last {
+            first_line = first_line.min(fold_first);
+            last_line = last_line.max(fold_last);
+            touched = true;
+        }
+    }
+    if !touched {
+        return range;
+    }
+    let (start_line, _) = line_range_by_index_char(text, first_line);
+    let (_, end_line) = line_range_by_index_char(text, last_line);
+    OpRange {
+        start: start_line,
+        end: end_line,
+        kind: RangeKind::Linewise,
+    }
+}
+
 /// Computes the range a motion selects for an operator at `cursor`.
 /// Returns `None` when the motion fails (finds nothing, `h` at line
 /// start, …), in which case no operator action happens — Vim likewise
 /// aborts the operator on a failed motion.
 pub fn range_for_motion(
+    text: &str,
+    cursor: usize,
+    spec: MotionSpec,
+    ctx: &mut MotionContext,
+) -> Option<OpRange> {
+    range_for_motion_raw(text, cursor, spec, ctx)
+        .map(|range| expand_range_over_folds(text, range, &ctx.hidden_lines))
+}
+
+fn range_for_motion_raw(
     text: &str,
     cursor: usize,
     spec: MotionSpec,
@@ -1728,6 +1783,78 @@ pub fn apply_operator_text_object(
         out.cursor = range.start;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn expand_range_over_folds_covers_touched_closed_folds() {
+        // Closed fold header line 0 hides line 1; "tail" on line 2.
+        let text = "HEADER\nhidden\ntail";
+        let hidden = [1usize..2];
+        // A charwise range on the header expands linewise over the fold.
+        let range = OpRange {
+            start: 0,
+            end: 1,
+            kind: RangeKind::Charwise,
+        };
+        let expanded = expand_range_over_folds(text, range, &hidden);
+        assert_eq!(expanded.kind, RangeKind::Linewise);
+        assert_eq!(expanded.start, 0);
+        assert_eq!(expanded.end, "HEADER\nhidden".len());
+        // Empty hidden_lines leaves the range untouched.
+        assert_eq!(expand_range_over_folds(text, range, &[]), range);
+        // A charwise range on a visible line away from the fold stays
+        // charwise.
+        let tail = OpRange {
+            start: "HEADER\nhidden\n".len(),
+            end: "HEADER\nhidden\nt".len(),
+            kind: RangeKind::Charwise,
+        };
+        assert_eq!(expand_range_over_folds(text, tail, &hidden), tail);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn motion_range_expands_over_folds_and_empty_matches_plain() {
+        let text = "HEADER\nhidden\ntail";
+        let hidden = [1usize..2];
+        let spec = crate::motion::parse_motion("l").unwrap();
+        let mut ctx = MotionContext {
+            hidden_lines: hidden.to_vec(),
+            ..MotionContext::default()
+        };
+        let range = range_for_motion(text, 0, spec, &mut ctx).unwrap();
+        assert_eq!(range.kind, RangeKind::Linewise);
+        let out = apply_operator_motion(
+            text,
+            0,
+            Operator::Delete,
+            spec,
+            &mut MotionContext {
+                hidden_lines: hidden.to_vec(),
+                ..MotionContext::default()
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(out.text, "tail");
+        // Empty hidden_lines equals the plain motion path.
+        let mut plain = MotionContext::default();
+        let mut empty = MotionContext {
+            hidden_lines: Vec::new(),
+            ..MotionContext::default()
+        };
+        let spec2 = MotionSpec::new(Motion::Down, NonZeroUsize::new(1));
+        assert_eq!(
+            range_for_motion(text, 0, spec2, &mut plain),
+            range_for_motion(text, 0, spec2, &mut empty)
+        );
+    }
 }
 
 #[cfg(test)]
