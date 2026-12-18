@@ -118,8 +118,15 @@ fn crlf_word_object_on_empty_line_is_noop() {
     assert_eq!(run("\r\nab\r\n", "daw").text(), "\r\nab\r\n");
 }
 #[test]
-fn crlf_vip_parks_on_last_content_char() {
-    assert_eq!(run("ab\r\ncd\r\n", "vip").cursor(), 5);
+fn crlf_vip_head_on_last_line_start() {
+    // Visual `ip` is linewise with the head on column 0 of the
+    // paragraph's last line (probed nvim 0.12.6: `ab\r\ncd\r\n` +
+    // `vip` leaves the head at offset 4, the `c` starting line 2;
+    // the anchor stays at the starting cursor). The CRLF pair is
+    // never split or parked on.
+    let s = run("ab\r\ncd\r\n", "vip");
+    assert_eq!(s.cursor(), 4);
+    assert_eq!(s.mode(), kestrel_vim::Mode::VisualLine);
 }
 #[test]
 fn crlf_insert_cr_opens_crlf_line() {

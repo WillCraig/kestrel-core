@@ -345,18 +345,25 @@ fn operator_pending_n_expr_inverts_after_forward_and_backward_search() {
     assert_eq!(vim.text(), "x two");
     assert_eq!(vim.register_text("\""), "two a two b two c ");
 
-    // After ?two the directions swap: dn deletes backward, dN
-    // forward (wrapping). ?two from G lands on the last match (20).
+    // After ?two the expr mappings still keep the LazyVim rule
+    // (n forward, N backward): v:searchforward is false, so
+    // onoremap n -> built-in N and onoremap N -> built-in n, which
+    // swap the built-in directions after a reverse search. ?two
+    // from G lands on the last match (20); dn now deletes forward
+    // (wrapping past EOF to the first match), dN backward.
+    // Probed nvim 0.12.6 with the two shipped onoremap lines:
+    // `G?two<CR>dn` leaves "x two" ("two a two b two c "), and
+    // `G?two<CR>dN` leaves "x two a two b two" ("two c ").
     let vim = Vim::with_shipped(TEXT);
     vim.feed("G?two<CR>");
     assert_eq!(vim.cursor(), 20);
-    vim.feed("dN");
+    vim.feed("dn");
     assert_eq!(vim.text(), "x two");
     assert_eq!(vim.register_text("\""), "two a two b two c ");
 
     let vim = Vim::with_shipped(TEXT);
     vim.feed("G?two<CR>");
-    vim.feed("dn");
+    vim.feed("dN");
     assert_eq!(vim.text(), "x two a two b two");
     assert_eq!(vim.register_text("\""), "two c ");
 

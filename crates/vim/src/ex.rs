@@ -2641,7 +2641,12 @@ fn execute_substitute(
     }
     let mut substituted = counted;
     let mut printed_lines: Vec<String> = Vec::new();
-    let mut first_sub_line: Option<usize> = None;
+    // Vim leaves the cursor on the first non-blank of the LAST
+    // changed line (probed: `:%s/foo/x/` on two matching lines lands
+    // on line 2). The apply loop runs bottom-up, so keep the maximum
+    // line index with an accepted replacement instead of overwriting
+    // it with earlier lines as that loop descends.
+    let mut last_changed_line: Option<usize> = None;
     if !flags.count_only {
         // Apply bottom-up line by line so offsets in earlier lines
         // stay put. Splicing slices `line_text` by byte offsets
@@ -2667,7 +2672,8 @@ fn execute_substitute(
                     rebuilt.push_str(&m.repl);
                     last_byte = m.end;
                     line_count += 1;
-                    first_sub_line = Some(*li);
+                    last_changed_line =
+                        Some(last_changed_line.map_or(*li, |prev: usize| prev.max(*li)));
                 }
             }
             if line_count > 0 {
@@ -2703,7 +2709,7 @@ fn execute_substitute(
     }
     // Vim: :s sets the search pattern (and highlight).
     let _ = search.set_pattern(&pattern, SearchDirection::Forward);
-    let new_cursor = match first_sub_line {
+    let new_cursor = match last_changed_line {
         Some(li) => {
             let new_ranges = line_ranges(&chars);
             let idx = li.min(new_ranges.len() - 1);
@@ -3147,6 +3153,22 @@ mod tests {
         assert_eq!(out.text, "qux bar foo");
         let out = run("foo bar foo\nfoo baz", ":2s/foo/qux/");
         assert_eq!(out.text, "foo bar foo\nqux baz");
+    }
+
+    #[test]
+    fn substitute_cursor_lands_on_last_changed_line() {
+        // Vim-probed: after `:%s` the cursor sits on the first
+        // non-blank of the LAST changed line (bottom-up apply used
+        // to overwrite the remembered line with the earliest one).
+        let out = run("foo bar\nfoo baz foo", ":%s/foo/x/");
+        assert_eq!(out.text, "x bar\nx baz foo");
+        assert_eq!(out.cursor, 6);
+        let out = run("  foo bar\n  foo baz foo", ":%s/foo/x/");
+        assert_eq!(out.text, "  x bar\n  x baz foo");
+        assert_eq!(out.cursor, 10);
+        let out = run("foo\nx\nfoo\nfoo", ":2,3s/foo/Y/");
+        assert_eq!(out.text, "foo\nx\nY\nfoo");
+        assert_eq!(out.cursor, 6);
     }
 
     #[test]

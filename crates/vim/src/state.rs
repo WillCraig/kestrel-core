@@ -2882,8 +2882,15 @@ impl VimState {
             for buffered_key in buffered {
                 self.dispatch(buffered_key);
             }
-            self.dispatch(key);
-            return;
+            // Resolve the arriving key through the mapping layer in
+            // the state the buffered keys left behind, not unmapped:
+            // a `d` buffered behind the shipped `ds` mapping starts
+            // operator-pending, so an arriving `n` must still find
+            // the `onoremap n` LazyVim mapping (`?foo<CR>dn`), and a
+            // prefix mismatch can likewise enter a new mode/scope.
+            // The next bounded round rechecks bypass/expiry and
+            // either buffers, fires a mapping, or dispatches.
+            continue;
         }
         self.effects
             .push(VimEffect::Message("E223: recursive mapping".into()));
@@ -6911,6 +6918,7 @@ impl VimState {
                 self.pending_ex_from_visual = true;
             }
             '/' => self.begin_search(SearchDirection::Forward),
+            '?' => self.begin_search(SearchDirection::Backward),
             'n' | 'N' => {
                 // In visual, Vim's n keeps the selection extending to
                 // the next match. Approximate: move head to next match.
@@ -7883,18 +7891,17 @@ impl VimState {
         if range.kind == RangeKind::Linewise {
             if let Some(v) = &mut self.visual {
                 v.kind = VisualKind::Line;
-                v.anchor = range.start;
+                // Visual text objects keep the anchor where Visual
+                // started; only the head moves to the object.
                 v.to_eol = false;
             }
             self.mode = crate::Mode::VisualLine;
-            self.cursor = clamp_normal_cursor_str(&self.text, range.end.saturating_sub(1));
-            // Head on the last line of the paragraph: park at its end.
-            // Clamped (#639): parks on the last real char, before
-            // any CRLF '\r'.
-            let le = line_end_char(&self.text, self.cursor);
-            if le > line_start_char(&self.text, self.cursor) {
-                self.cursor = clamp_normal_cursor_str(&self.text, le - 1);
-            }
+            // Head on column 0 of the object's last line (Vim-probed:
+            // `vip` on a two-line paragraph puts the linewise head on
+            // the first char of the second line, preserving the anchor
+            // column from the starting cursor).
+            let last = clamp_normal_cursor_str(&self.text, range.end.saturating_sub(1));
+            self.cursor = clamp_normal_cursor_str(&self.text, line_start_char(&self.text, last));
         } else {
             if let Some(v) = &mut self.visual {
                 v.kind = VisualKind::Char;
@@ -9166,9 +9173,38 @@ impl VimState {
             );
             return;
         }
-        self.visual = Some(VisualState::new(VisualKind::Char, m.0));
-        self.mode = crate::Mode::Visual;
-        self.cursor = clamp_normal_cursor_str(&self.text, m.1.saturating_sub(1).max(m.0));
+        // In Visual mode gn/gN extends/moves the head while keeping
+        // the existing anchor: Vim probes show repeated `gn` extends
+        // from the first match's start through each following match
+        // (anchor 6, head 19 after two `gn`), and `gN` moves the
+        // head back to the previous match start without replacing
+        // the anchor.
+        let visual_char = self.mode == crate::Mode::Visual
+            && self.visual.is_some_and(|v| v.kind == VisualKind::Char);
+        if visual_char {
+            if let Some(v) = &mut self.visual {
+                v.kind = VisualKind::Char;
+                v.to_eol = false;
+            }
+            self.mode = crate::Mode::Visual;
+            let head = if backward {
+                m.0
+            } else {
+                m.1.saturating_sub(1).max(m.0)
+            };
+            self.cursor = clamp_normal_cursor_str(&self.text, head);
+        } else if backward {
+            // Normal gN puts the head on the match start and the
+            // anchor on its last char (Vim-probed orientation).
+            let anchor = clamp_normal_cursor_str(&self.text, m.1.saturating_sub(1));
+            self.visual = Some(VisualState::new(VisualKind::Char, anchor));
+            self.mode = crate::Mode::Visual;
+            self.cursor = clamp_normal_cursor_str(&self.text, m.0);
+        } else {
+            self.visual = Some(VisualState::new(VisualKind::Char, m.0));
+            self.mode = crate::Mode::Visual;
+            self.cursor = clamp_normal_cursor_str(&self.text, m.1.saturating_sub(1).max(m.0));
+        }
         self.sync_goal();
     }
 
@@ -9205,9 +9241,55 @@ impl VimState {
         } else {
             None
         };
+        let visual_char = self.mode == crate::Mode::Visual
+            && self.visual.is_some_and(|v| v.kind == VisualKind::Char);
         let mut result: Option<(usize, usize)> = None;
         for _ in 0..count.clamp(1, 100_000) {
-            let m = if let Some(cur) = result.or(current_match) {
+            let m = if let Some(cur) = result {
+                if backward {
+                    self.search
+                        .next_dir(&self.text, cur.0, SearchDirection::Backward, 1)
+                } else {
+                    self.search
+                        .next_dir(&self.text, cur.0, SearchDirection::Forward, 1)
+                }
+            } else if visual_char && !backward {
+                // Visual forward `gn` expands from the head: a match
+                // the head sits inside (not at its last char) is the
+                // target; once the head reaches a match's last char
+                // (or is outside matches), step to the next match
+                // starting after the head (Vim-probed).
+                let inside = self
+                    .search
+                    .next_dir(&self.text, self.cursor, SearchDirection::Backward, 1)
+                    .filter(|&(s, e)| s < self.cursor && e > self.cursor);
+                match inside {
+                    Some(m) if self.cursor + 1 < m.1 => Some(m),
+                    _ => {
+                        let at = self.search.incsearch_match(
+                            &self.text,
+                            self.cursor,
+                            pattern,
+                            SearchDirection::Forward,
+                        );
+                        match at {
+                            Some(m) if m.0 == self.cursor && self.cursor + 1 < m.1 => Some(m),
+                            _ => self.search.next_dir(
+                                &self.text,
+                                self.cursor,
+                                SearchDirection::Forward,
+                                1,
+                            ),
+                        }
+                    }
+                }
+            } else if visual_char {
+                // Visual backward `gN` moves the head to the start of
+                // the last match strictly before the head (wrapping
+                // per wrapscan); the anchor stays fixed.
+                self.search
+                    .next_dir(&self.text, self.cursor, SearchDirection::Backward, 1)
+            } else if let Some(cur) = current_match {
                 if backward {
                     self.search
                         .next_dir(&self.text, cur.0, SearchDirection::Backward, 1)

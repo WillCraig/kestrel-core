@@ -101,9 +101,8 @@ The corpus issue is #97.
 * **Visual / search / ex** (`needs: "52"`, 54 cases): `replay_full`
   replays every case against `VimState` with the shipped config
   (`ignorecase`+`smartcase`, LazyVim `n`/`N`, `>gv`/`<gv`, shipped search
-  options). 48 pass; the six remaining engine divergences are listed in
-  `KNOWN_VISUAL_SEARCH_GAPS` and are replayed as pinned expected failures
-  (see below).
+  options). All 54 pass; no cases are pinned in
+  `KNOWN_VISUAL_SEARCH_GAPS` (see below).
 
 No `#[ignore = "needs #N"]` groups remain (#849): `cargo test -p
 kestrel-vim-corpus` exercises all 599 cases. `replay_full` no longer
@@ -113,21 +112,16 @@ anchor from selection ranges + head cursor for charwise/block selections
 and checks the anchor line for linewise selections (the public range
 does not encode a linewise anchor column).
 
-## Known engine gaps (#849 slice 1)
+## Engine gaps (#849)
 
-These `needs: "52"` cases are exercised and expected to fail; remove an
-entry from `KNOWN_VISUAL_SEARCH_GAPS` in the same change that fixes the
-engine bug. Details (expected/actual/likely file) are in the list and the
-PR body.
-
-| Case | Current engine mismatch | Likely file |
-|---|---|---|
-| `ex-suball-001` | `:%s` leaves cursor 0; expected 6 (last changed line) | `crates/vim/src/ex.rs` `execute_substitute` |
-| `search-dn-001` | `?foo<CR>dn` deletes backward to the previous match (cursor 17); expected forward delete to the next match (cursor 21) | `crates/vim/src/state.rs` `feed_mapped` |
-| `search-gn2-001` | visual `gn` replaces anchor (17); expected extend from anchor 6 | `crates/vim/src/state.rs` `do_gn`/`gn_target` |
-| `search-vis-q-001` | visual `?` ignored (cursor 29); expected cursor 21, anchor 29 | `crates/vim/src/state.rs` `dispatch_visual` |
-| `search-vis-n-001` | visual `?` ignored, selection 29..31; expected anchor/cursor 29 | `crates/vim/src/state.rs` `dispatch_visual` |
-| `vis-vip-001` | visual `ip` head at 26, anchor 0; expected head 16, anchor 2 | `crates/vim/src/state.rs` `select_text_object` |
+None known: the six `needs: "52"` engine divergences previously pinned
+in `KNOWN_VISUAL_SEARCH_GAPS` were fixed in the engine (`execute_substitute`
+now lands on the last changed line, operator-pending mappings resolve after
+a flushed mapping prefix, visual `?` searches backward, visual `gn`/`gN`
+extend/move from the existing anchor, and visual `ip` keeps the starting
+anchor with its linewise head on column 0 of the last paragraph line).
+`KNOWN_VISUAL_SEARCH_GAPS` remains empty in `replay.rs` so a future
+divergence can still be pinned explicitly.
 
 ## Assumptions baked into expectations
 
@@ -177,11 +171,12 @@ with no typing).
 
 ## Lighting cases up
 
-1. Fix the engine divergence in the owning crate (the six #52 gaps above
-   point at `crates/vim/src/{state,ex}.rs`).
-2. Replaying and removing the entry from `KNOWN_VISUAL_SEARCH_GAPS` is the
-   whole test-side change; the test fails if a listed case starts passing
-   or an unlisted one regresses.
+1. Fix the engine divergence in the owning crate (visual/search/ex
+   cases live in `crates/vim/src/{state,ex}.rs`).
+2. If a case cannot be fixed yet, pin it in `KNOWN_VISUAL_SEARCH_GAPS`
+   with expected/actual evidence; replaying and removing the entry is
+   the whole test-side change once fixed. The test fails if a listed
+   case starts passing or an unlisted one regresses.
 3. If a case expectation turns out wrong, fix the **data** only with a
    `notes` entry citing the Vim/plugin-manual behaviour — never bend a
    case to match a buggy engine. Regenerate via the script (edit the

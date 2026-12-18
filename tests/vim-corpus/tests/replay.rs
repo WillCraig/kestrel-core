@@ -16,9 +16,8 @@
 //!   (`mini_ai_live`, `argtextobj_live`, `commentary_live`,
 //!   `surround_live`),
 //! - full-engine replay for `needs: "52"` visual/search/ex cases
-//!   (`visual_search_52_live`: cases with a known engine gap are pinned
-//!   with expected failures in `KNOWN_VISUAL_SEARCH_GAPS`), and for
-//!   `needs: "21"` config cases (`config_21_live`).
+//!   (`visual_search_52_live`: no known engine gaps remain after #849),
+//!   and for `needs: "21"` config cases (`config_21_live`).
 //!
 //! No `#[ignore = "needs #N"]` replay groups remain (#849): every
 //! corpus case is exercised by a live test.
@@ -784,8 +783,8 @@ fn replay_full(case: &Case) -> String {
 /// no raw anchor field, so the fixed end is reconstructed from those:
 /// charwise/block anchors are exact endpoints; for linewise selections
 /// the public range does not encode the anchor's column, so only the
-/// anchor line is asserted (all four #52 linewise cases start at column 0
-/// except `vis-vip-001`, which is a pinned engine gap for its cursor).
+/// anchor line is asserted (all four #52 linewise cases start on the
+/// anchor line; `vis-vip-001` anchors mid-line at offset 2 on line 0).
 fn selection_anchor_problem(vim: &VimState, case: &Case) -> Option<String> {
     let sels = vim.visual_selections();
     let mode = vim.mode();
@@ -960,36 +959,13 @@ fn selection_anchor_problem(vim: &VimState, case: &Case) -> Option<String> {
 }
 
 /// Known `needs: "52"` cases where the merged engine still diverges
-/// from Vim (#849). Each entry is replayed and asserted to fail, so an
-/// unlisted regression fails the test and a fixed case fails as stale
-/// until it is removed from this list. The reason names the expected
-/// vs actual behaviour and the likely engine file.
-const KNOWN_VISUAL_SEARCH_GAPS: &[(&str, &str)] = &[
-    (
-        "ex-suball-001",
-        "engine leaves cursor 0 after :%s; expected 6 (first nonblank of the last changed line 1). Likely crates/vim/src/ex.rs execute_substitute (first_sub_line is overwritten while applying lines bottom-up).",
-    ),
-    (
-        "search-dn-001",
-        "engine deletes backward to the previous match (buffer \"start Foo middle FOO end foo\", cursor 17); expected forward delete to the next match (buffer \"start Foo middle foo foo\", cursor 21) (`?foo<CR>dn` with LazyVim onoremap n -> N after ?). Likely crates/vim/src/state.rs feed_mapped: when the buffered `d` prefix flushes on `n`, the arriving `n` is dispatched unmapped with the backward search direction instead of the operator-pending mapping.",
-    ),
-    (
-        "search-gn2-001",
-        "engine replaces the visual selection (anchor 17, cursor 19); expected visual gn to extend from the existing anchor (anchor 6, cursor 19). Likely crates/vim/src/state.rs do_gn/gn_target.",
-    ),
-    (
-        "search-vis-n-001",
-        "engine ends at cursor 29 with selection 29..31 (derived anchor 30); expected visual ? then LazyVim n to leave anchor 29/cursor 29. Likely crates/vim/src/state.rs dispatch_visual: the `?` arm is missing (only `/` begins a search), so the keys after `?` run as visual motions.",
-    ),
-    (
-        "search-vis-q-001",
-        "engine ends at cursor 29 with selection 29..31 (derived anchor 30); expected visual ? to move cursor to 21 keeping anchor 29. Likely crates/vim/src/state.rs dispatch_visual: missing `?` arm (only `/` begins a search).",
-    ),
-    (
-        "vis-vip-001",
-        "engine selects the paragraph linewise but leaves cursor 26 (anchor 0); expected visual_line cursor 16 (column 0 of the last paragraph line) with anchor 2 (initial cursor). Likely crates/vim/src/state.rs select_text_object linewise branch (head parked at end of last line instead of line start; anchor replaced with range.start).",
-    ),
-];
+/// from Vim (#849). Empty: the six previously pinned engine gaps
+/// (`ex-suball-001`, `search-dn-001`, `search-gn2-001`,
+/// `search-vis-n-001`, `search-vis-q-001`, `vis-vip-001`) were fixed in
+/// the engine and now replay live. Entries are replayed and asserted to
+/// fail, so an unlisted regression fails the test and a fixed case fails
+/// as stale until removed from this list.
+const KNOWN_VISUAL_SEARCH_GAPS: &[(&str, &str)] = &[];
 
 /// Corpus cases the merged `kestrel-vim` engine does not satisfy yet. Each
 /// is a real divergence from Vim (see the case's `notes`/README), pinned
@@ -1118,10 +1094,10 @@ fn mini_ai_live() {
 /// Live replay of every `needs: "52"` case (visual modes, search and ex)
 /// against `VimState` with Will's shipped config (#52/#849).
 ///
-/// The six cases in [`KNOWN_VISUAL_SEARCH_GAPS`] are still exercised and
-/// asserted to fail with their current mismatch; everything else must
-/// pass. A listed case that starts passing (remove it from the list) or
-/// an unlisted failure both fail this test.
+/// All `needs: "52"` cases in [`KNOWN_VISUAL_SEARCH_GAPS`] are
+/// exercised and asserted to fail; everything else must pass. A listed
+/// case that starts passing (remove it from the list) or an unlisted
+/// failure both fail this test.
 #[test]
 fn visual_search_52_live() {
     let corpus = load_corpus();
