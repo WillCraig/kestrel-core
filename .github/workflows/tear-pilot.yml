@@ -1,0 +1,45 @@
+name: tear-pilot (manual)
+
+# MANUAL ONLY — NOT A MERGE GATE.
+# CI is paused until Will re-enables it. There are deliberately no push,
+# pull_request, or schedule triggers here: this pilot must never burn
+# runners without Will. It only runs the ignored tear pilot properties
+# on an explicit workflow_dispatch, with the same commands as local runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "tear profile (pr = 100 runs/case, nightly = 1000)"
+        required: false
+        default: "pr"
+        type: choice
+        options:
+          - pr
+          - nightly
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  tear-pilot:
+    name: tear pilot properties (ignored-by-default)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: tear property 1 — editor edits + undo/redo vs String oracle
+        env:
+          PBT_PROFILE: ${{ inputs.profile }}
+          PBT_FAILURE_DIR: none
+        run: cargo test -p kestrel-editor --test buffer_undo_tear -- --ignored --nocapture
+      - name: tear property 2 — vim key sequences never panic
+        env:
+          PBT_PROFILE: ${{ inputs.profile }}
+          PBT_FAILURE_DIR: none
+        run: cargo test -p kestrel-vim --test vim_sequence_tear -- --ignored --nocapture

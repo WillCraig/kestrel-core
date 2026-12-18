@@ -23,6 +23,10 @@ kestrel-syntax = { path = "../syntax" }
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
+# tear pilot (Dec 2026): pinned git dev-dependency, test-only. Tests are
+# #[ignore]d by default so the normal gate never runs them; see
+# tests/vim_sequence_tear.rs and the PR for the pilot report.
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "f9bddf967ee934732c6a7ea195ea71b1dd962e3a" }
 
 
 [lints]

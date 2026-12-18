@@ -2748,6 +2748,7 @@ dependencies = [
  "kestrel-theme",
  "proptest",
  "regex",
+ "tear-pbt",
  "unicode-segmentation",
 ]
 
@@ -2920,6 +2921,7 @@ dependencies = [
  "kestrel-syntax",
  "proptest",
  "regex",
+ "tear-pbt",
 ]
 
 [[package]]
@@ -4500,6 +4502,35 @@ name = "synstructure"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "tear-pbt"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=f9bddf967ee934732c6a7ea195ea71b1dd962e3a#f9bddf967ee934732c6a7ea195ea71b1dd962e3a"
+dependencies = [
+ "serde_json",
+ "tear-pbt-core",
+ "tear-pbt-macros",
+]
+
+[[package]]
+name = "tear-pbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=f9bddf967ee934732c6a7ea195ea71b1dd962e3a#f9bddf967ee934732c6a7ea195ea71b1dd962e3a"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tear-pbt-macros"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=f9bddf967ee934732c6a7ea195ea71b1dd962e3a#f9bddf967ee934732c6a7ea195ea71b1dd962e3a"
 dependencies = [
  "proc-macro2",
  "quote",
