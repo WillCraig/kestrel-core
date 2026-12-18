@@ -123,7 +123,7 @@ PR body.
 | Case | Current engine mismatch | Likely file |
 |---|---|---|
 | `ex-suball-001` | `:%s` leaves cursor 0; expected 6 (last changed line) | `crates/vim/src/ex.rs` `execute_substitute` |
-| `search-dn-001` | `?foo<CR>dn` deletes backward (buffer unchanged at 17); expected forward delete to 29 | `crates/vim/src/state.rs` `feed_mapped` |
+| `search-dn-001` | `?foo<CR>dn` deletes backward to the previous match (cursor 17); expected forward delete to the next match (cursor 21) | `crates/vim/src/state.rs` `feed_mapped` |
 | `search-gn2-001` | visual `gn` replaces anchor (17); expected extend from anchor 6 | `crates/vim/src/state.rs` `do_gn`/`gn_target` |
 | `search-vis-q-001` | visual `?` ignored (cursor 29); expected cursor 21, anchor 29 | `crates/vim/src/state.rs` `dispatch_visual` |
 | `search-vis-n-001` | visual `?` ignored, selection 29..31; expected anchor/cursor 29 | `crates/vim/src/state.rs` `dispatch_visual` |

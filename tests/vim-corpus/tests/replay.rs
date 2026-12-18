@@ -971,7 +971,7 @@ const KNOWN_VISUAL_SEARCH_GAPS: &[(&str, &str)] = &[
     ),
     (
         "search-dn-001",
-        "engine leaves buffer unchanged at cursor 17; expected buffer \"start Foo middle foo foo\" at cursor 21 (`?foo<CR>dn` with LazyVim onoremap n -> N after ?). Likely crates/vim/src/state.rs feed_mapped: when the buffered `d` prefix flushes on `n`, the arriving `n` is dispatched unmapped instead of in operator-pending scope.",
+        "engine deletes backward to the previous match (buffer \"start Foo middle FOO end foo\", cursor 17); expected forward delete to the next match (buffer \"start Foo middle foo foo\", cursor 21) (`?foo<CR>dn` with LazyVim onoremap n -> N after ?). Likely crates/vim/src/state.rs feed_mapped: when the buffered `d` prefix flushes on `n`, the arriving `n` is dispatched unmapped with the backward search direction instead of the operator-pending mapping.",
     ),
     (
         "search-gn2-001",
