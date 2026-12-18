@@ -53,7 +53,7 @@
 //! assert_eq!(editor.buffer().text(), "hello world");
 //! ```
 
-use kestrel_editor::{edit, Editor, EditorCommand, Selection, SelectionSet};
+use kestrel_editor::{edit, Editor, EditorCommand, FoldKey, Selection, SelectionSet};
 
 use crate::state::{Key, VimEffect, VimState};
 use crate::Mode;
@@ -426,16 +426,15 @@ impl VimBridge {
         }
         let old_text = editor.buffer().text();
         let new_text = self.vim.text();
-        let (changed, reopen) = apply_vim_text_body(editor, &self.vim, &old_text, new_text);
+        let before_folds = editor.fold_state().clone();
+        let changed = apply_vim_text_body(editor, &self.vim, &old_text, new_text);
         // Two-way fold sync (issue #741, slice 7): write the Vim
         // snapshot's closed state back (adopt intersects manual keys
-        // with the editor's installed ranges), re-assert edit-opens-fold
-        // over the hunks just applied, then make the editor's
-        // authoritative ranges/keys the shared snapshot.
-        self.write_back_fold_closed_state(editor);
-        if !reopen.is_empty() {
-            editor.open_folds_for_edit_ranges(&reopen);
-        }
+        // with the editor's installed ranges), preserving any fold the
+        // applied edit opened, then make the editor's authoritative
+        // ranges/keys the shared snapshot.
+        let opened = edit_opened_fold_keys(&before_folds, editor.fold_state(), &old_text, new_text);
+        self.write_back_fold_closed_state(editor, &opened);
         self.vim.set_fold_state(editor.fold_state().clone());
         reclamp_vim_cursor(&mut self.vim);
         self.synced_fold_version = editor.fold_state().version();
@@ -449,22 +448,22 @@ impl VimBridge {
     /// Writes the Vim snapshot's closed state (manual map + foldlevel +
     /// foldenable) back into the editor when it differs, through
     /// `Editor::adopt_fold_closed_state` (which intersects manual keys
-    /// with the editor's installed ranges).
-    fn write_back_fold_closed_state(&mut self, editor: &mut Editor) {
+    /// with the editor's installed ranges). `force_open` keys are the
+    /// folds the applied edit opened; they stay manually open even if
+    /// the Vim snapshot still had them closed.
+    fn write_back_fold_closed_state(&mut self, editor: &mut Editor, force_open: &[FoldKey]) {
+        let vim_fold = self.vim.fold_state();
+        let manual = manual_with_forced_opens(editor, vim_fold.manual(), force_open);
+        let foldlevel = vim_fold.foldlevel();
+        let enabled = vim_fold.enabled();
         let differs = {
-            let vim_fold = self.vim.fold_state();
             let editor_fold = editor.fold_state();
-            vim_fold.manual() != editor_fold.manual()
-                || vim_fold.foldlevel() != editor_fold.foldlevel()
-                || vim_fold.enabled() != editor_fold.enabled()
+            &manual != editor_fold.manual()
+                || foldlevel != editor_fold.foldlevel()
+                || enabled != editor_fold.enabled()
         };
         if differs {
-            let vim_fold = self.vim.fold_state();
-            editor.adopt_fold_closed_state(
-                vim_fold.manual().clone(),
-                vim_fold.foldlevel(),
-                vim_fold.enabled(),
-            );
+            editor.adopt_fold_closed_state(manual, foldlevel, enabled);
         }
     }
 
@@ -489,7 +488,7 @@ impl VimBridge {
         {
             return;
         }
-        self.write_back_fold_closed_state(editor);
+        self.write_back_fold_closed_state(editor, &[]);
         self.vim.set_fold_state(editor.fold_state().clone());
         reclamp_vim_cursor(&mut self.vim);
         self.synced_fold_version = editor.fold_state().version();
@@ -586,17 +585,16 @@ fn sync_display_options(editor: &mut Editor, options: &crate::options::VimOption
 }
 
 /// Applies the Vim state's text and selections to `editor` (see
-/// [`apply_vim_to_editor`]), returning whether the buffer text changed
-/// and the post-edit char ranges of the changed hunks.
+/// [`apply_vim_to_editor`]), returning whether the buffer text changed.
 fn apply_vim_text_body(
     editor: &mut Editor,
     vim: &VimState,
     old_text: &str,
     new_text: &str,
-) -> (bool, Vec<std::ops::Range<usize>>) {
+) -> bool {
     if old_text == new_text {
         let _ = editor.handle(EditorCommand::SetSelections(selections_for(vim)));
-        return (false, Vec::new());
+        return false;
     }
     // Hunk-level diff (#741, slice 7): separated changes become separate
     // edits in one undo transaction, so fold remap and edit-opens-fold
@@ -617,18 +615,62 @@ fn apply_vim_text_body(
     // after come from the Vim state (visual segments or cursor).
     let groupable_typing =
         edits.len() == 1 && edits[0].range.is_empty() && edits[0].inserted_chars() == 1;
-    let changed = match editor.apply_replace_hunks(&edits, selections_for(vim), groupable_typing) {
+    match editor.apply_replace_hunks(&edits, selections_for(vim), groupable_typing) {
         Ok(outcome) => outcome.buffer_changed,
         // Unreachable: the hunks came from diffing this buffer.
         Err(_) => false,
-    };
-    let reopen = hunks
+    }
+}
+
+/// Keys of installed folds the just-applied edit opened: effectively
+/// closed before the edit (in post-edit coordinates via the same hunk
+/// remap the editor used) and carrying a manual-open override after.
+/// Re-asserting these after the Vim snapshot write-back keeps
+/// edit-opens-fold intact even when the post-edit hunk range alone no
+/// longer intersects the hidden lines (e.g. joining a closed header
+/// line with a hidden line).
+fn edit_opened_fold_keys(
+    before: &kestrel_editor::FoldState,
+    after: &kestrel_editor::FoldState,
+    old_text: &str,
+    new_text: &str,
+) -> Vec<FoldKey> {
+    if before.ranges().is_empty() || after.manual().is_empty() {
+        return Vec::new();
+    }
+    let mut mapped = before.clone();
+    edit::remap_fold_text_change(&mut mapped, old_text, new_text);
+    after
+        .manual()
         .iter()
-        .map(|hunk| {
-            editor.buffer().byte_to_char(hunk.new.start)..editor.buffer().byte_to_char(hunk.new.end)
+        .filter_map(|(&key, &closed)| {
+            if closed {
+                return None;
+            }
+            let fold = mapped.ranges().iter().find(|fold| fold.key == key)?;
+            mapped.is_effective_closed(fold).then_some(key)
         })
-        .collect();
-    (changed, reopen)
+        .collect()
+}
+
+/// Copies `base` and forces a manual-open override for each `force_open`
+/// key still installed in `editor`.
+fn manual_with_forced_opens(
+    editor: &Editor,
+    base: &std::collections::BTreeMap<FoldKey, bool>,
+    force_open: &[FoldKey],
+) -> std::collections::BTreeMap<FoldKey, bool> {
+    let mut manual = base.clone();
+    if force_open.is_empty() {
+        return manual;
+    }
+    let installed = editor.fold_state().ranges();
+    for key in force_open {
+        if installed.iter().any(|fold| fold.key == *key) {
+            manual.insert(*key, false);
+        }
+    }
+    manual
 }
 
 /// Applies `vim`'s text + selections to `editor` as at most one undo
@@ -640,8 +682,8 @@ fn apply_vim_text_body(
 ///
 /// Always writes the Vim fold snapshot's closed state back into the
 /// editor via `Editor::adopt_fold_closed_state` (unconditional, matching
-/// this function's always-diff contract; issue #741, slice 7), then
-/// re-asserts edit-opens-fold over the changed hunks.
+/// this function's always-diff contract; issue #741, slice 7), while
+/// preserving any fold the applied edit opened (edit-opens-fold).
 pub fn apply_vim_to_editor(editor: &mut Editor, vim: &VimState) -> bool {
     sync_display_options(editor, vim.options());
     // Adopt an external cursor move before diffing, so a pure-motion
@@ -651,12 +693,12 @@ pub fn apply_vim_to_editor(editor: &mut Editor, vim: &VimState) -> bool {
     // `VimBridge::sync_from_editor` first.
     let old_text = editor.buffer().text();
     let new_text = vim.text();
-    let (changed, reopen) = apply_vim_text_body(editor, vim, &old_text, new_text);
+    let before_folds = editor.fold_state().clone();
+    let changed = apply_vim_text_body(editor, vim, &old_text, new_text);
+    let opened = edit_opened_fold_keys(&before_folds, editor.fold_state(), &old_text, new_text);
     let fold = vim.fold_state();
-    editor.adopt_fold_closed_state(fold.manual().clone(), fold.foldlevel(), fold.enabled());
-    if !reopen.is_empty() {
-        editor.open_folds_for_edit_ranges(&reopen);
-    }
+    let manual = manual_with_forced_opens(editor, fold.manual(), &opened);
+    editor.adopt_fold_closed_state(manual, fold.foldlevel(), fold.enabled());
     changed
 }
 
@@ -1783,6 +1825,53 @@ mod tests {
         let key = editor.fold_ranges()[0].key;
         assert_eq!(editor.fold_state().manual().get(&key), Some(&false));
         assert_fold_snapshots_agree(&editor, &bridge);
+    }
+
+    #[test]
+    fn edit_that_merges_hidden_line_into_header_stays_open_after_write_back() {
+        // Joining a closed fold's header line with its first hidden line
+        // touches hidden text; the post-edit hunk lies on the new header,
+        // so re-asserting edit-opens-fold only from the post-edit range
+        // would miss it and let the Vim snapshot re-close the fold.
+        let text = "fn x() {\n  body\n}\nafter\n";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 2)]);
+        set_cursor_at_line(&mut editor, 0);
+        let mut bridge = VimBridge::new(&editor);
+        bridge.feed(&mut editor, "zc");
+        assert_eq!(hidden_lines(editor.fold_state()), vec![(1, 3)]);
+
+        bridge.feed(&mut editor, "J");
+        assert_eq!(editor.buffer().text(), "fn x() { body\n}\nafter\n");
+        assert!(
+            editor.fold_state().hidden_lines().is_empty(),
+            "edit touching a hidden line must leave the fold open"
+        );
+        let key = editor.fold_ranges()[0].key;
+        assert_eq!(editor.fold_state().manual().get(&key), Some(&false));
+        assert_fold_snapshots_agree(&editor, &bridge);
+    }
+
+    #[test]
+    fn stateless_edit_merging_hidden_line_into_header_stays_open() {
+        let text = "fn x() {\n  body\n}\nafter\n";
+        let mut editor = Editor::from_text(text);
+        editor.set_fold_ranges(&[fold_lines(text, 0, 2)]);
+        set_cursor_at_line(&mut editor, 0);
+        editor.apply_fold_action(FoldAction::Close, 0, None);
+        assert_eq!(hidden_lines(editor.fold_state()), vec![(1, 3)]);
+        let mut vim = VimState::new(text);
+        vim.set_fold_state(editor.fold_state().clone());
+        vim.set_cursor(0);
+        vim.feed("J");
+        assert!(apply_vim_to_editor(&mut editor, &vim));
+        assert_eq!(editor.buffer().text(), "fn x() { body\n}\nafter\n");
+        assert!(
+            editor.fold_state().hidden_lines().is_empty(),
+            "stateless apply must preserve edit-opens-fold after write-back"
+        );
+        let key = editor.fold_ranges()[0].key;
+        assert_eq!(editor.fold_state().manual().get(&key), Some(&false));
     }
 
     #[test]
