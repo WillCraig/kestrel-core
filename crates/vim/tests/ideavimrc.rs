@@ -51,6 +51,7 @@ fn shipped_options_applied() {
     assert!(!o.wrap, "nowrap");
     assert!(o.incsearch && o.hlsearch && o.ignorecase && o.smartcase);
     assert!(o.showmode && o.showcmd);
+    assert!(o.highlightedyank, "shipped config enables yank flash");
     assert_eq!(o.timeoutlen, 500);
     assert!(o.unnamedplus && o.ideaput && o.ideajoin);
     assert_eq!(o.idearefactormode, "select");
@@ -1682,6 +1683,77 @@ fn highlightedyank_emits_yank_ranges_when_set() {
     s.feed(":set highlightedyank<CR>");
     let fx = s.feed("yiw");
     assert_eq!(yank_ranges(&fx), vec![vec![(0, 5)]]);
+}
+
+#[test]
+fn load_shipped_enables_highlightedyank_from_transient_states() {
+    // kestrel#131 core slice: loading the shipped config must turn on
+    // highlightedyank by itself and must not corrupt text or mode when
+    // the engine is mid-Insert, mid-Replace or holding a pending
+    // bracket motion (the shell previously fed raw `:set ...<CR>`).
+    let has_yank_highlight = |fx: &[VimEffect]| -> bool {
+        fx.iter().any(|e| match e {
+            VimEffect::YankHighlight { ranges } => ranges.iter().any(|(s, e)| e > s),
+            _ => false,
+        })
+    };
+
+    // Insert mode: reload leaves Insert, text and the in-flight edit
+    // untouched; typing continues as text, not as ex commands.
+    let mut s = shipped("class FoldDemo {}\nsecond line");
+    s.feed("i");
+    assert_eq!(s.mode(), Mode::Insert);
+    let text = s.text().to_string();
+    assert!(s.load_shipped_ideavimrc().is_empty());
+    assert_eq!(s.text(), text, "Insert: shipped load leaves text alone");
+    assert_eq!(s.mode(), Mode::Insert, "Insert survives shipped load");
+    assert!(
+        s.options().highlightedyank,
+        "shipped config enables highlightedyank"
+    );
+    s.feed("Z");
+    assert_eq!(s.text(), format!("Z{text}"), "typing still inserts text");
+    s.feed("<Esc>");
+    assert_eq!(s.mode(), Mode::Normal);
+    assert!(
+        has_yank_highlight(&s.feed("yiw")),
+        "yank flashes after shipped load"
+    );
+
+    // Replace mode: reload leaves Replace and the text untouched; the
+    // next key still overwrites rather than running a Normal command.
+    let mut s = shipped("hello world\nsecond");
+    s.feed("R");
+    assert_eq!(s.mode(), Mode::Replace);
+    assert!(s.load_shipped_ideavimrc().is_empty());
+    assert_eq!(s.text(), "hello world\nsecond");
+    assert_eq!(s.mode(), Mode::Replace, "Replace survives shipped load");
+    assert!(s.options().highlightedyank);
+    s.feed("H");
+    assert_eq!(s.text(), "Hello world\nsecond");
+    s.feed("<Esc>");
+    assert_eq!(s.mode(), Mode::Normal);
+    assert!(has_yank_highlight(&s.feed("yiw")));
+
+    // Pending bracket: start from a user config without `[` mappings
+    // so `[` lands in pending_bracket, then reset to shipped config.
+    // Reload leaves Normal mode and the pending `[` intact so the
+    // second `[` completes `[[` instead of the old raw feed turning
+    // `:` into a substitute command.
+    let mut s = VimState::new("{\n  a;\n  b;\n}");
+    assert!(s.load_ideavimrc("set number\n").is_empty());
+    s.feed("G");
+    let before = s.text().to_string();
+    s.feed("[");
+    assert_eq!(s.mode(), Mode::Normal);
+    assert!(s.load_shipped_ideavimrc().is_empty());
+    assert_eq!(s.text(), before, "pending bracket: text unchanged");
+    assert_eq!(s.mode(), Mode::Normal, "pending bracket: mode unchanged");
+    assert!(s.options().highlightedyank);
+    s.feed("[");
+    assert_eq!(s.cursor(), 0, "pending `[` survived and completed [[");
+    assert_eq!(s.text(), before);
+    assert!(has_yank_highlight(&s.feed("yiw")));
 }
 
 #[test]

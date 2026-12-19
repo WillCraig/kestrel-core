@@ -75,6 +75,9 @@
 //!
 //! [`kestrel_vim_status`] writes `{"mode": string, "cursor": char
 //! offset, "modified": bool, "pending_operator": string|null,
+//! "pending_mark": "'"|"`"|null (additive, kestrel#131: the pending
+//! mark-jump key waiting for its mark name; may be non-null in Insert
+//! after `<C-o>'` resumes Insert),
 //! "typed_count": number|null, "search_input": {"direction":
 //! "forward"|"backward", "text": string}|null,
 //! "incsearch_preview": [start,end]|null, "ex_input": string|null,
@@ -439,6 +442,10 @@ pub(crate) fn status_value(state: &VimState) -> serde_json::Value {
         "viewport_top": state.viewport_top(),
         "modified": state.modified(),
         "pending_operator": state.pending_operator().map(operator_name),
+        // Pending mark-jump key (kestrel#131, additive): "'" or "`" while
+        // waiting for the mark name, null otherwise. Can be non-null in
+        // Insert after `<C-o>'` resumes Insert.
+        "pending_mark": state.pending_mark().map(|c| c.to_string()),
         "typed_count": state.typed_count(),
         "search_input": search_input,
         "incsearch_preview": state.incsearch_preview(),
@@ -1986,6 +1993,113 @@ mod tests {
             );
 
             assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn status_json_carries_pending_mark() {
+        // kestrel#131 core slice: additive pending_mark status field
+        // (the typed mark key, or null) so shells can resync after a
+        // config reload, including Insert <C-o>' which resumes Insert
+        // while core still holds the pending mark.
+        let vim = unsafe { kestrel_vim_new(c"one two\nthree".as_ptr()) };
+        assert!(!vim.is_null());
+        unsafe {
+            let mut out = KestrelString::EMPTY;
+            assert_eq!(
+                kestrel_vim_load_shipped_ideavimrc(vim, &mut out),
+                KestrelStatus::Ok
+            );
+            assert_eq!(json_of(&out), serde_json::json!([]));
+            assert_eq!(status_json(vim)["pending_mark"], serde_json::Value::Null);
+
+            feed_json(vim, "'");
+            assert_eq!(status_json(vim)["pending_mark"], "'");
+            feed_json(vim, "<Esc>");
+            assert_eq!(status_json(vim)["pending_mark"], serde_json::Value::Null);
+
+            feed_json(vim, "`");
+            assert_eq!(status_json(vim)["pending_mark"], "`");
+            feed_json(vim, "<Esc>");
+            assert_eq!(status_json(vim)["pending_mark"], serde_json::Value::Null);
+
+            feed_json(vim, "i<C-o>'");
+            let status = status_json(vim);
+            assert_eq!(status["mode"], "insert");
+            assert_eq!(status["pending_mark"], "'");
+            // The pending mark survives leaving Insert (the kestrel#131
+            // edge), and the next Normal key is consumed as mark input
+            // rather than a command (so `x` deletes nothing).
+            let text_before = text_of(vim);
+            feed_json(vim, "<Esc>");
+            let status = status_json(vim);
+            assert_eq!(status["mode"], "normal");
+            assert_eq!(status["pending_mark"], "'");
+            feed_json(vim, "x");
+            assert_eq!(status_json(vim)["pending_mark"], serde_json::Value::Null);
+            assert_eq!(text_of(vim), text_before);
+            assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn shipped_ideavimrc_load_is_safe_from_transients_through_c_api() {
+        // kestrel#131 core slice: the C ABI's shipped-config load alone
+        // enables highlightedyank and leaves text/mode intact in Insert,
+        // Replace and pending-bracket states (no raw key feed needed).
+        let yank_effects = |effects: &serde_json::Value| -> bool {
+            effects
+                .as_array()
+                .is_some_and(|a| a.iter().any(|e| e["kind"] == "yank_highlight"))
+        };
+        for (setup, expected_mode) in [("i", "insert"), ("R", "replace"), ("G[", "normal")] {
+            let text = "{\n  a;\n  b;\n}";
+            let text_c = CString::new(text).unwrap();
+            let vim = unsafe { kestrel_vim_new(text_c.as_ptr()) };
+            assert!(!vim.is_null());
+            unsafe {
+                let mut out = KestrelString::EMPTY;
+                // Begin on a user config without `[` mappings so the
+                // pending-bracket case really holds pending_bracket.
+                let rc = CString::new("set number\n").unwrap();
+                assert_eq!(
+                    kestrel_vim_load_ideavimrc(vim, rc.as_ptr(), &mut out),
+                    KestrelStatus::Ok
+                );
+                assert_eq!(json_of(&out), serde_json::json!([]));
+                feed_json(vim, setup);
+                assert_eq!(status_json(vim)["mode"], expected_mode);
+
+                assert_eq!(
+                    kestrel_vim_load_shipped_ideavimrc(vim, &mut out),
+                    KestrelStatus::Ok
+                );
+                assert_eq!(json_of(&out), serde_json::json!([]));
+                assert_eq!(text_of(vim), text, "{expected_mode}: text intact");
+                assert_eq!(
+                    status_json(vim)["mode"],
+                    expected_mode,
+                    "{expected_mode}: mode intact"
+                );
+                if setup == "G[" {
+                    // Pending `[` survived the shipped config load and
+                    // completes `[[` to the first line.
+                    feed_json(vim, "[");
+                    assert_eq!(status_json(vim)["cursor"], 0);
+                    assert_eq!(text_of(vim), text);
+                }
+
+                // No raw `:set highlightedyank<CR>` feed: a yank after
+                // returning to Normal already flashes.
+                feed_json(vim, "<Esc>");
+                assert_eq!(status_json(vim)["mode"], "normal");
+                assert!(
+                    yank_effects(&feed_json(vim, "yiw")),
+                    "{expected_mode}: shipped load enabled highlightedyank"
+                );
+                assert_eq!(text_of(vim), text);
+                assert_eq!(kestrel_vim_close(vim), KestrelStatus::Ok);
+            }
         }
     }
 

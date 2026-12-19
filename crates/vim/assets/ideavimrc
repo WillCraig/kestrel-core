@@ -26,6 +26,9 @@ set ignorecase
 set smartcase
 set showmode
 set showcmd
+" Flash yanked text (#459). Shipped on by default (kestrel#131) so
+" loading this config needs no raw `:set highlightedyank<CR>` feed.
+set highlightedyank
 set timeout
 set timeoutlen=500
 set clipboard=unnamedplus,ideaput

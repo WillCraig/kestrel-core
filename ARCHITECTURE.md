@@ -1178,8 +1178,10 @@ semantics.
   behaviours); debugger/Copilot/blame actions are explicit stubs
   that surface `Not available yet: …`. Commands the shell must
   register are exported as specs by `ideavim_command_specs()`.
-  The shipped default config is `assets/ideavimrc` (Will's file
-  verbatim, loaded by `VimState::load_shipped_ideavimrc`).
+  The shipped default config is `assets/ideavimrc` (Will's file plus
+  the shipped `set highlightedyank` opt-in, kestrel#131; loaded by
+  `VimState::load_shipped_ideavimrc`, which enables yank flash without
+  any keystroke feed).
   Behavioural plugins are reimplemented from their documented
   gestures only (MIT-clean-room): commentary (`gcc`/`gc{motion}`/
   Visual `gc`), surround (`ys`/`yss`/`cs`/`ds`/`S`, `gsa`/`gsd`/`gsr`

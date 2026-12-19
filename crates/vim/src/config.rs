@@ -719,6 +719,10 @@ mod tests {
         assert!(cfg.options.incsearch && cfg.options.hlsearch);
         assert!(cfg.options.ignorecase && cfg.options.smartcase);
         assert!(cfg.options.showmode && cfg.options.showcmd);
+        assert!(
+            cfg.options.highlightedyank,
+            "shipped ideavimrc opts into yank flash (kestrel#131)"
+        );
         assert_eq!(cfg.options.timeoutlen, 500);
         assert!(cfg.options.unnamedplus);
         assert!(cfg.options.commentary && cfg.options.surround);

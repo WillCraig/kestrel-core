@@ -2435,6 +2435,17 @@ impl VimState {
         self.pending_operator.as_ref().map(|c| c.op)
     }
 
+    /// The pending mark-jump key (`'` for linewise, `` ` `` for exact)
+    /// waiting for its mark name, if any. Unlike most pending input this
+    /// can be `Some` while the mode is Insert (an Insert `<C-o>'` resumed
+    /// Insert with the mark still pending), so shells resyncing from the
+    /// status JSON should trust this value rather than the mode alone.
+    pub fn pending_mark(&self) -> Option<char> {
+        self.pending_mark
+            .as_ref()
+            .map(|pm| if pm.exact { '`' } else { '\'' })
+    }
+
     /// The count currently being typed, if any (status line).
     pub fn typed_count(&self) -> Option<usize> {
         self.count
