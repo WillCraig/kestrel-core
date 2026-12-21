@@ -530,6 +530,107 @@ mod tests {
         assert_eq!(column_to_char_offset("\tx", 3, usize::MAX), 0);
     }
 
+    #[test]
+    fn char_grapheme_width_of_controls_and_scalars() {
+        // Single scalars measured on their own: controls (including tab
+        // and DEL/C1), combining marks, joiners and variation selectors
+        // are all zero; a lone regional indicator is narrow, while a
+        // lone skin-tone modifier scalar is wide.
+        for ch in [
+            '\t', '\n', '\r', '\0', '\u{7f}', '\u{85}', '\u{301}', '\u{200b}', '\u{200d}',
+            '\u{fe0f}',
+        ] {
+            assert_eq!(char_grapheme_width(ch), 0, "{ch:?}");
+        }
+        assert_eq!(char_grapheme_width('\u{1f1fa}'), 1, "lone regional indicator");
+        assert_eq!(char_grapheme_width('\u{1f3fd}'), 2, "lone skin-tone modifier");
+        // All-control multi-char strings are zero as a cluster too.
+        assert_eq!(grapheme_width("\0\u{1}\u{7f}"), 0);
+        assert_eq!(grapheme_width("\u{85}"), 0);
+    }
+
+    #[test]
+    fn empty_and_zero_width_only_lines_map_both_ways() {
+        for line in ["", "\r\n", "\u{200b}", "\u{301}"] {
+            let chars = line.chars().count();
+            assert_eq!(display_columns(line, 4), 0, "{line:?}");
+            assert_eq!(char_offset_to_column(line, chars, 4), 0, "{line:?}");
+            assert_eq!(byte_offset_to_column(line, line.len(), 4), 0, "{line:?}");
+            // Column 0 skips zero-width graphemes, landing at the end.
+            assert_eq!(column_to_char_offset(line, 0, 4), chars, "{line:?}");
+            assert_eq!(column_to_byte_offset(line, 0, 4), line.len(), "{line:?}");
+        }
+        assert_eq!(display_columns("\r\n", 4), 0);
+        assert_eq!(column_to_char_offset("\r\n", 0, 4), 2);
+    }
+
+    #[test]
+    fn leading_zero_width_grapheme_is_skipped_by_column_lookups() {
+        // "\u{200b}a": ZWSP is char 0 / bytes 0..3 at column 0, 'a' shares it.
+        let line = "\u{200b}a";
+        assert_eq!(char_offset_to_column(line, 0, 4), 0);
+        assert_eq!(char_offset_to_column(line, 1, 4), 0);
+        assert_eq!(byte_offset_to_column(line, 0, 4), 0);
+        assert_eq!(byte_offset_to_column(line, 3, 4), 0);
+        assert_eq!(column_to_char_offset(line, 0, 4), 1);
+        assert_eq!(column_to_byte_offset(line, 0, 4), 3);
+    }
+
+    #[test]
+    fn tab_width_zero_and_one_in_every_mapping() {
+        // tab_width 0 behaves as 1 everywhere, not just in display_columns.
+        let line = "a\tb";
+        assert_eq!(display_columns(line, 0), 3);
+        assert_eq!(char_offset_to_column(line, 1, 0), 1);
+        assert_eq!(char_offset_to_column(line, 2, 0), 2);
+        assert_eq!(byte_offset_to_column(line, 2, 0), 2);
+        assert_eq!(column_to_char_offset(line, 1, 0), 1);
+        assert_eq!(column_to_byte_offset(line, 1, 0), 1);
+        // tab_width 1: every tab is exactly one column wide.
+        let line = "a\t\tb";
+        assert_eq!(display_columns(line, 1), 4);
+        assert_eq!(column_to_char_offset(line, 2, 1), 2);
+        assert_eq!(char_offset_to_column(line, 3, 1), 3);
+    }
+
+    #[test]
+    fn tab_after_wide_grapheme_pads_from_wide_column() {
+        // "中\tb": 中 occupies columns 0..2, the tab pads 2..4, 'b' at 4.
+        let line = "中\tb";
+        assert_eq!(display_columns(line, 4), 5);
+        assert_eq!(char_offset_to_column(line, 1, 4), 2);
+        assert_eq!(char_offset_to_column(line, 2, 4), 4);
+        assert_eq!(column_to_char_offset(line, 1, 4), 0, "inside 中 snaps left");
+        assert_eq!(column_to_char_offset(line, 3, 4), 1, "inside tab snaps to tab");
+        assert_eq!(column_to_char_offset(line, 4, 4), 2);
+        // Bytes: 中 = 0..3, tab = 3, b = 4.
+        assert_eq!(column_to_byte_offset(line, 3, 4), 3);
+        assert_eq!(byte_offset_to_column(line, 3, 4), 2);
+        assert_eq!(byte_offset_to_column(line, 4, 4), 4);
+    }
+
+    #[test]
+    fn non_ascii_crlf_and_del_mappings() {
+        // "é\r\nx": é is char 0 / bytes 0..2; CRLF is chars 1..3 / bytes
+        // 2..4 (zero width); x is char 3 / byte 4.
+        let line = "é\r\nx";
+        assert_eq!(display_columns(line, 4), 2);
+        assert_eq!(char_offset_to_column(line, 1, 4), 1);
+        assert_eq!(char_offset_to_column(line, 2, 4), 1, "inside CRLF");
+        assert_eq!(char_offset_to_column(line, 3, 4), 1);
+        assert_eq!(byte_offset_to_column(line, 2, 4), 1);
+        assert_eq!(byte_offset_to_column(line, 3, 4), 1, "the LF byte of CRLF");
+        assert_eq!(byte_offset_to_column(line, 4, 4), 1);
+        assert_eq!(column_to_char_offset(line, 1, 4), 3, "column lookup skips CRLF");
+        assert_eq!(column_to_byte_offset(line, 1, 4), 4);
+        // DEL in a non-ASCII line is zero width, on both code paths.
+        let line = "é\u{7f}b";
+        assert_eq!(display_columns(line, 4), 2);
+        assert_eq!(char_offset_to_column(line, 1, 4), 1);
+        assert_eq!(char_offset_to_column(line, 2, 4), 1);
+        assert_eq!(column_to_char_offset(line, 1, 4), 2);
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;
