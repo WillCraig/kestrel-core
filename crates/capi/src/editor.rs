@@ -1128,7 +1128,7 @@ fn language_from_name_or_extension(input: &str) -> Option<Language> {
 /// grammar for it (issue #329). Languages without a grammar — Blood
 /// (awaiting upstream), JSON and Markdown (no `Language` entry or
 /// grammar yet) — return `None`.
-fn supported_highlight_language(input: &str) -> Option<Language> {
+pub(crate) fn supported_highlight_language(input: &str) -> Option<Language> {
     let language = language_from_name_or_extension(input)?;
     LanguageRegistry::builtin().get(language).copied()?;
     Some(language)
