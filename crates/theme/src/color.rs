@@ -195,6 +195,57 @@ mod tests {
     }
 
     #[test]
+    fn channel_accessors_and_method_wrappers() {
+        let c = Rgba(10, 20, 30, 40);
+        assert_eq!(c.r(), 10);
+        assert_eq!(c.g(), 20);
+        assert_eq!(c.b(), 30);
+        assert_eq!(c.a(), 40);
+        assert_eq!(Rgba::rgb(1, 2, 3).a(), 255, "rgb() is opaque");
+        assert_eq!(c.luminance(), relative_luminance(c));
+        let white = Rgba::rgb(255, 255, 255);
+        let black = Rgba::rgb(0, 0, 0);
+        assert!((black.contrast_ratio(white) - 21.0).abs() < 1e-9);
+        assert_eq!(black.contrast_ratio(white), contrast_ratio(black, white));
+    }
+
+    #[test]
+    fn serde_round_trips_hex_strings_and_rejects_bad_colors() {
+        let c = Rgba(0xff, 0x79, 0xc6, 0x80);
+        assert_eq!(serde_json::to_string(&c).unwrap(), "\"#ff79c680\"");
+        assert_eq!(serde_json::from_str::<Rgba>("\"#ff79c680\"").unwrap(), c);
+        assert_eq!(
+            serde_json::from_str::<Rgba>("\"#FF79C6\"").unwrap(),
+            Rgba::rgb(0xff, 0x79, 0xc6)
+        );
+        let err = serde_json::from_str::<Rgba>("\"red\"").unwrap_err();
+        assert!(err.to_string().contains("invalid color"), "{err}");
+        assert!(serde_json::from_str::<Rgba>("42").is_err(), "non-string color");
+    }
+
+    #[test]
+    fn luminance_uses_linear_segment_for_dark_channels() {
+        // Channel 10/255 = 0.0392 <= 0.03928 takes the linear (s/12.92)
+        // segment; with equal channels the weights sum to 1.
+        let expected = (10.0 / 255.0) / 12.92;
+        let actual = relative_luminance(Rgba::rgb(10, 10, 10));
+        assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        assert!((actual - 0.003_035_269_835_488_375).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_unicode_and_trailing_junk_hex() {
+        for bad in ["#ééé", "#ff79c6 ", "#ff79c6\n", "#ﬀ79c6"] {
+            assert_eq!(parse_hex(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_hex("#FF79C6FF"),
+            Some(Rgba(0xff, 0x79, 0xc6, 255)),
+            "uppercase translucent hex parses"
+        );
+    }
+
+    #[test]
     fn luminance_endpoints() {
         assert!(relative_luminance(Rgba::rgb(0, 0, 0)).abs() < 1e-12);
         assert!((relative_luminance(Rgba::rgb(255, 255, 255)) - 1.0).abs() < 1e-12);

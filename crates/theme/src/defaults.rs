@@ -350,4 +350,55 @@ mod tests {
             "{violations:?}"
         );
     }
+
+    #[test]
+    fn palette_const_is_exactly_the_documented_slots() {
+        assert_eq!(
+            KESTREL_NIGHT,
+            &[
+                ("background", "#282a36"),
+                ("current_line", "#44475a"),
+                ("foreground", "#f8f8f2"),
+                ("comment", "#6272a4"),
+                ("cyan", "#8be9fd"),
+                ("green", "#50fa7b"),
+                ("orange", "#ffb86c"),
+                ("pink", "#ff79c6"),
+                ("purple", "#bd93f9"),
+                ("red", "#ff5555"),
+                ("yellow", "#f1fa8c"),
+                ("blue", "#6cb6ff"),
+                ("teal", "#57e6d9"),
+            ][..]
+        );
+    }
+
+    #[test]
+    fn distinct_scope_categories_are_exactly_the_documented_pairs() {
+        // The nine-category tests iterate this constant, so pin the
+        // constant itself: a wrong representative scope would otherwise
+        // be invisible to them.
+        assert_eq!(
+            DISTINCT_SCOPE_CATEGORIES,
+            [
+                ("keyword", "keyword.control"),
+                ("type", "entity.name.type"),
+                ("function", "entity.name.function"),
+                ("string", "string.quoted.double"),
+                ("number", "constant.numeric"),
+                ("constant", "constant.language"),
+                ("macro", "entity.name.constant.macro"),
+                ("parameter", "variable.parameter"),
+                ("property", "property.access"),
+            ]
+        );
+        let mut scopes: Vec<&str> = DISTINCT_SCOPE_CATEGORIES
+            .iter()
+            .map(|(_, scope)| *scope)
+            .collect();
+        let total = scopes.len();
+        scopes.sort_unstable();
+        scopes.dedup();
+        assert_eq!(scopes.len(), total, "representative scopes are distinct");
+    }
 }

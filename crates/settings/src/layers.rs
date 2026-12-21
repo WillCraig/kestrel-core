@@ -1305,6 +1305,188 @@ mod tests {
         assert_eq!(stack.resolve().unwrap().tab_width, 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn layer_kind_names_and_error_without_span_display() {
+        assert_eq!(LayerKind::User.name(), "user");
+        assert_eq!(LayerKind::Project.name(), "project");
+
+        let err = SettingsError {
+            kind: SettingsErrorKind::Io,
+            layer: "user".to_string(),
+            path: "$".to_string(),
+            span: None,
+            message: "failed to read".to_string(),
+        };
+        assert_eq!(err.line(), None);
+        assert_eq!(err.column(), None);
+        assert_eq!(err.to_string(), "user: $: failed to read");
+        assert!(std::error::Error::source(&err).is_none());
+    }
+
+    #[test]
+    fn stack_accessors_reflect_loaded_layers_and_failed_set_preserves() {
+        let defaults = Settings {
+            tab_width: 3,
+            ..Default::default()
+        };
+        let mut stack = SettingsStack::with_defaults(defaults.clone());
+        assert_eq!(stack.defaults(), &defaults);
+        assert_eq!(stack.user_text(), None);
+        assert_eq!(stack.project_text(), None);
+        assert_eq!(
+            SettingsStack::default().resolve().unwrap(),
+            Settings::default()
+        );
+
+        stack.set_user_text("{ \"tab_width\": 2 }").unwrap();
+        stack.set_project_text("{ \"tab_width\": 8 }").unwrap();
+        assert_eq!(stack.user_text(), Some("{ \"tab_width\": 2 }"));
+        assert_eq!(stack.project_text(), Some("{ \"tab_width\": 8 }"));
+
+        // A failing set_user_text keeps the previous user layer text.
+        assert!(stack.set_user_text("{ \"tab_width\": \"four\" }").is_err());
+        assert_eq!(stack.user_text(), Some("{ \"tab_width\": 2 }"));
+        assert_eq!(stack.resolve().unwrap().tab_width, 8);
+    }
+
+    #[test]
+    fn case_folded_duplicate_languages_merge_within_one_layer() {
+        let mut stack = SettingsStack::new();
+        stack
+            .set_user_text(
+                "{ \"languages\": { \"Rust\": { \"tab_width\": 2 }, \"RUST\": { \"formatter\": \"rustfmt\" } } }",
+            )
+            .unwrap();
+        let s = stack.resolve().unwrap();
+        assert_eq!(s.languages.len(), 1, "Rust/RUST are one language: {s:?}");
+        let eff = s.for_language("rust");
+        assert_eq!(eff.tab_width, 2);
+        assert_eq!(eff.formatter.as_deref(), Some("rustfmt"));
+    }
+
+    #[test]
+    fn unknown_key_suggestions_cover_prefix_and_no_match() {
+        let mut stack = SettingsStack::new();
+        // A proper prefix suggests the full key even beyond edit distance 2.
+        let err = stack.set_user_text("{ \"tab\": 2 }").unwrap_err();
+        assert!(err.message.contains("did you mean `tab_width`"), "{}", err.message);
+        // A key nowhere near any allowed name gets no suggestion.
+        let err = stack.set_user_text("{ \"zzzzzz\": 2 }").unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::UnknownKey);
+        assert!(!err.message.contains("did you mean"), "{}", err.message);
+        // Unknown keys under a per-language lsp override name the full path.
+        let err = stack
+            .set_user_text("{ \"languages\": { \"rust\": { \"lsp\": { \"enable\": true } } } }")
+            .unwrap_err();
+        assert_eq!(err.path, "languages.rust.lsp.enable");
+    }
+
+    #[test]
+    fn reload_reports_removed_optional_keys_and_nested_changes() {
+        let mut stack = SettingsStack::new();
+        stack
+            .set_user_text(
+                "{ \"formatter\": \"rustfmt\", \"lsp\": { \"command\": \"clangd\", \"args\": [\"--a\"] }, \"languages\": { \"rust\": { \"lsp\": { \"enabled\": false } } } }",
+            )
+            .unwrap();
+        let report = stack.reload_user_text("{}").unwrap();
+        assert_eq!(report.settings.formatter, None);
+        assert_eq!(report.settings.lsp, None);
+        assert!(report.settings.languages.is_empty());
+        for key in [
+            "formatter",
+            "lsp.args",
+            "lsp.command",
+            "lsp.enabled",
+            "languages.rust.lsp.enabled",
+        ] {
+            assert!(report.changed_keys.contains(&key.to_string()), "{key} in {:?}", report.changed_keys);
+        }
+
+        // Changing only lsp.args reports just that leaf.
+        stack.reload_user_text("{ \"lsp\": { \"args\": [\"--a\"] } }").unwrap();
+        let report = stack.reload_user_text("{ \"lsp\": { \"args\": [\"--b\"] } }").unwrap();
+        assert_eq!(report.changed_keys, ["lsp.args"]);
+    }
+
+    #[test]
+    fn null_object_member_reveals_the_layer_below() {
+        // A null member clears only its own layer's contribution: the
+        // user value below the project null reappears (same rule the
+        // scalar tests pin, exercised here for whole objects).
+        let stack = stack_with(
+            "{ \"lsp\": { \"command\": \"clangd\" }, \"languages\": { \"rust\": { \"tab_width\": 2 } } }",
+            "{ \"lsp\": null, \"languages\": null }",
+        );
+        let s = stack.resolve().unwrap();
+        assert_eq!(
+            s.lsp,
+            Some(LspSettings {
+                enabled: true,
+                command: Some("clangd".to_string()),
+                args: Vec::new(),
+            })
+        );
+        assert_eq!(s.for_language("rust").tab_width, 2);
+        assert_eq!(s.tab_width, Settings::default().tab_width);
+    }
+
+    #[test]
+    fn reload_file_invalid_content_names_the_path_and_preserves_layer() {
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-settings-reload-bad-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.jsonc");
+        std::fs::write(&path, "{ \"tab_width\": \"four\" }").unwrap();
+
+        let mut stack = SettingsStack::new();
+        stack.set_user_text("{ \"tab_width\": 2 }").unwrap();
+        let err = stack.reload_file(LayerKind::User, &path).unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::TypeMismatch {
+            expected: "number",
+            found: "string",
+        });
+        assert_eq!(err.layer, path.display().to_string());
+        assert_eq!(err.path, "tab_width");
+        assert_eq!(stack.resolve().unwrap().tab_width, 2, "old layer survives");
+
+        // A directory cannot be read as a settings file: Io, layer intact.
+        let err = stack.reload_file(LayerKind::Project, &dir).unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::Io);
+        assert_eq!(err.layer, dir.display().to_string());
+        assert_eq!(err.line(), None);
+        assert_eq!(stack.resolve().unwrap().tab_width, 2);
+        assert_eq!(stack.project_text(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_numeric_boundaries_and_exponent_forms() {
+        let mut stack = SettingsStack::new();
+        stack
+            .set_user_text("{ \"font_size\": 144.0, \"tab_width\": 2e1 }")
+            .unwrap();
+        let s = stack.resolve().unwrap();
+        assert_eq!(s.font_size, 144.0);
+        assert_eq!(s.tab_width, 20, "exponent form is integral");
+
+        let mut stack = SettingsStack::new();
+        let err = stack.set_user_text("{ \"font_size\": 144.5 }").unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::InvalidValue);
+        assert_eq!(err.path, "font_size");
+        // A null inside an args array is a type error at the element path.
+        let err = stack
+            .set_user_text("{ \"lsp\": { \"args\": [\"ok\", null] } }")
+            .unwrap_err();
+        assert_eq!(err.path, "lsp.args[1]");
+        assert!(matches!(
+            err.kind,
+            SettingsErrorKind::TypeMismatch { expected: "string", found: "null" }
+        ));
+    }
 }
 
 #[cfg(test)]

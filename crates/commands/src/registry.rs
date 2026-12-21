@@ -629,4 +629,203 @@ mod tests {
             assert!(!c.title.is_empty());
         }
     }
+
+    #[test]
+    fn id_and_category_conversions_display_and_borrow() {
+        let from_str: CommandId = "editor.undo".into();
+        let from_string: CommandId = String::from("editor.undo").into();
+        assert_eq!(from_str, from_string);
+        assert_eq!(from_str, CommandId::new("editor.undo"));
+        assert_eq!(from_str.as_str(), "editor.undo");
+        assert!(!from_str.is_empty());
+        assert!(CommandId::new("").is_empty());
+        assert_eq!(from_str.to_string(), "editor.undo");
+        let borrowed: &str = AsRef::<str>::as_ref(&from_str);
+        assert_eq!(borrowed, "editor.undo");
+
+        // Borrow<str> lets a HashMap<CommandId, _> be probed by &str.
+        let mut map = std::collections::HashMap::new();
+        map.insert(from_str.clone(), 7);
+        assert_eq!(map.get("editor.undo"), Some(&7));
+        assert_eq!(map.get("editor.redo"), None);
+
+        // Ordering is by the string value (used for sorted listings).
+        assert!(CommandId::new("a.one") < CommandId::new("a.two"));
+        assert!(CommandId::new("b.one") > CommandId::new("a.two"));
+
+        let category: Category = String::from("editor").into();
+        assert_eq!(category, Category::new("editor"));
+        assert_eq!(category.as_str(), "editor");
+        assert_eq!(category.to_string(), "editor");
+        assert!(Category::new("editor") < Category::new("finder"));
+    }
+
+    #[test]
+    fn register_error_display_and_error_trait() {
+        assert_eq!(
+            RegisterError::EmptyId.to_string(),
+            "command id must not be empty"
+        );
+        assert_eq!(
+            RegisterError::DuplicateId(CommandId::new("editor.undo")).to_string(),
+            "duplicate command id: editor.undo"
+        );
+        assert!(std::error::Error::source(&RegisterError::EmptyId).is_none());
+    }
+
+    #[test]
+    fn duplicate_registration_preserves_the_original_command() {
+        let mut r = CommandRegistry::new();
+        r.register(Command::new("editor.undo", "Undo", "editor"))
+            .unwrap();
+        let err = r.register(Command::new("editor.undo", "Hijacked", "other"));
+        assert_eq!(
+            err,
+            Err(RegisterError::DuplicateId(CommandId::new("editor.undo")))
+        );
+        let kept = r.get_by_str("editor.undo").unwrap();
+        assert_eq!(kept.title, "Undo");
+        assert_eq!(kept.category, Category::new("editor"));
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn remove_then_reregister_appends_at_the_end() {
+        let mut r = CommandRegistry::new();
+        for id in ["a.one", "a.two", "a.three"] {
+            r.register(cmd(id)).unwrap();
+        }
+        assert!(r.remove(&CommandId::new("a.one")).is_some());
+        assert_eq!(r.get_by_str("a.one"), None);
+        r.register(cmd("a.one")).unwrap();
+        let ids: Vec<&str> = r.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a.two", "a.three", "a.one"]);
+        assert_eq!(r.get(&CommandId::new("a.one")).unwrap().title, "a.one");
+
+        // Removing the last and the only remaining elements works too.
+        assert!(r.remove(&CommandId::new("a.one")).is_some());
+        assert!(r.remove(&CommandId::new("a.three")).is_some());
+        assert!(r.remove(&CommandId::new("a.two")).is_some());
+        assert!(r.is_empty());
+        assert_eq!(r.remove(&CommandId::new("a.two")), None);
+    }
+
+    #[test]
+    fn clear_empties_and_allows_reuse_and_commands_slice_matches_iter() {
+        let mut r = CommandRegistry::new();
+        assert!(r.is_empty());
+        assert_eq!(r.len(), 0);
+        r.register(cmd("a.one")).unwrap();
+        r.register(cmd("a.two")).unwrap();
+        let slice_ids: Vec<&str> = r.commands().iter().map(|c| c.id.as_str()).collect();
+        let iter_ids: Vec<&str> = r.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(slice_ids, iter_ids);
+        assert_eq!(slice_ids, ["a.one", "a.two"]);
+
+        r.clear();
+        assert!(r.is_empty());
+        assert_eq!(r.len(), 0);
+        assert!(r.commands().is_empty());
+        assert_eq!(r.get_by_str("a.one"), None);
+        assert!(!r.contains(&CommandId::new("a.one")));
+        // Cleared ids can be registered again (index fully reset).
+        r.register(cmd("a.one")).unwrap();
+        assert_eq!(r.get_by_str("a.one").unwrap().title, "a.one");
+
+        // Default::default is the empty registry too.
+        let fresh: CommandRegistry = Default::default();
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn with_defaults_has_the_exact_wire_stable_id_list() {
+        // Command ids are wire-stable (see CommandId docs): pin the whole
+        // ordered list for with_defaults, plus spot metadata.
+        let r = CommandRegistry::with_defaults();
+        let ids: Vec<&str> = r.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "workbench.showCommands",
+                "finder.show",
+                "editor.find",
+                "editor.undo",
+                "editor.redo",
+                "editor.save",
+                "editor.openKeybindings",
+                "workbench.toggleTerminal",
+                "editor.findNext",
+                "editor.findPrevious",
+                "editor.replace",
+                "editor.goToLine",
+                "editor.selectAll",
+                "editor.addCursorBelow",
+                "editor.addCursorAbove",
+                "editor.selectAllOccurrences",
+                "editor.formatDocument",
+                "editor.toggleLineComment",
+                "editor.saveAll",
+                "file.new",
+                "workbench.closeTab",
+                "workbench.nextTab",
+                "workbench.previousTab",
+                "workbench.showSettings",
+                "workbench.toggleWordWrap",
+                "tasks.run",
+                "vim.toggleMode",
+                "vim.toNormalMode",
+            ]
+        );
+        let save = r.get_by_str("editor.save").unwrap();
+        assert_eq!(save.category, Category::new("file"));
+        assert_eq!(save.description, None);
+        assert_eq!(
+            r.get_by_str("workbench.showCommands")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("Open the command palette")
+        );
+        assert_eq!(
+            r.get_by_str("tasks.run").unwrap().description.as_deref(),
+            Some("Build and run the current file's task")
+        );
+        assert_eq!(
+            r.get_by_str("editor.goToLine").unwrap().title,
+            "Go to Line…"
+        );
+    }
+
+    #[test]
+    fn ideavim_stub_and_non_action_metadata() {
+        let specs = ideavim_commands();
+        let by_id = |id: &str| specs.iter().find(|c| c.id.as_str() == id).unwrap();
+
+        // Stubbed subsystems: registered, marked unavailable.
+        for id in ["git.toggleBlame", "debug.stepInto", "ai.chat", "ai.status"] {
+            assert_eq!(
+                by_id(id).description.as_deref(),
+                Some("Not available yet"),
+                "{id}"
+            );
+        }
+        // Plain mapped commands carry no description.
+        let move_down = by_id("editor.moveLineDown");
+        assert_eq!(move_down.title, "Move Line Down");
+        assert_eq!(move_down.category, Category::new("editor"));
+        assert_eq!(move_down.description, None);
+
+        // Non-<Action> commands reachable via :ex / window sequences.
+        let alternate = by_id("buffer.alternate");
+        assert_eq!(alternate.title, "Alternate Buffer");
+        assert_eq!(alternate.category, Category::new("buffer"));
+        let focus_left = by_id("window.focusLeft");
+        assert_eq!(focus_left.title, "Focus Split Left");
+        assert_eq!(focus_left.category, Category::new("window"));
+        assert_eq!(by_id("vim.showRegisters").category, Category::new("vim"));
+        assert_eq!(
+            by_id("editor.toggleRelativeLineNumbers").title,
+            "Toggle Relative Line Numbers"
+        );
+    }
 }

@@ -207,4 +207,81 @@ mod tests {
             assert_eq!(Keystroke::parse(&k.to_string()).unwrap(), k, "{s}");
         }
     }
+
+    #[test]
+    fn modifiers_none_and_is_none() {
+        assert!(Modifiers::NONE.is_none());
+        assert!(Modifiers::default().is_none());
+        assert_eq!(Modifiers::NONE, Modifiers::default());
+        for m in [
+            Modifiers {
+                cmd: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        ] {
+            assert!(!m.is_none(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn new_lowercases_key_and_can_hold_a_dash_key() {
+        let k = Keystroke::new(
+            Modifiers {
+                cmd: true,
+                ..Modifiers::NONE
+            },
+            "P",
+        );
+        assert_eq!(k.key, "p");
+        assert!(k.modifiers.cmd);
+        // '-' cannot be written in mod-key syntax (it is the separator);
+        // direct construction is the documented escape hatch.
+        let dash = Keystroke::new(Modifiers::NONE, "-");
+        assert_eq!(dash.key, "-");
+        assert_eq!(dash.to_string(), "-");
+        assert!(Keystroke::parse("-").is_err());
+    }
+
+    #[test]
+    fn parse_aliases_meta_opt_and_alias_duplicates() {
+        assert_eq!(
+            Keystroke::parse("meta-opt-x").unwrap().to_string(),
+            "cmd-alt-x"
+        );
+        // Aliases canonicalise before the duplicate check.
+        assert!(Keystroke::parse("cmd-command-p").is_err());
+        assert!(Keystroke::parse("ctrl-control-p").is_err());
+        assert!(Keystroke::parse("alt-option-p").is_err());
+        // Empty modifier segment between separators is an error.
+        assert!(Keystroke::parse("cmd--p").is_err());
+    }
+
+    #[test]
+    fn a_lone_modifier_word_parses_as_the_key_itself() {
+        let k = Keystroke::parse("shift").unwrap();
+        assert_eq!(k.key, "shift");
+        assert!(k.modifiers.is_none());
+        assert_eq!(Keystroke::parse("cmd").unwrap().key, "cmd");
+    }
+
+    #[test]
+    fn parse_error_display_names_the_input() {
+        let err = Keystroke::parse("hyper-p").unwrap_err();
+        assert_eq!(err.to_string(), "invalid keystroke: hyper-p");
+        assert!(std::error::Error::source(&err).is_none());
+        let err = Keystroke::parse("cmd-cmd-p").unwrap_err();
+        assert_eq!(err.0, "cmd-cmd-p");
+    }
 }

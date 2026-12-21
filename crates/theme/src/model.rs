@@ -1030,4 +1030,282 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn validate_boundaries_are_exact_for_hand_built_themes() {
+        // Name length is counted in chars, not bytes.
+        let at_limit = Theme {
+            name: "a".repeat(MAX_NAME_LEN),
+            ..Theme::default()
+        };
+        at_limit.validate().unwrap();
+        let over = Theme {
+            name: "é".repeat(MAX_NAME_LEN + 1),
+            ..Theme::default()
+        };
+        assert!(matches!(
+            over.validate(),
+            Err(ThemeError::NameTooLong {
+                len: 129,
+                max: MAX_NAME_LEN
+            })
+        ));
+
+        // Scope selector length is in bytes; exactly at the limit passes.
+        let ok_scope = Theme {
+            rules: vec![ScopeRule::colored(
+                "a".repeat(MAX_SCOPE_LEN),
+                hex("#000000"),
+            )],
+            ..Theme::default()
+        };
+        ok_scope.validate().unwrap();
+        let long_scope = Theme {
+            rules: vec![ScopeRule::colored(
+                "a".repeat(MAX_SCOPE_LEN + 1),
+                hex("#000000"),
+            )],
+            ..Theme::default()
+        };
+        assert!(matches!(
+            long_scope.validate(),
+            Err(ThemeError::ScopeTooLong { index: 0, .. })
+        ));
+
+        // Rule count: exactly MAX_RULES passes, one more fails.
+        let at_max_rules = Theme {
+            rules: vec![ScopeRule::colored("keyword", hex("#000000")); MAX_RULES],
+            ..Theme::default()
+        };
+        at_max_rules.validate().unwrap();
+        let over_max_rules = Theme {
+            rules: vec![ScopeRule::colored("keyword", hex("#000000")); MAX_RULES + 1],
+            ..Theme::default()
+        };
+        assert!(matches!(
+            over_max_rules.validate(),
+            Err(ThemeError::TooManyRules { count, max: MAX_RULES }) if count == MAX_RULES + 1
+        ));
+
+        // Hand-built themes that skip loader normalization still fail on
+        // an empty comma-separated part, naming the offending rule.
+        let empty_part = Theme {
+            rules: vec![
+                ScopeRule::colored("keyword", hex("#000000")),
+                ScopeRule::colored("keyword,,storage", hex("#000000")),
+            ],
+            ..Theme::default()
+        };
+        assert!(matches!(
+            empty_part.validate(),
+            Err(ThemeError::EmptyScope { index: 1 })
+        ));
+
+        let bad_version = Theme {
+            format_version: 2,
+            ..Theme::default()
+        };
+        assert!(matches!(
+            bad_version.validate(),
+            Err(ThemeError::UnsupportedVersion(2))
+        ));
+    }
+
+    #[test]
+    fn theme_error_displays_are_exact_and_sources_are_right() {
+        let cases: Vec<(ThemeError, &str)> = vec![
+            (ThemeError::NotAnObject, "theme JSON root must be an object"),
+            (
+                ThemeError::TooLarge { size: 5, max: 4 },
+                "theme is 5 bytes, exceeding the 4-byte limit",
+            ),
+            (
+                ThemeError::UnsupportedVersion(7),
+                "unsupported theme formatVersion 7 (this build supports 1)",
+            ),
+            (ThemeError::EmptyName, "theme name is empty"),
+            (
+                ThemeError::NameTooLong { len: 129, max: 128 },
+                "theme name is 129 chars, exceeding the 128-char limit",
+            ),
+            (
+                ThemeError::TooManyRules { count: 4097, max: 4096 },
+                "4097 scope rules exceeds the limit of 4096",
+            ),
+            (
+                ThemeError::EmptyScope { index: 3 },
+                "scope rule 3 has an empty scope",
+            ),
+            (
+                ThemeError::ScopeTooLong { index: 2, len: 300, max: 256 },
+                "scope rule 2 selector is 300 bytes, exceeding the 256-byte limit",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected, "{err:?}");
+            assert!(std::error::Error::source(&err).is_none(), "{err}");
+        }
+
+        // The Json variant is the only one carrying a source.
+        let err = Theme::from_json_str("{").unwrap_err();
+        assert!(err.to_string().starts_with("invalid theme JSON: "), "{err}");
+        assert!(std::error::Error::source(&err).is_some());
+
+        // From<serde_json::Error> wraps as the Json variant.
+        let serde_err = serde_json::from_str::<Theme>("{").unwrap_err();
+        assert!(matches!(ThemeError::from(serde_err), ThemeError::Json(_)));
+    }
+
+    #[test]
+    fn explicit_false_style_fields_override_generic_true() {
+        let plain = ResolvedStyle::plain(hex("#f8f8f2"));
+        assert_eq!(plain.foreground, hex("#f8f8f2"));
+        assert!(!plain.bold && !plain.italic && !plain.underline);
+
+        let theme = Theme::from_json_str(
+            r##"{ "name": "X", "scopes": [
+                { "scope": "keyword", "foreground": "#ff79c6", "bold": true, "italic": true, "underline": true },
+                { "scope": "keyword.control.deep", "bold": true },
+                { "scope": "keyword.control", "bold": false, "underline": false }
+            ]}"##,
+        )
+        .unwrap();
+
+        let control = theme.style_for("keyword.control");
+        assert_eq!(control.foreground, hex("#ff79c6"));
+        assert!(!control.bold, "specific explicit false beats generic true");
+        assert!(control.italic, "unspecified field still cascades from generic");
+        assert!(!control.underline);
+
+        // Specificity beats recency for explicit false too: the later
+        // generic false must not override the earlier specific true.
+        let deep = theme.style_for("keyword.control.deep");
+        assert!(deep.bold);
+        assert!(!deep.underline);
+    }
+
+    #[test]
+    fn contrast_audit_labels_caret_threshold_and_selection_fallback() {
+        // Everything is white-on-white (ratio 1) except the caret at
+        // #777777 on white (~4.48: below the 4.5 AA text bar, above the
+        // 3.0 non-text bar): the caret must NOT be flagged at AA.
+        let theme = Theme::from_json_str(
+            r##"{ "name": "W",
+                "ui": { "background": "#ffffff", "foreground": "#ffffff",
+                        "caret": "#777777",
+                        "selectionBackground": "#ffffff", "selectionForeground": null,
+                        "currentLineBackground": "#ffffff",
+                        "gutterBackground": "#ffffff",
+                        "lineNumberForeground": "#ffffff",
+                        "lineNumberActiveForeground": "#ffffff" },
+                "scopes": [{ "scope": "comment", "foreground": "#ffffff" }] }"##,
+        )
+        .unwrap();
+        assert_eq!(theme.ui.selection_foreground, None);
+        let violations = theme.contrast_violations(MIN_CONTRAST_AA);
+        let scopes: Vec<&str> = violations.iter().map(|v| v.scope.as_str()).collect();
+        assert_eq!(
+            scopes,
+            [
+                "ui.foreground",
+                "ui.foreground (current line)",
+                "ui.lineNumber",
+                "ui.lineNumber",
+                "ui.lineNumberActive",
+                "ui.selection",
+                "comment",
+                "comment (current line)",
+            ]
+        );
+        // ui.selection falls back to the editor foreground when the theme
+        // sets no distinct selection foreground.
+        let selection = violations.iter().find(|v| v.scope == "ui.selection").unwrap();
+        assert_eq!(selection.foreground, theme.ui.foreground);
+        assert_eq!(selection.background, theme.ui.selection_background);
+        assert_eq!(selection.required, MIN_CONTRAST_AA);
+        // The line-number color is audited against both backgrounds.
+        let line_numbers: Vec<&ContrastViolation> = violations
+            .iter()
+            .filter(|v| v.scope == "ui.lineNumber")
+            .collect();
+        assert_eq!(line_numbers.len(), 2);
+        assert_eq!(line_numbers[0].background, theme.ui.gutter_background);
+        assert_eq!(line_numbers[1].background, theme.ui.background);
+        // A ratio of exactly 1.0 meets a 1.0 requirement.
+        assert!(theme.meets_contrast(1.0));
+    }
+
+    #[test]
+    fn contrast_violation_display_format_is_stable() {
+        let violation = ContrastViolation {
+            scope: "comment".to_string(),
+            foreground: hex("#111111"),
+            background: hex("#222222"),
+            ratio: 2.3456,
+            required: 4.5,
+        };
+        assert_eq!(
+            violation.to_string(),
+            "comment: #111111 on #222222 is 2.35:1 (needs 4.5:1)"
+        );
+    }
+
+    #[test]
+    fn serde_spellings_stay_camel_case_and_unknown_fields_are_ignored() {
+        assert_eq!(serde_json::to_string(&Appearance::Dark).unwrap(), "\"dark\"");
+        assert_eq!(serde_json::to_string(&Appearance::Light).unwrap(), "\"light\"");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&Theme::default().to_json_string().unwrap()).unwrap();
+        assert_eq!(value["formatVersion"], 1);
+        assert_eq!(value["highContrast"], false);
+        assert_eq!(value["appearance"], "dark");
+        assert_eq!(value["scopes"], serde_json::json!([]));
+        let ui = value["ui"].as_object().unwrap();
+        assert!(ui.contains_key("selectionForeground"));
+        assert!(ui.contains_key("currentLineBackground"));
+        assert!(ui.contains_key("lineNumberActiveForeground"));
+        assert!(ui.keys().all(|k| !k.contains('_')), "ui keys: {keys:?}", keys = ui.keys().collect::<Vec<_>>());
+
+        // ScopeRule::colored serialises only scope + foreground; absent
+        // style fields stay absent rather than becoming nulls.
+        let rule = ScopeRule::colored("keyword", hex("#ff79c6"));
+        assert_eq!(rule.bold, None);
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({ "scope": "keyword", "foreground": "#ff79c6" })
+        );
+        let parsed: ScopeRule = serde_json::from_str(r##"{ "scope": "keyword" }"##).unwrap();
+        assert_eq!(
+            parsed,
+            ScopeRule {
+                scope: "keyword".to_string(),
+                foreground: None,
+                bold: None,
+                italic: None,
+                underline: None,
+            }
+        );
+
+        // Unknown fields at every level degrade gracefully (documented).
+        let theme = Theme::from_json_str(
+            r##"{ "name": "X", "futureField": 123,
+                 "ui": { "futureUi": true, "background": "#000000" },
+                 "scopes": [{ "scope": "keyword", "futureRule": 1 }] }"##,
+        )
+        .unwrap();
+        assert_eq!(theme.ui.background, hex("#000000"));
+        assert_eq!(theme.rules.len(), 1);
+    }
+
+    #[test]
+    fn from_json_bytes_parses_valid_input_and_metadata_fields() {
+        let text = r##"{ "name": "Bytes", "appearance": "light", "highContrast": true }"##;
+        let from_bytes = Theme::from_json_bytes(text.as_bytes()).unwrap();
+        let from_str = Theme::from_json_str(text).unwrap();
+        assert_eq!(from_bytes, from_str);
+        assert_eq!(from_bytes.appearance, Appearance::Light);
+        assert!(from_bytes.high_contrast);
+        assert_eq!(from_bytes.name, "Bytes");
+    }
 }

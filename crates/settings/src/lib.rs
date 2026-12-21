@@ -626,4 +626,143 @@ mod tests {
         // And the schema itself is valid JSON text.
         assert!(serde_json::to_string(&schema).is_ok());
     }
+
+    #[test]
+    fn from_jsonc_is_strict_where_legacy_parse_is_lenient() {
+        // Strict entry point: unknown keys and bad values are precise errors.
+        let err = Settings::from_jsonc("{ \"tab_widt\": 2 }").unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::UnknownKey);
+        assert_eq!(err.layer, "user");
+        assert_eq!(err.path, "tab_widt");
+        let err = Settings::from_jsonc("{ \"font_size\": 1000 }").unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::InvalidValue);
+        assert_eq!(err.path, "font_size");
+
+        // The legacy lenient entry point ignores unknown keys…
+        let s = parse("{ \"future_key\": 1, \"tab_width\": 2 }").unwrap();
+        assert_eq!(s.tab_width, 2);
+        // …but still rejects wrong-typed values.
+        assert!(parse("{ \"tab_width\": \"four\" }").is_err());
+    }
+
+    #[test]
+    fn for_language_without_any_lsp_config_defaults_enabled() {
+        let s = Settings::default();
+        assert_eq!(s.lsp, None);
+        let eff = s.for_language("rust");
+        assert!(eff.lsp_enabled, "LspSettings::default enables servers");
+        assert_eq!(eff.lsp_command, None);
+        assert!(eff.lsp_args.is_empty());
+        assert_eq!(eff.formatter, None);
+        // Empty language name resolves to the top level without panicking.
+        assert_eq!(s.for_language("").tab_width, s.tab_width);
+    }
+
+    #[test]
+    fn legacy_parse_merges_case_duplicate_languages() {
+        let s = parse(
+            "{ \"languages\": { \"Rust\": { \"tab_width\": 2 }, \"rust\": { \"formatter\": \"rustfmt\" } } }",
+        )
+        .unwrap();
+        assert_eq!(s.languages.len(), 1, "case duplicates merge: {:?}", s.languages);
+        let eff = s.for_language("RUST");
+        assert_eq!(eff.tab_width, 2, "field from the first spelling survives");
+        assert_eq!(eff.formatter.as_deref(), Some("rustfmt"));
+
+        // The entry later in iteration (BTreeMap) order wins a scalar clash.
+        let s = parse("{ \"languages\": { \"Rust\": { \"tab_width\": 2 }, \"rust\": { \"tab_width\": 8 } } }")
+            .unwrap();
+        assert_eq!(s.for_language("rust").tab_width, 8);
+    }
+
+    #[test]
+    fn schema_refs_resolve_and_every_field_allows_null() {
+        fn collect_refs(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, v) in map {
+                        if key == "$ref" {
+                            out.push(v.as_str().unwrap().to_string());
+                        }
+                        collect_refs(v, out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        collect_refs(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let schema = Settings::json_schema();
+        let defs = schema["$defs"].as_object().unwrap();
+        for name in [
+            "languageOverride",
+            "lspSettings",
+            "lspSettingsOrNull",
+            "lspOverride",
+            "lspOverrideOrNull",
+        ] {
+            assert!(defs.contains_key(name), "missing $defs/{name}");
+        }
+        let mut refs = Vec::new();
+        collect_refs(&schema, &mut refs);
+        assert!(!refs.is_empty());
+        for reference in &refs {
+            let target = reference
+                .strip_prefix("#/$defs/")
+                .unwrap_or_else(|| panic!("ref {reference} escapes $defs"));
+            assert!(defs.contains_key(target), "dangling ref {reference}");
+        }
+        // Every documented field accepts null so it can clear a lower layer.
+        let type_allows_null = |v: &serde_json::Value| {
+            v.get("type")
+                .and_then(|t| t.as_array())
+                .is_some_and(|arr| arr.iter().any(|t| t == "null"))
+        };
+        for (key, prop) in schema["properties"].as_object().unwrap() {
+            if key == "lsp" {
+                continue; // via lspSettingsOrNull anyOf
+            }
+            assert!(type_allows_null(prop), "properties.{key} must allow null");
+        }
+        for def in ["languageOverride", "lspSettings", "lspOverride"] {
+            for (key, prop) in schema["$defs"][def]["properties"].as_object().unwrap() {
+                if key == "lsp" {
+                    continue;
+                }
+                assert!(type_allows_null(prop), "$defs.{def}.properties.{key} must allow null");
+            }
+        }
+        let lang = &schema["$defs"]["languageOverride"]["properties"];
+        assert_eq!(lang["tab_width"]["minimum"], MIN_TAB_WIDTH);
+        assert_eq!(lang["tab_width"]["maximum"], MAX_TAB_WIDTH);
+        assert_eq!(lang["formatter"]["minLength"], 1);
+        assert_eq!(schema["properties"]["theme"]["minLength"], 1);
+        assert_eq!(schema["$defs"]["lspSettings"]["properties"]["enabled"]["default"], true);
+    }
+
+    #[test]
+    fn serialization_skips_absent_optionals() {
+        let value = serde_json::to_value(Settings::default()).unwrap();
+        let keys: std::collections::BTreeSet<&str> =
+            value.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["font_size", "soft_wrap", "tab_width", "theme", "vim_mode"]
+                .into_iter()
+                .collect()
+        );
+
+        // LspSettings::default serialises only `enabled`.
+        let lsp = serde_json::to_value(LspSettings::default()).unwrap();
+        assert_eq!(lsp, serde_json::json!({ "enabled": true }));
+
+        // A fully-absent language override is an empty object, not nulls.
+        let lang = serde_json::to_value(LanguageOverride::default()).unwrap();
+        assert_eq!(lang, serde_json::json!({}));
+        let override_empty = serde_json::to_value(LspOverride::default()).unwrap();
+        assert_eq!(override_empty, serde_json::json!({}));
+    }
 }
