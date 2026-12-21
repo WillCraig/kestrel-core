@@ -1429,10 +1429,18 @@ fn walk_components(start: &Path, raw: &Path) -> WalkedPath {
             break;
         }
         match component {
-            Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+            Component::RootDir | Component::Prefix(_) => {
                 last_was_dir_symlink = false;
                 last_was_file_symlink = false;
             }
+            // A `.` pops nothing on the OS, so it must not disarm
+            // divergence/refusal armed by the preceding symlink
+            // component (issue #831): leave both flags untouched,
+            // only RootDir/Prefix restart the walk. (Today
+            // `Path::components` normalises interior `.` away, so
+            // this is latent — the walk must not depend on that
+            // normalisation to keep `./` spellings honest.)
+            Component::CurDir => {}
             Component::ParentDir => {
                 if last_was_dir_symlink {
                     walked.diverged = true;
@@ -3348,6 +3356,138 @@ mod tests {
         assert_eq!(
             std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
             b"SUB-SECRET"
+        );
+    }
+
+    /// Regression (issue #831): the `./` spelling of the #569
+    /// case — `sub/dirlink/./../secret.txt` must still resolve
+    /// against the symlink target's parent (OS semantics), not
+    /// lexically to `sub/secret.txt`. A `.` component pops nothing
+    /// on the OS, so it must not disarm the walk's divergence.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dotdot_after_symlink_with_dot_uses_os_semantics() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        root.write("secret.txt", b"ROOT-SECRET");
+        root.write("sub/secret.txt", b"SUB-SECRET");
+        root.write("outside/keep.txt", b"keep");
+        symlink(root.0.join("outside"), root.0.join("sub/dirlink")).unwrap();
+
+        // Daemon resolve: the returned path denotes the OS file.
+        // (Compare contents, not the exact path: a diverged
+        // resolution returns the canonical real path, which on
+        // macOS spells alias prefixes like `/var` as `/private/var`.)
+        let fs = daemon(&root);
+        let base = root.path_string();
+        let resolved = fs
+            .resolve(&format!("{base}/sub/dirlink/./../secret.txt"))
+            .unwrap();
+        assert_eq!(std::fs::read(&resolved).unwrap(), b"ROOT-SECRET");
+        assert_eq!(
+            std::fs::read(root.0.join("sub/dirlink/./../secret.txt")).unwrap(),
+            b"ROOT-SECRET",
+            "daemon resolution matches std::fs on the identical path"
+        );
+        // A plain `./` traversal through the directory link (no
+        // `..`) still resolves to the target's child.
+        let resolved = fs
+            .resolve(&format!("{base}/sub/dirlink/./keep.txt"))
+            .unwrap();
+        assert_eq!(std::fs::read(&resolved).unwrap(), b"keep");
+
+        // Client read + write through the same spelling: land on
+        // root/secret.txt and create root/new.txt (not sub/ decoys).
+        let remote_fs = remote(&root);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("sub/dirlink/./../secret.txt"))).unwrap(),
+            b"ROOT-SECRET"
+        );
+        block_on(remote_fs.write_atomic(Path::new("sub/dirlink/./../new.txt"), b"new")).unwrap();
+        assert_eq!(std::fs::read(root.0.join("new.txt")).unwrap(), b"new");
+        assert!(!root.0.join("sub/new.txt").exists());
+
+        // Escape variant with `./`: refuse rather than serving the
+        // lexical sub/secret.txt decoy.
+        let holder = TempRoot::new();
+        holder.write("inner/secret.txt", b"HOLDER-SECRET");
+        symlink(holder.0.join("inner"), root.0.join("sub/escapelink")).unwrap();
+        let (code, _) = fs
+            .resolve(&format!("{base}/sub/escapelink/./../secret.txt"))
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::Forbidden);
+        assert!(block_on(remote_fs.read(Path::new("sub/escapelink/./../secret.txt"))).is_err());
+        assert_eq!(
+            std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
+            b"SUB-SECRET"
+        );
+    }
+
+    /// Regression (issue #831): the `./` spelling of the #704
+    /// case — a further component after a symlink to a *file*
+    /// through a `.` (`sub/link.txt/./../secret.txt`,
+    /// `sub/link.txt/./child`) must still refuse NotFound like
+    /// the OS (ENOTDIR) instead of popping the link name
+    /// lexically and serving/writing the sibling. The #704/#804
+    /// refuse stance stands. A path that merely ends at the link
+    /// still resolves.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_through_symlinked_file_with_dot_refuses() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        root.write("secret.txt", b"ROOT-SECRET");
+        root.write("sub/secret.txt", b"SUB-SECRET");
+        root.write("sub/real.txt", b"real");
+        symlink(root.0.join("sub/real.txt"), root.0.join("sub/link.txt")).unwrap();
+        let fs = daemon(&root);
+        let base = root.path_string();
+
+        // Absolute `./..` and `./child` spellings, plus relative.
+        for spelling in [
+            format!("{base}/sub/link.txt/./../secret.txt"),
+            format!("{base}/sub/link.txt/./child.txt"),
+        ] {
+            let (code, _) = fs.resolve(&spelling).unwrap_err();
+            assert_eq!(code, ErrorCode::NotFound, "{spelling}");
+        }
+        let (code, _) = fs.resolve("sub/link.txt/./../secret.txt").unwrap_err();
+        assert_eq!(code, ErrorCode::NotFound);
+        let (code, _) = fs.resolve("sub/link.txt/./child.txt").unwrap_err();
+        assert_eq!(code, ErrorCode::NotFound);
+
+        // Ending at the link itself still resolves (downstream
+        // read/stat follow it deliberately).
+        assert_eq!(
+            fs.resolve(&format!("{base}/sub/link.txt")).unwrap(),
+            root.0.join("sub/link.txt")
+        );
+
+        // The client refuses read and write through the `./`
+        // spelling as well, and the decoy siblings are never
+        // served or touched.
+        let remote_fs = remote(&root);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("sub/link.txt/./../secret.txt")))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert_eq!(
+            block_on(remote_fs.write_atomic(Path::new("sub/link.txt/./../evil.txt"), b"pwned"))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.0.join("evil.txt").exists());
+        assert!(!root.0.join("sub/evil.txt").exists());
+        assert_eq!(
+            std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
+            b"SUB-SECRET"
+        );
+        assert_eq!(
+            std::fs::read(root.0.join("secret.txt")).unwrap(),
+            b"ROOT-SECRET"
         );
     }
 
